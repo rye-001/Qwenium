@@ -507,7 +507,11 @@ new to this seam — see below.
 
 Production edges, all converging on the same slot-release path: full queue →
 503; cooperative cancellation checked once per step; per-request timeout;
-fail-loud rejection of oversized prompts. Per-slot sampler state (temperature,
+fail-loud rejection of oversized prompts; on stop (SIGTERM / SIGINT) every
+in-flight and queued request ends with a 503 "server is shutting down", and a
+submit after stop is refused the same way. The port is bound before the model
+loads, without `SO_REUSEPORT`, so a busy port is a fail-loud exit naming it,
+not a second listener. Per-slot sampler state (temperature,
 seed) and per-slot GBNF grammar are honored on the server path.
 
 **Warm paths.** Prefill is the dominant repeated cost in this workload, so the

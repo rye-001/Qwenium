@@ -63,7 +63,9 @@
 
 #include <iostream>
 #include <thread>
+#include <cerrno>
 #include <csignal>
+#include <cstring>
 #include <atomic>
 #include <ctime>
 #include <cstdint>
@@ -81,6 +83,23 @@ std::atomic<bool> g_shutdown_requested{false};
 volatile std::sig_atomic_t g_shutdown_signal = 0;
 static_assert(std::atomic<bool>::is_always_lock_free,
               "g_shutdown_requested is written from a signal handler and must be lock-free");
+
+// Bind before anything else starts, and fail loud when the port is taken.
+// cpp-httplib's default sets SO_REUSEPORT on macOS, so a second server bound
+// the same busy port and the kernel split connections between two models.
+// SO_REUSEADDR alone still allows a restart over TIME_WAIT. listen() used to
+// swallow a failed bind: the server printed its banner and then hung.
+bool bind_or_report(httplib::Server& http, int port) {
+    http.set_socket_options([](socket_t sock) {
+        int yes = 1;
+        setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const void*>(&yes), sizeof(yes));
+    });
+    if (http.bind_to_port("0.0.0.0", port)) return true;
+    const int err = errno;
+    std::cerr << "--port: expected a free port, actual: 0.0.0.0:" << port
+              << " cannot be bound (" << std::strerror(err) << ")" << std::endl;
+    return false;
+}
 
 // ASYNC-SIGNAL-SAFE ONLY. This used to print the signal number here, and that
 // was a latent hang: std::cout's operator<< allocates and takes the stream
@@ -1226,7 +1245,10 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
         // Submit request
         if (!inference.submit(inf_req)) {
             res.status = 503;
-            res.set_content(json({{"error", "Server overloaded, queue full"}}).dump(), "application/json");
+            res.set_content(json({{"error", inf_req->error_message.empty()
+                                                ? "Server overloaded, queue full"
+                                                : inf_req->error_message}}).dump(),
+                            "application/json");
             return;
         }
 
@@ -1298,7 +1320,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
             // Fail-loud: a named rejection (e.g. oversized prompt) ends the
             // request with no slot and a populated error_message.
             if (!inf_req->error_message.empty()) {
-                res.status = 413;  // Payload Too Large
+                res.status = inf_req->error_status ? inf_req->error_status : 413;  // Payload Too Large
                 res.set_content(json({{"error", inf_req->error_message}}).dump(), "application/json");
                 return;
             }
@@ -1554,7 +1576,10 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
 
         if (!inference.submit(inf_req)) {
             res.status = 503;
-            res.set_content(json({{"error", "Server overloaded, queue full"}}).dump(), "application/json");
+            res.set_content(json({{"error", inf_req->error_message.empty()
+                                                ? "Server overloaded, queue full"
+                                                : inf_req->error_message}}).dump(),
+                            "application/json");
             return;
         }
 
@@ -1597,7 +1622,8 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                                 // "stream ended with empty response text".
                                 json err = {{"error", {
                                     {"message", inf_req->error_message},
-                                    {"type", "invalid_request_error"}
+                                    {"type", inf_req->error_status == 503 ? "server_error"
+                                                                          : "invalid_request_error"}
                                 }}};
                                 payload = "data: " + err.dump() + "\n\ndata: [DONE]\n\n";
                             } else {
@@ -1659,7 +1685,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
             }
 
             if (!inf_req->error_message.empty()) {
-                res.status = 413;  // Payload Too Large (fail-loud, named reason)
+                res.status = inf_req->error_status ? inf_req->error_status : 413;  // Payload Too Large (fail-loud, named reason)
                 res.set_content(json({{"error", inf_req->error_message}}).dump(), "application/json");
                 return;
             }
@@ -2095,9 +2121,10 @@ int main(int argc, char* argv[]) {
         try {
             // --mmproj with --embed loads an embedding model's image tower
             // (gemma4v): /v1/embeddings then also takes image_url items.
+            httplib::Server http;  // bound before the load, as in the main path
+            if (!bind_or_report(http, port)) return 1;
             qinf::server::EmbeddingService service(model_path, static_cast<uint32_t>(max_ctx),
                                                    flash_attn, mmproj_path);
-            httplib::Server http;
             setup_embedding_routes(http, service);
             std::thread shutdown_thread([&http]() {
                 while (!g_shutdown_requested)
@@ -2114,7 +2141,7 @@ int main(int argc, char* argv[]) {
                       << ") on http://0.0.0.0:" << port << std::endl;
             std::cout << "Endpoints:\n  GET  /health\n  POST /v1/embeddings\n  GET  /v1/models"
                       << std::endl;
-            http.listen("0.0.0.0", port);
+            http.listen_after_bind();
             g_shutdown_requested = true;
             if (shutdown_thread.joinable()) shutdown_thread.join();
             std::cout << "Server stopped" << std::endl;
@@ -2126,6 +2153,11 @@ int main(int argc, char* argv[]) {
     }
 
     try {
+        // Bound first, so a busy port fails before a long model load. Declared
+        // before the inference server, so it outlives every route it serves.
+        httplib::Server http;
+        if (!bind_or_report(http, port)) return 1;
+
         // Initialize model integration
         QweniumServerIntegration integration(model_path, max_ctx, max_slots, mmproj_path,
                                           image_embed_cache_dir, image_prefix_cache_dir,
@@ -2177,7 +2209,6 @@ int main(int argc, char* argv[]) {
         });
 
         // Setup HTTP server
-        httplib::Server http;
         setup_routes(http, inference, integration);
 
         // Shutdown handler thread
@@ -2204,9 +2235,10 @@ int main(int argc, char* argv[]) {
         std::cout << "  GET  /v1/models" << std::endl;
         std::cout << "Press Ctrl+C to stop" << std::endl;
 
-        http.listen("0.0.0.0", port);
+        http.listen_after_bind();
 
-        // Cleanup
+        // Cleanup. Release the watcher too: listen can also end without a signal.
+        g_shutdown_requested = true;
         inference.stop();
         if (inference_thread.joinable()) {
             inference_thread.join();
