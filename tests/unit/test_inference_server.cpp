@@ -263,3 +263,24 @@ TEST(StopInFlight, SubmitAfterStopIsRefusedWithAReason) {
     EXPECT_EQ(late->error_message, "server is shutting down");
     EXPECT_EQ(late->error_status, 503);
 }
+
+// The chat route reports this reason as is (it used to flatten it to "stop",
+// so a timed-out answer looked complete).
+TEST(StopInFlight, TimeoutEndsTheRequestWithReasonTimeout) {
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    c.request_timeout = std::chrono::seconds(1);
+    InferenceServer s(c);
+    wire_endless_decoder(s);
+    std::thread loop([&s] { s.run(); });
+
+    auto r = endless_request();
+    ASSERT_TRUE(s.submit(r));
+    while (r->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {}
+    s.stop();
+    loop.join();
+
+    EXPECT_EQ(r->finish_reason, "timeout");
+    EXPECT_TRUE(r->error_message.empty());  // a cut-off answer, not a refusal
+    EXPECT_GT(r->completion_tokens, 0);
+}

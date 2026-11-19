@@ -664,6 +664,9 @@ a client could take free text for validated JSON. Absent, null and
   `reasoning_content`, `content` and `tool_calls`.
   - Each call gets an id `call_<24 hex>` and `arguments` as a JSON string.
   - `finish_reason` is `"tool_calls"` when there are calls.
+  - Otherwise `finish_reason` is the engine's own reason, as on `/v1/completions`:
+    `"stop"`, `"length"` or `"timeout"` (outside OpenAI's enum on purpose; a
+    timed-out answer is cut off, not complete).
   - Output that does not parse as the format, a call that breaks the
     checked schema subset, or a call under `none` gives **502**
     `{error, raw_output, finish_reason, usage}`. It is never returned as an
@@ -1472,10 +1475,6 @@ Current, verified against the tree at time of writing:
   header should carry, but header-only on purpose: it is what lets the slot and
   queue logic be unit-tested against fake engines with no model, which is a real
   design win. Recorded as a known shape, not a defect.
-- The chat endpoint flattens engine finish reasons (`timeout`, `cancelled`,
-  `error`) to OpenAI's `"stop"` — the completions endpoint reports honestly;
-  the chat path lies by enum-compat (`chat_finish_reason` in
-  `http_server.cpp`).
 - Thinking-model token budgets: the thought channel spends `max_tokens`, so a
   visible answer can be cut with a clean `"length"` — no
   `max_completion_tokens` split yet.

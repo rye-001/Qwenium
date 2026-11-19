@@ -1149,11 +1149,6 @@ static std::optional<bool> extract_enable_thinking(const json& body) {
     return std::nullopt;
 }
 
-// OpenAI chat finish_reason enum is narrower than the engine's. Map onto it.
-static std::string chat_finish_reason(const std::string& engine_reason) {
-    return engine_reason == "length" ? "length" : "stop";
-}
-
 // =============================================================================
 // HTTP Routes
 // =============================================================================
@@ -1639,7 +1634,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                                     {"choices", {{
                                         {"index", 0},
                                         {"delta", json::object()},
-                                        {"finish_reason", chat_finish_reason(inf_req->finish_reason)}
+                                        {"finish_reason", inf_req->finish_reason}
                                     }}}
                                 };
                                 // Echo the conversation handle on the terminal
@@ -1706,7 +1701,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                     res.status = 502;
                     res.set_content(json({{"error", why},
                                           {"raw_output", inf_req->output_text},
-                                          {"finish_reason", chat_finish_reason(inf_req->finish_reason)},
+                                          {"finish_reason", inf_req->finish_reason},
                                           {"usage", usage}}).dump(), "application/json");
                 };
                 qinf::tools::ParsedReply reply;
@@ -1740,7 +1735,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                     {"choices", {{
                         {"index", 0},
                         {"message", qinf::server::tool_reply_message(reply, qinf::server::new_tool_call_id)},
-                        {"finish_reason", reply.calls.empty() ? chat_finish_reason(inf_req->finish_reason)
+                        {"finish_reason", reply.calls.empty() ? inf_req->finish_reason
                                                               : std::string("tool_calls")}
                     }}},
                     {"usage", usage}
@@ -1759,7 +1754,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                     // text (stateful; see normalize_output). Inert otherwise.
                     {"message", {{"role", "assistant"},
                                  {"content", ChannelFilter::strip(inf_req->output_text)}}},
-                    {"finish_reason", chat_finish_reason(inf_req->finish_reason)}
+                    {"finish_reason", inf_req->finish_reason}
                 }}},
                 {"usage", {
                     {"prompt_tokens", inf_req->prompt_tokens},
