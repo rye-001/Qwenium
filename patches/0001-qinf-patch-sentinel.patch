@@ -14,9 +14,14 @@ e85caa81e (libggml-metal 0.21.0). Re-ported 2026-09-14 from b10582 to
 b10964 / 41abbfd599 (see docs/note-ggml-upgrade-b10964.md). Position
 drift only, both times.
 
+Re-ported 2026-11-19 from b10964 to b12541 / 76f186df7 (see
+docs/note-ggml-upgrade-b12541.md). ggml.h's opening lines changed upstream
+(the old trailing context no longer matches), so the two sentinel lines
+were re-inserted before `#pragma once`. Added lines unchanged.
+
 ---
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 85a1ae7ae..ac203c6c1 100644
+index 2341fa6c1..6a4a0000c 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -1,3 +1,5 @@
@@ -24,4 +29,4 @@ index 85a1ae7ae..ac203c6c1 100644
 +// see patches/ in the qwen-inference repo for the patch series.
  #pragma once
  
- //
+ #ifdef GGML_SHARED

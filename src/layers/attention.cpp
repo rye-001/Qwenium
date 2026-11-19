@@ -208,7 +208,7 @@ ggml_tensor* build_attn_mha(
         ggml_tensor* cur = ggml_flash_attn_ext(ctx, q, k, v_flash, kq_mask,
                                                kq_scale, 0.0f /* max_bias */,
                                                softcap);
-        ggml_flash_attn_ext_set_prec(cur, GGML_PREC_F32);
+        GGML_ASSERT(ggml_prec_set_acc(cur, GGML_PREC_F32));  // false = op cannot take it; fail loud
         if (sinks) ggml_flash_attn_ext_add_sinks(cur, sinks);
         set_name(cur, "kqv_flash", il);
 
@@ -230,7 +230,7 @@ ggml_tensor* build_attn_mha(
         ggml_tensor* kq = ggml_mul_mat(ctx, k, q);
         set_name(kq, "kq", il);
 
-        ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
+        GGML_ASSERT(ggml_prec_set_acc(kq, GGML_PREC_F32));  // false = op cannot take it; fail loud
 
         // Gemma 2 attention logit soft-capping (softcap == 0 → off).
         // The scale (1/√d) must be applied BEFORE the tanh clamp:

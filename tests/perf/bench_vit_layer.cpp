@@ -166,7 +166,7 @@ int main() {
             if (f16) { k = ggml_cast(ctx, k, GGML_TYPE_F16); v = ggml_cast(ctx, v, GGML_TYPE_F16); }
             else     { k = ggml_cont(ctx, k); v = ggml_cont(ctx, v); }
             ggml_tensor* o = ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_set_prec(o, GGML_PREC_F32);
+            GGML_ASSERT(ggml_prec_set_acc(o, GGML_PREC_F32));  // false = op cannot take it; fail loud
             return ggml_reshape_2d(ctx, o, D, N);                        // FA output is [DH, H, N]
         }, reps);
     };

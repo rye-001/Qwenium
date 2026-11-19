@@ -222,6 +222,19 @@ currently the two fused DeltaNet kernels, each landed as a CPU + Metal pair so
 they can be differentially tested against each other. Patch-not-fork was a
 deliberate call: reproducible builds, no merge treadmill, upstream optional.
 
+**Pinned at `b12541`** (`76f186df7`, bumped 2026-11-19 from `b10964`;
+`docs/note-ggml-upgrade-b12541.md`, local). Upstream replaced the per-op
+`ggml_mul_mat_set_prec` / `ggml_flash_attn_ext_set_prec` with
+`ggml_prec_set_acc`, which returns false instead of asserting, so each call
+site wraps it in `GGML_ASSERT`. The bump gate is old-vs-new logits per recipe.
+Qwen3.5-0.8B, Qwen3-1.7B, gemma-3-1b and Qwen3.6-35B-A3B one-token decode
+stayed **byte-identical**. **Gemma 4 26B-A4B moved** (top-20 logits by up to
+4.8e-3; the top token and greedy output were unchanged over 40 steps; it
+persists with fusion off, so a kernel numeric changed). That was accepted as
+**token-stable**, on the user's call, as for `feed_tokens`. Outputs with 2+ rows
+(verify, batched decode) round differently with the new few-row kernels: the
+known batch-shape fork.
+
 ---
 
 ## 4. Codemap
@@ -1234,6 +1247,12 @@ bytes per MoE layer that the Router path does not pay.
   reaches 9.60× at B=32. Point-in-time numbers get a named model, not just a
   named setup. Provenance:
   [`note-batch-scaling-cross-family.md`](note-batch-scaling-cross-family.md).
+  **Superseded upstream at `b12541`:** ggml's few-row MMA `MUL_MAT` (2–16 rows,
+  each weight dequantized once for all rows) removes the B=3 penalty. On
+  Qwen3.5-9B Q4_K_M, B=3 went from 138 to 98 ms/step and B=4 from 133 to 113
+  ms/step, so B=3 is again cheaper than B=4. Qwen3.6 3-token verify went from
+  60.9 to 49.8 ms, and 4-token from 60.4 to 55.2 ms. B=1 and 1–2-token verify
+  are unchanged (M1 Pro, interleaved old/new pairs, 2026-11-19).
 - **Deleting is optimizing.** TurboQuant/SnapKV removed (wrong constraint for
   the envelope); norm fusion never attempted (1.7% ceiling); conv fusion
   deferred below the agreed µs bar.

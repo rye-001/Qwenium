@@ -241,7 +241,7 @@ std::vector<float> Gemma4vEncoder::encode(const Bitmap& bitmap) {
         ggml_tensor* kk = ggml_cast(ctx, ggml_permute(ctx, K, 0, 2, 1, 3), GGML_TYPE_F16);
         ggml_tensor* v  = ggml_cast(ctx, ggml_permute(ctx, V, 0, 2, 1, 3), GGML_TYPE_F16);
         cur = ggml_flash_attn_ext(ctx, q, kk, v, /*mask=*/nullptr, 1.0f, 0.0f, 0.0f);
-        ggml_prec_set_acc(cur, GGML_PREC_F32);
+        GGML_ASSERT(ggml_prec_set_acc(cur, GGML_PREC_F32));  // false = op cannot take it; fail loud
         cur = ggml_reshape_2d(ctx, cur, n_embd, n_pos);
         cur = ggml_mul_mat(ctx, require(model_, p + "attn_out.weight"), cur);
         cur = rms_w(ctx, cur, require(model_, p + "attn_post_norm.weight"), eps);
