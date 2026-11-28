@@ -38,22 +38,30 @@ Re-ported 2026-09-14 from b10582 to b10964 / 41abbfd599 (see
 docs/note-ggml-upgrade-b10964.md). Position drift only; GGML_OP_COUNT
 unchanged at 103 (no ops added to the core enum in this window).
 
+Re-ported 2026-11-19 from b10964 to b12541 / 76f186df7 (see
+docs/note-ggml-upgrade-b12541.md). Upstream added GGML_OP_TOP_K_MASK after
+DSV4_HC_POST and removed ops elsewhere, so the upstream GGML_OP_COUNT is 99
+(was 101) and this patch's static_assert is 100. The qinf op now follows
+TOP_K_MASK in the enum and in both string tables; the ggml.h builder
+declaration still sits before "custom operators". All other added lines
+are unchanged.
+
 ---
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index ac203c6c1..aa3a26908 100644
+index 6a4a0000c..572d77e45 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -587,6 +587,7 @@ extern "C" {
-         GGML_OP_DSV4_HC_COMB,
+@@ -415,6 +415,7 @@ extern "C" {
          GGML_OP_DSV4_HC_PRE,
          GGML_OP_DSV4_HC_POST,
+         GGML_OP_TOP_K_MASK,
 +        GGML_OP_DELTANET_POST_STATE, // qinf downstream patch — see qwen-inference/patches/
  
          GGML_OP_UNARY,
  
-@@ -2718,6 +2719,17 @@ extern "C" {
-             struct ggml_tensor  * post,
-             struct ggml_tensor  * comb);
+@@ -2520,6 +2521,17 @@ extern "C" {
+             struct ggml_tensor  * blocks,
+             struct ggml_tensor  * extra);
  
 +    // qinf downstream patch — see qwen-inference/patches/
 +    // Fused post-state epoxy: rms_norm(x, eps) * w_norm * silu(z).
@@ -70,10 +78,10 @@ index ac203c6c1..aa3a26908 100644
  
      typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 87a329f26..c414b2a9c 100644
+index 30edcdbac..0eb8290b0 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -2085,6 +2085,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+@@ -2097,6 +2097,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
              {
                  ggml_compute_forward_gated_delta_net(params, tensor);
              } break;
@@ -84,7 +92,7 @@ index 87a329f26..c414b2a9c 100644
          case GGML_OP_LIGHTNING_INDEXER:
              {
                  ggml_compute_forward_lightning_indexer(params, tensor);
-@@ -2281,6 +2285,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+@@ -2296,6 +2300,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
          case GGML_OP_COUNT_EQUAL:
          case GGML_OP_SOLVE_TRI:
          case GGML_OP_GATED_DELTA_NET:
@@ -93,10 +101,10 @@ index 87a329f26..c414b2a9c 100644
          case GGML_OP_DSV4_HC_PRE:
          case GGML_OP_DSV4_HC_POST:
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 266261c5e..53e925c8e 100644
+index 72efbc6e9..ad05eee0f 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -11389,6 +11389,89 @@ void ggml_compute_forward_dsv4_hc_post(
+@@ -11697,6 +11697,89 @@ void ggml_compute_forward_top_k_mask(
      }
  }
  
@@ -187,10 +195,10 @@ index 266261c5e..53e925c8e 100644
  
  static void ggml_compute_forward_rwkv_wkv7_f32(
 diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
-index 2728b08b6..a19c7ce58 100644
+index aac527a64..f8391186f 100644
 --- a/ggml/src/ggml-cpu/ops.h
 +++ b/ggml/src/ggml-cpu/ops.h
-@@ -104,6 +104,7 @@ void ggml_compute_forward_rwkv_wkv7(const struct ggml_compute_params * params, s
+@@ -102,6 +102,7 @@ void ggml_compute_forward_rwkv_wkv7(const struct ggml_compute_params * params, s
  void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_gla(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_gated_delta_net(const struct ggml_compute_params * params, struct ggml_tensor * dst);
@@ -199,44 +207,44 @@ index 2728b08b6..a19c7ce58 100644
  void ggml_compute_forward_dsv4_hc_comb(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_dsv4_hc_pre(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 5ef03e190..755910ad9 100644
+index 7132abc51..da40c58de 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -1084,6 +1084,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
-     "DSV4_HC_COMB",
+@@ -1097,6 +1097,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
      "DSV4_HC_PRE",
      "DSV4_HC_POST",
+     "TOP_K_MASK",
 +    "DELTANET_POST_STATE",
  
      "UNARY",
  
-@@ -1101,7 +1102,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+@@ -1114,7 +1115,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
      "GLU",
  };
  
--static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
-+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+-static_assert(GGML_OP_COUNT == 99, "GGML_OP_COUNT != 99");
++static_assert(GGML_OP_COUNT == 100, "GGML_OP_COUNT != 100");
  
  static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
      "none",
-@@ -1199,6 +1200,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
-     "dsv4_hc_comb(mixes, scale, base)",
+@@ -1210,6 +1211,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
      "dsv4_hc_pre(x, weights)",
      "dsv4_hc_post(x, residual, post, comb)",
+     "top_k_mask(mask, top_k, score, blocks, extra)",
 +    "deltanet_post_state(x, z, w_norm)",
  
      "unary(x)",
  
-@@ -1216,7 +1218,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+@@ -1227,7 +1229,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
      "glu(x)",
  };
  
--static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
-+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+-static_assert(GGML_OP_COUNT == 99, "GGML_OP_COUNT != 99");
++static_assert(GGML_OP_COUNT == 100, "GGML_OP_COUNT != 100");
  
  static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
  
-@@ -6580,6 +6582,42 @@ struct ggml_tensor * ggml_dsv4_hc_post(
+@@ -6587,6 +6589,42 @@ struct ggml_tensor * ggml_top_k_mask(
      return result;
  }
  

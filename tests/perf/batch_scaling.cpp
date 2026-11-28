@@ -16,6 +16,8 @@
 // The headline is ms_step(8) / ms_step(1).
 //
 //   QWEN36_MODEL_PATH=models/Qwen3.6-35B-A3B-MTP-UD-Q2_K_XL.gguf ./bin/batch-scaling
+//
+// QINF_BS_GREEDY=N prints batched greedy token streams instead of timing.
 
 #include <algorithm>
 #include <chrono>
@@ -83,6 +85,52 @@ int main() {
     else          { prompt = tok->encode("Summarize the following order:"); }
     const auto vsz = (int32_t)meta.vocab_size;
     std::fprintf(stderr, "prompt_tokens=%zu\n", prompt.size());
+
+    // QINF_BS_GREEDY=N: no timing. Prefill a different real prompt into each lane and
+    // print N batched greedy tokens per lane, so two builds' token streams can be diffed.
+    if (const int n_greedy = env_int("QINF_BS_GREEDY", 0)) {
+        const std::vector<std::string> texts = {
+            "Write a detailed story about a lighthouse keeper who finds a message in a bottle.",
+            "Explain how a hash table handles collisions, with a short C++ example.",
+            "List the main causes of the French Revolution and explain each one briefly.",
+            "Describe how photosynthesis works to a ten year old.",
+        };
+        for (uint32_t B : batches) {
+            for (uint32_t s = 0; s < MAXB; ++s) { fp->clear_slot(s); fp->set_cache_pos(0, s); }
+            std::vector<uint32_t> slots(B);
+            std::vector<int32_t> tokens(B), positions(B);
+            std::vector<std::vector<int32_t>> out(B);
+            for (uint32_t s = 0; s < B; ++s) {
+                slots[s] = s;
+                const std::vector<float> lg = fp->run_prefill(
+                    tok->encode("<|im_start|>user\n" + texts[s % texts.size()] +
+                                "<|im_end|>\n<|im_start|>assistant\n"), 0, s, sched);
+                tokens[s] = (int32_t)(std::max_element(lg.end() - (long)vsz, lg.end()) - (lg.end() - (long)vsz));
+                out[s].push_back(tokens[s]);
+            }
+            for (int step = 1; step < n_greedy; ++step) {
+                for (uint32_t s = 0; s < B; ++s) positions[s] = (int)fp->get_cache_pos(s);
+                ggml_backend_sched_reset(sched);
+                ggml_cgraph* gf = fp->build_decoding_graph(tokens, slots, positions);
+                ggml_backend_sched_alloc_graph(sched, gf);
+                fp->set_decode_inputs(gf, tokens, slots, positions);
+                ggml_backend_sched_graph_compute(sched, gf);
+                for (uint32_t s = 0; s < B; ++s) {
+                    const std::vector<float> lg = fp->get_output_logits_for_slot(gf, s);
+                    tokens[s] = (int32_t)(std::max_element(lg.begin(), lg.end()) - lg.begin());
+                    out[s].push_back(tokens[s]);
+                    fp->advance_cache(1, s);
+                }
+            }
+            for (uint32_t s = 0; s < B; ++s) {
+                std::printf("GREEDY,%u,%u", B, s);
+                for (int32_t t : out[s]) std::printf(",%d", t);
+                std::printf("\n");
+            }
+            std::fflush(stdout);
+        }
+        return 0;
+    }
 
     volatile long long sink = 0;
     std::printf("\n pass | batch |  ms/step | ms/step/lane | vs B=1 (step) | speedup vs serial\n");

@@ -272,7 +272,7 @@ std::vector<float> SiglipEncoder::encode(const Bitmap& bitmap) {
         ggml_tensor* k = ggml_cast(ctx, ggml_permute(ctx, K, 0, 2, 1, 3), GGML_TYPE_F16);
         ggml_tensor* v = ggml_cast(ctx, ggml_permute(ctx, V, 0, 2, 1, 3), GGML_TYPE_F16);
         ggml_tensor* kqv = ggml_flash_attn_ext(ctx, q, k, v, /*mask=*/nullptr, kq_scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(kqv, GGML_PREC_F32);
+        GGML_ASSERT(ggml_prec_set_acc(kqv, GGML_PREC_F32));  // false = op cannot take it; fail loud
         // → [d_head, n_head, n_pos] → [n_embd, n_pos]
         cur = ggml_reshape_2d(ctx, kqv, n_embd, n_pos);
 

@@ -1628,6 +1628,20 @@ target_link_libraries(verify-cost-curve PRIVATE
 )
 target_compile_features(verify-cost-curve PRIVATE cxx_std_17)
 
+# Verify-pass phase breakdown — which stage of a K-token verify rises with K,
+# and how much the K tokens' expert routes overlap.
+add_executable(verify-phase-breakdown
+    perf/verify_phase_breakdown.cpp
+)
+target_link_libraries(verify-phase-breakdown PRIVATE
+    qinf-models
+    qinf-loader
+    qinf-engine
+    sampling
+    ggml
+)
+target_compile_features(verify-phase-breakdown PRIVATE cxx_std_17)
+
 # Closed-form draft head probe (capture stage) — dumps (h_t, generated
 # token) pairs from greedy decoding for offline ridge-regression fitting.
 # Uncommitted probe artifact; see docs/note-closed-form-draft-head.md.

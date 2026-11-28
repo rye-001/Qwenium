@@ -222,6 +222,19 @@ currently the two fused DeltaNet kernels, each landed as a CPU + Metal pair so
 they can be differentially tested against each other. Patch-not-fork was a
 deliberate call: reproducible builds, no merge treadmill, upstream optional.
 
+**Pinned at `b12541`** (`76f186df7`, bumped 2026-11-19 from `b10964`;
+`docs/note-ggml-upgrade-b12541.md`, local). Upstream replaced the per-op
+`ggml_mul_mat_set_prec` / `ggml_flash_attn_ext_set_prec` with
+`ggml_prec_set_acc`, which returns false instead of asserting, so each call
+site wraps it in `GGML_ASSERT`. The bump gate is old-vs-new logits per recipe.
+Qwen3.5-0.8B, Qwen3-1.7B, gemma-3-1b and Qwen3.6-35B-A3B one-token decode
+stayed **byte-identical**. **Gemma 4 26B-A4B moved** (top-20 logits by up to
+4.8e-3; the top token and greedy output were unchanged over 40 steps; it
+persists with fusion off, so a kernel numeric changed). That was accepted as
+**token-stable**, on the user's call, as for `feed_tokens`. Outputs with 2+ rows
+(verify, batched decode) round differently with the new few-row kernels: the
+known batch-shape fork.
+
 ---
 
 ## 4. Codemap
@@ -507,7 +520,11 @@ new to this seam — see below.
 
 Production edges, all converging on the same slot-release path: full queue →
 503; cooperative cancellation checked once per step; per-request timeout;
-fail-loud rejection of oversized prompts. Per-slot sampler state (temperature,
+fail-loud rejection of oversized prompts; on stop (SIGTERM / SIGINT) every
+in-flight and queued request ends with a 503 "server is shutting down", and a
+submit after stop is refused the same way. The port is bound before the model
+loads, without `SO_REUSEPORT`, so a busy port is a fail-loud exit naming it,
+not a second listener. Per-slot sampler state (temperature,
 seed) and per-slot GBNF grammar are honored on the server path.
 
 **Warm paths.** Prefill is the dominant repeated cost in this workload, so the
@@ -660,6 +677,9 @@ a client could take free text for validated JSON. Absent, null and
   `reasoning_content`, `content` and `tool_calls`.
   - Each call gets an id `call_<24 hex>` and `arguments` as a JSON string.
   - `finish_reason` is `"tool_calls"` when there are calls.
+  - Otherwise `finish_reason` is the engine's own reason, as on `/v1/completions`:
+    `"stop"`, `"length"` or `"timeout"` (outside OpenAI's enum on purpose; a
+    timed-out answer is cut off, not complete).
   - Output that does not parse as the format, a call that breaks the
     checked schema subset, or a call under `none` gives **502**
     `{error, raw_output, finish_reason, usage}`. It is never returned as an
@@ -1227,6 +1247,12 @@ bytes per MoE layer that the Router path does not pay.
   reaches 9.60× at B=32. Point-in-time numbers get a named model, not just a
   named setup. Provenance:
   [`note-batch-scaling-cross-family.md`](note-batch-scaling-cross-family.md).
+  **Superseded upstream at `b12541`:** ggml's few-row MMA `MUL_MAT` (2–16 rows,
+  each weight dequantized once for all rows) removes the B=3 penalty. On
+  Qwen3.5-9B Q4_K_M, B=3 went from 138 to 98 ms/step and B=4 from 133 to 113
+  ms/step, so B=3 is again cheaper than B=4. Qwen3.6 3-token verify went from
+  60.9 to 49.8 ms, and 4-token from 60.4 to 55.2 ms. B=1 and 1–2-token verify
+  are unchanged (M1 Pro, interleaved old/new pairs, 2026-11-19).
 - **Deleting is optimizing.** TurboQuant/SnapKV removed (wrong constraint for
   the envelope); norm fusion never attempted (1.7% ceiling); conv fusion
   deferred below the agreed µs bar.
@@ -1468,10 +1494,6 @@ Current, verified against the tree at time of writing:
   header should carry, but header-only on purpose: it is what lets the slot and
   queue logic be unit-tested against fake engines with no model, which is a real
   design win. Recorded as a known shape, not a defect.
-- The chat endpoint flattens engine finish reasons (`timeout`, `cancelled`,
-  `error`) to OpenAI's `"stop"` — the completions endpoint reports honestly;
-  the chat path lies by enum-compat (`chat_finish_reason` in
-  `http_server.cpp`).
 - Thinking-model token budgets: the thought channel spends `max_tokens`, so a
   visible answer can be cut with a clean `"length"` — no
   `max_completion_tokens` split yet.

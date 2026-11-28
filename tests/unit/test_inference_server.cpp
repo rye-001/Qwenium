@@ -1,4 +1,5 @@
-// test_inference_server.cpp — warm chat-prefix slot routing, model-free.
+// test_inference_server.cpp — warm chat-prefix slot routing and stop with
+// requests in flight, model-free.
 //
 // Exercises InferenceServer::warm_prefix_pick — the pure prefix-aware slot
 // selector behind --chat-prefix-cache (docs/plan-chat-prefix-cache.md). The rest
@@ -15,6 +16,7 @@
 //   - only FREE slots are eligible; active slots are skipped.
 //   - no match ⇒ first free slot, lcp 0 (cold). no free slot ⇒ {-1, 0}.
 
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -192,4 +194,93 @@ TEST(ClassifyConversation, KnownContinuableEvictedRebuilds) {
                   /*mode_on=*/true, false, /*has_continue_id=*/true, /*id_known=*/true,
                   /*kv_resident=*/false, /*continuable=*/true),
               Route::ContinueRebuild);
+}
+
+// ── Stop with requests in flight ────────────────────────────────────────────
+// SIGTERM during a request used to hang the server: stop() ended the loop but
+// left the request's token queue open, its HTTP thread waited in pop_blocking
+// forever, and http.stop() waited on that thread. Fake callbacks, no model:
+// the decoder emits token 7 forever, so the request ends only by stop().
+
+namespace {
+
+void wire_endless_decoder(InferenceServer& s) {
+    s.set_tokenize([](const std::string&) { return std::vector<int32_t>{1, 2, 3}; });
+    s.set_detokenize([](int) { return std::string("x"); });
+    s.set_prefill([](int, const std::vector<int32_t>&, int) { return 7; });
+    s.set_batched_decode([](const std::vector<int32_t>& t, const std::vector<int>&) {
+        return std::vector<int>(t.size(), 7);
+    });
+    s.set_is_stop_token([](int) { return false; });
+    s.set_get_cache_pos([](int) { return 0; });
+    s.set_clear_slot([](int) {});
+}
+
+std::shared_ptr<qinf::InferenceRequest> endless_request() {
+    auto r = std::make_shared<qinf::InferenceRequest>();
+    r->prompt = "p";
+    r->max_tokens = 1 << 30;
+    return r;
+}
+
+}  // namespace
+
+TEST(StopInFlight, ActiveAndQueuedRequestsFinishWithANamedError) {
+    InferenceServer::Config c;
+    c.max_slots = 1;  // the second request stays queued behind the first
+    InferenceServer s(c);
+    wire_endless_decoder(s);
+    std::thread loop([&s] { s.run(); });
+
+    auto active = endless_request(), queued = endless_request();
+    ASSERT_TRUE(s.submit(active));
+    ASSERT_NE(active->token_queue->pop_blocking(), qinf::TokenQueue::QUEUE_END);  // decoding
+    ASSERT_TRUE(s.submit(queued));
+
+    s.stop();
+    loop.join();
+
+    for (const auto& r : {active, queued}) {
+        int t;
+        while ((t = r->token_queue->pop_blocking()) != qinf::TokenQueue::QUEUE_END) {}
+        EXPECT_EQ(r->finish_reason, "error");
+        EXPECT_EQ(r->error_message, "server is shutting down");
+        EXPECT_EQ(r->error_status, 503);
+    }
+}
+
+TEST(StopInFlight, SubmitAfterStopIsRefusedWithAReason) {
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    InferenceServer s(c);
+    wire_endless_decoder(s);
+    std::thread loop([&s] { s.run(); });
+    s.stop();
+    loop.join();
+
+    auto late = endless_request();
+    EXPECT_FALSE(s.submit(late));
+    EXPECT_EQ(late->error_message, "server is shutting down");
+    EXPECT_EQ(late->error_status, 503);
+}
+
+// The chat route reports this reason as is (it used to flatten it to "stop",
+// so a timed-out answer looked complete).
+TEST(StopInFlight, TimeoutEndsTheRequestWithReasonTimeout) {
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    c.request_timeout = std::chrono::seconds(1);
+    InferenceServer s(c);
+    wire_endless_decoder(s);
+    std::thread loop([&s] { s.run(); });
+
+    auto r = endless_request();
+    ASSERT_TRUE(s.submit(r));
+    while (r->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {}
+    s.stop();
+    loop.join();
+
+    EXPECT_EQ(r->finish_reason, "timeout");
+    EXPECT_TRUE(r->error_message.empty());  // a cut-off answer, not a refusal
+    EXPECT_GT(r->completion_tokens, 0);
 }

@@ -154,6 +154,7 @@ struct InferenceRequest {
     std::string output_text;             // Canonical completion (stop-truncated)
     std::string finish_reason;           // "stop" | "length" | "timeout" | "cancelled" | "error"
     std::string error_message;           // Non-empty => fail-loud: request rejected with a named reason
+    int         error_status = 0;        // HTTP status for error_message; 0 => the route's 413 (a refused request)
 
     // Timing info (set by server)
     std::chrono::steady_clock::time_point submitted_at;
@@ -164,10 +165,27 @@ struct InferenceRequest {
 // RequestQueue: Thread-safe queue for incoming requests
 // =============================================================================
 struct RequestQueue {
-    void push(std::shared_ptr<InferenceRequest> req) {
+    // False once close() has run: nothing would ever pop the request, and the
+    // HTTP thread would wait on its token queue forever.
+    bool push(std::shared_ptr<InferenceRequest> req) {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_) return false;
         queue_.push(std::move(req));
         cv_.notify_one();
+        return true;
+    }
+
+    // Refuse further pushes and hand back what was still queued, so the
+    // stopping inference thread can finish each one.
+    std::vector<std::shared_ptr<InferenceRequest>> close() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        closed_ = true;
+        std::vector<std::shared_ptr<InferenceRequest>> left;
+        while (!queue_.empty()) {
+            left.push_back(std::move(queue_.front()));
+            queue_.pop();
+        }
+        return left;
     }
 
     std::shared_ptr<InferenceRequest> pop_or_wait(std::chrono::milliseconds timeout) {
@@ -195,6 +213,7 @@ struct RequestQueue {
 
 private:
     std::queue<std::shared_ptr<InferenceRequest>> queue_;
+    bool closed_ = false;
     mutable std::mutex mutex_;
     std::condition_variable cv_;
 };
@@ -509,7 +528,11 @@ public:
             return false;  // Queue full, reject
         }
         req->submitted_at = std::chrono::steady_clock::now();
-        request_queue_.push(req);
+        if (!request_queue_.push(req)) {
+            req->error_status = 503;
+            req->error_message = "server is shutting down";
+            return false;
+        }
         stats_.requests_received++;
         stats_.queue_depth = request_queue_.size();
         return true;
@@ -545,17 +568,35 @@ public:
     void run() {
         try {
             run_loop();
+            running_ = false;
+            fail_unfinished("server is shutting down");
         } catch (const std::exception& e) {
             std::cerr << "[inference] fatal: " << e.what()
                       << "\n[inference] the inference loop has stopped; "
                          "restart the server" << std::endl;
             running_ = false;
+            fail_unfinished(std::string("the inference loop stopped: ") + e.what());
         }
+    }
+
+    // Once the loop has exited nothing decodes again, so every request still
+    // in a slot or in the queue is finished here with a named error. Without
+    // this its HTTP thread waits in pop_blocking forever, and http.stop() then
+    // waits on that thread: SIGTERM during a request never exited.
+    // Slots and KV are left as they are; the process is on its way out.
+    void fail_unfinished(const std::string& why) {
+        auto fail = [&](const std::shared_ptr<InferenceRequest>& req) {
+            req->error_status = 503;  // the request was fine; the server is going away
+            fail_request(req, why);
+        };
+        for (const auto& req : request_queue_.close()) fail(req);
+        for (int slot_id : active_slot_ids_)
+            if (slots_[slot_id].request) fail(slots_[slot_id].request);
     }
 
     void run_loop() {
         running_ = true;
-        while (running_) {
+        while (!stop_requested_) {
             // 0. Apply any queued clear/flush control ops (from HTTP threads).
             process_control_ops();
 
@@ -576,8 +617,10 @@ public:
         }
     }
 
+    // Sticky: a stop() that lands before run() has started still ends the loop
+    // (run_loop's own running_ = true would otherwise erase it).
     void stop() {
-        running_ = false;
+        stop_requested_ = true;
     }
 
     bool is_running() const { return running_; }
@@ -1484,6 +1527,7 @@ private:
     std::vector<Slot> slots_;
     std::set<int> active_slot_ids_;
     std::atomic<bool> running_{false};
+    std::atomic<bool> stop_requested_{false};
     ServerStats stats_;
 
     // Callbacks
