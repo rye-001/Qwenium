@@ -589,6 +589,13 @@ protected:
                            bool gemma_final_norm = false,
                            float final_softcap = 0.0f);
 
+    // The head for a recipe whose final normalisation is its own: Qwen4's
+    // last hyper-connection mixer IS the output norm (there is no
+    // output_norm.weight). `cur` is already normalised; this arms the sparse
+    // path and projects to logits exactly as build_output_head does after its
+    // norm — the two share arm_sparse_head + build_logits.
+    void build_output_head_prenormed(ggml_cgraph* gf, ggml_tensor* cur);
+
     // Prefill-only token-position slice. Inserts a ggml_get_rows on the hidden
     // state immediately before the LM head so the ~150k-wide head runs only on
     // the position(s) that produce logits (default: last token). Registers an
@@ -602,6 +609,12 @@ protected:
     // prefill head site only — never from build_decoding_graph (decode with
     // n_tokens=1 is already trivially sliced).
     ggml_tensor* build_out_ids_slice(ggml_cgraph* gf, ggml_tensor* cur);
+
+private:
+    // The two halves of the head either side of the final norm.
+    ggml_tensor* arm_sparse_head(ggml_cgraph* gf, ggml_tensor* valid_idx);
+    void build_logits(ggml_cgraph* gf, ggml_tensor* cur, ggml_tensor* valid_idx, float final_softcap);
+protected:
 
     // Substitute a span of precomputed image-token embeddings into the scaled
     // residual stream at columns [span_start, span_start + n_img). Shared by

@@ -1,0 +1,505 @@
+#include "qwen4.h"
+#include "qwen35_family.h"
+
+#include "../engine/model.h"
+#include "../graph_inputs/attn_mask_input.h"
+#include "../graph_inputs/gather_indices_input.h"
+#include "../qinf_error.h"
+
+#include "ggml.h"
+#include "ggml-backend.h"
+
+#include <algorithm>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+
+// ── Config ───────────────────────────────────────────────────────────────────
+
+namespace {
+
+// A small index list, as whichever integer array type the writer chose
+// (llama.cpp writes ple.layers as INT32[]).
+std::vector<uint32_t> read_u32_list(const ModelMetadata& meta, const std::string& key) {
+    if (!meta.raw_kv.contains(key))
+        throw std::runtime_error("Qwen4Config: key '" + key + "' expected a uint32/int32 array, actual absent");
+    try {
+        return meta.raw_kv.get_uint32_array(key);
+    } catch (const std::runtime_error&) {
+        // not uint32[] — fall through to int32[]
+    }
+    {
+        const std::vector<int32_t>* v = &meta.raw_kv.get_int32_array(key);
+        std::vector<uint32_t> out;
+        for (int32_t x : *v) {
+            if (x < 0) throw std::runtime_error("Qwen4Config: key '" + key + "' expected non-negative entries, actual " +
+                                                std::to_string(x));
+            out.push_back(static_cast<uint32_t>(x));
+        }
+        return out;
+    }
+}
+
+}  // namespace
+
+Qwen4Config Qwen4Config::from_metadata(const ModelMetadata& meta)
+{
+    if (meta.architecture != "qwen4exp")
+        throw std::runtime_error("Qwen4Config: architecture expected 'qwen4exp', actual '" + meta.architecture + "'");
+    const std::string p = "qwen4exp.";
+    Qwen4Config c;
+    c.base           = Qwen35Config::from_metadata(meta);
+    c.hc             = meta.raw_kv.get_uint32(p + "hyper_connection.count");
+    c.hc_low_rank    = meta.raw_kv.get_uint32(p + "hyper_connection.low_rank");
+    c.indexer_top_k  = meta.raw_kv.get_uint32(p + "attention.indexer.top_k");
+    c.ngram_kernel   = meta.raw_kv.get_uint32(p + "ple.conv_kernel");
+    c.ngram_head_dim = meta.raw_kv.get_uint32(p + "embedding_length_per_layer_input");
+
+    const std::vector<uint32_t> ple_layers = read_u32_list(meta, p + "ple.layers");
+    QINF_ASSERT(ple_layers.size() == 1,
+        "Qwen4Config: key '" + p + "ple.layers' expected exactly 1 layer, actual " + std::to_string(ple_layers.size()));
+    c.ngram_layer = ple_layers[0];
+
+    c.hash.ngram_size       = meta.raw_kv.get_uint32(p + "ple.ngram_size");
+    c.hash.heads_per_ngram  = meta.raw_kv.get_uint32(p + "ple.heads_per_ngram");
+    c.hash.eos_token        = static_cast<int32_t>(meta.raw_kv.get_uint32(p + "ple.eos_token_id"));
+    c.hash.multipliers      = meta.raw_kv.get_uint64_array(p + "ple.layer_multipliers");
+    c.hash.head_offsets     = meta.raw_kv.get_uint64_array(p + "ple.head_offsets");
+    c.hash.head_vocab_sizes = meta.raw_kv.get_uint64_array(p + "ple.head_vocab_sizes");
+    c.hash.validate();
+
+    QINF_ASSERT(c.hc > 1, "Qwen4Config: field 'hyper_connection.count' expected > 1, actual " + std::to_string(c.hc));
+    QINF_ASSERT(c.hc_low_rank > 0, "Qwen4Config: field 'hyper_connection.low_rank' expected > 0, actual 0");
+    QINF_ASSERT(c.indexer_top_k > 0, "Qwen4Config: field 'attention.indexer.top_k' expected > 0, actual 0");
+    QINF_ASSERT(c.ngram_kernel > 0, "Qwen4Config: field 'ple.conv_kernel' expected > 0, actual 0");
+    QINF_ASSERT(c.base.is_ssm_layer(c.ngram_layer),
+        "Qwen4Config: n-gram layer expected a DeltaNet layer, actual full-attention layer " + std::to_string(c.ngram_layer));
+    QINF_ASSERT(c.hash.n_heads() * c.ngram_head_dim == meta.embedding_length,
+        "Qwen4Config: n-gram heads × head_dim expected n_embd (" + std::to_string(meta.embedding_length) +
+        "), actual " + std::to_string(c.hash.n_heads() * c.ngram_head_dim));
+
+    // The file states the layer types explicitly too; they must agree with
+    // full_attention_interval, which is what the family code schedules by.
+    if (auto rec = meta.raw_kv.get_bool_array_opt(p + "attention.recurrent_layers")) {
+        const uint32_t n_main = meta.block_count - c.base.nextn_predict_layers;
+        for (uint32_t il = 0; il < n_main && il < rec->size(); ++il)
+            QINF_ASSERT((*rec)[il] == c.base.is_ssm_layer(il),
+                "Qwen4Config: attention.recurrent_layers[" + std::to_string(il) + "] expected " +
+                (c.base.is_ssm_layer(il) ? "true" : "false") + " (full_attention_interval), actual the opposite");
+    }
+    return c;
+}
+
+// ── Inventory ────────────────────────────────────────────────────────────────
+
+void validate_qwen4_inventory(const ModelMetadata& meta)
+{
+    const auto& inv = meta.tensor_inventory;
+    auto has = [&](const std::string& n) { return inv.find(n) != inv.end(); };
+    auto require = [&](const std::string& n) {
+        if (!has(n))
+            throw std::runtime_error("qwen4exp: missing tensor '" + n + "': expected in model weights, got absent");
+    };
+    auto require_one_of = [&](const std::string& merged, const std::vector<std::string>& split) {
+        if (has(merged)) return;
+        for (const auto& s : split) require(s);
+    };
+
+    require("token_embd.weight");
+    require("output.weight");
+    require("output_hc_norm.weight");
+    require("output_hc_down.weight");
+    require("output_hc_up.weight");
+    require("per_layer_token_embd.weight");
+
+    const uint32_t nextn  = meta.nextn_predict_layers();
+    if (nextn >= meta.block_count)
+        throw std::runtime_error("qwen4exp: field 'nextn_predict_layers' expected < block_count, got " + std::to_string(nextn));
+    const uint32_t n_main = meta.block_count - nextn;
+    const uint32_t fai    = meta.raw_kv.get_uint32("qwen4exp.full_attention_interval");
+
+    for (uint32_t i = 0; i < n_main; ++i) {
+        const std::string b = "blk." + std::to_string(i) + ".";
+        for (const char* hc : {"hc_attn_", "hc_ffn_"}) {
+            require(b + hc + "norm.weight");
+            require(b + hc + "up.weight");
+            require_one_of(b + hc + "down_inject.weight", {b + hc + "down.weight", b + hc + "inject.weight"});
+        }
+        for (const char* t : {"ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight", "ffn_gate_exps.weight",
+                              "ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_shexp.weight",
+                              "ffn_up_shexp.weight", "ffn_down_shexp.weight"})
+            require(b + t);
+        const bool full = (fai > 0) && ((i % fai) == (fai - 1));
+        if (full) {
+            for (const char* t : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+                                  "attn_q_norm.weight", "attn_k_norm.weight"})
+                require(b + t);
+        } else {
+            for (const char* t : {"ssm_a", "ssm_conv1d.weight", "ssm_dt.bias", "ssm_norm.weight", "ssm_out.weight"})
+                require(b + t);
+            require_one_of(b + "attn_qkv_gate.weight", {b + "attn_qkv.weight", b + "attn_gate.weight"});
+            require_one_of(b + "ssm_beta_alpha.weight", {b + "ssm_beta.weight", b + "ssm_alpha.weight"});
+        }
+    }
+}
+
+// ── Construction ─────────────────────────────────────────────────────────────
+
+Qwen4ForwardPass::Qwen4ForwardPass(const Model& model, const ModelMetadata* metadata,
+                                   uint32_t context_len, uint32_t max_batch_size, ggml_type kv_type)
+    : ForwardPassBase(model, metadata)
+{
+    const auto& m = *metadata;
+    cfg_ = Qwen4Config::from_metadata(m);
+    n_main_layers_ = m.block_count - cfg_.base.nextn_predict_layers;
+
+    // Dense-only: plain causal attention equals QSA only while every token is
+    // kept, i.e. while the context fits the indexer's top-k budget.
+    QINF_ASSERT(context_len <= cfg_.indexer_top_k,
+        "Qwen4ForwardPass: parameter 'context_len' expected <= " + std::to_string(cfg_.indexer_top_k) +
+        " (attention.indexer.top_k: QSA sparse attention is not implemented yet, and dense attention "
+        "matches it only up to that length — pass --ctx-size " + std::to_string(cfg_.indexer_top_k) +
+        " or less), actual " + std::to_string(context_len));
+
+    kv_layer_map_.assign(n_main_layers_, -1);
+    dn_layer_map_.assign(n_main_layers_, -1);
+    int n_kv = 0, n_dn = 0;
+    for (uint32_t il = 0; il < n_main_layers_; ++il) {
+        if (cfg_.base.is_full_attention_layer(il)) kv_layer_map_[il] = n_kv++;
+        else                                       dn_layer_map_[il] = n_dn++;
+    }
+    validate_deltanet_decode_batch_size(static_cast<uint32_t>(n_dn), /*is_moe=*/true, max_batch_size);
+
+    moe_hp_ = MoELayer::Hparams{
+        static_cast<int>(cfg_.base.expert_count),
+        static_cast<int>(cfg_.base.expert_used_count),
+        static_cast<int>(cfg_.base.expert_feed_forward_length),
+        true};
+
+    ggml_backend_t backend = model_.has_metal_backend() ? model_.get_backend_metal() : model_.get_backend_cpu();
+
+    const uint32_t n_embd_kv = m.attention_head_count_kv * m.attention_key_length;
+    kv_cache_ = std::make_unique<simple_kv_cache>(static_cast<uint32_t>(n_kv), context_len, max_batch_size,
+                                                  n_embd_kv, n_embd_kv, kv_type, kv_type, backend);
+
+    const uint32_t d_inner  = cfg_.base.ssm_inner_size;
+    const uint32_t v_heads  = cfg_.base.ssm_time_step_rank;
+    const uint32_t k_heads  = cfg_.base.ssm_group_count;
+    const uint32_t conv_ch  = d_inner + 2 * k_heads * cfg_.base.ssm_state_size;
+    dn_state_ = std::make_unique<DeltaNetState>(DeltaNetState::Hparams{
+        static_cast<uint32_t>(n_dn), max_batch_size, d_inner / v_heads, cfg_.base.ssm_state_size,
+        v_heads, conv_ch, cfg_.base.ssm_conv_kernel, backend});
+
+    // The n-gram conv history: a conv-only row of hc·n_embd channels over
+    // (kernel−1)·dilation earlier tokens. conv_kernel is history + 1 because
+    // DeltaNetState sizes its conv row as (conv_kernel − 1) · conv_channels.
+    const NgramShape sh = ngram_shape();
+    ngram_state_ = std::make_unique<DeltaNetState>(DeltaNetState::Hparams{
+        1u, max_batch_size, 1u, 1u, 1u, cfg_.hc * m.embedding_length,
+        static_cast<uint32_t>(sh.history() + 1), backend});
+    ngram_history_.by_slot.assign(max_batch_size, {});
+
+    bind_weights();
+
+    std::cout << "[qwen4] " << n_kv << " attention layers (dense, ctx <= " << cfg_.indexer_top_k << "), "
+              << n_dn << " DeltaNet layers, hc=" << cfg_.hc << ", n-gram layer " << cfg_.ngram_layer
+              << (cfg_.base.has_mtp_head() ? ", MTP head held out" : "") << std::endl;
+}
+
+void Qwen4ForwardPass::bind_weights()
+{
+    auto req = [&](const std::string& n) -> ggml_tensor* {
+        ggml_tensor* t = model_.find_tensor(n);
+        if (!t) throw std::runtime_error("qwen4exp: tensor '" + n + "' expected loaded, actual absent");
+        return t;
+    };
+    auto opt = [&](const std::string& n) { return model_.find_tensor(n); };
+    auto hc_weights = [&](const std::string& pre) {
+        HcWeights w;
+        w.norm = req(pre + "norm.weight");
+        w.up   = req(pre + "up.weight");
+        w.down_inject = opt(pre + "down_inject.weight");
+        if (!w.down_inject) {
+            w.down   = req(pre + "down.weight");
+            w.inject = req(pre + "inject.weight");
+        }
+        return w;
+    };
+
+    layers_.resize(n_main_layers_);
+    for (uint32_t il = 0; il < n_main_layers_; ++il) {
+        const std::string b = "blk." + std::to_string(il) + ".";
+        LayerWeights& L = layers_[il];
+        TransformerBlock& t = L.blk;
+        t.moe_router_weight     = req(b + "ffn_gate_inp.weight");
+        t.moe_shexp_gate        = req(b + "ffn_gate_inp_shexp.weight");
+        t.moe_exp_gate_weight   = req(b + "ffn_gate_exps.weight");
+        t.moe_exp_up_weight     = req(b + "ffn_up_exps.weight");
+        t.moe_exp_down_weight   = req(b + "ffn_down_exps.weight");
+        t.moe_shexp_gate_w      = req(b + "ffn_gate_shexp.weight");
+        t.moe_shexp_up_weight   = req(b + "ffn_up_shexp.weight");
+        t.moe_shexp_down_weight = req(b + "ffn_down_shexp.weight");
+        if (cfg_.base.is_full_attention_layer(il)) {
+            t.attn_q_weight      = req(b + "attn_q.weight");
+            t.attn_k_weight      = req(b + "attn_k.weight");
+            t.attn_v_weight      = req(b + "attn_v.weight");
+            t.attn_output_weight = req(b + "attn_output.weight");
+            t.attn_q_norm_weight = req(b + "attn_q_norm.weight");
+            t.attn_k_norm_weight = req(b + "attn_k_norm.weight");
+        } else {
+            t.ssm_a             = req(b + "ssm_a");
+            t.ssm_conv1d_weight = req(b + "ssm_conv1d.weight");
+            t.ssm_dt_bias       = req(b + "ssm_dt.bias");
+            t.ssm_norm_weight   = req(b + "ssm_norm.weight");
+            t.ssm_out_weight    = req(b + "ssm_out.weight");
+            L.qkv_gate = opt(b + "attn_qkv_gate.weight");
+            if (!L.qkv_gate) { t.attn_qkv_weight = req(b + "attn_qkv.weight"); t.attn_gate_weight = req(b + "attn_gate.weight"); }
+            L.beta_alpha = opt(b + "ssm_beta_alpha.weight");
+            if (!L.beta_alpha) { t.ssm_beta_weight = req(b + "ssm_beta.weight"); t.ssm_alpha_weight = req(b + "ssm_alpha.weight"); }
+        }
+        L.hc_attn = hc_weights(b + "hc_attn_");
+        L.hc_ffn  = hc_weights(b + "hc_ffn_");
+    }
+
+    hc_head_.norm = req("output_hc_norm.weight");
+    hc_head_.down = req("output_hc_down.weight");
+    hc_head_.up   = req("output_hc_up.weight");
+
+    const std::string nb = "blk." + std::to_string(cfg_.ngram_layer) + ".";
+    ngram_w_.table      = req("per_layer_token_embd.weight");
+    ngram_w_.key        = req(nb + "ple_key.weight");
+    ngram_w_.value      = req(nb + "ple_value.weight");
+    ngram_w_.norm_key   = req(nb + "ple_norm_key.weight");
+    ngram_w_.norm_query = req(nb + "ple_norm_query.weight");
+    ngram_w_.norm_conv  = req(nb + "ple_norm_conv.weight");
+    ngram_w_.conv       = req(nb + "ple_conv1d.weight");
+    if (ggml_tensor* s = opt("per_layer_token_embd.scale")) {
+        QINF_ASSERT(s->type == GGML_TYPE_F32 && ggml_nelements(s) == 1,
+            "qwen4exp: tensor 'per_layer_token_embd.scale' expected one F32, actual other");
+        ggml_backend_tensor_get(s, &ngram_w_.table_scale, 0, sizeof(float));
+    }
+    QINF_ASSERT(ngram_w_.table->ne[0] == static_cast<int64_t>(cfg_.ngram_head_dim),
+        "qwen4exp: tensor 'per_layer_token_embd.weight' ne0 expected " + std::to_string(cfg_.ngram_head_dim) +
+        ", actual " + std::to_string(ngram_w_.table->ne[0]));
+}
+
+// ── Graph helpers ────────────────────────────────────────────────────────────
+
+NgramShape Qwen4ForwardPass::ngram_shape() const
+{
+    return NgramShape{static_cast<int64_t>(cfg_.hash.n_heads()),
+                      static_cast<int64_t>(cfg_.hash.ngram_size),
+                      static_cast<int64_t>(cfg_.ngram_kernel)};
+}
+
+HcWeights Qwen4ForwardPass::hc_view(const HcWeights& w)
+{
+    HcWeights v = w;
+    const int64_t n_embd = meta_.embedding_length;
+    v.norm = ggml_reshape_2d(arena_.ctx(), w.norm, n_embd, cfg_.hc);
+    return v;
+}
+
+NgramWeights Qwen4ForwardPass::ngram_view()
+{
+    NgramWeights v = ngram_w_;
+    const int64_t n_embd = meta_.embedding_length;
+    v.norm_key   = ggml_reshape_2d(arena_.ctx(), ngram_w_.norm_key,   n_embd, cfg_.hc);
+    v.norm_query = ggml_reshape_2d(arena_.ctx(), ngram_w_.norm_query, n_embd, cfg_.hc);
+    v.norm_conv  = ggml_reshape_2d(arena_.ctx(), ngram_w_.norm_conv,  n_embd, cfg_.hc);
+    return v;
+}
+
+TransformerBlock Qwen4ForwardPass::block_for(uint32_t il)
+{
+    const LayerWeights& L = layers_[il];
+    TransformerBlock t = L.blk;
+    ggml_context* ctx = arena_.ctx();
+    if (L.qkv_gate) {
+        const int64_t n_qkv = cfg_.base.ssm_inner_size + 2 * cfg_.base.ssm_group_count * cfg_.base.ssm_state_size;
+        const int64_t n_z   = cfg_.base.ssm_inner_size;
+        QINF_ASSERT(L.qkv_gate->ne[1] == n_qkv + n_z,
+            "qwen4exp: blk." + std::to_string(il) + ".attn_qkv_gate rows expected " + std::to_string(n_qkv + n_z) +
+            " (qkv + z), actual " + std::to_string(L.qkv_gate->ne[1]));
+        // Rows [0, n_qkv) are the joint QKV projection, the rest the Z gate.
+        t.attn_qkv_weight  = ggml_view_2d(ctx, L.qkv_gate, L.qkv_gate->ne[0], n_qkv, L.qkv_gate->nb[1], 0);
+        t.attn_gate_weight = ggml_view_2d(ctx, L.qkv_gate, L.qkv_gate->ne[0], n_z, L.qkv_gate->nb[1],
+                                          static_cast<size_t>(n_qkv) * L.qkv_gate->nb[1]);
+    }
+    if (L.beta_alpha) {
+        const int64_t nv = cfg_.base.ssm_time_step_rank;
+        QINF_ASSERT(L.beta_alpha->ne[1] == 2 * nv,
+            "qwen4exp: blk." + std::to_string(il) + ".ssm_beta_alpha rows expected " + std::to_string(2 * nv) +
+            ", actual " + std::to_string(L.beta_alpha->ne[1]));
+        // Rows [0, nv) are beta, [nv, 2nv) alpha.
+        t.ssm_beta_weight  = ggml_view_2d(ctx, L.beta_alpha, L.beta_alpha->ne[0], nv, L.beta_alpha->nb[1], 0);
+        t.ssm_alpha_weight = ggml_view_2d(ctx, L.beta_alpha, L.beta_alpha->ne[0], nv, L.beta_alpha->nb[1],
+                                          static_cast<size_t>(nv) * L.beta_alpha->nb[1]);
+    }
+    return t;
+}
+
+ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, ggml_tensor* inp_pos,
+                                            ggml_tensor* ngram_emb, bool decode, uint32_t n_tok,
+                                            uint32_t slot_idx, const std::vector<uint32_t>& slots,
+                                            const std::vector<int32_t>& positions,
+                                            ggml_tensor* kq_mask, ggml_tensor* gather_indices)
+{
+    ggml_context* ctx = arena_.ctx();
+    const float eps = meta_.rms_norm_eps;
+    const Qwen35LayerCommon lc{
+        ctx, gf, &cfg_.base, &meta_, kv_cache_.get(), dn_state_.get(),
+        &moe_hp_, /*use_flash=*/false, policy_.routing_source(), DeltaNetOutGate::Sigmoid};
+    const NgramShape sh = ngram_shape();
+    const int64_t hc_dim = static_cast<int64_t>(cfg_.hc) * meta_.embedding_length;
+
+    for (uint32_t il = 0; il < n_main_layers_; ++il) {
+        if (il == cfg_.ngram_layer) {
+            // The conv history rows of the slot(s) this step writes.
+            ggml_tensor* conv_all = ngram_state_->conv_tensor(0);       // [hist·hc_dim, n_slots]
+            const std::vector<uint32_t> step_slots = decode ? slots : std::vector<uint32_t>{slot_idx};
+            const int64_t n_seqs       = static_cast<int64_t>(step_slots.size());
+            const int64_t n_seq_tokens = decode ? 1 : n_tok;
+            auto row_of = [&](uint32_t s) {
+                return ggml_reshape_3d(ctx, ggml_view_1d(ctx, conv_all, sh.history() * hc_dim,
+                                                         static_cast<size_t>(s) * conv_all->nb[1]),
+                                       hc_dim, sh.history(), 1);
+            };
+            ggml_tensor* state_in = row_of(step_slots[0]);
+            for (size_t b = 1; b < step_slots.size(); ++b)
+                state_in = ggml_concat(ctx, state_in, row_of(step_slots[b]), 2);
+
+            ggml_tensor* new_state = nullptr;
+            res = build_ngram_inject(ctx, ngram_view(), ngram_emb, res, state_in, sh,
+                                     n_seq_tokens, n_seqs, eps, static_cast<int>(il), &new_state);
+            for (size_t b = 0; b < step_slots.size(); ++b) {
+                ggml_tensor* src = ggml_view_3d(ctx, new_state, hc_dim, sh.history(), 1,
+                                                new_state->nb[1], new_state->nb[2], b * new_state->nb[2]);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx, src, row_of(step_slots[b])));
+            }
+        }
+
+        const TransformerBlock blk = block_for(il);
+        const bool ssm = cfg_.base.is_ssm_layer(il);
+        const uint32_t dn_idx = ssm ? static_cast<uint32_t>(dn_layer_map_[il]) : 0u;
+        const int kv_idx = ssm ? 0 : kv_layer_map_[il];
+
+        HcMix a = build_hc_mix(ctx, res, hc_view(layers_[il].hc_attn), eps, static_cast<int>(il));
+        ggml_tensor* cur = decode
+            ? build_qwen35_mixer_decode(lc, a.mixed, blk, inp_pos, kq_mask, gather_indices,
+                                        /*kv_write_idx=*/nullptr, slots, positions, dn_idx, kv_idx, il)
+            : build_qwen35_mixer_prefill(lc, a.mixed, blk, inp_pos, n_tok, slot_idx, dn_idx, kv_idx, il);
+        res = build_hc_combine(ctx, res, cur, a.inject, static_cast<int>(il));
+
+        HcMix f = build_hc_mix(ctx, res, hc_view(layers_[il].hc_ffn), eps, static_cast<int>(il));
+        cur = build_qwen35_ffn(lc, f.mixed, blk, decode ? Phase::Decode : Phase::Prefill, il);
+        res = build_hc_combine(ctx, res, cur, f.inject, static_cast<int>(il));
+    }
+    return res;
+}
+
+// ── Prefill ──────────────────────────────────────────────────────────────────
+
+ggml_cgraph* Qwen4ForwardPass::build_prefill_graph(const std::vector<int32_t>& tokens, int pos,
+                                                   uint32_t slot_idx, bool want_logits)
+{
+    reset_context();
+    ggml_cgraph* gf = new_graph();
+    ggml_context* ctx = arena_.ctx();
+    const uint32_t n_tok = static_cast<uint32_t>(tokens.size());
+    const int64_t n_embd = meta_.embedding_length;
+    const int64_t hc     = cfg_.hc;
+    (void)pos;
+
+    register_qwen35_common_inputs(graph_inputs_, cfg_.base);
+    add_routing_replay_input();
+    register_qwen35_prefill_masks(graph_inputs_, cfg_.base, n_main_layers_);
+    graph_inputs_.add(std::make_unique<NgramRowsInput>(cfg_.hash, ngram_history_, slot_idx));
+    if (cfg_.base.mrope_sections.active)
+        mrope_kv_base_ = static_cast<int>(get_cache_pos(slot_idx));
+
+    ggml_tensor* inpL = embedding(gf, tokens);
+    set_tensor_name(gf, inpL, "inpL");
+
+    ggml_tensor* inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tok * n_pos_per_token());
+    ggml_set_input(inp_pos);
+    set_tensor_name(gf, inp_pos, "inp_pos");
+    ggml_build_forward_expand(gf, inp_pos);
+
+    const NgramShape sh = ngram_shape();
+    ggml_tensor* rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, sh.n_heads * n_tok);
+    ggml_set_input(rows);
+    set_tensor_name(gf, rows, NgramRowsInput::slot_);
+    ggml_build_forward_expand(gf, rows);
+    ggml_tensor* emb = build_ngram_gather(ctx, ngram_w_, rows, sh, n_tok);
+
+    ggml_tensor* res = build_hc_expand(ctx, inpL, hc);
+    res = build_layers(gf, res, inp_pos, emb, /*decode=*/false, n_tok, slot_idx, {}, {}, nullptr, nullptr);
+
+    if (!want_logits) {
+        ggml_build_forward_expand(gf, res);
+        ggml_set_output(res);
+        return gf;
+    }
+    // Slice to the logit-producing position(s) on the flat residual, then the
+    // final mixer — which is the output norm — and the LM head.
+    ggml_tensor* flat = build_out_ids_slice(gf, ggml_reshape_2d(ctx, res, n_embd * hc, n_tok));
+    ggml_tensor* res_out = ggml_reshape_3d(ctx, flat, n_embd, hc, flat->ne[1]);
+    HcMix head = build_hc_mix(ctx, res_out, hc_view(hc_head_), meta_.rms_norm_eps, -1);
+    build_output_head_prenormed(gf, head.mixed);
+    return gf;
+}
+
+// ── Decode ───────────────────────────────────────────────────────────────────
+
+ggml_cgraph* Qwen4ForwardPass::build_decoding_graph(const std::vector<int32_t>& tokens,
+                                                    const std::vector<uint32_t>& slots,
+                                                    const std::vector<int32_t>&  positions)
+{
+    reset_context();
+    ggml_cgraph* gf = new_graph();
+    ggml_context* ctx = arena_.ctx();
+    const uint32_t n_batch = static_cast<uint32_t>(tokens.size());
+
+    ggml_tensor* inpL = embedding(gf, tokens);
+    set_tensor_name(gf, inpL, "inpL");
+
+    ggml_tensor* inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_batch * n_pos_per_token());
+    ggml_set_input(inp_pos);
+    set_tensor_name(gf, inp_pos, "inp_pos");
+    ggml_build_forward_expand(gf, inp_pos);
+
+    uint32_t max_pos = 0;
+    for (uint32_t s : slots) max_pos = std::max(max_pos, get_cache_pos(s));
+    const uint32_t n_kv_len = decode_kv_len(max_pos + 1, kv_cache_->get_n_ctx_max());
+
+    ggml_tensor* kq_mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_kv_len, 1, 1, n_batch);
+    ggml_set_input(kq_mask);
+    ggml_set_name(kq_mask, "kq_mask_b");
+    ggml_build_forward_expand(gf, kq_mask);
+
+    ggml_tensor* gather_indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, static_cast<int64_t>(n_batch) * n_kv_len);
+    ggml_set_input(gather_indices);
+    ggml_set_name(gather_indices, "gather_indices");
+
+    register_qwen35_decode_inputs(graph_inputs_, cfg_.base, kv_cache_->get_n_ctx_max(),
+                                  /*with_kv_write_indices=*/false);
+    add_routing_replay_input();
+    graph_inputs_.add(std::make_unique<NgramRowsInput>(cfg_.hash, ngram_history_, /*prefill_slot=*/0u));
+
+    const NgramShape sh = ngram_shape();
+    ggml_tensor* rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, sh.n_heads * n_batch);
+    ggml_set_input(rows);
+    set_tensor_name(gf, rows, NgramRowsInput::slot_);
+    ggml_build_forward_expand(gf, rows);
+    ggml_tensor* emb = build_ngram_gather(ctx, ngram_w_, rows, sh, n_batch);
+
+    ggml_tensor* res = build_hc_expand(ctx, inpL, cfg_.hc);
+    res = build_layers(gf, res, inp_pos, emb, /*decode=*/true, n_batch, 0, slots, positions,
+                       kq_mask, gather_indices);
+
+    HcMix head = build_hc_mix(ctx, res, hc_view(hc_head_), meta_.rms_norm_eps, -1);
+    build_output_head_prenormed(gf, head.mixed);
+    return gf;
+}

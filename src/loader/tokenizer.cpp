@@ -133,6 +133,11 @@ Tokenizer::Tokenizer(const ModelMetadata* metadata, const TokenizerConfig& confi
     const std::string& pre = metadata_->tokenizer_pre;
     if (pre == "qwen35") {
         pre_kind_ = PreTokenizerKind::Qwen35;
+    } else if (pre == "qwen4") {
+        // llama-vocab.cpp: QWEN35 pre-type + ignore_merges (Qwen4 is
+        // tiktoken-encoded).
+        pre_kind_ = PreTokenizerKind::Qwen35;
+        ignore_merges_ = true;
     } else if (pre == "qwen2" || pre == "deepseek-r1-qwen" || pre == "megrez") {
         pre_kind_ = PreTokenizerKind::Qwen2;
     } else {
@@ -636,12 +641,22 @@ std::vector<int32_t> Tokenizer::encode_with_special_tokens(const std::string& te
     
     // Cache miss - compute BPE
     if (text.empty()) return {};
-    
-    // Convert text to byte-level tokens
-    std::vector<int32_t> byte_tokens = encode_single_token(text);
-    
-    // Apply BPE merges
-    std::vector<int32_t> result = apply_bpe(byte_tokens);
+
+    std::vector<int32_t> result;
+    if (ignore_merges_) {
+        // The vocab is keyed by the byte-level (GPT-2 mapped) spelling.
+        std::string mapped;
+        mapped.reserve(text.size() * 2);
+        for (char c : text) mapped += byte_encoder_[static_cast<unsigned char>(c)];
+        auto whole = token_to_id_.find(mapped);
+        if (whole != token_to_id_.end()) result.push_back(whole->second);
+    }
+
+    if (result.empty()) {
+        // Convert text to byte-level tokens, then apply BPE merges
+        std::vector<int32_t> byte_tokens = encode_single_token(text);
+        result = apply_bpe(byte_tokens);
+    }
     
     // Store in cache (thread-safe write)
     {

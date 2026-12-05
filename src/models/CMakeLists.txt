@@ -9,6 +9,7 @@ add_library(qinf-models STATIC
     qwen35.cpp
     qwen35_family.cpp
     qwen36.cpp
+    qwen4.cpp
     gemma1.cpp
     gemma2.cpp
     gemma3.cpp

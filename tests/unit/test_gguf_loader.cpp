@@ -9,6 +9,10 @@
 // Run: ./qwen3-loader-tests
 
 #include <gtest/gtest.h>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -464,4 +468,127 @@ TEST(GGUFTensorTypeGuard, RefusalNamesSlotExpectedActualInThatOrder) {
         EXPECT_NE(msg.find("143"),     std::string::npos) << msg;
         EXPECT_NE(msg.find("PTQ1_0"),  std::string::npos) << msg;
     }
+}
+
+// ── Split GGUFs (llama.cpp gguf-split layout) ─────────────────────────────────
+//
+// Tiny synthetic shards: general.architecture + split.count/split.no (UINT16,
+// as llama-gguf-split writes them) and one 4-float F32 tensor each. Loaded
+// with validate_as_text_model=false, so no recipe inventory is involved — the
+// subject is the shard plumbing. End-to-end (a real model split by
+// llama-gguf-split, logits byte-identical to the single file) was gated by hand
+// on Qwen3.5-0.8B, 2026-12-05.
+namespace {
+
+struct ShardTensor { std::string name; float base; };
+
+void put_u32(std::string& b, uint32_t v) { b.append(reinterpret_cast<const char*>(&v), 4); }
+void put_u64(std::string& b, uint64_t v) { b.append(reinterpret_cast<const char*>(&v), 8); }
+void put_u16(std::string& b, uint16_t v) { b.append(reinterpret_cast<const char*>(&v), 2); }
+void put_str(std::string& b, const std::string& s) { put_u64(b, s.size()); b += s; }
+
+void write_shard(const std::string& path, uint16_t split_no, uint16_t split_count,
+                 const std::vector<ShardTensor>& tensors) {
+    std::string b;
+    put_u32(b, 0x46554747);              // "GGUF"
+    put_u32(b, 3);
+    put_u64(b, tensors.size());
+    put_u64(b, 3);                       // KV count
+    put_str(b, "general.architecture"); put_u32(b, 8);  put_str(b, "splittest");
+    put_str(b, "split.no");             put_u32(b, 2);  put_u16(b, split_no);
+    put_str(b, "split.count");          put_u32(b, 2);  put_u16(b, split_count);
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        put_str(b, tensors[i].name);
+        put_u32(b, 1); put_u64(b, 4);    // 1-D, 4 elements
+        put_u32(b, 0);                   // GGML_TYPE_F32
+        put_u64(b, i * 32);              // 16 bytes of data, 32-aligned slots
+    }
+    while (b.size() % 32) b += '\0';
+    for (const ShardTensor& t : tensors) {
+        for (int k = 0; k < 4; ++k) { float f = t.base + k; b.append(reinterpret_cast<const char*>(&f), 4); }
+        b.append(16, '\0');
+    }
+    std::ofstream(path, std::ios::binary).write(b.data(), static_cast<std::streamsize>(b.size()));
+}
+
+std::string shard_path(const std::string& dir, int i, int n) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "/split-%05d-of-%05d.gguf", i, n);
+    return dir + buf;
+}
+
+class SplitGGUF : public ::testing::Test {
+protected:
+    void SetUp() override {
+        dir_ = ::testing::TempDir() + "qinf_split_" +
+               ::testing::UnitTest::GetInstance()->current_test_info()->name();
+        std::filesystem::create_directories(dir_);
+        write_shard(shard_path(dir_, 1, 2), 0, 2, {{"a.weight", 1.0f}});
+        write_shard(shard_path(dir_, 2, 2), 1, 2, {{"b.weight", 10.0f}});
+    }
+    void TearDown() override { std::filesystem::remove_all(dir_); }
+
+    std::string load_error(const std::string& path) {
+        GGUFLoader l;
+        try { l.load_model(path, /*validate_as_text_model=*/false); }
+        catch (const GGUFLoadError& e) { return e.what(); }
+        return "";
+    }
+    std::string dir_;
+};
+
+float first_float(const void* p) { float f; memcpy(&f, p, 4); return f; }
+
+}  // namespace
+
+TEST_F(SplitGGUF, MergesShardsAndReadsEachFromItsOwnFile) {
+    GGUFLoader l;
+    l.load_model(shard_path(dir_, 1, 2), false);
+    EXPECT_EQ(l.split_count(), 2u);
+    EXPECT_EQ(l.get_tensor_metadata("a.weight").split_idx, 0u);
+    EXPECT_EQ(l.get_tensor_metadata("b.weight").split_idx, 1u);
+    EXPECT_EQ(first_float(l.get_tensor_data("a.weight")), 1.0f);
+    EXPECT_EQ(first_float(l.get_tensor_data("b.weight")), 10.0f);
+}
+
+TEST_F(SplitGGUF, SingleFileIsUnchanged) {
+    const std::string single = dir_ + "/single.gguf";
+    write_shard(single, 0, 1, {{"a.weight", 3.0f}});
+    GGUFLoader l;
+    l.load_model(single, false);
+    EXPECT_EQ(l.split_count(), 1u);
+    EXPECT_EQ(first_float(l.get_tensor_data("a.weight")), 3.0f);
+}
+
+TEST_F(SplitGGUF, MissingShardFailsLoudNamingIt) {
+    std::filesystem::remove(shard_path(dir_, 2, 2));
+    const std::string msg = load_error(shard_path(dir_, 1, 2));
+    EXPECT_NE(msg.find("shard 2 of 2"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("-00002-of-00002.gguf"), std::string::npos) << msg;
+}
+
+TEST_F(SplitGGUF, NotTheFirstShardFailsLoud) {
+    const std::string msg = load_error(shard_path(dir_, 2, 2));
+    EXPECT_NE(msg.find("expected to be the first shard"), std::string::npos) << msg;
+}
+
+TEST_F(SplitGGUF, MisnumberedShardFailsLoud) {
+    write_shard(shard_path(dir_, 2, 2), 0, 2, {{"b.weight", 10.0f}});   // claims split.no 0
+    const std::string msg = load_error(shard_path(dir_, 1, 2));
+    EXPECT_NE(msg.find("expected split.no 1"), std::string::npos) << msg;
+}
+
+TEST_F(SplitGGUF, TensorInTwoShardsFailsLoud) {
+    write_shard(shard_path(dir_, 2, 2), 1, 2, {{"a.weight", 10.0f}});
+    const std::string msg = load_error(shard_path(dir_, 1, 2));
+    EXPECT_NE(msg.find("\"a.weight\" expected in exactly one shard"), std::string::npos) << msg;
+}
+
+TEST_F(SplitGGUF, PinnedMappingOutlivesRelease) {
+    GGUFLoader l;
+    l.load_model(shard_path(dir_, 1, 2), false);
+    l.pin_mapping_for("b.weight");
+    l.release_file_mapping();
+    EXPECT_EQ(first_float(l.get_tensor_data("b.weight")), 10.0f);   // shard 2 pinned
+    EXPECT_THROW(l.get_tensor_data("a.weight"), GGUFLoadError);     // shard 1 released
 }

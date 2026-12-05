@@ -79,8 +79,107 @@ uint64_t compute_weights_hash(const ModelMetadata& m) {
         fnv_fold_u64(h, static_cast<uint64_t>(t->shape.size()));
         for (uint64_t d : t->shape) fnv_fold_u64(h, d);
         fnv_fold_u64(h, t->offset);
+        // Only split files fold the shard index, so a single-file GGUF keeps
+        // the hash it had before split support existed.
+        if (t->split_idx != 0) fnv_fold_u64(h, t->split_idx);
     }
     return h == 0 ? 1 : h;  // reserve 0 for "not computed"
+}
+
+// A bounds-checked reader over one mapped GGUF, for the shards of a split
+// file. The member read helpers are bound to the first shard's mapping; this
+// one takes the mapping it reads, so a shard is parsed without touching it.
+struct GGUFCursor {
+    const std::byte* base;
+    size_t           size;
+    size_t           off = 0;
+    std::string      what;   // file path, for error messages
+
+    void need(size_t n) const {
+        if (off + n > size)
+            throw GGUFLoadError("GGUF shard '" + what + "': read of " + std::to_string(n) +
+                                " bytes at offset " + std::to_string(off) +
+                                " expected inside the file (size " + std::to_string(size) +
+                                "), actual past its end");
+    }
+    template <typename T> T read() {
+        need(sizeof(T));
+        T v;
+        memcpy(&v, base + off, sizeof(T));
+        off += sizeof(T);
+        return v;
+    }
+    std::string read_string() {
+        const uint64_t n = read<uint64_t>();
+        need(n);
+        std::string s(reinterpret_cast<const char*>(base + off), n);
+        off += n;
+        return s;
+    }
+    static size_t scalar_size(GGUFValueType t) {
+        switch (t) {
+            case GGUFValueType::UINT8: case GGUFValueType::INT8: case GGUFValueType::BOOL: return 1;
+            case GGUFValueType::UINT16: case GGUFValueType::INT16: return 2;
+            case GGUFValueType::UINT32: case GGUFValueType::INT32: case GGUFValueType::FLOAT32: return 4;
+            case GGUFValueType::UINT64: case GGUFValueType::INT64: case GGUFValueType::FLOAT64: return 8;
+            default: return 0;
+        }
+    }
+    void skip_value(GGUFValueType t) {
+        if (t == GGUFValueType::STRING) { (void)read_string(); return; }
+        if (t == GGUFValueType::ARRAY) {
+            const GGUFValueType et = read<GGUFValueType>();
+            const uint64_t n = read<uint64_t>();
+            if (et == GGUFValueType::STRING) { for (uint64_t i = 0; i < n; ++i) (void)read_string(); return; }
+            const size_t es = scalar_size(et);
+            if (es == 0) throw GGUFLoadError("GGUF shard '" + what + "': array element type expected scalar or string, actual " +
+                                             std::to_string(static_cast<uint32_t>(et)));
+            need(es * n);
+            off += es * n;
+            return;
+        }
+        const size_t sz = scalar_size(t);
+        if (sz == 0) throw GGUFLoadError("GGUF shard '" + what + "': value type expected known, actual " +
+                                         std::to_string(static_cast<uint32_t>(t)));
+        need(sz);
+        off += sz;
+    }
+    // An integer KV of any width, as llama.cpp writes split.* (UINT16).
+    uint64_t read_int(GGUFValueType t, const std::string& key) {
+        switch (t) {
+            case GGUFValueType::UINT8:  return read<uint8_t>();
+            case GGUFValueType::UINT16: return read<uint16_t>();
+            case GGUFValueType::UINT32: return read<uint32_t>();
+            case GGUFValueType::UINT64: return read<uint64_t>();
+            case GGUFValueType::INT32:  return static_cast<uint64_t>(read<int32_t>());
+            default:
+                throw GGUFLoadError("GGUF shard '" + what + "': key '" + key +
+                                    "' expected an integer type, actual " + std::to_string(static_cast<uint32_t>(t)));
+        }
+    }
+};
+
+// split.count / split.no of one GGUF (1 / 0 when the file is not split), and
+// where its tensor table starts.
+struct SplitKeys { uint64_t count = 1; uint64_t no = 0; uint64_t tensor_count = 0; };
+SplitKeys read_split_keys(GGUFCursor& c) {
+    if (c.read<uint32_t>() != GGUF_MAGIC)
+        throw GGUFLoadError("GGUF shard '" + c.what + "': magic expected 'GGUF', actual other");
+    const uint32_t version = c.read<uint32_t>();
+    if (version > GGUF_VERSION)
+        throw GGUFLoadError("GGUF shard '" + c.what + "': version expected <= " + std::to_string(GGUF_VERSION) +
+                            ", actual " + std::to_string(version));
+    SplitKeys k;
+    k.tensor_count = c.read<uint64_t>();
+    const uint64_t n_kv = c.read<uint64_t>();
+    for (uint64_t i = 0; i < n_kv; ++i) {
+        const std::string key = c.read_string();
+        const GGUFValueType t = c.read<GGUFValueType>();
+        if (key == "split.count")   k.count = c.read_int(t, key);
+        else if (key == "split.no") k.no    = c.read_int(t, key);
+        else c.skip_value(t);
+    }
+    return k;
 }
 }  // namespace
 
@@ -130,6 +229,10 @@ void GGUFLoader::load_model(const std::string &path, bool validate_as_text_model
     // 4. Calculate tensor data offset
     const long alignment = 32;
     tensor_data_offset_ = (offset + alignment - 1) / alignment * alignment;
+
+    // 4b. Split GGUF: map shards 2..N and merge their tensor tables, so the
+    //     inventory validation and the weights hash below see the whole model.
+    load_extra_shards();
 
     // 5. Validate tensor inventory (text-model only; mmproj/vision GGUFs
     //    declare their own tensor namespace that the text-arch validators
@@ -202,13 +305,7 @@ void GGUFLoader::load_all_tensors(ggml_context *ctx, std::unordered_map<std::str
         ggml_set_name(tensor, name.c_str());
 
         const size_t tensor_size = ggml_nbytes(tensor);
-        const size_t tensor_offset = tensor_data_offset_ + meta.offset;
-
-        if (tensor_offset + tensor_size > file_mapper_->size()) {
-            throw GGUFLoadError("Tensor data for \"" + name + "\" would read past end of file.");
-        }
-
-        memcpy(tensor->data, file_mapper_->data() + tensor_offset, tensor_size);
+        memcpy(tensor->data, tensor_bytes(meta, tensor_size), tensor_size);
         tensors[name] = tensor;
     }
     std::cout << "Successfully loaded " << tensors.size() << " tensors." << std::endl;
@@ -568,12 +665,124 @@ void GGUFLoader::parse_and_validate_metadata(size_t& offset)
 void GGUFLoader::cleanup_resources()
 {
     file_mapper_.reset();
+    extra_shards_.clear();
 }
 
 void GGUFLoader::release_file_mapping()
 {
-    file_mapper_.reset();
+    // A pinned mapping backs a tensor the model reads in place (host-mapped);
+    // releasing it would leave that tensor pointing at unmapped memory.
+    if (!shard0_pinned_) file_mapper_.reset();
+    for (Shard& sh : extra_shards_)
+        if (!sh.pinned) sh.map.reset();
 }
+
+void GGUFLoader::pin_mapping_for(const std::string& tensor_name)
+{
+    const TensorMetadata& meta = get_tensor_metadata(tensor_name);
+    if (meta.split_idx == 0) {
+        if (!file_mapper_)
+            throw GGUFLoadError("pin_mapping_for: mapping of shard 1 expected live for tensor \"" +
+                                tensor_name + "\", actual released");
+        shard0_pinned_ = true;
+        return;
+    }
+    Shard& sh = extra_shards_.at(meta.split_idx - 1);
+    if (!sh.map)
+        throw GGUFLoadError("pin_mapping_for: mapping of shard " + std::to_string(meta.split_idx + 1) +
+                            " expected live for tensor \"" + tensor_name + "\", actual released");
+    sh.pinned = true;
+}
+
+const std::byte* GGUFLoader::tensor_bytes(const TensorMetadata& meta, size_t nbytes) const
+{
+    const FileMapper* map = nullptr;
+    uint64_t data_offset = 0;
+    if (meta.split_idx == 0) {
+        map = file_mapper_.get();
+        data_offset = tensor_data_offset_;
+    } else {
+        const Shard& sh = extra_shards_.at(meta.split_idx - 1);
+        map = sh.map.get();
+        data_offset = sh.data_offset;
+    }
+    if (!map)
+        throw GGUFLoadError(
+            "tensor data: file mapping of shard " + std::to_string(meta.split_idx + 1) +
+            " expected to be live, got released (release_file_mapping() already ran) for tensor \"" +
+            meta.name + "\"");
+    const uint64_t at = data_offset + meta.offset;
+    if (at + nbytes > map->size())
+        throw GGUFLoadError("tensor data for \"" + meta.name + "\": bytes [" + std::to_string(at) + ", " +
+                            std::to_string(at + nbytes) + ") expected inside shard " +
+                            std::to_string(meta.split_idx + 1) + " (size " + std::to_string(map->size()) +
+                            "), actual past its end");
+    return map->data() + at;
+}
+
+void GGUFLoader::load_extra_shards()
+{
+    GGUFCursor c0{file_mapper_->data(), file_mapper_->size(), 0, model_path_};
+    const SplitKeys k0 = read_split_keys(c0);
+    if (k0.count <= 1) return;   // single-file GGUF: nothing to do
+
+    if (k0.no != 0)
+        throw GGUFLoadError("split GGUF: '" + model_path_ + "' expected to be the first shard (split.no 0), actual split.no " +
+                            std::to_string(k0.no) + " — pass the -00001-of-N file");
+    split_count_ = static_cast<uint32_t>(k0.count);
+
+    // llama.cpp names shards "<prefix>-%05d-of-%05d.gguf" (llama_split_path).
+    char suffix[64];
+    snprintf(suffix, sizeof(suffix), "-%05d-of-%05d.gguf", 1, static_cast<int>(split_count_));
+    const std::string sfx(suffix);
+    if (model_path_.size() < sfx.size() ||
+        model_path_.compare(model_path_.size() - sfx.size(), sfx.size(), sfx) != 0)
+        throw GGUFLoadError("split GGUF: path expected to end in '" + sfx + "', actual '" + model_path_ + "'");
+    const std::string prefix = model_path_.substr(0, model_path_.size() - sfx.size());
+
+    for (uint32_t i = 1; i < split_count_; ++i) {
+        snprintf(suffix, sizeof(suffix), "-%05d-of-%05d.gguf", static_cast<int>(i + 1),
+                 static_cast<int>(split_count_));
+        Shard sh;
+        sh.path = prefix + suffix;
+        sh.map  = std::make_unique<FileMapper>(sh.path);
+        if (!sh.map->is_open())
+            throw GGUFLoadError("split GGUF: shard " + std::to_string(i + 1) + " of " +
+                                std::to_string(split_count_) + " expected at '" + sh.path +
+                                "', actual missing or unreadable");
+
+        GGUFCursor c{sh.map->data(), sh.map->size(), 0, sh.path};
+        const SplitKeys k = read_split_keys(c);
+        if (k.count != split_count_ || k.no != i)
+            throw GGUFLoadError("split GGUF: shard '" + sh.path + "' expected split.no " + std::to_string(i) +
+                                " of split.count " + std::to_string(split_count_) + ", actual split.no " +
+                                std::to_string(k.no) + " of " + std::to_string(k.count));
+
+        for (uint64_t t = 0; t < k.tensor_count; ++t) {
+            TensorMetadata tm;
+            tm.name = c.read_string();
+            const uint32_t n_dims = c.read<uint32_t>();
+            tm.shape.resize(n_dims);
+            for (uint32_t d = 0; d < n_dims; ++d) tm.shape[d] = c.read<uint64_t>();
+            const uint32_t type_id = c.read<uint32_t>();
+            validate_tensor_type(tm.name, type_id);
+            tm.type      = static_cast<ggml_type>(type_id);
+            tm.offset    = c.read<uint64_t>();
+            tm.split_idx = i;
+            if (metadata_.tensor_inventory.count(tm.name))
+                throw GGUFLoadError("split GGUF: tensor \"" + tm.name +
+                                    "\" expected in exactly one shard, actual also in shard " +
+                                    std::to_string(i + 1));
+            metadata_.tensor_inventory[tm.name] = tm;
+        }
+        const uint64_t alignment = 32;
+        sh.data_offset = (c.off + alignment - 1) / alignment * alignment;
+        std::cout << "Split GGUF: shard " << (i + 1) << "/" << split_count_ << " '" << sh.path << "': "
+                  << k.tensor_count << " tensors" << std::endl;
+        extra_shards_.push_back(std::move(sh));
+    }
+}
+
 
 void GGUFLoader::is_valid_utf8(const std::string &str) const
 {
@@ -737,6 +946,13 @@ void GGUFLoader::read_array_into_kv(size_t& offset, const std::string& key)
             metadata_.raw_kv.set(key, std::move(v));
             return;
         }
+        case GGUFValueType::UINT64: {
+            std::vector<uint64_t> v;
+            v.reserve(n);
+            for (uint64_t i = 0; i < n; ++i) v.push_back(read_value_from_mem<uint64_t>(offset));
+            metadata_.raw_kv.set(key, std::move(v));
+            return;
+        }
         default:
             break;
     }
@@ -844,7 +1060,8 @@ bool is_skipped_block_tensor(const std::string& name, uint32_t max_blocks) {
 
 // Load tensor metadata only (no data copying)
 void GGUFLoader::load_tensor_metadata(ggml_context *ctx, std::unordered_map<std::string, ggml_tensor *> &tensors,
-                                       uint32_t max_blocks, bool keep_output_head)
+                                       uint32_t max_blocks, bool keep_output_head,
+                                       const std::unordered_set<std::string>* exclude)
 {
     if (!file_mapper_) {
         throw GGUFLoadError("Model not loaded or mapped.");
@@ -857,6 +1074,7 @@ void GGUFLoader::load_tensor_metadata(ggml_context *ctx, std::unordered_map<std:
 
     for (const auto &[name, meta] : metadata_.tensor_inventory)
     {
+        if (exclude && exclude->count(name)) continue;
         if (partial) {
             // The output head and final norm are never read by a forward pass
             // truncated after any block < block_count — verify never decodes,
@@ -892,6 +1110,11 @@ const void* GGUFLoader::mapped_base() const
             "mapped_base: file mapping expected to be live, got released "
             "(release_file_mapping() already ran)");
     }
+    if (split_count_ > 1) {
+        throw GGUFLoadError(
+            "mapped_base: a single-file GGUF expected (the mapping covers one file), actual a split GGUF of " +
+            std::to_string(split_count_) + " shards");
+    }
     return static_cast<const void*>(file_mapper_->data());
 }
 
@@ -902,6 +1125,11 @@ size_t GGUFLoader::mapped_size() const
             "mapped_size: file mapping expected to be live, got released "
             "(release_file_mapping() already ran)");
     }
+    if (split_count_ > 1) {
+        throw GGUFLoadError(
+            "mapped_size: a single-file GGUF expected (the mapping covers one file), actual a split GGUF of " +
+            std::to_string(split_count_) + " shards");
+    }
     return file_mapper_->size();
 }
 
@@ -910,22 +1138,9 @@ const void* GGUFLoader::get_tensor_data(const std::string& name) const
     if (!is_loaded_) {
         throw GGUFLoadError("Model not loaded");
     }
-    if (!file_mapper_) {
-        throw GGUFLoadError(
-            "get_tensor_data: file mapping expected to be live, got released "
-            "(release_file_mapping() already ran) for tensor \"" + name + "\"");
-    }
-    
     auto it = metadata_.tensor_inventory.find(name);
     if (it == metadata_.tensor_inventory.end()) {
         throw GGUFLoadError("Tensor not found: " + name);
     }
-    
-    const size_t tensor_offset = tensor_data_offset_ + it->second.offset;
-    
-    if (tensor_offset > file_mapper_->size()) {
-        throw GGUFLoadError("Tensor data offset for \"" + name + "\" is beyond file size");
-    }
-    
-    return file_mapper_->data() + tensor_offset;
+    return tensor_bytes(it->second, 0);
 }

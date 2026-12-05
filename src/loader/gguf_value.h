@@ -41,7 +41,12 @@
 using GGUFValue = std::variant<uint32_t, int32_t, float, bool, std::string,
                                std::vector<uint32_t>, std::vector<int32_t>,
                                std::vector<float>, std::vector<bool>,
-                               std::vector<std::string>>;
+                               std::vector<std::string>,
+                               // Appended LAST so no existing alternative's
+                               // index moves. Qwen4's n-gram hash constants
+                               // (ple.layer_multipliers / head_offsets /
+                               // head_vocab_sizes) are UINT64 arrays.
+                               std::vector<uint64_t>>;
 
 // Type-checked key-value bag populated by the loader during metadata parsing.
 // The underlying map is not exposed — all reads go through the typed accessors.
@@ -83,12 +88,14 @@ public:
     const std::vector<float>&       get_float_array (const std::string& key) const { return extract_ref<std::vector<float>>(key); }
     const std::vector<bool>&        get_bool_array  (const std::string& key) const { return extract_ref<std::vector<bool>>(key); }
     const std::vector<std::string>& get_string_array(const std::string& key) const { return extract_ref<std::vector<std::string>>(key); }
+    const std::vector<uint64_t>&    get_uint64_array(const std::string& key) const { return extract_ref<std::vector<uint64_t>>(key); }
 
     std::optional<std::vector<uint32_t>>    get_uint32_array_opt(const std::string& key) const { return extract_opt<std::vector<uint32_t>>(key); }
     std::optional<std::vector<int32_t>>     get_int32_array_opt (const std::string& key) const { return extract_opt<std::vector<int32_t>>(key); }
     std::optional<std::vector<float>>       get_float_array_opt (const std::string& key) const { return extract_opt<std::vector<float>>(key); }
     std::optional<std::vector<bool>>        get_bool_array_opt  (const std::string& key) const { return extract_opt<std::vector<bool>>(key); }
     std::optional<std::vector<std::string>> get_string_array_opt(const std::string& key) const { return extract_opt<std::vector<std::string>>(key); }
+    std::optional<std::vector<uint64_t>>    get_uint64_array_opt(const std::string& key) const { return extract_opt<std::vector<uint64_t>>(key); }
 
 private:
     std::unordered_map<std::string, GGUFValue> values_;
@@ -106,6 +113,7 @@ private:
         else if constexpr (std::is_same_v<T, std::vector<float>>)       return "float[]";
         else if constexpr (std::is_same_v<T, std::vector<bool>>)        return "bool[]";
         else if constexpr (std::is_same_v<T, std::vector<std::string>>) return "string[]";
+        else if constexpr (std::is_same_v<T, std::vector<uint64_t>>)    return "uint64[]";
         else return "unknown";
     }
 
@@ -123,6 +131,7 @@ private:
             else if constexpr (std::is_same_v<T, std::vector<float>>)       return "float[]";
             else if constexpr (std::is_same_v<T, std::vector<bool>>)        return "bool[]";
             else if constexpr (std::is_same_v<T, std::vector<std::string>>) return "string[]";
+            else if constexpr (std::is_same_v<T, std::vector<uint64_t>>)    return "uint64[]";
             else return "unknown";
         }, v);
     }

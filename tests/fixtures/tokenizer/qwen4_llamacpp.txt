@@ -1,0 +1,26 @@
+# Qwen4 tokenizer reference from llama.cpp b13015 (llama-tokenize --no-bos --ids, specials parsed)
+# model: Qwen4-35B-A3B-UD-Q2_K_XL (unsloth); 'text' lines escape \n and \\
+text task: search result | query: Which planet is known as the Red Planet?
+tokens 16 7945 25 2624 1067 735 3134 25 15451 11247 369 3750 430 279 3605 27893 30
+text Hello, world! How are you today?
+tokens 9 9419 11 1814 0 2500 513 488 3242 30
+text <|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n
+tokens 19 248045 846 198 3710 369 279 6511 314 9338 30 248046 198 248045 74455 198 248068 271 248069 271
+text line one\n\nline two\n\n\nline three\n
+tokens 9 1021 799 271 1021 1330 1358 1021 2250 198
+text def add(a, b):\n    return a + b  # adds two numbers\n
+tokens 18 727 884 2784 11 292 1590 198 262 460 264 478 292 220 653 11039 1330 4947 198
+text Café naïve — 東京 to Zürich costs €42.50 (approx.) 🚀
+tokens 23 34 2492 933 91603 571 1892 220 115197 310 194323 6829 12612 19 17 13 20 15 318 46451 5946 10838 248 222
+text    leading spaces and trailing   
+tokens 6 256 6187 12258 321 26849 262
+text The quick brown fox jumps over the lazy dog. 1234567890
+tokens 21 760 3841 13477 37550 33075 888 279 15217 5388 13 220 16 17 18 19 20 21 22 23 24 15
+text internationalization antidisestablishmentarianism pneumonoultramicroscopic
+tokens 14 94229 1954 3094 81333 32294 468 8555 2074 54238 263 10644 94561 2666 55488
+text <tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>
+tokens 25 248058 198 27 1628 27362 67017 29 198 27 15704 28 8656 29 198 57590 198 510 15704 29 198 510 1628 29 198 248059
+text The patient's haemoglobin was 13.2 g/dL; creatinine 88 µmol/L.
+tokens 25 760 8455 579 6185 334 90522 557 220 16 18 13 17 338 3336 43 26 5867 79396 220 23 23 60793 42872 7199 13
+text Ünïcödé-Wörter, e.g. Straßenbahnhaltestelle und Donaudampfschifffahrt.
+tokens 26 50724 77 245787 2862 164497 12630 166413 11 378 1257 13 182888 181652 11527 1877 6502 1962 4179 7632 1085 3720 329 331 529 161592 13

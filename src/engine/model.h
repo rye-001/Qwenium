@@ -42,6 +42,9 @@ struct TensorMetadata {
     ggml_type type;
     std::vector<uint64_t> shape;
     uint64_t offset;
+    // Which file of a split GGUF holds the data (0 = the file passed to the
+    // loader, i.e. "-00001-of-N"). Always 0 for a single-file GGUF.
+    uint32_t split_idx = 0;
 };
 
 // Tokenizer-specific structures
@@ -219,6 +222,20 @@ public:
     void set_mmap_weights(bool on) { mmap_weights_ = on; }
     bool mmap_weights() const { return mmap_weights_; }
 
+    // Host-mapped tensors (model_registry.h, lookup_host_mapped_tensors): these
+    // are NOT copied into the Metal weights buffer. Each gets a CPU backend
+    // buffer over its bytes in the mapped GGUF, and that file's mapping stays
+    // open for the model's lifetime. Every name must be in the file (fail-loud).
+    // The override replaces the architecture's registered list — a test uses
+    // it to host-map a tensor of a model whose recipe registers none. Must be
+    // set BEFORE load_tensors(). Metal path (Path B) only.
+    void set_host_mapped_tensors(std::vector<std::string> names) {
+        host_mapped_override_ = std::move(names);
+        has_host_mapped_override_ = true;
+    }
+    // Names actually host-mapped by the last load_tensors().
+    const std::vector<std::string>& host_mapped_tensors() const { return host_mapped_; }
+
 
     // Total trainable parameters, summed from the tensor inventory (every
     // tensor the GGUF ships, MoE experts and any NextN head included). This is
@@ -235,6 +252,13 @@ public:
     struct ggml_tensor* get_token_embedding_weight() const { return token_embd_weight_; }
     struct ggml_tensor* get_output_norm_weight() const { return output_norm_weight_; }
     struct ggml_tensor* get_output_weight() const { return output_weight_; }
+    // Any loaded weight by its GGUF name; nullptr when absent. For a recipe
+    // that binds its own per-layer weights instead of growing TransformerBlock
+    // (Qwen4: hyper-connection and n-gram tensors no other recipe has).
+    struct ggml_tensor* find_tensor(const std::string& name) const {
+        auto it = tensors_by_name_.find(name);
+        return it == tensors_by_name_.end() ? nullptr : it->second;
+    }
     struct ggml_context* get_context() const { return model_context_; }
     const TransformerBlock& get_block(int i) const { return blocks_[i]; }
     const ggml_backend_t& get_backend_metal() const { return backend_metal_;}
@@ -256,6 +280,17 @@ private:
     ggml_backend_sched_t sched_;
     ggml_backend_buffer_t weights_buffer_;
     bool mmap_weights_ = false;
+
+    // Host-mapped tensors: their own no_alloc context, one CPU buffer each
+    // over the mapped file (never copied).
+    std::vector<std::string>           host_mapped_override_;
+    bool                               has_host_mapped_override_ = false;
+    std::vector<std::string>           host_mapped_;
+    ggml_context*                      host_context_ = nullptr;
+    std::vector<ggml_backend_buffer_t> host_buffers_;
+
+    // Every loaded weight by name (find_tensor).
+    std::unordered_map<std::string, ggml_tensor*> tensors_by_name_;
 
     // Tensors
     struct ggml_tensor* token_embd_weight_;

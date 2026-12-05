@@ -1031,6 +1031,21 @@ target_compile_definitions(gemma4-tokenizer-tests PRIVATE
 target_compile_features(gemma4-tokenizer-tests PRIVATE cxx_std_17)
 gtest_discover_tests(gemma4-tokenizer-tests)
 
+# Qwen4 tokenizer: `qwen4` pre = Qwen35 segmentation + ignore_merges.
+# Toy vocabulary, no model file.
+add_executable(qwen4-tokenizer-tests
+    unit/test_tokenizer_qwen4.cpp
+)
+target_link_libraries(qwen4-tokenizer-tests PRIVATE
+    GTest::gtest_main
+    qinf-loader
+    qinf-models
+)
+target_compile_definitions(qwen4-tokenizer-tests PRIVATE
+    QINF_TEST_FIXTURES_DIR="${PROJECT_SOURCE_DIR}/tests/fixtures")
+target_compile_features(qwen4-tokenizer-tests PRIVATE cxx_std_17)
+gtest_discover_tests(qwen4-tokenizer-tests)
+
 add_executable(gemma4-chat-template-tests
     unit/test_chat_template_gemma4.cpp
 )
@@ -1442,6 +1457,22 @@ target_link_libraries(ple-tests PRIVATE
 )
 target_compile_features(ple-tests PRIVATE cxx_std_17)
 gtest_discover_tests(ple-tests)
+
+# Qwen4 modules: hyper-connections, the n-gram embedding graph, and the n-gram
+# hash + per-slot history (graph_inputs). Scalar references; no model file.
+add_executable(qwen4-module-tests
+    unit/test_hyper_connection.cpp
+    unit/test_ngram_embedding.cpp
+    unit/test_ngram_rows_input.cpp
+)
+target_link_libraries(qwen4-module-tests PRIVATE
+    GTest::gtest_main
+    qinf-layers
+    qinf-graph-inputs
+    ggml
+)
+target_compile_features(qwen4-module-tests PRIVATE cxx_std_17)
+gtest_discover_tests(qwen4-module-tests)
 
 # KV cache reference-mode tests ──────────────────────────────────────
 # Covers: synthetic state-isolation — the last N layers are configured as

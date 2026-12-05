@@ -77,6 +77,18 @@ std::unique_ptr<ForwardPassBase> create_forward_pass(
     uint32_t             max_batch_size,
     ggml_type            kv_type = GGML_TYPE_F32);
 
+// Host-mapped tensors: weights the model reads in place from the mapped GGUF
+// (a CPU backend buffer over the file's pages) instead of copying them into
+// the Metal weights buffer. For a tensor too large to belong on the GPU that
+// is only ever row-gathered — Qwen4's 11.5 GB n-gram embedding table, of which
+// a step touches 16 rows per token. ggml's scheduler runs the gather on the
+// CPU (Metal claims only its own buffer types), so only the touched pages are
+// ever read from disk. Empty for every architecture that does not register a
+// list. Model::set_host_mapped_tensors overrides it per model.
+void register_host_mapped_tensors(const std::string& architecture,
+                                  std::vector<std::string> tensor_names);
+std::vector<std::string> lookup_host_mapped_tensors(const std::string& architecture);
+
 // Register all built-in model recipes (qwen2/3, qwen35, qwen35moe, gemma).
 // Idempotent — safe to call multiple times. Call once from CLI startup.
 void register_builtin_models();

@@ -12,6 +12,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 #ifndef QWEN_DEFAULT_GRAPH_SIZE
 #define QWEN_DEFAULT_GRAPH_SIZE 16384
@@ -77,6 +78,12 @@ Model::~Model()
     }
     if (weights_buffer_) {
         ggml_backend_buffer_free(weights_buffer_);
+    }
+    for (ggml_backend_buffer_t b : host_buffers_) {
+        ggml_backend_buffer_free(b);
+    }
+    if (host_context_) {
+        ggml_free(host_context_);
     }
     if (sched_) {
         ggml_backend_sched_free(sched_);
@@ -180,8 +187,19 @@ void Model::load_tensors(uint32_t max_blocks, bool keep_output_head)
         // `loaded_blocks` filters this to token_embd.weight + blk.{0..loaded_blocks-1}.*
         // when partial -- everything downstream (the copy loop and the mmap
         // wiring loop below both just iterate `tensors`) shrinks for free.
+        // Host-mapped tensors stay out of the Metal weights buffer (Step 5b).
+        host_mapped_ = has_host_mapped_override_ ? host_mapped_override_
+                                                 : lookup_host_mapped_tensors(metadata_.architecture);
+        const std::unordered_set<std::string> host_set(host_mapped_.begin(), host_mapped_.end());
+        for (const std::string& name : host_mapped_) {
+            if (!metadata_.tensor_inventory.count(name))
+                throw GGUFLoadError(metadata_.architecture + ": host-mapped tensor \"" + name +
+                                    "\" expected in the GGUF, actual absent");
+        }
+
         std::unordered_map<std::string, ggml_tensor *> tensors;
-        loader_->load_tensor_metadata(model_context_, tensors, loaded_blocks, keep_output_head);
+        loader_->load_tensor_metadata(model_context_, tensors, loaded_blocks, keep_output_head,
+                                      host_set.empty() ? nullptr : &host_set);
         std::cout << "Loaded metadata for " << tensors.size() << " tensors"
                   << (partial ? " (partial load: " + std::to_string(loaded_blocks) + "/" +
                                 std::to_string(metadata_.block_count) + " blocks)" : "")
@@ -299,6 +317,52 @@ void Model::load_tensors(uint32_t max_blocks, bool keep_output_head)
         
             // Assign tensor pointers
         }
+        // Step 5b: host-mapped tensors. A CPU backend buffer over the tensor's
+        // own bytes in the mapped GGUF — no copy, and only the pages a step
+        // gathers are ever faulted in. The scheduler places ops that read it on
+        // the CPU (Metal's supports_buft claims only Metal buffer types). Its
+        // file's mapping is pinned so release_file_mapping() below keeps it.
+        if (!host_set.empty()) {
+            struct ggml_init_params hp = {
+                .mem_size   = host_set.size() * ggml_tensor_overhead() + 1024,
+                .mem_buffer = NULL,
+                .no_alloc   = true,
+            };
+            host_context_ = ggml_init(hp);
+            if (!host_context_)
+                throw GGUFLoadError("host-mapped tensors: ggml_init expected a context, got null");
+            size_t host_bytes = 0;
+            for (const std::string& name : host_mapped_) {
+                const TensorMetadata& meta = loader_->get_tensor_metadata(name);
+                std::vector<int64_t> shape(meta.shape.begin(), meta.shape.end());
+                ggml_tensor* t = ggml_new_tensor(host_context_, meta.type,
+                                                 static_cast<int>(shape.size()), shape.data());
+                ggml_set_name(t, name.c_str());
+                void* src = const_cast<void*>(loader_->get_tensor_data(name));
+                if (reinterpret_cast<uintptr_t>(src) % 32 != 0)
+                    throw GGUFLoadError("host-mapped tensor \"" + name + "\": data address expected "
+                                        "32-byte aligned (ggml CPU buffer), actual misaligned");
+                ggml_backend_buffer_t buf = ggml_backend_cpu_buffer_from_ptr(src, ggml_nbytes(t));
+                if (!buf)
+                    throw GGUFLoadError("host-mapped tensor \"" + name + "\": "
+                                        "ggml_backend_cpu_buffer_from_ptr expected a buffer, got null");
+                // WEIGHTS, not the default ANY: ggml's scheduler pins an op to
+                // the backend of a WEIGHTS-buffer operand. With ANY the tensor is
+                // an ordinary input, so a get_rows on it is placed on Metal and the
+                // WHOLE tensor is copied into the compute buffer every graph —
+                // 11 GB for Qwen4's table, a GPU out-of-memory (2026-12-05).
+                ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                host_buffers_.push_back(buf);
+                t->data   = src;
+                t->buffer = buf;
+                loader_->pin_mapping_for(name);
+                tensors[name] = t;
+                host_bytes += ggml_nbytes(t);
+            }
+            std::cout << "Host-mapped " << host_mapped_.size() << " tensor(s) in place, "
+                      << host_bytes / (1024 * 1024) << " MB (not copied to Metal)" << std::endl;
+        }
+
         assign_tensor_pointers(tensors, loaded_blocks);
         // keep_output_head asked for the final norm on a partial load; the
         // optional lookup above must then have found it (the output weight
@@ -355,7 +419,20 @@ void Model::assign_tensor_pointers(const std::unordered_map<std::string, ggml_te
             return it->second;
         };
 
+        tensors_by_name_ = tensors;
         token_embd_weight_ = require("token_embd.weight");
+
+        // Qwen4 binds its own blocks (Qwen4ForwardPass, via find_tensor): it has
+        // no attn_norm / post_attention_norm / output_norm — hyper-connection
+        // mixers replace every norm — and a dozen tensors TransformerBlock has
+        // no field for. The registry's inventory validator already checked them.
+        if (metadata_.architecture == "qwen4exp") {
+            output_norm_weight_ = nullptr;
+            auto out_it = tensors.find("output.weight");
+            if (out_it != tensors.end()) output_weight_ = out_it->second;
+            blocks_.resize(metadata_.block_count);
+            return;
+        }
         // A real GGUF always carries output_norm.weight, so on an ordinary
         // full load this stays require()'d -- no softened guarantee there.
         // A partial load (--lens-verify-only) never asked the loader for it

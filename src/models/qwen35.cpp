@@ -26,7 +26,11 @@ Qwen35Config Qwen35Config::from_metadata(const ModelMetadata& meta) {
     // serves qwen35 (dense hybrid) and qwen35moe (Qwen 3.6, MoE hybrid) and
     // every message names the key the checkpoint should have carried.
     const std::string p   = meta.architecture;
-    const bool        moe = (meta.architecture == "qwen35moe");
+    // qwen4exp (Qwen4) is this family's layout — DeltaNet + gated attention,
+    // M-RoPE, routed experts, a NextN head — under hyper-connections; its
+    // recipe (qwen4.cpp) reads the same keys under its own prefix.
+    const bool        moe = (meta.architecture == "qwen35moe" ||
+                             meta.architecture == "qwen4exp");
     auto key = [&p](const char* suffix) { return p + suffix; };
 
     const uint32_t ssm_state_size          = meta.raw_kv.get_uint32(key(".ssm.state_size"));

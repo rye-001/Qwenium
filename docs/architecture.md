@@ -121,10 +121,28 @@ hosts both the Qwen 3.5 and Qwen 3.8 releases; layer counts and the DeltaNet
 V:K head ratio come from metadata, and a trailing NextN/MTP head block is held
 out of the decode stack when present),
 `qwen35moe` (Qwen 3.6: DeltaNet + attention + MoE hybrid), `gemma`, `gemma2`,
-`gemma3`, `gemma4` (dense and MoE variants; Gemma 3 and 4 with vision), and
+`gemma3`, `gemma4` (dense and MoE variants; Gemma 3 and 4 with vision),
+`qwen4exp` (Qwen4-35B-A3B, 2026-12-05 — see below), and
 `gemma-embedding2` (EmbeddingGemma-2, 2026-10-07): the one **encoder** — a
 bidirectional pass that produces a text embedding, not tokens; no KV cache, no
 decode, no chat (§6, *Text embeddings*).
+**Qwen4 (`qwen4exp`, `src/models/qwen4`).** The Qwen 3.6 blocks — DeltaNet
+(with a sigmoid output gate, `DeltaNetOutGate::Sigmoid`), gated attention,
+routed MoE — run through `qwen35_family`'s mixer/FFN builders, but the
+recipe owns a different residual: **hyper-connections** (`layers/hyper_connection`,
+4 parallel streams; a learned low-rank mixer replaces every norm, a learned
+scatter every residual add, and the last mixer is the output norm), plus an
+**n-gram hash embedding** at layer 1 (`layers/ngram_embedding` +
+`graph_inputs/ngram_rows_input`: 16 rows per token of an 11.5 GB table that is
+**host-mapped**, §5, and a dilated conv whose 9-token history is a per-slot
+conv row). The full layers are QSA (top-2048-token sparse attention) in the
+checkpoint; the recipe is **dense-only** and refuses `context_len` above
+`attention.indexer.top_k` (2048), where dense and QSA are the same computation.
+Verified on UD-Q2_K_XL (M5 Pro): greedy text identical to llama.cpp b13015 on a
+5-token prompt (40 tokens) and a 1855-token prompt (48 tokens, where llama.cpp
+runs QSA); tokenizer identical on 12 reference strings; 3 concurrent server
+slots give the same text as solo. Decode 44–48 tok/s vs llama.cpp's 64.
+
 Gemma is not a courtesy port — it is the designated **cross-family forcing
 function**: every forward-pass interface must be proven against at least one
 Qwen and one Gemma recipe before it counts as done.
@@ -244,12 +262,12 @@ Every directory in `src/` is concept-named; each module's unit test lives at
 
 | Directory | Concept | Key files |
 |---|---|---|
-| `src/layers/` | Layer modules — graph-building ML primitives | `attention` (GQA, QK-norm, RoPE/p-RoPE, softcap, sliding-window mask), `ffn` (SwiGLU/GEGLU), `moe` (top-k routing, 3× `mul_mat_id`, shared expert), `deltanet` (gated delta rule), `norm` (RMSNorm + Gemma `(1+w)` variant), `ple` (per-layer embeddings: the once-per-pass per-layer inputs and the post-FFN gated injection — the real Gemma 4-family flow, first hosted by `gemma_embedding2`; rewritten 2026-10-07, the earlier block-entry `build_ple` matched no real model), `transformer_block` (standard block assembly) |
-| `src/models/` | Recipes + registry | one file per family (`qwen3`, `qwen35`, `qwen36`, `gemma1`–`gemma4`, and the encoder `gemma_embedding2`), `i_embedding_output` (the embedding capability: build per-token vectors, report the pooling — §6), `model_registry` (GGUF arch string → factory + tensor-inventory validator), `forward_pass_base` (the recipe interface plus the graph scaffolding recipes share: embed, output head, the Seam B image splice, decode masks — each of which builds nodes *and* declares the typed input they consume; per-step arming lives here too. Context and run-time policy were extracted out to `graph_arena` / `decode_policy`), `i_image_embeddable` (Seam B, §7 — implemented by `gemma3`, `gemma4`, `qwen36`, `qwen35`, and the encoder `gemma_embedding2`), `graph_arena` (the per-pass ggml context + metadata buffer, held not inherited), `decode_policy` (the pass's run-time policy as one value; its defaults are the byte-reproducible path), `qwen35_family` (what the two Qwen 3.5-family hybrids share: typed-input declarations and the layer body, with the FFN as a parameter), `i_mtp_draftable` (MTP/NextN draft capability — qwen36 only; see §5; qwen35 binds NextN weights when the GGUF carries a head, e.g. Qwen 3.8, but does not yet draft from it) |
-| `src/graph_inputs/` | Typed graph inputs — named tensors a recipe declares and a setter fills at run time | `tokens`, `positions`, `mrope_positions` (4 components/token, component-major — Qwen 3.5 family), `attn_mask` (causal/sliding/bidi-span), `bidirectional_mask` (an encoder's: open, or a band |q − k| ≤ radius), `sparse_head`, `output_ids`, `image_embeddings`, `gather_indices` |
+| `src/layers/` | Layer modules — graph-building ML primitives | `attention` (GQA, QK-norm, RoPE/p-RoPE, softcap, sliding-window mask), `ffn` (SwiGLU/GEGLU), `moe` (top-k routing, 3× `mul_mat_id`, shared expert), `deltanet` (gated delta rule), `norm` (RMSNorm + Gemma `(1+w)` variant), `ple` (per-layer embeddings: the once-per-pass per-layer inputs and the post-FFN gated injection — the real Gemma 4-family flow, first hosted by `gemma_embedding2`; rewritten 2026-10-07, the earlier block-entry `build_ple` matched no real model), `transformer_block` (standard block assembly), `hyper_connection` (Qwen4's 4-stream residual: the gated low-rank mixer before a block and the 2·sigmoid scatter after it, on ggml's fused `dsv4_hc_pre_gated`/`dsv4_hc_post`), `ngram_embedding` (Qwen4's n-gram table gather + key/query gate + dilated depthwise conv into the residual — not Gemma's `ple`; the conv history is passed in and returned); `deltanet` takes a `DeltaNetOutGate` (Silu fused / Sigmoid for Qwen4) |
+| `src/models/` | Recipes + registry | one file per family (`qwen3`, `qwen35`, `qwen36`, `qwen4`, `gemma1`–`gemma4`, and the encoder `gemma_embedding2`), `i_embedding_output` (the embedding capability: build per-token vectors, report the pooling — §6), `model_registry` (GGUF arch string → factory + tensor-inventory validator), `forward_pass_base` (the recipe interface plus the graph scaffolding recipes share: embed, output head, the Seam B image splice, decode masks — each of which builds nodes *and* declares the typed input they consume; per-step arming lives here too. Context and run-time policy were extracted out to `graph_arena` / `decode_policy`), `i_image_embeddable` (Seam B, §7 — implemented by `gemma3`, `gemma4`, `qwen36`, `qwen35`, and the encoder `gemma_embedding2`), `graph_arena` (the per-pass ggml context + metadata buffer, held not inherited), `decode_policy` (the pass's run-time policy as one value; its defaults are the byte-reproducible path), `qwen35_family` (what the two Qwen 3.5-family hybrids share: typed-input declarations and the layer body, with the FFN as a parameter. Since 2026-12-05 (D1) its two blocks are public on their own, without the residual wiring — `build_qwen35_mixer_{prefill,decode}` (DeltaNet or gated attention) and `build_qwen35_ffn` — so a recipe that wires the residual differently, Qwen4's hyper-connections, runs the same blocks; the plain layer calls them in the same node order, gated byte-identical on Qwen 3.5-0.8B, Qwen 3.6 35B-A3B and gemma-3-1b), `i_mtp_draftable` (MTP/NextN draft capability — qwen36 only; see §5; qwen35 binds NextN weights when the GGUF carries a head, e.g. Qwen 3.8, but does not yet draft from it) |
+| `src/graph_inputs/` | Typed graph inputs — named tensors a recipe declares and a setter fills at run time | `tokens`, `positions`, `mrope_positions` (4 components/token, component-major — Qwen 3.5 family), `attn_mask` (causal/sliding/bidi-span), `bidirectional_mask` (an encoder's: open, or a band |q − k| ≤ radius), `sparse_head`, `output_ids`, `image_embeddings`, `gather_indices`, `ngram_rows` (Qwen4: records the step's tokens at their KV rows in a per-slot `NgramHistory`, then hashes each token with its two predecessors into 16 table rows — llama.cpp's rule) |
 | `src/state/` | What persists across tokens | `kv_cache_simple` (append semantics, O(1) truncate, per-slot batch axis, cross-layer KV sharing), `recurrent_state` + `deltanet_state` (overwrite semantics, checkpoint/restore), `token_sequence_section` |
 | `src/sampling/` | Decode-time algorithms | `sampling` (greedy/temperature+top-k/top-p/rep-penalty, sparse variants), `grammar_vocab` (GBNF engine, §8), `token-trie` (candidate narrowing), `speculative` + `draft_source` (draft-source seam: `IDraftSource`) + `prompt_lookup` (PLD) + `suffix_decoding` (SuffixDecoding: session-scoped, adaptive-length lookup, §5), `sampling_snapshot` |
-| `src/loader/` | GGUF → live model | `gguf_loader` (mmap + metadata, and the three fail-loud gates: tensor **type** — is every ggml type id one this build knows, checked at parse because `ggml_type_size`'s own bounds check is a plain `assert` that Release removes; **architecture** — is `general.architecture` in the registry allow-list; **inventory** — does the file carry every tensor the recipe needs, correctly shaped), `tokenizer` (a `gemma4` vocabulary merges by **rank** in its merges list, as llama.cpp does — every Gemma 4 score is -1000; until 2026-10-07 it merged by score and mis-split common words, " result" → " re"+"su"+"lt"), `chat_template` (per-family prompt rendering), `tool_format` (a tool request rendered in the checkpoint's own trained format. There are three dialects: hermes-json for Qwen3, qwen-xml for Qwen3.5/3.6/3.8, and gemma4. The format is chosen by the sha256 of the GGUF's chat template; only the 8 measured templates have one, each gated byte for byte against Hugging Face's renderer. It also parses the model's reply back into calls, typing Qwen-XML values by the schema and checking each call against the schema's top level; a failure throws `ToolCallError`. These are P1 and P2 of `docs/plan-tool-calling.md`, and P3 wired both into the chat route, §6. It is the reason `qinf-loader` links nlohmann_json), `channel_filter` (Gemma 4 thought/answer channel split), `multimodal_check`, `gguf_value` (generic GGUF scalar/array KV bag), `platform` (mmap wrapper) |
+| `src/loader/` | GGUF → live model | `gguf_loader` (mmap + metadata; reads **split GGUFs** — a first shard declaring `split.count` N pulls in its `-0000i-of-N` siblings and merges their tensor tables, `TensorMetadata::split_idx` saying which file, 2026-12-05; and the three fail-loud gates: tensor **type** — is every ggml type id one this build knows, checked at parse because `ggml_type_size`'s own bounds check is a plain `assert` that Release removes; **architecture** — is `general.architecture` in the registry allow-list; **inventory** — does the file carry every tensor the recipe needs, correctly shaped), `tokenizer` (a `gemma4` vocabulary merges by **rank** in its merges list, as llama.cpp does — every Gemma 4 score is -1000; until 2026-10-07 it merged by score and mis-split common words, " result" → " re"+"su"+"lt"; a `qwen4` pre-tokenizer is Qwen 3.5 segmentation plus llama.cpp's `ignore_merges` — a pre-token that is already a vocab entry is one id, no BPE), `chat_template` (per-family prompt rendering), `tool_format` (a tool request rendered in the checkpoint's own trained format. There are three dialects: hermes-json for Qwen3, qwen-xml for Qwen3.5/3.6/3.8, and gemma4. The format is chosen by the sha256 of the GGUF's chat template; only the 8 measured templates have one, each gated byte for byte against Hugging Face's renderer. It also parses the model's reply back into calls, typing Qwen-XML values by the schema and checking each call against the schema's top level; a failure throws `ToolCallError`. These are P1 and P2 of `docs/plan-tool-calling.md`, and P3 wired both into the chat route, §6. It is the reason `qinf-loader` links nlohmann_json), `channel_filter` (Gemma 4 thought/answer channel split), `multimodal_check`, `gguf_value` (generic GGUF scalar/array KV bag), `platform` (mmap wrapper) |
 | `src/engine/` | The loaded model, and the orchestration of one step over it | `model` (owns weights/backend/scheduler; the load path), `decode_plan`/`decode_step` (batched decode orchestration), `decode_graph_cache` (opt-in persistent decode graph — reuse one built+allocated graph across steps on a dedicated scheduler, §5), `multimodal_prefill`, `readout` (one prefill or decode step with what a client reads back — taps, logits, MoE routing — every override scoped to the call; the client seam, §6), `worst_case_reserve` (size the scheduler once for the deepest decode batch and the largest prefill — one copy for every server), `embed` (one embedding: frame BOS/EOS, run an `IEmbeddingOutput` recipe, pool, L2-normalise; an `EmbedInput` can carry one image span armed through Seam B — §6), `graph_compute` (the one place a compute status is checked — fail-loud on backend failure) |
 | `src/vision/` | Image → soft tokens (§7) | `i_vision_encoder` (Seam A), `siglip_encoder` (Gemma 3, 27-layer ViT), `gemma4uv_encoder` (Gemma 4, blockless), `qwen3vl_encoder` (Qwen 3.5 family, ViT + 2×2 merger, in-ViT M-RoPE), `gemma4v_encoder` (EmbeddingGemma-2's ViT: Gemma blocks, 2-D learned positions + 2-D RoPE, 3×3 pool), `vision_profile` (projector → encoder+recipe dispatch), `image_preprocess` (preprocessing recipes; a `resample` parameter: align-corners bilinear by default, Pillow bicubic for gemma4v), `vision_loader` (4 projectors: `gemma3`, `gemma4uv`, `gemma4v` — vision tensors only, its audio tower is never loaded — and `qwen3vl_merger`), `vision_model`, `bitmap` |
 | `src/session/` | Persisting and reusing session state | The **format**: `snapshot_io`, `session_manifest`, `compat_header`, `section_ids` — versioned, sectioned, fail-loud on mismatch (built as `qinf-session`, deliberately dependency-free so it unit-tests in isolation). The **services** on top of it: `slot_snapshot` (extract/restore a slot), `prefix_library` (disk warm-KV blobs, hash-keyed, version-gated), `image_embedding_cache` + `persistent_image_embedding_store`. The services that need `models/`/`graph_inputs/` build into `qinf-engine` or `qinf-snapshot` rather than into `qinf-session` — directory is the concept, target is the layering (see `session/CMakeLists.txt`). As of 2026-08-30 every one of them has exactly one home: `image_embedding_cache` is pure std so it joined `qinf-session`; `slot_snapshot` needs the model, so it is `qinf-snapshot`. |
@@ -313,6 +331,23 @@ still needs the source mapping and the destination buffer live at the same
 instant, so peak stays ≈ 2× model size for any model large enough that the
 copy dominates (measured: 9B peak unchanged at ~10.6 GB). Capacity-plan
 loading against 2× and serving against 1× on the default path.
+
+**Host-mapped tensors are never copied (2026-12-05).** A recipe can name
+tensors that stay in the mapped file (`register_host_mapped_tensors` in
+`model_registry`; `Model::set_host_mapped_tensors` overrides it per model).
+Each gets a CPU backend buffer over its own bytes (`ggml_backend_cpu_buffer_from_ptr`)
+instead of a slot in the Metal weights buffer, and its file's mapping is
+pinned through `release_file_mapping`. Metal's `supports_buft` claims only
+Metal buffer types, so the scheduler runs ops that read such a tensor on the
+CPU, and only the pages a step touches are ever read from disk. It exists
+for Qwen4's 11.5 GB n-gram embedding table, of which a step gathers 16 rows
+per token; no other recipe registers any. **Byte-identical**: Qwen 3.6
+35B-A3B with `token_embd` host-mapped (515 MB kept out of Metal) gives the
+same full-logits hashes over a prefill and 16 greedy decode steps, and a
+Qwen 3.5-0.8B split into 2 shards by `llama-gguf-split` matches the single
+file (M5 Pro). `--mmap-weights` refuses a split GGUF (its one buffer wraps one
+file), and the CPU-only load path (no Metal) copies everything, host-mapped
+names included.
 
 **`--mmap-weights` removes the copy, and with it the peak (opt-in, 2026-09-10).**
 `Model::set_mmap_weights(true)` before `load_tensors()` backs the weights buffer
@@ -1351,6 +1386,26 @@ used only for the output-head matmul, overlapping with the next token's body.
 ## 12. Known soft spots (honest ledger)
 
 Current, verified against the tree at time of writing:
+
+- **Qwen4 (`qwen4exp`) is dense-only and partial (2026-12-05).** Open, each
+  refused fail-loud rather than approximated: context above 2048 (QSA: an
+  indexer key cache tracking the KV cells + per-query top-k block selection —
+  the planned second step); images (the mmproj is a Qwen3-VL tower our
+  `qwen3vl_encoder` should host; the n-gram hash needs the image token id for
+  image rows); the MTP head (held out); speculative rollback and slot snapshots
+  (`snapshot_recurrent` throws — the n-gram conv history is a second recurrent
+  state the single-`DeltaNetState` rollback would not restore); the persistent
+  decode graph and flash attention (not enabled, not tested). Tool calling has
+  no gated Qwen4 template yet (its sha is not one of the measured 8), and the
+  chat route renders Qwen's generic template — `<think></think>` shows in
+  completions. Two shape choices to revisit: the n-gram conv history reuses
+  `DeltaNetState` as a conv-only row (a 1-float recurrent part), and
+  `Model::assign_tensor_pointers` has a `qwen4exp` early return so the recipe
+  binds its own weights via `Model::find_tensor` instead of growing
+  `TransformerBlock`. The decode node-count guard
+  (`validate_deltanet_decode_batch_size`) uses Qwen 3.6's measured constants;
+  Qwen4's graph is larger per layer (hyper-connection mixers), and only B=3 was
+  exercised.
 
 - **`qwen35moe` aborts at B=16 on a node-count assert.**
   `GGML_ASSERT(cgraph->n_nodes < cgraph->size)` fires in `build_deltanet_layer`,
