@@ -203,14 +203,15 @@ void register_builtin_models()
         validate_qwen36_inventory,
         qwen_tokenizer_config(), std::make_unique<QwenChatTemplate>());
 
-    // Qwen4 (Qwen4-35B-A3B): the Qwen 3.5-family blocks under hyper-connections,
-    // dense-only for now (context <= attention.indexer.top_k) — models/qwen4.h.
+    // Qwen4 (Qwen4-35B-A3B): the Qwen 3.5-family blocks under hyper-connections
+    // and QSA sparse attention — models/qwen4.h. Its own chat format (the
+    // effort system turn, "<think>" opened by the generation prompt).
     register_model("qwen4exp",
         [](const Model& m, const ModelMetadata* meta, uint32_t ctx, uint32_t bs, ggml_type kvt) {
             return std::make_unique<Qwen4ForwardPass>(m, meta, ctx, bs, kvt);
         },
         validate_qwen4_inventory,
-        qwen_tokenizer_config(), std::make_unique<QwenChatTemplate>());
+        qwen_tokenizer_config(), std::make_unique<Qwen4ChatTemplate>());
     // The 11.5 GB n-gram table is only ever row-gathered: read in place.
     register_host_mapped_tensors("qwen4exp", {"per_layer_token_embd.weight"});
 

@@ -1173,8 +1173,61 @@ static std::string render_chat(const json& messages, const ChatTemplate* tmpl,
         history.push_back(ChatMessage{
             msg.value("role", "user"),
             chat_content_to_text(msg.contains("content") ? msg["content"] : json())});
+        // Read only by a template that re-renders past reasoning (Qwen4).
+        if (msg.contains("reasoning_content") && msg["reasoning_content"].is_string())
+            history.back().reasoning = msg["reasoning_content"].get<std::string>();
     }
     return tmpl->render(history, /*add_assistant_prompt=*/true, enable_thinking);
+}
+
+// A reply that starts INSIDE the reasoning block (the chat template's
+// generation prompt opened it — ChatTemplate::opens_reasoning, Qwen4): the
+// text up to the first "</think>" is reasoning_content, the rest the content.
+// Fed piece by piece for a stream; a "</think>" split across pieces is held
+// back until it resolves. With no closer (the reply hit max_tokens inside its
+// reasoning) everything is reasoning.
+struct ReasoningSplit {
+    bool inside = false;
+    std::string held;
+    // Appends this piece's reasoning and content parts to the two outputs.
+    void feed(const std::string& piece, std::string& reasoning, std::string& content) {
+        if (!inside) { content += piece; return; }
+        held += piece;
+        static const std::string closer = "</think>";
+        const size_t at = held.find(closer);
+        if (at != std::string::npos) {
+            reasoning += held.substr(0, at);
+            content += held.substr(at + closer.size());
+            held.clear();
+            inside = false;
+            return;
+        }
+        size_t keep = 0;   // the longest tail that is a prefix of the closer
+        for (size_t k = std::min(held.size(), closer.size() - 1); k > 0; --k)
+            if (held.compare(held.size() - k, k, closer, 0, k) == 0) { keep = k; break; }
+        reasoning += held.substr(0, held.size() - keep);
+        held.erase(0, held.size() - keep);
+    }
+    void finish(std::string& reasoning) { reasoning += held; held.clear(); }
+};
+
+// The non-streamed plain chat message: Gemma 4 channel framing stripped; a
+// reply that started inside its reasoning split into reasoning_content and
+// content, each trimmed (the template trims both when it re-renders them).
+static json plain_message(const std::string& output, bool reasoning_opened) {
+    const std::string text = ChannelFilter::strip(output);
+    if (!reasoning_opened) return {{"role", "assistant"}, {"content", text}};
+    const auto trim = [](const std::string& t) {
+        const size_t b = t.find_first_not_of(" \t\n\r");
+        return b == std::string::npos ? std::string() : t.substr(b, t.find_last_not_of(" \t\n\r") - b + 1);
+    };
+    ReasoningSplit split{true, {}};
+    std::string reasoning, content;
+    split.feed(text, reasoning, content);
+    split.finish(reasoning);
+    json m = {{"role", "assistant"}, {"content", trim(content)}};
+    if (!trim(reasoning).empty()) m["reasoning_content"] = trim(reasoning);
+    return m;
 }
 
 // Image-aware variant of render_chat. For every message carrying an image_url
@@ -1503,6 +1556,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
         }
 
         auto inf_req = std::make_shared<qinf::InferenceRequest>();
+        bool reasoning_opened = false;   // plain text chat only (ReasoningSplit)
         if (wants_image) {
             // Capability gate (fail-loud, CLAUDE.md): a text-only model cannot
             // consume image input — name the field, the expected capability, and
@@ -1590,6 +1644,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
             inf_req->prompt = render_chat(body["messages"],
                                           integration.chat_template(),
                                           enable_thinking);
+            reasoning_opened = integration.chat_template()->opens_reasoning(enable_thinking);
             // Mark a LEADING system message as the cacheable prefix (no-op unless
             // --prefix-cache is wired). Rendered with the SAME thinking flag so it
             // stays a byte-aligned token-prefix of the full render. Only a system
@@ -1667,12 +1722,15 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
 
             res.set_chunked_content_provider(
                 "text/event-stream",
-                [inf_req, &inference, model_name, created](size_t /*offset*/, httplib::DataSink& sink) {
+                [inf_req, &inference, model_name, created, reasoning_opened](size_t /*offset*/, httplib::DataSink& sink) {
                     // One stateful channel filter per stream (mirrors the CLI's
                     // per-turn instance): the <|channel> thought-channel span lives
                     // across tokens, so it must be fed token-by-token. Inert for
                     // non-Gemma-4 models.
                     ChannelFilter channel_filter;
+                    // Qwen4: the reply starts inside its reasoning block, streamed
+                    // as reasoning_content deltas up to "</think>".
+                    ReasoningSplit split{reasoning_opened, {}};
                     // First chunk announces the assistant role (OpenAI convention).
                     json head = {
                         {"object", "chat.completion.chunk"},
@@ -1703,6 +1761,20 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                                 }}};
                                 payload = "data: " + err.dump() + "\n\ndata: [DONE]\n\n";
                             } else {
+                                // Reasoning held back on a possible "</think>" prefix.
+                                std::string rest;
+                                split.finish(rest);
+                                if (!rest.empty()) {
+                                    json chunk = {
+                                        {"object", "chat.completion.chunk"},
+                                        {"created", created},
+                                        {"model", model_name},
+                                        {"choices", {{{"index", 0},
+                                                      {"delta", {{"reasoning_content", rest}}},
+                                                      {"finish_reason", nullptr}}}}
+                                    };
+                                    payload += "data: " + chunk.dump() + "\n\n";
+                                }
 
                                 std::cout << "=========Qwenium Response===========" << std::endl;
                                 std::cout << inf_req->output_text << std::endl;
@@ -1722,7 +1794,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                                 // chunk so a streaming client can continue.
                                 if (!inf_req->conversation_id.empty())
                                     tail["conversation_id"] = inf_req->conversation_id;
-                                payload = "data: " + tail.dump() + "\n\ndata: [DONE]\n\n";
+                                payload += "data: " + tail.dump() + "\n\ndata: [DONE]\n\n";
                             }
                             sink.write(payload.c_str(), payload.size());
                             sink.done();
@@ -1732,20 +1804,26 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                         std::string token_text =
                             channel_filter.feed(inference.decode_token(token_id));
                         if (token_text.empty()) continue;  // suppressed (thought / marker)
-                        json chunk = {
-                            {"object", "chat.completion.chunk"},
-                            {"created", created},
-                            {"model", model_name},
-                            {"choices", {{
-                                {"index", 0},
-                                {"delta", {{"content", token_text}}},
-                                {"finish_reason", nullptr}
-                            }}}
-                        };
-                        std::string sse = "data: " + chunk.dump() + "\n\n";
-                        if (!sink.write(sse.c_str(), sse.size())) {
-                            inf_req->cancelled = true;
-                            return false;
+                        std::string reasoning_part, content_part;
+                        split.feed(token_text, reasoning_part, content_part);
+                        for (const auto& [key, text] : {std::pair<const char*, const std::string&>{"reasoning_content", reasoning_part},
+                                                        std::pair<const char*, const std::string&>{"content", content_part}}) {
+                            if (text.empty()) continue;
+                            json chunk = {
+                                {"object", "chat.completion.chunk"},
+                                {"created", created},
+                                {"model", model_name},
+                                {"choices", {{
+                                    {"index", 0},
+                                    {"delta", {{key, text}}},
+                                    {"finish_reason", nullptr}
+                                }}}
+                            };
+                            std::string sse = "data: " + chunk.dump() + "\n\n";
+                            if (!sink.write(sse.c_str(), sse.size())) {
+                                inf_req->cancelled = true;
+                                return false;
+                            }
                         }
                     }
                     return true;
@@ -1833,8 +1911,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                     {"index", 0},
                     // Strip Gemma 4 channel framing once over the full assembled
                     // text (stateful; see normalize_output). Inert otherwise.
-                    {"message", {{"role", "assistant"},
-                                 {"content", ChannelFilter::strip(inf_req->output_text)}}},
+                    {"message", plain_message(inf_req->output_text, reasoning_opened)},
                     {"finish_reason", inf_req->finish_reason}
                 }}},
                 {"usage", {

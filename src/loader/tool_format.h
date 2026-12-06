@@ -6,7 +6,9 @@
 // Three dialects, one per text protocol (split, not parameterised — no call
 // site uses two of them together):
 //   HermesJson — Qwen3:            <tool_call>\n{"name": …, "arguments": …}\n</tool_call>
-//   QwenXml    — Qwen3.5/3.6/3.8:  <tool_call>\n<function=N>\n<parameter=K>\nV\n</parameter>…
+//   QwenXml    — Qwen3.5/3.6/3.8, Qwen4:  <tool_call>\n<function=N>\n<parameter=K>\nV\n</parameter>…
+//                (Qwen4 shares the call body, parser and grammar; its turn
+//                structure differs enough to be its own renderer)
 //   Gemma4     — Gemma 4:          <|tool_call>call:N{k:<|"|>v<|"|>}<tool_call|>
 // The per-checkpoint differences inside a dialect (thinking default, whether
 // past reasoning is re-rendered, the reasoning-effort sentence, how a scalar

@@ -147,3 +147,42 @@ std::string Gemma4ChatTemplate::turn_end_suffix() const
 {
     return "<turn|>\n";
 }
+
+// ── Qwen4ChatTemplate ─────────────────────────────────────────────────────────
+
+namespace {
+// Python's str.strip() over ASCII whitespace — Jinja's |trim on the text a
+// chat request carries.
+std::string trim_ws(const std::string& s) {
+    const char* ws = " \t\n\r\f\v";
+    const size_t b = s.find_first_not_of(ws);
+    if (b == std::string::npos) return "";
+    return s.substr(b, s.find_last_not_of(ws) - b + 1);
+}
+}  // namespace
+
+std::string Qwen4ChatTemplate::render(const std::vector<ChatMessage>& history,
+                                      bool add_assistant_prompt,
+                                      std::optional<bool> enable_thinking) const
+{
+    const bool off = enable_thinking == false;
+    std::string out = std::string("<|im_start|>system\nReasoning effort is set to ") +
+                      (off ? "off" : "high") + ".<|im_end|>\n";
+    for (const auto& m : history) {
+        if (m.role == "assistant") {
+            out += "<|im_start|>assistant\n<think>" + trim_ws(m.reasoning.value_or("")) + "</think>" +
+                   trim_ws(m.content) + "<|im_end|>\n";
+        } else {
+            out += "<|im_start|>" + (m.role == "developer" ? std::string("system") : m.role) + "\n" +
+                   m.content + "<|im_end|>\n";
+        }
+    }
+    if (add_assistant_prompt)
+        out += off ? "<|im_start|>assistant\n<think></think>" : "<|im_start|>assistant\n<think>";
+    return out;
+}
+
+std::string Qwen4ChatTemplate::turn_end_suffix() const
+{
+    return "<|im_end|>\n";
+}
