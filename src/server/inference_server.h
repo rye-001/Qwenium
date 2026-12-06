@@ -1027,10 +1027,13 @@ private:
         }
 
         req->prompt_tokens = static_cast<int>(tokens.size());
-        if (config_.max_context > 0 && req->prompt_tokens > config_.max_context)
+        // One row is kept for the reply: a prompt that fills the context would
+        // be prefilled in full and fail on the first decode row. The CLI uses
+        // the same bound (src/cli/prompt_budget.h).
+        if (config_.max_context > 0 && req->prompt_tokens >= config_.max_context)
             return fail_request(req, "slot " + std::to_string(slot_id) +
                 ": prompt too large; expected: <= " +
-                std::to_string(config_.max_context) + " tokens, actual: " +
+                std::to_string(config_.max_context - 1) + " tokens, actual: " +
                 std::to_string(req->prompt_tokens));
 
         if (prefill_pos == 0 && clear_slot_) clear_slot_(slot_id);  // reset KV+recurrent
@@ -1163,10 +1166,10 @@ private:
             // completion (release_slot_kv), so the next turn can reuse it.
             tokens = std::move(warm_tokens);
             req->prompt_tokens = static_cast<int>(tokens.size());
-            if (config_.max_context > 0 && req->prompt_tokens > config_.max_context) {
+            if (config_.max_context > 0 && req->prompt_tokens >= config_.max_context) {
                 req->error_message =
                     "slot " + std::to_string(slot_id) +
-                    ": prompt too large; expected: <= " + std::to_string(config_.max_context) +
+                    ": prompt too large; expected: <= " + std::to_string(config_.max_context - 1) +
                     " tokens, actual: " + std::to_string(req->prompt_tokens);
                 req->finish_reason = "error";
                 req->token_queue->finish();  // slot not consumed
@@ -1222,10 +1225,10 @@ private:
             // Fail-loud guard: an oversized prompt would overflow the per-slot KV
             // cache (a downstream GGML_ASSERT abort). Reject it here with a named
             // error naming the slot, the expected ceiling, and the actual count.
-            if (config_.max_context > 0 && req->prompt_tokens > config_.max_context) {
+            if (config_.max_context > 0 && req->prompt_tokens >= config_.max_context) {
                 req->error_message =
                     "slot " + std::to_string(slot_id) +
-                    ": prompt too large; expected: <= " + std::to_string(config_.max_context) +
+                    ": prompt too large; expected: <= " + std::to_string(config_.max_context - 1) +
                     " tokens, actual: " + std::to_string(req->prompt_tokens);
                 req->finish_reason = "error";
                 req->token_queue->finish();  // slot not consumed

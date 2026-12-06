@@ -1275,6 +1275,16 @@ target_link_libraries(chat-input-tests PRIVATE GTest::gtest_main)
 target_compile_features(chat-input-tests PRIVATE cxx_std_17)
 gtest_discover_tests(chat-input-tests)
 
+# The CLI's pre-prefill prompt-size guard (src/cli/prompt_budget.h — header
+# only, so nothing to compile alongside it). Pure comparison; the modes that
+# call it are covered end to end by the integration tests.
+add_executable(prompt-budget-tests
+    unit/test_prompt_budget.cpp
+)
+target_link_libraries(prompt-budget-tests PRIVATE GTest::gtest_main)
+target_compile_features(prompt-budget-tests PRIVATE cxx_std_17)
+gtest_discover_tests(prompt-budget-tests)
+
 # The CLI's --embed path (src/cli/embed_mode.cpp compiled directly). Pure
 # helpers always; end to end against the llama.cpp fixture with
 # EMBEDDINGGEMMA2_MODEL_PATH.

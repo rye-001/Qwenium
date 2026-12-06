@@ -842,10 +842,10 @@ private:
         // Fail-loud ceiling guard (same shape as the text path), BEFORE touching
         // the KV cache — an over-ceiling prompt would overflow it.
         if (max_ctx_per_slot_ > 0 &&
-            static_cast<int>(full.size()) > max_ctx_per_slot_)
+            static_cast<int>(full.size()) >= max_ctx_per_slot_)
             throw std::runtime_error(
                 "slot " + std::to_string(slot_id) + ": prompt too large; expected: "
-                "<= " + std::to_string(max_ctx_per_slot_) + " tokens, actual: " +
+                "<= " + std::to_string(max_ctx_per_slot_ - 1) + " tokens, actual: " +
                 std::to_string(full.size()));
 
         const uint32_t slot = static_cast<uint32_t>(slot_id);

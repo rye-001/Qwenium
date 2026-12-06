@@ -6,6 +6,7 @@
 
 #include "chat.h"
 #include "chat_input.h"
+#include "prompt_budget.h"
 #include "engine/decode_step.h"
 #include "engine/decode_graph_cache.h"
 #include "engine/multimodal_prefill.h"
@@ -420,6 +421,16 @@ for (size_t i = 0; i < raw_vocab.size(); ++i) {
                 }
                 log_tokens(new_tokens);
 
+                // Refuse a turn that cannot fit before prefilling it (see
+                // prompt_budget.h). The bound is the slot's KV ROW count, not
+                // its rope position: an image span writes more rows than it
+                // advances positions.
+                require_prompt_fits(
+                    static_cast<std::size_t>(
+                        forward_pass->get_cache_pos(session_slot)) +
+                        new_tokens.size(),
+                    args.context_length);
+
                 std::vector<ImagePromptChunk> chunks = {{&image_bitmap, img_span_start}};
                 if (!image_prefix_lib) {
                     // No image-prefix cache: the original single-call path —
@@ -497,6 +508,14 @@ for (size_t i = 0; i < raw_vocab.size(); ++i) {
                 new_tokens = tokenizer->encode(turn_prompt);
                 if (prepend_bos) new_tokens.insert(new_tokens.begin(), bos_id);
                 log_tokens(new_tokens);
+                // Refuse a turn that cannot fit before prefilling it (see
+                // prompt_budget.h). The bound is the slot's KV ROW count, not
+                // its rope position: after an image turn the two differ.
+                require_prompt_fits(
+                    static_cast<std::size_t>(
+                        forward_pass->get_cache_pos(session_slot)) +
+                        new_tokens.size(),
+                    args.context_length);
                 logits = forward_pass->run_prefill(new_tokens, current_pos, session_slot, scheduler);
             }
             all_tokens.insert(all_tokens.end(), new_tokens.begin(), new_tokens.end());
@@ -621,11 +640,14 @@ for (size_t i = 0; i < raw_vocab.size(); ++i) {
             chat_history.push_back({"assistant", assistant_response});
 
             } catch (const std::exception& e) {
-                // Only a KV-cache context overflow is recoverable here; rethrow
-                // anything else so genuine faults stay loud.
+                // Only a full context is recoverable here — a KV-cache overflow,
+                // or a turn refused before prefill (PromptTooLarge, which drops
+                // the turn); rethrow anything else so genuine faults stay loud.
                 const std::string msg = e.what();
-                if (msg.find("overflow") == std::string::npos) throw;
+                const bool refused = dynamic_cast<const PromptTooLarge*>(&e) != nullptr;
+                if (!refused && msg.find("overflow") == std::string::npos) throw;
 
+                if (refused) std::cout << "\n\033[1;33m[System] Turn dropped: " << msg << "\033[0m";
                 std::cout << "\n\033[1;33m[System] KV cache context limit reached. "
                              "Resetting conversation context...\033[0m\n";
                 // Flush both slots (0 = system-prompt template slot, 1 = session)

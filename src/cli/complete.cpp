@@ -3,6 +3,7 @@
 #include <chrono>
 
 #include "complete.h"
+#include "prompt_budget.h"
 #include "engine/decode_step.h"
 #include "engine/decode_graph_cache.h"
 #include "../models/model_registry.h"
@@ -86,6 +87,10 @@ int run_complete(
                 tokens.insert(tokens.begin(), md.bos_token_id);
         }
         log_tokens(tokens);
+
+        // Refuse an oversized prompt before the forward pass exists, let alone
+        // before prefilling it (see prompt_budget.h).
+        require_prompt_fits(tokens.size(), args.context_length);
 
         if (args.verbose) {
             std::cout << "Tokenized prompt (" << tokens.size() << " tokens): ";

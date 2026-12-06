@@ -187,10 +187,10 @@ int ServerVision::run_multimodal_prefill(int slot_id,
     // Fail-loud ceiling guard (same shape as the text path), BEFORE the encode
     // touches the KV cache — an over-ceiling prompt would overflow it.
     if (max_ctx_per_slot_ > 0 &&
-        static_cast<int>(out_tokens.size()) > max_ctx_per_slot_)
+        static_cast<int>(out_tokens.size()) >= max_ctx_per_slot_)
         throw std::runtime_error(
             "slot " + std::to_string(slot_id) + ": prompt too large; expected: "
-            "<= " + std::to_string(max_ctx_per_slot_) + " tokens, actual: " +
+            "<= " + std::to_string(max_ctx_per_slot_ - 1) + " tokens, actual: " +
             std::to_string(out_tokens.size()) + " (incl. " +
             std::to_string(n_img_tokens) + " image soft tokens)");
 
