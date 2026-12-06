@@ -113,9 +113,8 @@ ToolRequest parse_tool_request(const std::string& request_body) {
     ToolRequest out;
     qinf::tools::ToolChat& chat = out.chat;
 
-    // Refused with tools (v1).
-    if (body.value("stream", false))
-        refuse("stream", "false with tools (streamed tool calls are not served in v1)", "true");
+    // Refused with tools. (stream:true is served since 2026-12-06:
+    // server/tool_stream, docs/plan-streamed-tool-calls.md.)
     if (present(body, "conversation_id") && body["conversation_id"] != "")
         refuse("conversation_id", "absent with tools (not served in v1)", describe(body["conversation_id"]));
     if (present(body, "grammar") && body["grammar"] != "")
@@ -305,13 +304,29 @@ json tool_reply_message(const qinf::tools::ParsedReply& reply, const std::functi
     if (!reply.reasoning.empty()) msg["reasoning_content"] = reply.reasoning;
     if (!reply.calls.empty()) {
         json calls = json::array();
-        for (const auto& c : reply.calls)
-            calls.push_back({{"id", new_id()},
-                             {"type", "function"},
-                             {"function", {{"name", c.name}, {"arguments", c.arguments.dump()}}}});
+        for (const auto& c : reply.calls) calls.push_back(tool_call_json(c, new_id()));
         msg["tool_calls"] = std::move(calls);
     }
     return msg;
+}
+
+json tool_call_json(const qinf::tools::ParsedCall& call, const std::string& id) {
+    return {{"id", id},
+            {"type", "function"},
+            {"function", {{"name", call.name}, {"arguments", call.arguments.dump()}}}};
+}
+
+std::string tool_choice_violation(const qinf::tools::ParsedReply& reply, const ToolRequest& req,
+                                  const std::string& finish_reason) {
+    if ((req.choice == ToolChoice::Required || req.choice == ToolChoice::Named) && reply.calls.empty())
+        return std::string("tool_calls: expected a call (tool_choice is ") +
+               (req.choice == ToolChoice::Named ? "\"" + req.named + "\"" : "\"required\"") +
+               "), actual: none" + (finish_reason == "length" ? " (the reply hit max_tokens)" : "");
+    if (req.choice == ToolChoice::Named && reply.calls[0].name != req.named)
+        return "tool_calls[0].name: expected \"" + req.named + "\", actual: \"" + reply.calls[0].name + "\"";
+    if (req.choice == ToolChoice::None && !reply.calls.empty())
+        return "tool_calls[0]: expected no call (tool_choice is \"none\"), actual: a call to " + reply.calls[0].name;
+    return "";
 }
 
 }  // namespace qinf::server

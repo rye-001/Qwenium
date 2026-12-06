@@ -74,4 +74,15 @@ std::string new_tool_call_id();
 nlohmann::json tool_reply_message(const qinf::tools::ParsedReply& reply,
                                   const std::function<std::string()>& new_id);
 
+// One OpenAI tool call: {id, type:"function", function:{name, arguments}} with
+// arguments a compact JSON string — tool_reply_message's element, and (with an
+// "index") a streamed tool_calls delta.
+nlohmann::json tool_call_json(const qinf::tools::ParsedCall& call, const std::string& id);
+
+// Why a parsed reply breaks the request's tool_choice ("" = it does not):
+// required / named with no call, the wrong function, a call under "none".
+// The text after "tool call: " in the 502 body or the stream's error event.
+std::string tool_choice_violation(const qinf::tools::ParsedReply& reply, const ToolRequest& req,
+                                  const std::string& finish_reason);
+
 }  // namespace qinf::server

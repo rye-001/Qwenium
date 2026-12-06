@@ -221,7 +221,10 @@ std::vector<std::pair<std::string, const ojson*>> dictsort(const ojson& obj) {
 // results only through their call) is refused for all, so the contract does
 // not depend on the family.
 
-void check_chat(const ToolChat& chat) {
+// system_anywhere: the template renders every system message as its own turn
+// (Qwen4); every other measured template merges or drops a later one, so it
+// is refused there.
+void check_chat(const ToolChat& chat, bool system_anywhere = false) {
     if (!chat.tools.is_array() || chat.tools.empty())
         refuse("tools", "a non-empty array", chat.tools.is_array() ? "an empty array" : chat.tools.type_name());
     for (size_t i = 0; i < chat.tools.size(); ++i) {
@@ -240,7 +243,8 @@ void check_chat(const ToolChat& chat) {
         const std::string at = "messages[" + std::to_string(i) + "]";
         if (m.role == "user") has_user = true;
         if (m.role == "system") {
-            if (i != 0) refuse(at + ".role", "\"system\" only as the first message", "\"system\" at " + std::to_string(i));
+            if (i != 0 && !system_anywhere)
+                refuse(at + ".role", "\"system\" only as the first message", "\"system\" at " + std::to_string(i));
         } else if (m.role != "user" && m.role != "assistant" && m.role != "tool") {
             refuse(at + ".role", "\"system\", \"user\", \"assistant\" or \"tool\"", "\"" + m.role + "\"");
         }
@@ -558,6 +562,7 @@ public:
     // content starts and ends with them.
     enum class ToolResponseTest { Contains, StartsAndEnds };
     explicit HermesJsonToolFormat(ToolResponseTest t) : test_(t) {}
+    StreamMarks stream_marks() const override { return {"<tool_call>", {"<think>", "</think>", "<|im_end|>"}}; }
     ToolDialect dialect() const override { return ToolDialect::HermesJson; }
     const char* call_opener() const override { return "<tool_call>"; }
     std::vector<std::string> extra_stops() const override { return {}; }
@@ -706,6 +711,7 @@ public:
                                          // system turn (3.5, 3.8-9B); 3.6 and 3.8-27B merge it away
     };
     explicit QwenXmlToolFormat(Params p) : p_(p) {}
+    StreamMarks stream_marks() const override { return {"<tool_call>", {"<think>", "</think>", "<|im_end|>"}}; }
     ToolDialect dialect() const override { return ToolDialect::QwenXml; }
     const char* call_opener() const override { return "<tool_call>"; }
     std::vector<std::string> extra_stops() const override { return {}; }
@@ -940,7 +946,7 @@ public:
     }
 
     std::string render(const ToolChat& chat) const override {
-        check_chat(chat);
+        check_chat(chat, /*system_anywhere=*/true);
         const std::string effort = effort_of(chat);
         std::string out = "<|im_start|>system\nReasoning effort is set to " + effort + ".";
         if (chat.declare_tools) {
@@ -1054,6 +1060,9 @@ public:
         bool turn_end_on_rendered_content;
     };
     explicit Gemma4ToolFormat(Params p) : p_(p) {}
+    StreamMarks stream_marks() const override {
+        return {"<|tool_call>", {"<|channel>thought", "<channel|>", "<turn|>", "<|tool_response>"}};
+    }
     ToolDialect dialect() const override { return ToolDialect::Gemma4; }
     const char* call_opener() const override { return "<|tool_call>"; }
     std::vector<std::string> extra_stops() const override { return {"<|tool_response>"}; }

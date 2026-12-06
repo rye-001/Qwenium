@@ -132,7 +132,7 @@ TEST(ToolFormat, DialectPerTemplate) {
 
 // G1: byte for byte against Hugging Face's rendering, every template × case.
 TEST(ToolFormat, RendersLikeHuggingFaceOnEveryMeasuredTemplate) {
-    int compared = 0, refused = 0, template_refused = 0;
+    int compared = 0, refused = 0, template_refused = 0, later_system = 0;
     for (const std::string& h : qinf::tools::measured_tool_templates()) {
         const bool gemma = qinf::tools::lookup_tool_format(h)->dialect() == qinf::tools::ToolDialect::Gemma4;
         for (const ojson& c : cases()["cases"]) {
@@ -146,10 +146,21 @@ TEST(ToolFormat, RendersLikeHuggingFaceOnEveryMeasuredTemplate) {
                 ++refused;
                 continue;
             }
-            // The template itself raises (Qwen4 has no "medium" effort): refused too.
+            // The template itself raises (Qwen4 has no "medium" effort; Qwen3.5 and
+            // 3.8-9B a later system message): refused too.
             if (fs::exists(kFx / h / (name + ".hf.err"))) {
                 EXPECT_NE(refusal(h, chat), "(rendered, not refused)") << h << "/" << name;
                 ++template_refused;
+                continue;
+            }
+            // A later system message: only Qwen4's template renders it as a turn of
+            // its own; the rest merge or drop it, so it is refused (S5).
+            bool later = false;
+            for (size_t i = 1; i < chat.messages.size(); ++i) later |= chat.messages[i].role == "system";
+            if (later && h != kQwen4) {
+                EXPECT_NE(refusal(h, chat).find("\"system\" only as the first message"), std::string::npos)
+                    << h << "/" << name << ": " << refusal(h, chat);
+                ++later_system;
                 continue;
             }
             std::string expected = slurp(kFx / h / (name + ".hf.txt"));
@@ -161,9 +172,11 @@ TEST(ToolFormat, RendersLikeHuggingFaceOnEveryMeasuredTemplate) {
             ++compared;
         }
     }
-    EXPECT_EQ(compared, 9 * 30 - refused - template_refused);
+    EXPECT_EQ(compared, 9 * 31 - refused - template_refused - later_system);
     EXPECT_EQ(refused, 6 * 2 /*preserve*/ + 7 * 4 /*effort*/);
-    EXPECT_EQ(template_refused, 1);   // Qwen4: effort_medium_no_tools_history
+    // Qwen4: effort_medium_no_tools_history; Qwen3.5, 3.8-9B: second_system_message.
+    EXPECT_EQ(template_refused, 3);
+    EXPECT_EQ(later_system, 6);
 }
 
 // The cross-check: llama.cpp's Jinja engine agrees with HF on every rendering

@@ -55,6 +55,7 @@ target_link_libraries(inference_server INTERFACE
 add_library(qinf-server STATIC
     image_data_uri.cpp
     tool_request.cpp
+    tool_stream.cpp
 )
 
 target_include_directories(qinf-server PUBLIC

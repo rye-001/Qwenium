@@ -113,9 +113,29 @@ TEST(ToolRequest, ParsesAFullRequestKeepingTheClientsKeyOrder) {
     EXPECT_TRUE(c.add_generation_prompt);
 }
 
+// tool_choice checked against a parsed reply — the 502 / stream error text.
+TEST(ToolRequest, NamesAToolChoiceViolation) {
+    using qinf::server::ToolRequest;
+    using qinf::server::ToolChoice;
+    using qinf::server::tool_choice_violation;
+    qinf::tools::ParsedReply none_called, called;
+    called.calls.push_back({"get_weather", {{"city", "Paris"}}});
+    ToolRequest req;
+    EXPECT_EQ(tool_choice_violation(called, req, "stop"), "");                 // auto
+    req.choice = ToolChoice::Required;
+    EXPECT_EQ(tool_choice_violation(none_called, req, "length"),
+              "tool_calls: expected a call (tool_choice is \"required\"), actual: none (the reply hit max_tokens)");
+    req.choice = ToolChoice::Named;
+    req.named = "get_time";
+    EXPECT_EQ(tool_choice_violation(called, req, "stop"),
+              "tool_calls[0].name: expected \"get_time\", actual: \"get_weather\"");
+    req.choice = ToolChoice::None;
+    EXPECT_EQ(tool_choice_violation(called, req, "stop"),
+              "tool_calls[0]: expected no call (tool_choice is \"none\"), actual: a call to get_weather");
+}
+
 TEST(ToolRequest, RefusesWhatV1DoesNotServeWithTools) {
-    EXPECT_EQ(refusal(body(kUser, R"("stream":true)")),
-              "'stream': expected false with tools (streamed tool calls are not served in v1), actual: true");
+    EXPECT_EQ(refusal(body(kUser, R"("stream":true)")), "(parsed, not refused)");   // served since 2026-12-06
     EXPECT_EQ(refusal(body(kUser, R"("conversation_id":"new")")),
               "'conversation_id': expected absent with tools (not served in v1), actual: \"new\"");
     EXPECT_EQ(refusal(body(kUser, R"("grammar":"root ::= \"x\"")")),

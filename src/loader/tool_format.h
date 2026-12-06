@@ -119,9 +119,21 @@ struct ToolGrammar {
     bool        gate_start_inside = false;   // the generation prompt opened the block
 };
 
+// The markers a streamed reply is split on (docs/plan-streamed-tool-calls.md
+// S2). Streaming stops at the call opener. A tail of the text that could still
+// become any marker is held back — the reasoning delimiters (Gemma's opener
+// with its "thought" label, which parse drops only once whole) and the turn
+// ends parse tolerates at the end. Which part is reasoning and which is
+// content stays parse()'s decision.
+struct StreamMarks {
+    std::string              call_opener;   // = call_opener()
+    std::vector<std::string> held;          // reasoning delimiters, turn ends
+};
+
 class ToolFormat {
 public:
     virtual ~ToolFormat() = default;
+    virtual StreamMarks stream_marks() const = 0;
     virtual ToolDialect dialect() const = 0;
 
     // The whole prompt for a tool request, ending in the generation prompt when

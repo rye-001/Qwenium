@@ -290,7 +290,7 @@ Every directory in `src/` is concept-named; each module's unit test lives at
 | `src/engine/` | The loaded model, and the orchestration of one step over it | `model` (owns weights/backend/scheduler; the load path), `decode_plan`/`decode_step` (batched decode orchestration), `decode_graph_cache` (opt-in persistent decode graph — reuse one built+allocated graph across steps on a dedicated scheduler, §5), `multimodal_prefill`, `readout` (one prefill or decode step with what a client reads back — taps, logits, MoE routing — every override scoped to the call; the client seam, §6), `worst_case_reserve` (size the scheduler once for the deepest decode batch and the largest prefill — one copy for every server), `embed` (one embedding: frame BOS/EOS, run an `IEmbeddingOutput` recipe, pool, L2-normalise; an `EmbedInput` can carry one image span armed through Seam B — §6), `graph_compute` (the one place a compute status is checked — fail-loud on backend failure) |
 | `src/vision/` | Image → soft tokens (§7) | `i_vision_encoder` (Seam A), `siglip_encoder` (Gemma 3, 27-layer ViT), `gemma4uv_encoder` (Gemma 4, blockless), `qwen3vl_encoder` (Qwen 3.5 family, ViT + 2×2 merger, in-ViT M-RoPE), `gemma4v_encoder` (EmbeddingGemma-2's ViT: Gemma blocks, 2-D learned positions + 2-D RoPE, 3×3 pool), `vision_profile` (projector → encoder+recipe dispatch), `image_preprocess` (preprocessing recipes; a `resample` parameter: align-corners bilinear by default, Pillow bicubic for gemma4v), `vision_loader` (4 projectors: `gemma3`, `gemma4uv`, `gemma4v` — vision tensors only, its audio tower is never loaded — and `qwen3vl_merger`), `vision_model`, `bitmap` |
 | `src/session/` | Persisting and reusing session state | The **format**: `snapshot_io`, `session_manifest`, `compat_header`, `section_ids` — versioned, sectioned, fail-loud on mismatch (built as `qinf-session`, deliberately dependency-free so it unit-tests in isolation). The **services** on top of it: `slot_snapshot` (extract/restore a slot), `prefix_library` (disk warm-KV blobs, hash-keyed, version-gated), `image_embedding_cache` + `persistent_image_embedding_store`. The services that need `models/`/`graph_inputs/` build into `qinf-engine` or `qinf-snapshot` rather than into `qinf-session` — directory is the concept, target is the layering (see `session/CMakeLists.txt`). As of 2026-08-30 every one of them has exactly one home: `image_embedding_cache` is pure std so it joined `qinf-session`; `slot_snapshot` needs the model, so it is `qinf-snapshot`. |
-| `src/server/` | HTTP serving (§6) | `inference_server.h` (slots, queues, batching, warm paths — the engine-agnostic core), `http_server.cpp` (endpoints, SSE, OpenAI mapping), `server_vision` (image input on chat; its accessors also serve the lens server's image verdict), `embedding_service` (`/v1/embeddings` under `--embed`, §6), `image_data_uri` and `tool_request` (both in `qinf-server`. `image_data_uri` was the library's only source after the lens and the image verdict moved to qemmi-lens-server on 2026-10-03. `tool_request` holds the chat request's tool contract: tool requests parsed into a `ToolChat`, every unserved field refused by name, and the reply message, §6) |
+| `src/server/` | HTTP serving (§6) | `inference_server.h` (slots, queues, batching, warm paths — the engine-agnostic core), `http_server.cpp` (endpoints, SSE, OpenAI mapping), `server_vision` (image input on chat; its accessors also serve the lens server's image verdict), `embedding_service` (`/v1/embeddings` under `--embed`, §6), `image_data_uri` and `tool_request` (both in `qinf-server`. `image_data_uri` was the library's only source after the lens and the image verdict moved to qemmi-lens-server on 2026-10-03. `tool_request` holds the chat request's tool contract: tool requests parsed into a `ToolChat`, every unserved field refused by name, the reply message and the tool_choice check, §6; `tool_stream` (2026-12-06) streams a tool reply: reasoning and content live, calls whole after the parse, §6) |
 | `src/image/` | Host-side image pipeline (IO, not encoding) | `image_loader` (decode/resample/normalize → `Bitmap`; the encoder is content-blind, and the preprocessing *recipe* it applies lives in `vision/image_preprocess`), `image_prompt` (token-level marker expansion → the soft-token span). Both front ends consume these, which is why they are not in `cli/`. |
 | `src/cli/` | Terminal front end | `main` (flag parsing, wiring), `chat`/`complete`, `session_mode`, `speculative-bridge` |
 | `src/qinf_error.h` | The fail-loud error contract: errors name the slot/parameter, expected, then actual | `QINF_ASSERT`. The format is the rule, not the macro — most errors are written by hand, e.g. `assign_tensor_pointers`' `require()` |
@@ -668,7 +668,8 @@ a client could take free text for validated JSON. Absent, null and
 `refuse_response_format`; `server_grammar_smoke.sh` checks 6).
 
 **Tool calling (2026-10-27, `docs/plan-tool-calling.md` P0–P5).**
-`/v1/chat/completions` serves OpenAI `tools`, non-streaming.
+`/v1/chat/completions` serves OpenAI `tools`, streamed or not (streaming
+since 2026-12-06, below).
 
 - **Which requests count.** A request is a tool request when it carries
   `tools`, or a message with `tool_calls` or role `tool`.
@@ -689,10 +690,11 @@ a client could take free text for validated JSON. Absent, null and
       refused.
     - `tool_choice`: `auto`, `none`, `required`, or a named function.
     - `parallel_tool_calls:false` is refused.
-    - Messages: one leading system message; arguments a JSON-object string;
+    - Messages: one leading system message (Qwen4: any number, each its own
+      turn, as its template renders them — the other templates merge or
+      drop a later one, so they refuse it); arguments a JSON-object string;
       call ids unique; every tool result answers a call.
-    - With tools, `stream`, `conversation_id`, `grammar` and image parts are
-      refused.
+    - With tools, `conversation_id`, `grammar` and image parts are refused.
     - The legacy `functions` / `function_call` / role `function` are refused
       on every request.
 - **Prompt.** `ToolFormat::render` produces the checkpoint's own format,
@@ -773,6 +775,31 @@ a client could take free text for validated JSON. Absent, null and
   - `grammar-test-sparse-differential` still passes: sparse equals dense;
   - end to end: `tests/smoke/server_tools_smoke.sh`, 11 checks per model,
     run per family (P5).
+- **Streaming (2026-12-06, `docs/plan-streamed-tool-calls.md`).** Agent
+  clients stream every request. `server/tool_stream` splits a tool reply in
+  three phases: reasoning (`reasoning_content` deltas) and content stream
+  live; from the format's call opener on nothing streams, and at the end the
+  whole reply goes through the same `ToolFormat::parse` as the non-streamed
+  path, each call one complete `tool_calls[i]` delta, then
+  `finish_reason:"tool_calls"`. The split is parse()'s own: each token
+  re-parses the text so far, minus a tail that could still become a marker
+  (`ToolFormat::stream_marks()`: the call opener, reasoning delimiters, turn
+  ends) or a character — so streamed and non-streamed cannot disagree
+  (`test_tool_stream.cpp`: every measured template × fixture turn, fed in
+  pieces of 1–8 bytes). A reply that would be a 502 non-streamed ends the
+  stream with one `{"error":{"type":"tool_call_error", message, raw_output,
+  finish_reason}}` event and `[DONE]`; no call of it is sent.
+  `stream_options.include_usage` (any streamed chat) adds a final
+  `choices:[]` usage chunk; another key, or `stream_options` without
+  `stream`, is a 400. Live: `server_tools_smoke.sh` streamed twins equal the
+  non-streamed replies on Qwen3.5-0.8B, Gemma 4 12B and Qwen4 (17/17 each).
+  Not run against a real agent client.
+- **A character split across tokens (fixed 2026-12-06).** An emoji spans
+  several byte tokens. Every SSE path dumped each token's text as JSON, and
+  `json::dump` throws on a partial UTF-8 sequence — uncaught on the HTTP
+  thread, which terminated the server (found streaming a Qwen4 answer with
+  🌧️). The chat and completions streams now carry an incomplete tail to the
+  next token, and their dumps replace invalid bytes instead of throwing.
 - **`--chat-prefix-cache` in a tool loop.** About 95% of the prompt is
   reused from a call to its result on Qwen3.5+, and on Qwen3 with thinking
   on. Measured before the prompt-end checkpoint (2026-12-06): there was no
@@ -1456,9 +1483,9 @@ Current, verified against the tree at time of writing:
   image rows); the MTP head (held out); speculative rollback and slot snapshots
   (`snapshot_recurrent` throws — the n-gram conv history is a second recurrent
   state the single-`DeltaNetState` rollback would not restore); the persistent
-  decode graph and flash attention (not enabled, not tested). Tool calling
-  works non-streamed only, as on every model: a streamed request with tools is
-  refused, and agent clients (Qwen Code, OpenCode) stream. Two shape choices to revisit: the n-gram conv history reuses
+  decode graph and flash attention (not enabled, not tested). Tool calling,
+  streamed and not, is served (§6) but has not been run against a real
+  agent client. Two shape choices to revisit: the n-gram conv history reuses
   `DeltaNetState` as a conv-only row (a 1-float recurrent part), and
   `Model::assign_tensor_pointers` has a `qwen4exp` early return so the recipe
   binds its own weights via `Model::find_tensor` instead of growing

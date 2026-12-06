@@ -287,6 +287,17 @@ target_link_libraries(tool-format-tests PRIVATE qinf-loader sampling GTest::gtes
 target_compile_features(tool-format-tests PRIVATE cxx_std_17)
 gtest_discover_tests(tool-format-tests)
 
+# A tool reply streamed (server/tool_stream) equals the non-streamed parse on
+# every measured template (docs/plan-streamed-tool-calls.md G1).
+add_executable(tool-stream-tests
+    unit/test_tool_stream.cpp
+)
+target_compile_definitions(tool-stream-tests PRIVATE
+    QINF_TEST_FIXTURES_DIR="${PROJECT_SOURCE_DIR}/tests/fixtures")
+target_link_libraries(tool-stream-tests PRIVATE qinf-server GTest::gtest_main)
+target_compile_features(tool-stream-tests PRIVATE cxx_std_17)
+gtest_discover_tests(tool-stream-tests)
+
 # Chat-request tool fields refused by name (docs/plan-tool-calling.md P0).
 add_executable(tool-request-tests
     unit/test_tool_request.cpp
