@@ -434,6 +434,7 @@ public:
     InferenceServer(const Config& config)
         : config_(config), slots_(config.max_slots),
           slot_resident_tokens_(config.max_slots),
+          slot_last_used_(config.max_slots, 0),
           slot_checkpoint_len_(config.max_slots, 0) {
         slot_conversation_.resize(config.max_slots);
         for (int i = 0; i < config.max_slots; ++i) {
@@ -484,8 +485,8 @@ public:
     // Among the FREE slots (active[i] == 0), pick the one whose retained token
     // stream is the LONGEST strict prefix of `tokens` (resident non-empty,
     // shorter than tokens, and a byte-prefix of it). That slot's KV is reused as
-    // a warm prefix. If none qualifies, return the first free slot with lcp 0
-    // (cold). Strict-prefix-append ONLY: a shorter common prefix (divergence) is
+    // a warm prefix. If none qualifies, the request goes cold to the free slot
+    // cold_slot_pick chooses (`last_used` as there). Strict-prefix-append ONLY: a shorter common prefix (divergence) is
     // never reused by a blind rewind — that would corrupt overwrite-semantics
     // recurrent state on hybrid recipes (CLAUDE.md KV-vs-recurrent invariant).
     //
@@ -501,8 +502,9 @@ public:
             const std::vector<std::vector<int32_t>>& residents,
             const std::vector<char>& active,
             const std::vector<int32_t>& tokens,
-            const std::vector<size_t>& checkpoints = {}) {
-        int best = -1, any_free = -1;
+            const std::vector<size_t>& checkpoints = {},
+            const std::vector<uint64_t>& last_used = {}) {
+        int best = -1;
         size_t best_lcp = 0;
         bool best_rewind = false;
         auto is_prefix = [&](const std::vector<int32_t>& res, size_t n) {
@@ -511,7 +513,6 @@ public:
         };
         for (size_t i = 0; i < residents.size(); ++i) {
             if (active[i]) continue;
-            if (any_free < 0) any_free = static_cast<int>(i);
             const auto& res = residents[i];
             if (is_prefix(res, res.size()) && res.size() > best_lcp) {
                 best = static_cast<int>(i);
@@ -526,7 +527,29 @@ public:
             }
         }
         if (best >= 0) return {best, best_lcp, best_rewind};
-        return {any_free, 0, false};
+        return {cold_slot_pick(residents, active, last_used), 0, false};
+    }
+
+    // The free slot a request that reuses nothing takes (pure; unit-tested):
+    // an empty one first, else the one released longest ago (last_used[i] is a
+    // release tick, larger = more recent; empty `last_used` = the first free).
+    // A cold request must not evict a warm conversation while an idle slot is
+    // empty or older: an agent's side request (Qwen Code's memory pass, its own
+    // system prompt and tools) shares no prefix with the conversation and used
+    // to take slot 0 — the conversation's — leaving its next turn to prefill
+    // ~100 K tokens cold. -1 = no free slot.
+    static int cold_slot_pick(const std::vector<std::vector<int32_t>>& residents,
+                              const std::vector<char>& active,
+                              const std::vector<uint64_t>& last_used = {}) {
+        int pick = -1;
+        for (size_t i = 0; i < residents.size(); ++i) {
+            if (active[i]) continue;
+            if (residents[i].empty()) return static_cast<int>(i);
+            if (pick < 0 || (i < last_used.size() &&
+                             last_used[i] < last_used[static_cast<size_t>(pick)]))
+                pick = static_cast<int>(i);
+        }
+        return pick;
     }
 
     // ── Warm conversational server (--conversational) ────────────────────────
@@ -683,6 +706,10 @@ private:
     }
 
     int find_free_slot() {
+        // With the chat cache on, idle slots hold warm prefixes: take the
+        // cheapest one to lose (cold_slot_pick), not simply the first.
+        if (config_.chat_prefix_cache)
+            return cold_slot_pick(slot_resident_tokens_, slot_active_flags(), slot_last_used_);
         for (int i = 0; i < config_.max_slots; ++i) {
             if (!slots_[i].active) return i;
         }
@@ -706,6 +733,7 @@ private:
     // pointer stays put. Reads slot.context_tokens — call BEFORE slot.reset().
     void release_slot_kv(int slot_id) {
         Slot& slot = slots_[slot_id];
+        slot_last_used_[slot_id] = ++use_clock_;
         // Conversational slot (--conversational): snapshot the turn into the
         // conversation log + closer and KEEP the KV live + bound (warm for the
         // next turn) instead of the transparent retain/clear below.
@@ -1077,7 +1105,7 @@ private:
                 ? raw_tokenize_(req->prompt) : tokenize_(req->prompt);
             const WarmPick pick = warm_prefix_pick(
                 slot_resident_tokens_, slot_active_flags(), warm_tokens,
-                slot_checkpoint_len_);
+                slot_checkpoint_len_, slot_last_used_);
             slot_id = pick.slot_id;
             warm_lcp = pick.lcp;
             warm_rewind = pick.rewind;
@@ -1643,6 +1671,10 @@ private:
     // requests so the next turn of a conversation reuses the longest matching
     // prefix. Never consulted while a slot is active.
     std::vector<std::vector<int32_t>> slot_resident_tokens_;
+    // Release tick per slot (use_clock_ at its last release_slot_kv): which
+    // idle warm slot a cold request evicts — the oldest (cold_slot_pick).
+    std::vector<uint64_t> slot_last_used_;
+    uint64_t use_clock_ = 0;
     // Per slot: BOS-free length of the prompt whose end the slot's recurrent
     // state was checkpointed at (0 = no checkpoint). Always ≤ the resident's
     // length while set; reset wherever the resident is dropped.

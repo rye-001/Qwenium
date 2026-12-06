@@ -16,7 +16,10 @@
 //     prompt-end checkpoint, whose recurrent state was saved (P5).
 //   - longest match wins (most KV reused).
 //   - only FREE slots are eligible; active slots are skipped.
-//   - no match ⇒ first free slot, lcp 0 (cold). no free slot ⇒ {-1, 0}.
+//   - no match ⇒ cold (lcp 0) on the free slot cold_slot_pick chooses: an
+//     empty one first, else the one released longest ago — a side request
+//     never evicts the conversation while an older or empty slot is idle.
+//     no free slot ⇒ {-1, 0}.
 
 #include <thread>
 #include <vector>
@@ -111,15 +114,39 @@ TEST(WarmPrefixPick, ActiveMatchingSlotIsSkipped) {
     EXPECT_EQ(p.lcp, 0u);
 }
 
-TEST(WarmPrefixPick, NoFreeMatchFallsBackToFirstFree) {
-    // No free slot's resident is a prefix; fall back to the first FREE slot (1),
-    // cold. Slot 0 is busy and must not be chosen even though it matches.
+TEST(WarmPrefixPick, NoFreeMatchFallsBackToAFreeSlot) {
+    // No free slot's resident is a prefix: cold on a FREE slot. Slot 0 is busy
+    // and must not be chosen even though it matches; of the free ones the
+    // empty slot 2 goes before slot 1, which still holds a warm prefix.
     std::vector<Tokens> residents = {{10, 20, 30}, {7, 7}, {}};
     std::vector<char> active = {1, 0, 0};
     Pick p = InferenceServer::warm_prefix_pick(residents, active,
                                                {10, 20, 30, 40});
-    EXPECT_EQ(p.slot_id, 1);  // first free, not the busy match
+    EXPECT_EQ(p.slot_id, 2);  // empty and free, not the busy match
     EXPECT_EQ(p.lcp, 0u);
+}
+
+// The agent case (Qwen Code, 2026-12-06): slot 0 holds the conversation, just
+// released; a side request with its own system prompt and tools matches
+// nothing. It must go cold to the other slot, so the conversation's next turn
+// still hits — before, it took the first free slot and evicted slot 0.
+TEST(WarmPrefixPick, AColdSideRequestDoesNotEvictTheRecentConversation) {
+    std::vector<Tokens> residents = {{1, 2, 3, 4, 5, 6}, {9, 9}};
+    std::vector<uint64_t> last_used = {7, 3};   // slot 0 released last
+    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(2), {50, 51, 52},
+                                               {}, last_used);
+    EXPECT_EQ(p.slot_id, 1);
+    EXPECT_EQ(p.lcp, 0u);
+}
+
+TEST(ColdSlotPick, EmptyFirstThenLeastRecentlyReleased) {
+    using qinf::InferenceServer;
+    const std::vector<Tokens> warm3 = {{1}, {2}, {3}};
+    EXPECT_EQ(InferenceServer::cold_slot_pick(warm3, all_free(3), {5, 2, 9}), 1);
+    EXPECT_EQ(InferenceServer::cold_slot_pick({{1}, {}, {3}}, all_free(3), {1, 9, 2}), 1);  // empty wins
+    EXPECT_EQ(InferenceServer::cold_slot_pick(warm3, {0, 1, 0}, {5, 1, 9}), 0);              // busy skipped
+    EXPECT_EQ(InferenceServer::cold_slot_pick(warm3, all_free(3)), 0);                       // no ticks: first free
+    EXPECT_EQ(InferenceServer::cold_slot_pick(warm3, {1, 1, 1}, {1, 2, 3}), -1);             // none free
 }
 
 // ── Prompt-end checkpoint rewind (P5, 2026-12-06) ────────────────────────────

@@ -828,6 +828,18 @@ since 2026-12-06, below).
   request 75 s cold, every later one 0.8–3 s with 13–202 tokens prefilled —
   whole-stream hits, because this template re-renders the reasoning the
   client sends back.
+- **A real agent client (2026-12-06, M5 Pro).** Qwen Code 0.29.4 against
+  Qwen4 at `-c 131072 -s 2 --chat-prefix-cache`: multi-step tasks (read,
+  edit, run tests, commit) complete; every call of a session hits, 12–129 K
+  tokens reused with 30–5 K prefilled. Between turns it sends a side request
+  (its memory pass: own system prompt, fewer tools) that shares no prefix. A
+  request that reuses nothing now goes cold to an empty free slot, else the
+  one released longest ago (`cold_slot_pick`); it used to take the first
+  free slot and evict the conversation, whose next turn then prefilled cold.
+  Measured on one process driven for two turns: the side request went to the
+  other slot and turn 2 reused 14,062 tokens, 30 prefilled. Qwen Code's
+  `-c` resume re-renders its first message with a fresh `git status`, so a
+  resumed session misses early in its prompt, whatever the server does.
 
 **Speculative decoding (opt-in `--speculative [pld|mtp|suffix]`, off by
 default).** The draft sources, the verify/rewind mechanics, and the
