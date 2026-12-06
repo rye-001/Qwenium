@@ -693,7 +693,10 @@ since 2026-12-06, below).
     - Messages: one leading system message (Qwen4: any number, each its own
       turn, as its template renders them — the other templates merge or
       drop a later one, so they refuse it); arguments a JSON-object string;
-      call ids unique; every tool result answers a call.
+      call ids unique; every tool result answers a call. A past call may
+      name a tool the request no longer offers (an agent's side request
+      resends the history with fewer tools; OpenAI accepts it) — only the
+      model's new calls are held to `tools`.
     - With tools, `conversation_id`, `grammar` and image parts are refused.
     - The legacy `functions` / `function_call` / role `function` are refused
       on every request.

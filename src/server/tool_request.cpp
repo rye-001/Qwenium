@@ -224,8 +224,13 @@ ToolRequest parse_tool_request(const std::string& request_body) {
                 const std::string id = c["id"].get<std::string>();
                 if (!call_ids.insert(id).second) refuse(ck + ".id", "an id no other call uses", "\"" + id + "\"");
                 const ojson& f = c["function"];
-                if (!f.contains("name") || !f["name"].is_string() || !names.count(f["name"].get<std::string>()))
-                    refuse(ck + ".function.name", "the name of one of the request's tools",
+                // A past call may name a tool this request no longer offers: an
+                // agent's side request (Qwen Code's memory pass) resends the
+                // history with fewer tools. Rendering a past call needs no schema,
+                // and OpenAI accepts it, so only the model's new calls are held to
+                // the request's tools (ToolFormat::parse).
+                if (!f.contains("name") || !f["name"].is_string() || f["name"] == "")
+                    refuse(ck + ".function.name", "a non-empty string",
                            f.contains("name") ? describe(f["name"]) : "absent");
                 ojson args = ojson::object();
                 if (present(f, "arguments")) {

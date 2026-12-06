@@ -1384,7 +1384,6 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
 
         if (stream) {
             // SSE streaming response
-            res.set_header("Content-Type", "text/event-stream");
             res.set_header("Cache-Control", "no-cache");
             res.set_header("Connection", "keep-alive");
             res.set_header("X-Accel-Buffering", "no");  // Disable nginx buffering
@@ -1754,7 +1753,6 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
         }
 
         if (stream) {
-            res.set_header("Content-Type", "text/event-stream");
             res.set_header("Cache-Control", "no-cache");
             res.set_header("Connection", "keep-alive");
             res.set_header("X-Accel-Buffering", "no");

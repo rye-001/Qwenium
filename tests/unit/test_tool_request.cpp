@@ -205,9 +205,10 @@ TEST(ToolRequest, RefusesMalformedMessages) {
     };
     EXPECT_EQ(refusal(call(R"({"name":"get_weather","arguments":"{}"})", "")),
               "'messages[1].tool_calls[0].id': expected a non-empty string, actual: absent");
-    EXPECT_EQ(refusal(call(R"({"name":"get_time","arguments":"{}"})")),
-              "'messages[1].tool_calls[0].function.name': expected the name of one of the request's tools, "
-              "actual: \"get_time\"");
+    // A past call to a tool this request does not offer is history, not refused.
+    EXPECT_EQ(refusal(call(R"({"name":"get_time","arguments":"{}"})")), "(parsed, not refused)");
+    EXPECT_EQ(refusal(call(R"({"name":"","arguments":"{}"})")),
+              "'messages[1].tool_calls[0].function.name': expected a non-empty string, actual: \"\"");
     EXPECT_EQ(refusal(call(R"({"name":"get_weather","arguments":"{\"city\": "})")),
               "'messages[1].tool_calls[0].function.arguments': expected a JSON object, as a string, "
               "actual: \"{\\\"city\\\": \"");
