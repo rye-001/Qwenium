@@ -1464,6 +1464,8 @@ add_executable(qwen4-module-tests
     unit/test_hyper_connection.cpp
     unit/test_ngram_embedding.cpp
     unit/test_ngram_rows_input.cpp
+    unit/test_qsa_plan_input.cpp
+    unit/test_qsa.cpp
 )
 target_link_libraries(qwen4-module-tests PRIVATE
     GTest::gtest_main

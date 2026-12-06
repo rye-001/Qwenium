@@ -223,6 +223,18 @@ struct MRopeSections {
                                      int n_rot);
 };
 
+// The RoPE of the gated (Qwen 3.5-family) attention: NEOX, or M-RoPE
+// (ggml_rope_multi) when `mrope` is active. Public so Qwen4's QSA indexer
+// rotates its keys/queries exactly as the attention does (layers/qsa).
+ggml_tensor* build_rope_gated(
+    ggml_context*        ctx,
+    ggml_tensor*         x,
+    ggml_tensor*         inp_pos,
+    int                  n_rot,
+    int                  context_length,
+    float                freq_base,
+    const MRopeSections& mrope);
+
 // ── Gated attention variants (Qwen3.5, Qwen3.6) ─────────────────────────────
 // These models use a joint Q+Gate projection, Q/K RMS norms, partial RoPE, and
 // sigmoid gating after the attention output. They differ structurally from the

@@ -2,8 +2,7 @@
 #include "qwen35_family.h"
 
 #include "../engine/model.h"
-#include "../graph_inputs/attn_mask_input.h"
-#include "../graph_inputs/gather_indices_input.h"
+#include "../graph_inputs/qsa_plan_input.h"
 #include "../qinf_error.h"
 
 #include "ggml.h"
@@ -53,6 +52,19 @@ Qwen4Config Qwen4Config::from_metadata(const ModelMetadata& meta)
     c.hc             = meta.raw_kv.get_uint32(p + "hyper_connection.count");
     c.hc_low_rank    = meta.raw_kv.get_uint32(p + "hyper_connection.low_rank");
     c.indexer_top_k  = meta.raw_kv.get_uint32(p + "attention.indexer.top_k");
+    c.indexer_heads  = meta.raw_kv.get_uint32(p + "attention.indexer.head_count");
+    c.indexer_dim    = meta.raw_kv.get_uint32(p + "attention.indexer.key_length");
+    // One block size for the whole model (llama.cpp refuses mixed ratios too).
+    {
+        const std::vector<uint32_t> ratios = read_u32_list(meta, p + "attention.compress_ratios");
+        for (uint32_t r : ratios) {
+            if (r == 0) continue;
+            QINF_ASSERT(c.kpool == 0 || c.kpool == r,
+                "Qwen4Config: attention.compress_ratios expected one block size, actual " +
+                std::to_string(c.kpool) + " and " + std::to_string(r));
+            c.kpool = r;
+        }
+    }
     c.ngram_kernel   = meta.raw_kv.get_uint32(p + "ple.conv_kernel");
     c.ngram_head_dim = meta.raw_kv.get_uint32(p + "embedding_length_per_layer_input");
 
@@ -72,6 +84,12 @@ Qwen4Config Qwen4Config::from_metadata(const ModelMetadata& meta)
     QINF_ASSERT(c.hc > 1, "Qwen4Config: field 'hyper_connection.count' expected > 1, actual " + std::to_string(c.hc));
     QINF_ASSERT(c.hc_low_rank > 0, "Qwen4Config: field 'hyper_connection.low_rank' expected > 0, actual 0");
     QINF_ASSERT(c.indexer_top_k > 0, "Qwen4Config: field 'attention.indexer.top_k' expected > 0, actual 0");
+    QINF_ASSERT(c.kpool > 1 && c.indexer_top_k % c.kpool == 0,
+        "Qwen4Config: QSA block size expected > 1 and dividing top_k (" + std::to_string(c.indexer_top_k) +
+        "), actual " + std::to_string(c.kpool));
+    QINF_ASSERT(c.indexer_heads > 0 && c.indexer_dim > 0,
+        "Qwen4Config: attention.indexer.head_count/key_length expected > 0, actual " +
+        std::to_string(c.indexer_heads) + "/" + std::to_string(c.indexer_dim));
     QINF_ASSERT(c.ngram_kernel > 0, "Qwen4Config: field 'ple.conv_kernel' expected > 0, actual 0");
     QINF_ASSERT(c.base.is_ssm_layer(c.ngram_layer),
         "Qwen4Config: n-gram layer expected a DeltaNet layer, actual full-attention layer " + std::to_string(c.ngram_layer));
@@ -133,7 +151,9 @@ void validate_qwen4_inventory(const ModelMetadata& meta)
         const bool full = (fai > 0) && ((i % fai) == (fai - 1));
         if (full) {
             for (const char* t : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
-                                  "attn_q_norm.weight", "attn_k_norm.weight"})
+                                  "attn_q_norm.weight", "attn_k_norm.weight",
+                                  "indexer.q_proj.weight", "indexer.k_proj.weight",
+                                  "indexer.q_norm.weight", "indexer.k_norm.weight"})
                 require(b + t);
         } else {
             for (const char* t : {"ssm_a", "ssm_conv1d.weight", "ssm_dt.bias", "ssm_norm.weight", "ssm_out.weight"})
@@ -154,13 +174,17 @@ Qwen4ForwardPass::Qwen4ForwardPass(const Model& model, const ModelMetadata* meta
     cfg_ = Qwen4Config::from_metadata(m);
     n_main_layers_ = m.block_count - cfg_.base.nextn_predict_layers;
 
-    // Dense-only: plain causal attention equals QSA only while every token is
-    // kept, i.e. while the context fits the indexer's top-k budget.
-    QINF_ASSERT(context_len <= cfg_.indexer_top_k,
-        "Qwen4ForwardPass: parameter 'context_len' expected <= " + std::to_string(cfg_.indexer_top_k) +
-        " (attention.indexer.top_k: QSA sparse attention is not implemented yet, and dense attention "
-        "matches it only up to that length — pass --ctx-size " + std::to_string(cfg_.indexer_top_k) +
-        " or less), actual " + std::to_string(context_len));
+    // E1 (2026-12-05): Qwen4 runs QSA sparse attention, so its context is bounded
+    // by memory, not by an O(n²) attention. 128 K per slot is the tested ceiling.
+    QINF_ASSERT(context_len <= kMaxContext,
+        "Qwen4ForwardPass: parameter 'context_len' expected <= " + std::to_string(kMaxContext) +
+        ", actual " + std::to_string(context_len));
+    // E5: flash_attn_ext_rows reads F16 (or quantized) K/V; an F32 cache would
+    // be converted on every step.
+    if (kv_type == GGML_TYPE_F32) {
+        kv_type = GGML_TYPE_F16;
+        std::cout << "[qwen4] KV cache F16 (QSA attention; --kv-type q8_0 also accepted)" << std::endl;
+    }
 
     kv_layer_map_.assign(n_main_layers_, -1);
     dn_layer_map_.assign(n_main_layers_, -1);
@@ -182,6 +206,12 @@ Qwen4ForwardPass::Qwen4ForwardPass(const Model& model, const ModelMetadata* meta
     const uint32_t n_embd_kv = m.attention_head_count_kv * m.attention_key_length;
     kv_cache_ = std::make_unique<simple_kv_cache>(static_cast<uint32_t>(n_kv), context_len, max_batch_size,
                                                   n_embd_kv, n_embd_kv, kv_type, kv_type, backend);
+    // E3: the QSA indexer cache — same append semantics and row layout as the
+    // KV cache, so it is a second simple_kv_cache: K = raw indexer key per row,
+    // V = pooled block key (written at each block's last row).
+    idx_cache_ = std::make_unique<simple_kv_cache>(static_cast<uint32_t>(n_kv), context_len, max_batch_size,
+                                                   cfg_.indexer_dim, cfg_.indexer_dim,
+                                                   GGML_TYPE_F32, GGML_TYPE_F32, backend);
 
     const uint32_t d_inner  = cfg_.base.ssm_inner_size;
     const uint32_t v_heads  = cfg_.base.ssm_time_step_rank;
@@ -202,7 +232,8 @@ Qwen4ForwardPass::Qwen4ForwardPass(const Model& model, const ModelMetadata* meta
 
     bind_weights();
 
-    std::cout << "[qwen4] " << n_kv << " attention layers (dense, ctx <= " << cfg_.indexer_top_k << "), "
+    std::cout << "[qwen4] " << n_kv << " QSA attention layers (top " << cfg_.indexer_top_k << " of blocks of "
+              << cfg_.kpool << ", ctx " << context_len << "), "
               << n_dn << " DeltaNet layers, hc=" << cfg_.hc << ", n-gram layer " << cfg_.ngram_layer
               << (cfg_.base.has_mtp_head() ? ", MTP head held out" : "") << std::endl;
 }
@@ -247,6 +278,13 @@ void Qwen4ForwardPass::bind_weights()
             t.attn_output_weight = req(b + "attn_output.weight");
             t.attn_q_norm_weight = req(b + "attn_q_norm.weight");
             t.attn_k_norm_weight = req(b + "attn_k_norm.weight");
+            L.qsa.q      = t.attn_q_weight;   L.qsa.q_norm = t.attn_q_norm_weight;
+            L.qsa.k      = t.attn_k_weight;   L.qsa.k_norm = t.attn_k_norm_weight;
+            L.qsa.v      = t.attn_v_weight;   L.qsa.out    = t.attn_output_weight;
+            L.qsa.idx_q      = req(b + "indexer.q_proj.weight");
+            L.qsa.idx_k      = req(b + "indexer.k_proj.weight");
+            L.qsa.idx_q_norm = req(b + "indexer.q_norm.weight");
+            L.qsa.idx_k_norm = req(b + "indexer.k_norm.weight");
         } else {
             t.ssm_a             = req(b + "ssm_a");
             t.ssm_conv1d_weight = req(b + "ssm_conv1d.weight");
@@ -285,6 +323,16 @@ void Qwen4ForwardPass::bind_weights()
 }
 
 // ── Graph helpers ────────────────────────────────────────────────────────────
+
+QsaAttnParams Qwen4ForwardPass::qsa_params() const
+{
+    return QsaAttnParams{
+        static_cast<int>(meta_.attention_key_length), static_cast<int>(meta_.attention_head_count),
+        static_cast<int>(meta_.attention_head_count_kv), static_cast<int>(cfg_.base.rope_dimension_count),
+        static_cast<int>(cfg_.indexer_heads), static_cast<int>(cfg_.indexer_dim),
+        meta_.rope_freq_base, static_cast<int>(meta_.context_length), meta_.rms_norm_eps,
+        cfg_.base.mrope_sections};
+}
 
 NgramShape Qwen4ForwardPass::ngram_shape() const
 {
@@ -344,7 +392,7 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
                                             ggml_tensor* ngram_emb, bool decode, uint32_t n_tok,
                                             uint32_t slot_idx, const std::vector<uint32_t>& slots,
                                             const std::vector<int32_t>& positions,
-                                            ggml_tensor* kq_mask, ggml_tensor* gather_indices)
+                                            const QsaPlanTensors& qsa)
 {
     ggml_context* ctx = arena_.ctx();
     const float eps = meta_.rms_norm_eps;
@@ -386,10 +434,19 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
         const int kv_idx = ssm ? 0 : kv_layer_map_[il];
 
         HcMix a = build_hc_mix(ctx, res, hc_view(layers_[il].hc_attn), eps, static_cast<int>(il));
-        ggml_tensor* cur = decode
-            ? build_qwen35_mixer_decode(lc, a.mixed, blk, inp_pos, kq_mask, gather_indices,
-                                        /*kv_write_idx=*/nullptr, slots, positions, dn_idx, kv_idx, il)
-            : build_qwen35_mixer_prefill(lc, a.mixed, blk, inp_pos, n_tok, slot_idx, dn_idx, kv_idx, il);
+        ggml_tensor* cur = nullptr;
+        if (!ssm) {
+            // QSA: the attention layers bypass qwen35_family's mixer (E4).
+            cur = build_qsa_attention(ctx, gf, a.mixed, layers_[il].qsa, qsa_params(),
+                                      kv_cache_->get_k_cache_tensor(kv_idx), kv_cache_->get_v_cache_tensor(kv_idx),
+                                      idx_cache_->get_k_cache_tensor(kv_idx), idx_cache_->get_v_cache_tensor(kv_idx),
+                                      qsa, inp_pos, static_cast<int>(il));
+        } else if (decode) {
+            cur = build_qwen35_mixer_decode(lc, a.mixed, blk, inp_pos, /*kq_mask=*/nullptr, /*gather=*/nullptr,
+                                            /*kv_write_idx=*/nullptr, slots, positions, dn_idx, kv_idx, il);
+        } else {
+            cur = build_qwen35_mixer_prefill(lc, a.mixed, blk, inp_pos, n_tok, slot_idx, dn_idx, kv_idx, il);
+        }
         res = build_hc_combine(ctx, res, cur, a.inject, static_cast<int>(il));
 
         HcMix f = build_hc_mix(ctx, res, hc_view(layers_[il].hc_ffn), eps, static_cast<int>(il));
@@ -414,7 +471,14 @@ ggml_cgraph* Qwen4ForwardPass::build_prefill_graph(const std::vector<int32_t>& t
 
     register_qwen35_common_inputs(graph_inputs_, cfg_.base);
     add_routing_replay_input();
-    register_qwen35_prefill_masks(graph_inputs_, cfg_.base, n_main_layers_);
+    const uint32_t row0 = get_cache_pos(slot_idx);
+    QsaStepPlan plan = make_qsa_plan(std::vector<uint32_t>(n_tok, slot_idx), [&] {
+        std::vector<uint32_t> r(n_tok);
+        for (uint32_t t = 0; t < n_tok; ++t) r[t] = row0 + t;
+        return r; }(), kv_cache_->get_n_ctx_max(), cfg_.kpool, cfg_.indexer_top_k / cfg_.kpool,
+        static_cast<uint32_t>(n_pos_per_token()));
+    const QsaPlanTensors qsa = build_qsa_plan_tensors(ctx, gf, plan);
+    graph_inputs_.add(std::make_unique<QsaPlanInput>(std::move(plan)));
     graph_inputs_.add(std::make_unique<NgramRowsInput>(cfg_.hash, ngram_history_, slot_idx));
     if (cfg_.base.mrope_sections.active)
         mrope_kv_base_ = static_cast<int>(get_cache_pos(slot_idx));
@@ -435,7 +499,7 @@ ggml_cgraph* Qwen4ForwardPass::build_prefill_graph(const std::vector<int32_t>& t
     ggml_tensor* emb = build_ngram_gather(ctx, ngram_w_, rows, sh, n_tok);
 
     ggml_tensor* res = build_hc_expand(ctx, inpL, hc);
-    res = build_layers(gf, res, inp_pos, emb, /*decode=*/false, n_tok, slot_idx, {}, {}, nullptr, nullptr);
+    res = build_layers(gf, res, inp_pos, emb, /*decode=*/false, n_tok, slot_idx, {}, {}, qsa);
 
     if (!want_logits) {
         ggml_build_forward_expand(gf, res);
@@ -470,21 +534,13 @@ ggml_cgraph* Qwen4ForwardPass::build_decoding_graph(const std::vector<int32_t>& 
     set_tensor_name(gf, inp_pos, "inp_pos");
     ggml_build_forward_expand(gf, inp_pos);
 
-    uint32_t max_pos = 0;
-    for (uint32_t s : slots) max_pos = std::max(max_pos, get_cache_pos(s));
-    const uint32_t n_kv_len = decode_kv_len(max_pos + 1, kv_cache_->get_n_ctx_max());
-
-    ggml_tensor* kq_mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_kv_len, 1, 1, n_batch);
-    ggml_set_input(kq_mask);
-    ggml_set_name(kq_mask, "kq_mask_b");
-    ggml_build_forward_expand(gf, kq_mask);
-
-    ggml_tensor* gather_indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, static_cast<int64_t>(n_batch) * n_kv_len);
-    ggml_set_input(gather_indices);
-    ggml_set_name(gather_indices, "gather_indices");
-
-    register_qwen35_decode_inputs(graph_inputs_, cfg_.base, kv_cache_->get_n_ctx_max(),
-                                  /*with_kv_write_indices=*/false);
+    register_qwen35_common_inputs(graph_inputs_, cfg_.base);
+    std::vector<uint32_t> kv_rows(n_batch);
+    for (uint32_t b = 0; b < n_batch; ++b) kv_rows[b] = get_cache_pos(slots[b]);
+    QsaStepPlan plan = make_qsa_plan(slots, kv_rows, kv_cache_->get_n_ctx_max(), cfg_.kpool,
+                                     cfg_.indexer_top_k / cfg_.kpool, static_cast<uint32_t>(n_pos_per_token()));
+    const QsaPlanTensors qsa = build_qsa_plan_tensors(ctx, gf, plan);
+    graph_inputs_.add(std::make_unique<QsaPlanInput>(std::move(plan)));
     add_routing_replay_input();
     graph_inputs_.add(std::make_unique<NgramRowsInput>(cfg_.hash, ngram_history_, /*prefill_slot=*/0u));
 
@@ -496,8 +552,7 @@ ggml_cgraph* Qwen4ForwardPass::build_decoding_graph(const std::vector<int32_t>& 
     ggml_tensor* emb = build_ngram_gather(ctx, ngram_w_, rows, sh, n_batch);
 
     ggml_tensor* res = build_hc_expand(ctx, inpL, cfg_.hc);
-    res = build_layers(gf, res, inp_pos, emb, /*decode=*/true, n_batch, 0, slots, positions,
-                       kq_mask, gather_indices);
+    res = build_layers(gf, res, inp_pos, emb, /*decode=*/true, n_batch, 0, slots, positions, qsa);
 
     HcMix head = build_hc_mix(ctx, res, hc_view(hc_head_), meta_.rms_norm_eps, -1);
     build_output_head_prenormed(gf, head.mixed);

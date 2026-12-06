@@ -8,10 +8,12 @@
 // file pins the matching logic that decides warm-vs-cold and which slot to reuse.
 //
 // Contract under test:
-//   - strict-prefix-append ONLY: a slot is reused iff its ENTIRE retained token
+//   - strict-prefix-append: a slot is reused iff its ENTIRE retained token
 //     stream is a prefix of the request AND strictly shorter than it. A shorter
-//     common prefix (divergence) is a MISS, never a partial rewind — that would
-//     corrupt overwrite-semantics recurrent state on hybrid recipes (CLAUDE.md).
+//     common prefix (divergence) is a MISS, never a blind partial rewind — that
+//     would corrupt overwrite-semantics recurrent state on hybrid recipes
+//     (CLAUDE.md). The one exception: a rewind to the slot's recorded
+//     prompt-end checkpoint, whose recurrent state was saved (P5).
 //   - longest match wins (most KV reused).
 //   - only FREE slots are eligible; active slots are skipped.
 //   - no match ⇒ first free slot, lcp 0 (cold). no free slot ⇒ {-1, 0}.
@@ -118,6 +120,68 @@ TEST(WarmPrefixPick, NoFreeMatchFallsBackToFirstFree) {
                                                {10, 20, 30, 40});
     EXPECT_EQ(p.slot_id, 1);  // first free, not the busy match
     EXPECT_EQ(p.lcp, 0u);
+}
+
+// ── Prompt-end checkpoint rewind (P5, 2026-12-06) ────────────────────────────
+// checkpoints[i] = BOS-free length of slot i's last prompt, where its recurrent
+// state was saved. A request that extends that prompt — but not the reply the
+// slot generated after it — reuses the slot up to the checkpoint, rewind set.
+
+TEST(WarmPrefixPick, CheckpointRewindsPastADivergentReply) {
+    // Prompt [10,20,30] (checkpoint 3), the slot then generated [77,78]. The
+    // next turn re-sends the reply re-tokenized as [70,71] — the stream
+    // diverges at 3, but the prompt still prefixes the request.
+    std::vector<Tokens> residents = {{10, 20, 30, 77, 78}};
+    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(1),
+                                               {10, 20, 30, 70, 71, 40}, {3});
+    EXPECT_EQ(p.slot_id, 0);
+    EXPECT_EQ(p.lcp, 3u);
+    EXPECT_TRUE(p.rewind);
+}
+
+TEST(WarmPrefixPick, WholeStreamHitNeedsNoRewind) {
+    // The reply re-tokenized identically: the whole stream is a prefix, longer
+    // than the checkpoint → append, no restore.
+    std::vector<Tokens> residents = {{10, 20, 30, 77, 78}};
+    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(1),
+                                               {10, 20, 30, 77, 78, 40}, {3});
+    EXPECT_EQ(p.lcp, 5u);
+    EXPECT_FALSE(p.rewind);
+}
+
+TEST(WarmPrefixPick, NoCheckpointKeepsDivergenceCold) {
+    // Same divergence, no checkpoint recorded (0) → cold, as before P5.
+    std::vector<Tokens> residents = {{10, 20, 30, 77, 78}};
+    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(1),
+                                               {10, 20, 30, 70, 71, 40}, {0});
+    EXPECT_EQ(p.lcp, 0u);
+    EXPECT_FALSE(p.rewind);
+}
+
+TEST(WarmPrefixPick, CheckpointNotAPrefixIsCold) {
+    // The request edits the prompt itself (30 → 31): nothing to rewind to.
+    std::vector<Tokens> residents = {{10, 20, 30, 77}};
+    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(1),
+                                               {10, 20, 31, 70}, {3});
+    EXPECT_EQ(p.lcp, 0u);
+}
+
+TEST(WarmPrefixPick, CheckpointEqualToRequestIsNotReused) {
+    // The request IS the old prompt (a retry): no suffix left to prefill → cold.
+    std::vector<Tokens> residents = {{10, 20, 30, 77}};
+    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(1),
+                                               {10, 20, 30}, {3});
+    EXPECT_EQ(p.lcp, 0u);
+}
+
+TEST(WarmPrefixPick, LongestReuseWinsAcrossRewindAndAppend) {
+    // Slot 0: whole-stream hit of 2. Slot 1: checkpoint hit of 3 → slot 1.
+    std::vector<Tokens> residents = {{10, 20}, {10, 20, 30, 77}};
+    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(2),
+                                               {10, 20, 30, 70, 40}, {0, 3});
+    EXPECT_EQ(p.slot_id, 1);
+    EXPECT_EQ(p.lcp, 3u);
+    EXPECT_TRUE(p.rewind);
 }
 
 // ── Warm conversational server: the pure routing classifier ──────────────────

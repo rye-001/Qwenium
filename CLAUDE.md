@@ -49,6 +49,14 @@ Key principles:
 This engine targets ≤10 concurrent slots, ≤10 K context, 12–16 GB-class
 quantized models on Apple Silicon unified memory.
 
+**Per-model context ceiling (2026-12-06, E1).** The 10 K figure stands for
+the dense-attention recipes (O(n²) attention, 2–4× more KV per token). Qwen4
+(QSA sparse attention, KV on 10 of 40 layers, ~25 KB/token incl. its indexer
+cache) runs up to **128 K per slot**, the slot count bounded by memory rather
+than a fixed 10 — measured: 124 K prefill in 147 s and a 27 GB peak on the
+M5 Pro 48 GB. At that length prefill time, not memory, is the constraint; agent
+clients depend on prefix reuse.
+
 **Raised from 12 to 16 GB GPU-resident (2026-12-05, D6)** for Qwen4-35B-A3B:
 its trunk is ~16 GB at the lowest sane quant (UD-Q2_K_XL). Its 11.5 GB n-gram
 table does not count against this — it is host-mapped (read in place from the
@@ -78,7 +86,7 @@ Qwen family:
 - Qwen 3.6-35B-A3B (hybrid — DeltaNet + attention + MoE, arch: `qwen35moe` in GGUF)
 - Qwen4-35B-A3B (arch: `qwen4exp` in GGUF) — the Qwen 3.6 layout under
   hyper-connections (4 residual streams), an n-gram hash embedding, and QSA
-  sparse attention; hosted dense-only (context ≤ 2048) until QSA lands.
+  sparse attention; context up to 128 K per slot (QSA, 2026-12-06).
   See `docs/architecture.md` §1.
 
 Gemma family (text-only) — the designated **cross-family forcing function**;

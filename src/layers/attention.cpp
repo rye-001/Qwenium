@@ -112,7 +112,7 @@ MRopeSections MRopeSections::from_widths(const std::vector<int32_t>& widths,
 //
 // That is why P2 can switch the Qwen 3.5 family onto ggml_rope_multi and still
 // gate on byte-identical text output.
-static ggml_tensor* build_rope_gated(
+ggml_tensor* build_rope_gated(
     ggml_context*        ctx,
     ggml_tensor*         x,
     ggml_tensor*         inp_pos,

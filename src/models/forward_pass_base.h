@@ -94,6 +94,23 @@ public:
         int pos, uint32_t slot_idx,
         ggml_backend_sched_t scheduler,
         std::vector<float>* hidden_out) {
+        // Chunked prefill (E2, 2026-12-05): a prompt longer than one chunk runs
+        // as head-less feed_tokens chunks, then the last chunk with the head, so
+        // per-graph buffers stay bounded at long context. Prompts that fit one
+        // chunk take the unchanged single-graph path (byte-identical). Recipes
+        // opt in (supports_chunked_prefill) once gated: a chunk boundary inside
+        // an armed image span would split it. Not with hidden_out/routing
+        // capture, which want every position from one graph.
+        if (supports_chunked_prefill() && kPrefillChunk > 0 && tokens.size() > kPrefillChunk &&
+            hidden_out == nullptr && routing_capture_ == nullptr) {
+            size_t off = 0;
+            for (; tokens.size() - off > kPrefillChunk; off += kPrefillChunk) {
+                const std::vector<int32_t> chunk(tokens.begin() + off, tokens.begin() + off + kPrefillChunk);
+                feed_tokens(chunk, slot_idx, scheduler, pos + static_cast<int>(off));
+            }
+            const std::vector<int32_t> last(tokens.begin() + off, tokens.end());
+            return run_prefill(last, pos + static_cast<int>(off), slot_idx, scheduler, nullptr);
+        }
         ggml_backend_sched_reset(scheduler);
         ggml_cgraph* gf = build_prefill_graph(tokens, pos, slot_idx);
         if (routing_capture_) mark_moe_routing(gf);   // before alloc, like the taps
@@ -228,6 +245,20 @@ public:
             ? pos_override
             : static_cast<int>(get_cache_pos(slot));
 
+        // Chunked like run_prefill (E2), same opt-in and chunk size, so a long
+        // head-less span — the --chat-prefix-cache prompt before its checkpoint
+        // (P5) — keeps per-graph buffers bounded too. run_prefill's own chunks
+        // are exactly kPrefillChunk long and so never re-enter this branch.
+        if (supports_chunked_prefill() && kPrefillChunk > 0 && tokens.size() > kPrefillChunk &&
+            routing_capture_ == nullptr) {
+            for (size_t off = 0; off < tokens.size(); off += kPrefillChunk) {
+                const size_t end = std::min(tokens.size(), off + kPrefillChunk);
+                const std::vector<int32_t> chunk(tokens.begin() + off, tokens.begin() + end);
+                feed_tokens(chunk, slot, scheduler, pos + static_cast<int>(off));
+            }
+            return;
+        }
+
         ggml_backend_sched_reset(scheduler);
         ggml_cgraph* gf =
             build_prefill_graph(tokens, pos, slot, /*want_logits=*/false);
@@ -240,6 +271,10 @@ public:
         advance_cache(static_cast<uint32_t>(tokens.size()), slot);
         // No get_output_logits: head-less by contract.
     }
+
+    // Chunked prefill opt-in (see run_prefill). Requires feed_tokens.
+    static constexpr size_t kPrefillChunk = 2048;
+    virtual bool supports_chunked_prefill() const { return false; }
 
     // True only for recipes whose build_prefill_graph honors want_logits=false
     // with exactly one head-guard site. Phased per docs/plan-feed-tokens.md
@@ -270,6 +305,21 @@ public:
     // cache host L2/V2 without bending the single-cache recipes.
     virtual std::vector<simple_kv_cache*> snapshot_kv_caches() {
         simple_kv_cache* one = snapshot_kv_cache();
+        if (one) return {one};
+        return {};
+    }
+
+    // Every recurrent (overwrite-semantics) state the recipe keeps, for a
+    // caller that checkpoints and restores a slot AS A WHOLE — the
+    // --chat-prefix-cache prompt-end rewind (P5, 2026-12-06): checkpoint each
+    // state after a prompt's prefill, later restore them all and set_cache_pos
+    // back to the prompt end. The KV side needs no copy: append-semantics rows
+    // past the cut are simply rewritten. Default wraps snapshot_recurrent();
+    // recipes with more than one state override (Qwen4: DeltaNet + the n-gram
+    // conv history). Empty = a KV-only recipe (every Gemma), whose rewind is
+    // set_cache_pos alone.
+    virtual std::vector<DeltaNetState*> recurrent_states() {
+        DeltaNetState* one = snapshot_recurrent();
         if (one) return {one};
         return {};
     }
