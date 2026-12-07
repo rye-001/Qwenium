@@ -1,0 +1,124 @@
+#include "qsa_plan_input.h"
+
+#include "ggml.h"
+#include "ggml-backend.h"
+
+#include <cmath>
+#include <map>
+#include <stdexcept>
+#include <string>
+
+QsaStepPlan make_qsa_plan(const std::vector<uint32_t>& slot_of,
+                          const std::vector<uint32_t>& row_of,
+                          uint32_t n_ctx_max, uint32_t kpool,
+                          uint32_t top_blocks, uint32_t n_pos)
+{
+    if (slot_of.size() != row_of.size() || slot_of.empty())
+        throw std::runtime_error("make_qsa_plan: slot_of/row_of expected equal, non-zero sizes, actual " +
+                                 std::to_string(slot_of.size()) + "/" + std::to_string(row_of.size()));
+    if (kpool < 2) throw std::runtime_error("make_qsa_plan: kpool expected >= 2, actual " + std::to_string(kpool));
+
+    QsaStepPlan p;
+    p.kpool    = kpool;
+    p.n_tokens = static_cast<uint32_t>(slot_of.size());
+    p.n_pos    = n_pos;
+    const uint32_t T = p.n_tokens;
+    auto abs_row = [&](uint32_t s, uint32_t r) { return static_cast<int64_t>(s) * n_ctx_max + r; };
+
+    // Per slot: this step's first and last row (slots in first-seen order).
+    std::vector<uint32_t> slots;
+    std::map<uint32_t, std::pair<uint32_t, uint32_t>> span;   // slot → [first, last]
+    for (uint32_t t = 0; t < T; ++t) {
+        const uint32_t s = slot_of[t], r = row_of[t];
+        if (r >= n_ctx_max)
+            throw std::runtime_error("make_qsa_plan: row expected < n_ctx_max (" + std::to_string(n_ctx_max) +
+                                     "), actual " + std::to_string(r) + " (slot " + std::to_string(s) + ")");
+        auto it = span.find(s);
+        if (it == span.end()) { span[s] = {r, r}; slots.push_back(s); continue; }
+        if (r != it->second.second + 1)
+            throw std::runtime_error("make_qsa_plan: rows of slot " + std::to_string(s) +
+                                     " expected consecutive, actual " + std::to_string(it->second.second) +
+                                     " then " + std::to_string(r));
+        it->second.second = r;
+    }
+
+    p.step_rows.resize(T);
+    for (uint32_t t = 0; t < T; ++t) p.step_rows[t] = abs_row(slot_of[t], row_of[t]);
+
+    // New blocks (completed by a row of this step) and the scored blocks
+    // (every complete block of these slots once the step has run).
+    std::map<uint32_t, uint32_t> pool_base;   // slot → index of its first scored block
+    for (uint32_t s : slots) {
+        const auto [first, last] = span[s];
+        const uint32_t n_blocks = (last + 1) / kpool;
+        for (uint32_t b = first / kpool; b < n_blocks; ++b) {
+            if ((b + 1) * kpool - 1 < first) continue;   // completed before this step
+            for (uint32_t k = 0; k < kpool; ++k) p.new_members.push_back(static_cast<int32_t>(abs_row(s, b * kpool + k)));
+            p.new_rep.push_back(abs_row(s, b * kpool + kpool - 1));
+            ++p.n_new;
+        }
+        pool_base[s] = p.n_pool;
+        for (uint32_t b = 0; b < n_blocks; ++b) {
+            p.pool_rep.push_back(static_cast<int32_t>(abs_row(s, b * kpool + kpool - 1)));
+            for (uint32_t k = 0; k < kpool; ++k) p.pool_members.push_back(static_cast<int32_t>(abs_row(s, b * kpool + k)));
+            ++p.n_pool;
+        }
+    }
+    // First-member positions, component-major (text: every component = row).
+    p.new_pos.assign(static_cast<size_t>(n_pos) * p.n_new, 0);
+    for (uint32_t i = 0; i < p.n_new; ++i) {
+        const int64_t first = p.new_members[static_cast<size_t>(i) * kpool];
+        const int32_t pos = static_cast<int32_t>(first % n_ctx_max);
+        for (uint32_t c = 0; c < n_pos; ++c) p.new_pos[static_cast<size_t>(c) * p.n_new + i] = pos;
+    }
+    p.n_top = std::min(p.n_pool, top_blocks);
+    {
+        const uint32_t base = p.n_top * kpool + (kpool - 1);
+        p.tail_len = (kpool - 1) + (QsaStepPlan::kRowPad - base % QsaStepPlan::kRowPad) % QsaStepPlan::kRowPad;
+    }
+
+    const uint16_t keep = ggml_fp32_to_fp16(0.0f);
+    const uint16_t drop = ggml_fp32_to_fp16(-INFINITY);
+
+    p.pool_mask.assign(static_cast<size_t>(p.n_pool) * T, drop);
+    p.tail_rows.assign(static_cast<size_t>(p.tail_len) * T, 0);
+    p.tail_mask.assign(static_cast<size_t>(p.tail_len) * T, drop);
+    for (uint32_t t = 0; t < T; ++t) {
+        const uint32_t s = slot_of[t], r = row_of[t];
+        const uint32_t nv = (r + 1) / kpool;                 // visible complete blocks
+        for (uint32_t b = 0; b < nv; ++b) p.pool_mask[static_cast<size_t>(t) * p.n_pool + pool_base[s] + b] = keep;
+        const uint32_t n_tail = (r + 1) % kpool;             // own partial block, incl. the token
+        for (uint32_t k = 0; k < p.tail_len; ++k) {
+            const size_t i = static_cast<size_t>(t) * p.tail_len + k;
+            if (k < n_tail) { p.tail_rows[i] = static_cast<int32_t>(abs_row(s, r - k)); p.tail_mask[i] = keep; }
+            else            { p.tail_rows[i] = static_cast<int32_t>(abs_row(s, r)); }   // a valid row, masked
+        }
+    }
+    return p;
+}
+
+void QsaPlanInput::set_input(const StepContext& step)
+{
+    auto put = [&](const char* slot, int type, const void* data, size_t bytes) {
+        if (bytes == 0) return;
+        ggml_tensor* t = require_tensor(step, slot, type);
+        if (ggml_nbytes(t) != bytes)
+            throw std::runtime_error(std::string("QsaPlanInput: slot '") + slot + "' expected " +
+                                     std::to_string(ggml_nbytes(t)) + " bytes, actual " + std::to_string(bytes));
+        ggml_backend_tensor_set(t, data, 0, bytes);
+    };
+    const QsaStepPlan& p = plan_;
+    put("qsa_step_rows",    GGML_TYPE_I64, p.step_rows.data(),    p.step_rows.size() * 8);
+    put("qsa_tail_rows",    GGML_TYPE_I32, p.tail_rows.data(),    p.tail_rows.size() * 4);
+    put("qsa_tail_mask",    GGML_TYPE_F16, p.tail_mask.data(),    p.tail_mask.size() * 2);
+    if (p.n_new > 0) {
+        put("qsa_new_members", GGML_TYPE_I32, p.new_members.data(), p.new_members.size() * 4);
+        put("qsa_new_rep",     GGML_TYPE_I64, p.new_rep.data(),     p.new_rep.size() * 8);
+        put("qsa_new_pos",     GGML_TYPE_I32, p.new_pos.data(),     p.new_pos.size() * 4);
+    }
+    if (p.n_pool > 0) {
+        put("qsa_pool_rep",     GGML_TYPE_I32, p.pool_rep.data(),     p.pool_rep.size() * 4);
+        put("qsa_pool_members", GGML_TYPE_I32, p.pool_members.data(), p.pool_members.size() * 4);
+        put("qsa_pool_mask",    GGML_TYPE_F16, p.pool_mask.data(),    p.pool_mask.size() * 2);
+    }
+}

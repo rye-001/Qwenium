@@ -121,10 +121,61 @@ hosts both the Qwen 3.5 and Qwen 3.8 releases; layer counts and the DeltaNet
 V:K head ratio come from metadata, and a trailing NextN/MTP head block is held
 out of the decode stack when present),
 `qwen35moe` (Qwen 3.6: DeltaNet + attention + MoE hybrid), `gemma`, `gemma2`,
-`gemma3`, `gemma4` (dense and MoE variants; Gemma 3 and 4 with vision), and
+`gemma3`, `gemma4` (dense and MoE variants; Gemma 3 and 4 with vision),
+`qwen4exp` (Qwen4-35B-A3B, 2026-12-05 — see below), and
 `gemma-embedding2` (EmbeddingGemma-2, 2026-10-07): the one **encoder** — a
 bidirectional pass that produces a text embedding, not tokens; no KV cache, no
 decode, no chat (§6, *Text embeddings*).
+**Qwen4 (`qwen4exp`, `src/models/qwen4`).** The Qwen 3.6 blocks — DeltaNet
+(with a sigmoid output gate, `DeltaNetOutGate::Sigmoid`), gated attention,
+routed MoE — run through `qwen35_family`'s mixer/FFN builders, but the
+recipe owns a different residual: **hyper-connections** (`layers/hyper_connection`,
+4 parallel streams; a learned low-rank mixer replaces every norm, a learned
+scatter every residual add, and the last mixer is the output norm), plus an
+**n-gram hash embedding** at layer 1 (`layers/ngram_embedding` +
+`graph_inputs/ngram_rows_input`: 16 rows per token of an 11.5 GB table that is
+**host-mapped**, §5, and a dilated conv whose 9-token history is a per-slot
+conv row). The full layers are **QSA sparse attention** (`layers/qsa`,
+2026-12-06): a lightning indexer scores blocks of 4 KV rows, each query keeps
+the top 512 blocks (2048 tokens) plus its own partial block, and
+`ggml_flash_attn_ext_rows` attends exactly those rows of an **F16** KV cache.
+The indexer cache is a second `simple_kv_cache` (raw key per row, pooled key at
+each block's last row); per-step block tables come from `graph_inputs/qsa_plan_input`.
+Context up to **128 K per slot**. Verified on UD-Q2_K_XL (M5 Pro) against
+llama.cpp b13015: greedy text identical at 1.8 K, 7.5 K and 15 K tokens; at
+3.6 K, 33 K, 64 K and 124 K the answers agree and the texts split only at
+measured near-ties (e.g. 0.404 vs 0.401) — at 33 K and 124 K the top-5
+next-token sets are the same with the same leader; tokenizer identical over
+124,194 tokens; needle retrieval exact at 25 % and 75 % depth of 124 K;
+3 concurrent server slots = solo. Prefill ~850 tok/s at 124 K (llama.cpp ~900),
+decode 38–48 tok/s (llama.cpp 64), peak footprint 27 GB at 124 K.
+
+**Chunked prefill (2026-12-06, E2).** `ForwardPassBase::run_prefill` splits a
+prompt longer than `kPrefillChunk` (2048) into head-less `feed_tokens` chunks
+plus a final chunk with the head, for recipes that opt in
+(`supports_chunked_prefill`; Qwen4, and the `qwen35` recipe since 2026-12-07).
+Prompts within one chunk take the single-graph path, and recipes that do not
+opt in are untouched (`qwen35moe` / Qwen 3.6 35B and every Gemma). A caller
+that needs every position from one graph — hidden-state or routing capture,
+all-position logits, armed attention taps — is not chunked by `run_prefill`.
+An image span must not straddle a boundary: `qwen35` opts out while embeddings
+are armed, so the multimodal orchestrator's image batch stays one graph and the
+text around it chunks. `qwen35` also builds **one** attention mask per prefill
+graph, shared by its attention layers (`build_gated_attention`'s `shared_mask`):
+masks are graph leafs, all live at once, so a mask per layer cost
+4 bytes × layers × rows × batch — 33 bytes × n² on a cold 8-attention-layer
+Qwen 3.8-9B, past 48 GB near 30 K tokens. Measured after (M5 Pro, flash,
+`-c 131072 -s 2 --kv-f16`): peak over idle +1.4 GB at 24 K, +8.4 GB at 64 K,
++8.5 GB at 124 K. It levels off, but the step above 24 K is larger than the
+mask accounts for (6 bytes × rows × 2048) and is not yet explained. Without
+flash the materialized KQ matrix also grows with rows (heads × 4 × rows ×
+2048), so long contexts want `--flash-attn`. `feed_tokens` chunks the same
+way, and the server's text prefill goes through `run_prefill` (until
+2026-12-06 it built its own single graph, so a 60 K Qwen4 request aborted on
+the graph's node budget). Inside a QSA layer the
+attention itself also runs 128 queries at a time: Metal's row-list kernel
+gathers each query's K/V rows into scratch (~4.7 MB per query here).
+
 Gemma is not a courtesy port — it is the designated **cross-family forcing
 function**: every forward-pass interface must be proven against at least one
 Qwen and one Gemma recipe before it counts as done.
@@ -244,16 +295,16 @@ Every directory in `src/` is concept-named; each module's unit test lives at
 
 | Directory | Concept | Key files |
 |---|---|---|
-| `src/layers/` | Layer modules — graph-building ML primitives | `attention` (GQA, QK-norm, RoPE/p-RoPE, softcap, sliding-window mask), `ffn` (SwiGLU/GEGLU), `moe` (top-k routing, 3× `mul_mat_id`, shared expert), `deltanet` (gated delta rule), `norm` (RMSNorm + Gemma `(1+w)` variant), `ple` (per-layer embeddings: the once-per-pass per-layer inputs and the post-FFN gated injection — the real Gemma 4-family flow, first hosted by `gemma_embedding2`; rewritten 2026-10-07, the earlier block-entry `build_ple` matched no real model), `transformer_block` (standard block assembly) |
-| `src/models/` | Recipes + registry | one file per family (`qwen3`, `qwen35`, `qwen36`, `gemma1`–`gemma4`, and the encoder `gemma_embedding2`), `i_embedding_output` (the embedding capability: build per-token vectors, report the pooling — §6), `model_registry` (GGUF arch string → factory + tensor-inventory validator), `forward_pass_base` (the recipe interface plus the graph scaffolding recipes share: embed, output head, the Seam B image splice, decode masks — each of which builds nodes *and* declares the typed input they consume; per-step arming lives here too. Context and run-time policy were extracted out to `graph_arena` / `decode_policy`), `i_image_embeddable` (Seam B, §7 — implemented by `gemma3`, `gemma4`, `qwen36`, `qwen35`, and the encoder `gemma_embedding2`), `graph_arena` (the per-pass ggml context + metadata buffer, held not inherited), `decode_policy` (the pass's run-time policy as one value; its defaults are the byte-reproducible path), `qwen35_family` (what the two Qwen 3.5-family hybrids share: typed-input declarations and the layer body, with the FFN as a parameter), `i_mtp_draftable` (MTP/NextN draft capability — qwen36 only; see §5; qwen35 binds NextN weights when the GGUF carries a head, e.g. Qwen 3.8, but does not yet draft from it) |
-| `src/graph_inputs/` | Typed graph inputs — named tensors a recipe declares and a setter fills at run time | `tokens`, `positions`, `mrope_positions` (4 components/token, component-major — Qwen 3.5 family), `attn_mask` (causal/sliding/bidi-span), `bidirectional_mask` (an encoder's: open, or a band |q − k| ≤ radius), `sparse_head`, `output_ids`, `image_embeddings`, `gather_indices` |
+| `src/layers/` | Layer modules — graph-building ML primitives | `attention` (GQA, QK-norm, RoPE/p-RoPE, softcap, sliding-window mask), `ffn` (SwiGLU/GEGLU), `moe` (top-k routing, 3× `mul_mat_id`, shared expert), `deltanet` (gated delta rule), `norm` (RMSNorm + Gemma `(1+w)` variant), `ple` (per-layer embeddings: the once-per-pass per-layer inputs and the post-FFN gated injection — the real Gemma 4-family flow, first hosted by `gemma_embedding2`; rewritten 2026-10-07, the earlier block-entry `build_ple` matched no real model), `transformer_block` (standard block assembly), `hyper_connection` (Qwen4's 4-stream residual: the gated low-rank mixer before a block and the 2·sigmoid scatter after it, on ggml's fused `dsv4_hc_pre_gated`/`dsv4_hc_post`), `qsa` (Qwen4's sparse attention: gated-attention prologue, KV + indexer-cache writes by absolute row, block pooling, lightning-indexer top-k selection, `flash_attn_ext_rows` in 128-query chunks), `ngram_embedding` (Qwen4's n-gram table gather + key/query gate + dilated depthwise conv into the residual — not Gemma's `ple`; the conv history is passed in and returned); `deltanet` takes a `DeltaNetOutGate` (Silu fused / Sigmoid for Qwen4) |
+| `src/models/` | Recipes + registry | one file per family (`qwen3`, `qwen35`, `qwen36`, `qwen4`, `gemma1`–`gemma4`, and the encoder `gemma_embedding2`), `i_embedding_output` (the embedding capability: build per-token vectors, report the pooling — §6), `model_registry` (GGUF arch string → factory + tensor-inventory validator), `forward_pass_base` (the recipe interface plus the graph scaffolding recipes share: embed, output head, the Seam B image splice, decode masks — each of which builds nodes *and* declares the typed input they consume; per-step arming lives here too. Context and run-time policy were extracted out to `graph_arena` / `decode_policy`), `i_image_embeddable` (Seam B, §7 — implemented by `gemma3`, `gemma4`, `qwen36`, `qwen35`, and the encoder `gemma_embedding2`), `graph_arena` (the per-pass ggml context + metadata buffer, held not inherited), `decode_policy` (the pass's run-time policy as one value; its defaults are the byte-reproducible path), `qwen35_family` (what the two Qwen 3.5-family hybrids share: typed-input declarations and the layer body, with the FFN as a parameter. Since 2026-12-05 (D1) its two blocks are public on their own, without the residual wiring — `build_qwen35_mixer_{prefill,decode}` (DeltaNet or gated attention) and `build_qwen35_ffn` — so a recipe that wires the residual differently, Qwen4's hyper-connections, runs the same blocks; the plain layer calls them in the same node order, gated byte-identical on Qwen 3.5-0.8B, Qwen 3.6 35B-A3B and gemma-3-1b), `i_mtp_draftable` (MTP/NextN draft capability — qwen36 only; see §5; qwen35 binds NextN weights when the GGUF carries a head, e.g. Qwen 3.8, but does not yet draft from it) |
+| `src/graph_inputs/` | Typed graph inputs — named tensors a recipe declares and a setter fills at run time | `tokens`, `positions`, `mrope_positions` (4 components/token, component-major — Qwen 3.5 family), `attn_mask` (causal/sliding/bidi-span), `bidirectional_mask` (an encoder's: open, or a band |q − k| ≤ radius), `sparse_head`, `output_ids`, `image_embeddings`, `gather_indices`, `qsa_plan` (Qwen4: the per-step QSA block tables — absolute rows, blocks to pool, visible-block mask, tail rows; row lists padded to 256), `ngram_rows` (Qwen4: records the step's tokens at their KV rows in a per-slot `NgramHistory`, then hashes each token with its two predecessors into 16 table rows — llama.cpp's rule) |
 | `src/state/` | What persists across tokens | `kv_cache_simple` (append semantics, O(1) truncate, per-slot batch axis, cross-layer KV sharing), `recurrent_state` + `deltanet_state` (overwrite semantics, checkpoint/restore), `token_sequence_section` |
 | `src/sampling/` | Decode-time algorithms | `sampling` (greedy/temperature+top-k/top-p/rep-penalty, sparse variants), `grammar_vocab` (GBNF engine, §8), `token-trie` (candidate narrowing), `speculative` + `draft_source` (draft-source seam: `IDraftSource`) + `prompt_lookup` (PLD) + `suffix_decoding` (SuffixDecoding: session-scoped, adaptive-length lookup, §5), `sampling_snapshot` |
-| `src/loader/` | GGUF → live model | `gguf_loader` (mmap + metadata, and the three fail-loud gates: tensor **type** — is every ggml type id one this build knows, checked at parse because `ggml_type_size`'s own bounds check is a plain `assert` that Release removes; **architecture** — is `general.architecture` in the registry allow-list; **inventory** — does the file carry every tensor the recipe needs, correctly shaped), `tokenizer` (a `gemma4` vocabulary merges by **rank** in its merges list, as llama.cpp does — every Gemma 4 score is -1000; until 2026-10-07 it merged by score and mis-split common words, " result" → " re"+"su"+"lt"), `chat_template` (per-family prompt rendering), `tool_format` (a tool request rendered in the checkpoint's own trained format. There are three dialects: hermes-json for Qwen3, qwen-xml for Qwen3.5/3.6/3.8, and gemma4. The format is chosen by the sha256 of the GGUF's chat template; only the 8 measured templates have one, each gated byte for byte against Hugging Face's renderer. It also parses the model's reply back into calls, typing Qwen-XML values by the schema and checking each call against the schema's top level; a failure throws `ToolCallError`. These are P1 and P2 of `docs/plan-tool-calling.md`, and P3 wired both into the chat route, §6. It is the reason `qinf-loader` links nlohmann_json), `channel_filter` (Gemma 4 thought/answer channel split), `multimodal_check`, `gguf_value` (generic GGUF scalar/array KV bag), `platform` (mmap wrapper) |
+| `src/loader/` | GGUF → live model | `gguf_loader` (mmap + metadata; reads **split GGUFs** — a first shard declaring `split.count` N pulls in its `-0000i-of-N` siblings and merges their tensor tables, `TensorMetadata::split_idx` saying which file, 2026-12-05; and the three fail-loud gates: tensor **type** — is every ggml type id one this build knows, checked at parse because `ggml_type_size`'s own bounds check is a plain `assert` that Release removes; **architecture** — is `general.architecture` in the registry allow-list; **inventory** — does the file carry every tensor the recipe needs, correctly shaped), `tokenizer` (a `gemma4` vocabulary merges by **rank** in its merges list, as llama.cpp does — every Gemma 4 score is -1000; until 2026-10-07 it merged by score and mis-split common words, " result" → " re"+"su"+"lt"; a `qwen4` pre-tokenizer is Qwen 3.5 segmentation plus llama.cpp's `ignore_merges` — a pre-token that is already a vocab entry is one id, no BPE), `chat_template` (per-family prompt rendering; Qwen4 has its own, `Qwen4ChatTemplate` — the effort system turn and a generation prompt that opens `<think>`, so `opens_reasoning()` tells the server the reply starts inside its reasoning), `tool_format` (a tool request rendered in the checkpoint's own trained format. There are three dialects: hermes-json for Qwen3, qwen-xml for Qwen3.5/3.6/3.8 and Qwen4, and gemma4. Qwen4 keeps qwen-xml's call body — so its parser and grammar — but not the turn structure, so it is its own renderer, `Qwen4ToolFormat`, 2026-12-06. The format is chosen by the sha256 of the GGUF's chat template; only the 9 measured templates have one, each gated byte for byte against Hugging Face's renderer. It also parses the model's reply back into calls, typing Qwen-XML values by the schema and checking each call against the schema's top level; a failure throws `ToolCallError`. These are P1 and P2 of `docs/plan-tool-calling.md`, and P3 wired both into the chat route, §6. It is the reason `qinf-loader` links nlohmann_json), `channel_filter` (Gemma 4 thought/answer channel split), `multimodal_check`, `gguf_value` (generic GGUF scalar/array KV bag), `platform` (mmap wrapper) |
 | `src/engine/` | The loaded model, and the orchestration of one step over it | `model` (owns weights/backend/scheduler; the load path), `decode_plan`/`decode_step` (batched decode orchestration), `decode_graph_cache` (opt-in persistent decode graph — reuse one built+allocated graph across steps on a dedicated scheduler, §5), `multimodal_prefill`, `readout` (one prefill or decode step with what a client reads back — taps, logits, MoE routing — every override scoped to the call; the client seam, §6), `worst_case_reserve` (size the scheduler once for the deepest decode batch and the largest prefill — one copy for every server), `embed` (one embedding: frame BOS/EOS, run an `IEmbeddingOutput` recipe, pool, L2-normalise; an `EmbedInput` can carry one image span armed through Seam B — §6), `graph_compute` (the one place a compute status is checked — fail-loud on backend failure) |
 | `src/vision/` | Image → soft tokens (§7) | `i_vision_encoder` (Seam A), `siglip_encoder` (Gemma 3, 27-layer ViT), `gemma4uv_encoder` (Gemma 4, blockless), `qwen3vl_encoder` (Qwen 3.5 family, ViT + 2×2 merger, in-ViT M-RoPE), `gemma4v_encoder` (EmbeddingGemma-2's ViT: Gemma blocks, 2-D learned positions + 2-D RoPE, 3×3 pool), `vision_profile` (projector → encoder+recipe dispatch), `image_preprocess` (preprocessing recipes; a `resample` parameter: align-corners bilinear by default, Pillow bicubic for gemma4v), `vision_loader` (4 projectors: `gemma3`, `gemma4uv`, `gemma4v` — vision tensors only, its audio tower is never loaded — and `qwen3vl_merger`), `vision_model`, `bitmap` |
 | `src/session/` | Persisting and reusing session state | The **format**: `snapshot_io`, `session_manifest`, `compat_header`, `section_ids` — versioned, sectioned, fail-loud on mismatch (built as `qinf-session`, deliberately dependency-free so it unit-tests in isolation). The **services** on top of it: `slot_snapshot` (extract/restore a slot), `prefix_library` (disk warm-KV blobs, hash-keyed, version-gated), `image_embedding_cache` + `persistent_image_embedding_store`. The services that need `models/`/`graph_inputs/` build into `qinf-engine` or `qinf-snapshot` rather than into `qinf-session` — directory is the concept, target is the layering (see `session/CMakeLists.txt`). As of 2026-08-30 every one of them has exactly one home: `image_embedding_cache` is pure std so it joined `qinf-session`; `slot_snapshot` needs the model, so it is `qinf-snapshot`. |
-| `src/server/` | HTTP serving (§6) | `inference_server.h` (slots, queues, batching, warm paths — the engine-agnostic core), `http_server.cpp` (endpoints, SSE, OpenAI mapping), `server_vision` (image input on chat; its accessors also serve the lens server's image verdict), `embedding_service` (`/v1/embeddings` under `--embed`, §6), `image_data_uri` and `tool_request` (both in `qinf-server`. `image_data_uri` was the library's only source after the lens and the image verdict moved to qemmi-lens-server on 2026-10-03. `tool_request` holds the chat request's tool contract: tool requests parsed into a `ToolChat`, every unserved field refused by name, and the reply message, §6) |
+| `src/server/` | HTTP serving (§6) | `inference_server.h` (slots, queues, batching, warm paths — the engine-agnostic core), `http_server.cpp` (endpoints, SSE, OpenAI mapping), `server_vision` (image input on chat; its accessors also serve the lens server's image verdict), `embedding_service` (`/v1/embeddings` under `--embed`, §6), `image_data_uri` and `tool_request` (both in `qinf-server`. `image_data_uri` was the library's only source after the lens and the image verdict moved to qemmi-lens-server on 2026-10-03. `tool_request` holds the chat request's tool contract: tool requests parsed into a `ToolChat`, every unserved field refused by name, the reply message and the tool_choice check, §6; `tool_stream` (2026-12-06) streams a tool reply: reasoning and content live, calls whole after the parse, §6) |
 | `src/image/` | Host-side image pipeline (IO, not encoding) | `image_loader` (decode/resample/normalize → `Bitmap`; the encoder is content-blind, and the preprocessing *recipe* it applies lives in `vision/image_preprocess`), `image_prompt` (token-level marker expansion → the soft-token span). Both front ends consume these, which is why they are not in `cli/`. |
 | `src/cli/` | Terminal front end | `main` (flag parsing, wiring), `chat`/`complete`, `session_mode`, `speculative-bridge` |
 | `src/qinf_error.h` | The fail-loud error contract: errors name the slot/parameter, expected, then actual | `QINF_ASSERT`. The format is the rule, not the macro — most errors are written by hand, e.g. `assign_tensor_pointers`' `require()` |
@@ -313,6 +364,23 @@ still needs the source mapping and the destination buffer live at the same
 instant, so peak stays ≈ 2× model size for any model large enough that the
 copy dominates (measured: 9B peak unchanged at ~10.6 GB). Capacity-plan
 loading against 2× and serving against 1× on the default path.
+
+**Host-mapped tensors are never copied (2026-12-05).** A recipe can name
+tensors that stay in the mapped file (`register_host_mapped_tensors` in
+`model_registry`; `Model::set_host_mapped_tensors` overrides it per model).
+Each gets a CPU backend buffer over its own bytes (`ggml_backend_cpu_buffer_from_ptr`)
+instead of a slot in the Metal weights buffer, and its file's mapping is
+pinned through `release_file_mapping`. Metal's `supports_buft` claims only
+Metal buffer types, so the scheduler runs ops that read such a tensor on the
+CPU, and only the pages a step touches are ever read from disk. It exists
+for Qwen4's 11.5 GB n-gram embedding table, of which a step gathers 16 rows
+per token; no other recipe registers any. **Byte-identical**: Qwen 3.6
+35B-A3B with `token_embd` host-mapped (515 MB kept out of Metal) gives the
+same full-logits hashes over a prefill and 16 greedy decode steps, and a
+Qwen 3.5-0.8B split into 2 shards by `llama-gguf-split` matches the single
+file (M5 Pro). `--mmap-weights` refuses a split GGUF (its one buffer wraps one
+file), and the CPU-only load path (no Metal) copies everything, host-mapped
+names included.
 
 **`--mmap-weights` removes the copy, and with it the peak (opt-in, 2026-09-10).**
 `Model::set_mmap_weights(true)` before `load_tensors()` backs the weights buffer
@@ -534,7 +602,7 @@ on purpose (revisit before adding a fourth):
 | Flag | What it reuses | Contract |
 |---|---|---|
 | `--prefix-cache <dir>` | A fixed system-prompt block, from disk (`prefix_library`), across restarts | transparent **on dense models only** (see below); hash- and version-gated |
-| `--chat-prefix-cache` | The longest strict-prefix of a slot's retained KV, in RAM, across requests | transparent **on dense models only** (see below); append-only, hybrid-safe; ~0 hits on thinking models (scaffold stripped on re-render breaks the prefix) |
+| `--chat-prefix-cache` | The longest strict-prefix of a slot's retained KV, in RAM, across requests — or, failing that, the slot's last prompt up to its **prompt-end checkpoint** | transparent **on dense models only** (see below); hybrid-safe (a rewind goes only to a checkpoint whose recurrent state was saved); hits on thinking models since 2026-12-06 (P5, below) |
 | `--conversational` | The whole conversation's KV via an explicit `conversation_id` handle | **a semantics change, not a cache**: retains the reasoning scaffold like `chat.cpp`, so warm ≠ cold by construction; create/continue-delta/recover protocol; `DELETE /v1/conversations[/{id}]` to clear |
 
 **"Transparent" is a DENSE result, and the qualifier is measured, not
@@ -553,10 +621,36 @@ against flag-off. Full measurement and the three options:
 [`note-moe-cache-transparency.md`](note-moe-cache-transparency.md). Until one is
 chosen, treat both caches as dense-only.
 
-The third exists because the second measurably can't help thinking models:
-reusing an answer's KV is inseparable from retaining its scaffold's KV, so any
-warm reuse there is honest only as an explicit opt-in handle. Details:
+The third exists because reusing an *answer's* KV is inseparable from
+retaining its scaffold's KV, so that reuse is honest only as an explicit
+opt-in handle. Details:
 [`plan-warm-conversational-server.md`](plan-warm-conversational-server.md).
+
+**Prompt-end checkpoint (P5, 2026-12-06).** Until P5 the second reused a slot
+only if the new prompt extended its whole retained stream — the generated
+reply included. A client re-sends that reply as text, which on a thinking model
+never re-tokenizes to the generated ids (and the generation prompt's empty
+think block is not re-rendered at all), so agent loops missed every turn: a
+65 K Qwen4 conversation re-prefilled 65 K tokens per turn (~75 s). Now every
+warm-text prefill saves the slot's recurrent state `kCheckpointTail` = 4 tokens
+before the prompt's end (llama.cpp's server does the same, PR 20288: Qwen's
+`<think>\n\n</think>\n\n` and Gemma 4's empty thought channel are 4 tokens
+each). A request that extends that prompt — not the reply — restores the
+checkpoint, cuts the KV back with `set_cache_pos` (append-semantics rows are
+just rewritten) and prefills the re-rendered reply plus the new turn. The
+answer *is* re-read from history, as a cold prefill would, so this stays a
+cache, not `--conversational`'s semantics change. Seam:
+`ForwardPassBase::recurrent_states()` lists every recurrent state a recipe
+keeps (Qwen4: DeltaNet + the n-gram conv; Qwen 3.5/3.6: one; Gemma: none, so
+its rewind is `set_cache_pos` alone); the server integration owns the
+checkpoint ids (`InferenceServer::set_prompt_checkpoint`). Cost: one
+recurrent-state copy per slot in host RAM (~66 MB on Qwen4), and the prompt's
+last 4 tokens run as their own small graph. Measured (M5 Pro): a 4-turn chat
+over a 65 K document on Qwen4 — turns 2–4 in 2.4–3.8 s instead of 71–83 s;
+turns 2–3 identical to flag-off, turns 1 and 4 split late in the thought at
+llama.cpp near-ties (0.430/0.317, 0.236/0.138; the warm token is llama.cpp's
+top-1 both times). `server_chat_cache_smoke.sh`: Qwen 3.5-0.8B 0 → 3 of 3
+warm hits, Gemma 3 1B 3 of 3, answers byte-identical to flag-off.
 
 **Token-id request log (`--token-log <path>`, off by default).** One JSON object
 appended per completed request: prompt ids, generated ids, counts, finish reason,
@@ -588,7 +682,8 @@ a client could take free text for validated JSON. Absent, null and
 `refuse_response_format`; `server_grammar_smoke.sh` checks 6).
 
 **Tool calling (2026-10-27, `docs/plan-tool-calling.md` P0–P5).**
-`/v1/chat/completions` serves OpenAI `tools`, non-streaming.
+`/v1/chat/completions` serves OpenAI `tools`, streamed or not (streaming
+since 2026-12-06, below).
 
 - **Which requests count.** A request is a tool request when it carries
   `tools`, or a message with `tool_calls` or role `tool`.
@@ -606,13 +701,20 @@ a client could take free text for validated JSON. Absent, null and
   - Validated into a `ToolChat` before anything is queued, every refusal
     naming the field (400):
     - `tools`: 1–128 functions with valid, unique names. `strict:true` is
-      refused.
+      refused. Absent while the history holds tool calls or results (a
+      client summarising a tool conversation — Qwen Code's `/compress`):
+      served as `tool_choice` `none`, nothing declared; any other
+      `tool_choice` without tools is refused.
     - `tool_choice`: `auto`, `none`, `required`, or a named function.
     - `parallel_tool_calls:false` is refused.
-    - Messages: one leading system message; arguments a JSON-object string;
-      call ids unique; every tool result answers a call.
-    - With tools, `stream`, `conversation_id`, `grammar` and image parts are
-      refused.
+    - Messages: one leading system message (Qwen4: any number, each its own
+      turn, as its template renders them — the other templates merge or
+      drop a later one, so they refuse it); arguments a JSON-object string;
+      call ids unique; every tool result answers a call. A past call may
+      name a tool the request no longer offers (an agent's side request
+      resends the history with fewer tools; OpenAI accepts it) — only the
+      model's new calls are held to `tools`.
+    - With tools, `conversation_id`, `grammar` and image parts are refused.
     - The legacy `functions` / `function_call` / role `function` are refused
       on every request.
 - **Prompt.** `ToolFormat::render` produces the checkpoint's own format,
@@ -693,13 +795,68 @@ a client could take free text for validated JSON. Absent, null and
   - `grammar-test-sparse-differential` still passes: sparse equals dense;
   - end to end: `tests/smoke/server_tools_smoke.sh`, 11 checks per model,
     run per family (P5).
+- **Streaming (2026-12-06, `docs/plan-streamed-tool-calls.md`).** Agent
+  clients stream every request. `server/tool_stream` splits a tool reply in
+  three phases: reasoning (`reasoning_content` deltas) and content stream
+  live; from the format's call opener on nothing streams, and at the end the
+  whole reply goes through the same `ToolFormat::parse` as the non-streamed
+  path, each call one complete `tool_calls[i]` delta, then
+  `finish_reason:"tool_calls"`. The split is parse()'s own: each token
+  re-parses the text so far, minus a tail that could still become a marker
+  (`ToolFormat::stream_marks()`: the call opener, reasoning delimiters, turn
+  ends) or a character — so streamed and non-streamed cannot disagree
+  (`test_tool_stream.cpp`: every measured template × fixture turn, fed in
+  pieces of 1–8 bytes). A reply that would be a 502 non-streamed ends the
+  stream with one `{"error":{"type":"tool_call_error", message, raw_output,
+  finish_reason}}` event and `[DONE]`; no call of it is sent.
+  `stream_options.include_usage` (any streamed chat) adds a final
+  `choices:[]` usage chunk; another key, or `stream_options` without
+  `stream`, is a 400. Live: `server_tools_smoke.sh` streamed twins equal the
+  non-streamed replies on Qwen3.5-0.8B, Gemma 4 12B and Qwen4 (17/17 each).
+  Not run against a real agent client.
+- **A character split across tokens (fixed 2026-12-06).** An emoji spans
+  several byte tokens. Every SSE path dumped each token's text as JSON, and
+  `json::dump` throws on a partial UTF-8 sequence — uncaught on the HTTP
+  thread, which terminated the server (found streaming a Qwen4 answer with
+  🌧️). The chat and completions streams now carry an incomplete tail to the
+  next token, and their dumps replace invalid bytes instead of throwing.
 - **`--chat-prefix-cache` in a tool loop.** About 95% of the prompt is
   reused from a call to its result on Qwen3.5+, and on Qwen3 with thinking
-  on. There is no reuse after a new user turn, nor on Qwen3 with thinking
-  off: the templates drop or re-shape the think block there (P5, G8).
+  on. Measured before the prompt-end checkpoint (2026-12-06): there was no
+  reuse after a new user turn, nor on Qwen3 with thinking off, because the
+  templates drop or re-shape the think block there (P5, G8). The checkpoint
+  should recover most of both; not re-measured in a tool loop.
 - **Live (P3–P5).** Checked on Qwen3-0.6B, Qwen3.5-0.8B and Gemma 4
   (12B, 26B-A4B), 11/11 smoke checks each with `none` undeclared; Gemma 3
-  1B refuses.
+  1B refuses. Qwen4-35B-A3B 11/11 (2026-12-06).
+- **Qwen4 (2026-12-06).** Its template (`50383841da44f207`) is not a 3.x
+  variant: every prompt opens with a system turn `Reasoning effort is set to
+  E.` (`reasoning_effort` xhigh/high/low/off, default high), a client system
+  message is a turn of its own, a past assistant turn is `<think>R</think>C`
+  with R kept by default (`preserve_thinking`), a tool result is its own
+  `tool` turn sorted into its call's order, and the generation prompt ends in
+  `<think>`. Gated: G1 on 30 cases (3 added for it: results out of order,
+  effort xhigh, preserve off) against HF, and llama.cpp b13015's Jinja agrees
+  on all of them. Plain chat renders the same turns (`Qwen4ChatTemplate`,
+  checked against the tool-free HF cases), and since the reply starts inside
+  its reasoning, plain replies — streamed or not — carry `reasoning_content`
+  split from `content`. A scripted agent loop (65 K system prompt, tools,
+  three questions, 8 requests) through `--chat-prefix-cache`: the first
+  request 75 s cold, every later one 0.8–3 s with 13–202 tokens prefilled —
+  whole-stream hits, because this template re-renders the reasoning the
+  client sends back.
+- **A real agent client (2026-12-06, M5 Pro).** Qwen Code 0.29.4 against
+  Qwen4 at `-c 131072 -s 2 --chat-prefix-cache`: multi-step tasks (read,
+  edit, run tests, commit) complete; every call of a session hits, 12–129 K
+  tokens reused with 30–5 K prefilled. Between turns it sends a side request
+  (its memory pass: own system prompt, fewer tools) that shares no prefix. A
+  request that reuses nothing now goes cold to an empty free slot, else the
+  one released longest ago (`cold_slot_pick`); it used to take the first
+  free slot and evict the conversation, whose next turn then prefilled cold.
+  Measured on one process driven for two turns: the side request went to the
+  other slot and turn 2 reused 14,062 tokens, 30 prefilled. Qwen Code's
+  `-c` resume re-renders its first message with a fresh `git status`, so a
+  resumed session misses early in its prompt, whatever the server does.
 
 **Speculative decoding (opt-in `--speculative [pld|mtp|suffix]`, off by
 default).** The draft sources, the verify/rewind mechanics, and the
@@ -1351,6 +1508,29 @@ used only for the output-head matmul, overlapping with the next token's body.
 ## 12. Known soft spots (honest ledger)
 
 Current, verified against the tree at time of writing:
+
+- **Qwen4 (`qwen4exp`) is partial (2026-12-05, QSA 2026-12-06).** Open, each
+  refused fail-loud rather than approximated: images (the mmproj is a Qwen3-VL tower our
+  `qwen3vl_encoder` should host; the n-gram hash needs the image token id for
+  image rows); the MTP head (held out); speculative rollback and slot snapshots
+  (`snapshot_recurrent` throws — the n-gram conv history is a second recurrent
+  state the single-`DeltaNetState` rollback would not restore); the persistent
+  decode graph and flash attention (not enabled, not tested). Tool calling,
+  streamed and not, is served (§6) but has not been run against a real
+  agent client. Two shape choices to revisit: the n-gram conv history reuses
+  `DeltaNetState` as a conv-only row (a 1-float recurrent part), and
+  `Model::assign_tensor_pointers` has a `qwen4exp` early return so the recipe
+  binds its own weights via `Model::find_tensor` instead of growing
+  `TransformerBlock`. The decode node-count guard
+  (`validate_deltanet_decode_batch_size`) uses Qwen 3.6's measured constants;
+  Qwen4's graph is larger per layer (hyper-connection mixers), and only B=3 was
+  exercised. QSA: the indexer cache is F32 (1.3 GB at 128 K/slot; F16 would
+  halve it); `layers/qsa` repeats ~25 lines of the gated-attention prologue;
+  a prompt longer than the context prefills fully before failing at the first
+  decode row (llama.cpp refuses it up front); `snapshot_kv_cache` returns the KV
+  cache but not the indexer cache, so `--prefix-cache` (disk) is not usable
+  with Qwen4 — it fails at the first snapshot (`snapshot_recurrent` throws)
+  rather than at startup.
 
 - **`qwen35moe` aborts at B=16 on a node-count assert.**
   `GGML_ASSERT(cgraph->n_nodes < cgraph->size)` fires in `build_deltanet_layer`,

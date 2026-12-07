@@ -221,8 +221,14 @@ std::vector<std::pair<std::string, const ojson*>> dictsort(const ojson& obj) {
 // results only through their call) is refused for all, so the contract does
 // not depend on the family.
 
-void check_chat(const ToolChat& chat) {
-    if (!chat.tools.is_array() || chat.tools.empty())
+// system_anywhere: the template renders every system message as its own turn
+// (Qwen4); every other measured template merges or drops a later one, so it
+// is refused there.
+void check_chat(const ToolChat& chat, bool system_anywhere = false) {
+    // Undeclared tools (tool_choice none, or a history-only request with no
+    // tools — a client summarising a tool conversation) render the template's
+    // no-tools branch, so the list may be empty then.
+    if (!chat.tools.is_array() || (chat.declare_tools && chat.tools.empty()))
         refuse("tools", "a non-empty array", chat.tools.is_array() ? "an empty array" : chat.tools.type_name());
     for (size_t i = 0; i < chat.tools.size(); ++i) {
         const ojson& t = chat.tools[i];
@@ -240,7 +246,8 @@ void check_chat(const ToolChat& chat) {
         const std::string at = "messages[" + std::to_string(i) + "]";
         if (m.role == "user") has_user = true;
         if (m.role == "system") {
-            if (i != 0) refuse(at + ".role", "\"system\" only as the first message", "\"system\" at " + std::to_string(i));
+            if (i != 0 && !system_anywhere)
+                refuse(at + ".role", "\"system\" only as the first message", "\"system\" at " + std::to_string(i));
         } else if (m.role != "user" && m.role != "assistant" && m.role != "tool") {
             refuse(at + ".role", "\"system\", \"user\", \"assistant\" or \"tool\"", "\"" + m.role + "\"");
         }
@@ -558,6 +565,7 @@ public:
     // content starts and ends with them.
     enum class ToolResponseTest { Contains, StartsAndEnds };
     explicit HermesJsonToolFormat(ToolResponseTest t) : test_(t) {}
+    StreamMarks stream_marks() const override { return {"<tool_call>", {"<think>", "</think>", "<|im_end|>"}}; }
     ToolDialect dialect() const override { return ToolDialect::HermesJson; }
     const char* call_opener() const override { return "<tool_call>"; }
     std::vector<std::string> extra_stops() const override { return {}; }
@@ -706,6 +714,7 @@ public:
                                          // system turn (3.5, 3.8-9B); 3.6 and 3.8-27B merge it away
     };
     explicit QwenXmlToolFormat(Params p) : p_(p) {}
+    StreamMarks stream_marks() const override { return {"<tool_call>", {"<think>", "</think>", "<|im_end|>"}}; }
     ToolDialect dialect() const override { return ToolDialect::QwenXml; }
     const char* call_opener() const override { return "<tool_call>"; }
     std::vector<std::string> extra_stops() const override { return {}; }
@@ -815,9 +824,7 @@ public:
     // <tool_call>\n<function=N>\n<parameter=K>\nV\n</parameter>\n…</function>\n</tool_call>
     ParsedReply parse(const std::string& text, const ToolChat& chat) const override {
         ParsedReply r;
-        const bool opened = chat.add_generation_prompt &&
-                            (p_.thinking_default_on ? chat.enable_thinking != false : chat.enable_thinking == true);
-        const size_t pos = split_think(text, opened, "<tool_call>", r.reasoning);
+        const size_t pos = split_think(text, reasoning_opened(chat), "<tool_call>", r.reasoning);
         const size_t first = text.find("<tool_call>", pos);
         r.content = py_strip(text.substr(pos, first == std::string::npos ? std::string::npos : first - pos));
         if (first == std::string::npos) return r;
@@ -890,14 +897,152 @@ public:
                  // Free text until "\n</parameter>": a run of newlines must be
                  // followed by a character that is not '<' (or the closer).
                  "xml-text ::= ( [^\\n] | \"\\n\"+ [^<\\n] )*\n" + kJsonRules;
-        const bool opened = chat.add_generation_prompt &&
-                            (p_.thinking_default_on ? chat.enable_thinking != false : chat.enable_thinking == true);
-        if (opened) { g.gate_opener = "<think>"; g.gate_closer = "</think>"; g.gate_start_inside = true; }
+        if (reasoning_opened(chat)) { g.gate_opener = "<think>"; g.gate_closer = "</think>"; g.gate_start_inside = true; }
         return g;
+    }
+
+protected:
+    // Whether the generation prompt leaves a reasoning block open, so the reply
+    // starts inside it (parse and the grammar gate both ask).
+    virtual bool reasoning_opened(const ToolChat& chat) const {
+        return chat.add_generation_prompt &&
+               (p_.thinking_default_on ? chat.enable_thinking != false : chat.enable_thinking == true);
     }
 
 private:
     Params p_;
+};
+
+// ── Qwen4 ────────────────────────────────────────────────────────────────────
+// Qwen4-35B-A3B's template (sha 50383841da44f207) keeps Qwen 3.5's call body —
+// so parse and grammar are QwenXml's — but not its turn structure:
+//   - every prompt opens with a system turn "Reasoning effort is set to E."
+//     (E: xhigh, high — the default —, low or off), the tools block after it;
+//     a client system message is a turn of its own, never merged in;
+//   - an assistant turn is "<think>R</think>C" + calls, no newlines, calls
+//     back to back; R is kept on every turn unless preserve_thinking is false
+//     (then only on and after the last user turn);
+//   - a tool result is its own "tool" turn; a run of them is sorted into the
+//     order of the preceding assistant's calls when every tool_call_id names
+//     one of them, else left as sent;
+//   - the generation prompt is "<|im_start|>assistant\n<think>", closed at
+//     once ("</think>") when the effort is off.
+class Qwen4ToolFormat : public QwenXmlToolFormat {
+public:
+    Qwen4ToolFormat()
+        : QwenXmlToolFormat({true, Preserve::DefaultOn, true, false, true, false}) {}
+
+    // The template's effort: enable_thinking and reasoning_effort combined,
+    // refused where the template raises.
+    static std::string effort_of(const ToolChat& chat) {
+        const auto& e = chat.reasoning_effort;
+        if (e && *e != "xhigh" && *e != "high" && *e != "low" && *e != "off")
+            refuse("reasoning_effort", "\"xhigh\", \"high\", \"low\" or \"off\"", "\"" + *e + "\"");
+        if (chat.enable_thinking == false) {
+            if (e && *e != "off")
+                refuse("reasoning_effort", "\"off\" or absent when enable_thinking is false", "\"" + *e + "\"");
+            return "off";
+        }
+        if (chat.enable_thinking == true && e && *e == "off")
+            refuse("reasoning_effort", "not \"off\" when enable_thinking is true", "\"off\"");
+        return e ? *e : "high";
+    }
+
+    std::string render(const ToolChat& chat) const override {
+        check_chat(chat, /*system_anywhere=*/true);
+        const std::string effort = effort_of(chat);
+        std::string out = "<|im_start|>system\nReasoning effort is set to " + effort + ".";
+        if (chat.declare_tools) {
+            out += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                   "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+            for (const ojson& t : chat.tools) {
+                if (t.value("type", ojson()) == "function") out += py_dumps(t);
+                else out += py_dumps(ojson{{"type", "function"}, {"function", t["function"]}});
+                out += "\n";
+            }
+            out += "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+                   "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n"
+                   "</parameter>\n</function>\n</tool_call>";
+        }
+        out += "<|im_end|>\n";
+
+        const std::vector<const ToolTurn*> msgs = ordered(chat.messages);
+        const bool preserve = chat.preserve_thinking != false;
+        size_t last_user = 0;
+        bool any_user = false;
+        for (size_t i = 0; i < msgs.size(); ++i)
+            if (msgs[i]->role == "user") { last_user = i; any_user = true; }
+        for (size_t i = 0; i < msgs.size(); ++i) {
+            const ToolTurn& m = *msgs[i];
+            if (m.role == "system" || m.role == "user") {
+                out += "<|im_start|>" + m.role + "\n" + m.content + "<|im_end|>\n";
+            } else if (m.role == "assistant") {
+                std::string reasoning;
+                if ((preserve || !any_user || i >= last_user) && m.reasoning) reasoning = py_strip(*m.reasoning);
+                out += "<|im_start|>assistant\n<think>" + reasoning + "</think>" + py_strip(m.content);
+                for (const ToolCall& c : m.tool_calls) {
+                    out += "<tool_call>\n<function=" + c.name + ">\n";
+                    for (auto it = c.arguments.begin(); it != c.arguments.end(); ++it) {
+                        const ojson& v = it.value();
+                        out += "<parameter=" + it.key() + ">\n" +
+                               (v.is_string() ? v.get<std::string>() : py_dumps(v)) + "\n</parameter>\n";
+                    }
+                    out += "</function>\n</tool_call>";
+                }
+                out += "<|im_end|>\n";
+            } else {   // tool (check_chat admits nothing else)
+                out += "<|im_start|>tool\n" + m.content + "\n<|im_end|>\n";
+            }
+        }
+        if (chat.add_generation_prompt)
+            out += effort == "off" ? "<|im_start|>assistant\n<think></think>" : "<|im_start|>assistant\n<think>";
+        return out;
+    }
+
+protected:
+    bool reasoning_opened(const ToolChat& chat) const override {
+        return chat.add_generation_prompt && effort_of(chat) != "off";
+    }
+
+private:
+    // The template's tool-result ordering: each run of tool messages is sorted
+    // (stably) by the position of its tool_call_id among the ids of the most
+    // recent assistant's calls — unless one of them names no such call, when
+    // the run stays as sent. An empty id counts as absent.
+    static std::vector<const ToolTurn*> ordered(const std::vector<ToolTurn>& in) {
+        std::vector<const ToolTurn*> out;
+        std::vector<std::string> call_ids;
+        std::vector<std::pair<size_t, const ToolTurn*>> pending;
+        bool unresolved = false;
+        auto flush = [&]() {
+            if (!unresolved)
+                std::stable_sort(pending.begin(), pending.end(),
+                                 [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (const auto& p : pending) out.push_back(p.second);
+            pending.clear();
+            unresolved = false;
+        };
+        for (const ToolTurn& m : in) {
+            if (m.role != "tool") {
+                flush();
+                if (m.role == "assistant") {
+                    call_ids.clear();
+                    for (const ToolCall& c : m.tool_calls)
+                        if (!c.id.empty()) call_ids.push_back(c.id);
+                }
+                out.push_back(&m);
+                continue;
+            }
+            size_t pos = call_ids.size();
+            if (!m.tool_call_id.empty())
+                for (size_t k = 0; k < call_ids.size(); ++k)
+                    if (call_ids[k] == m.tool_call_id) { pos = k; break; }
+            if (pos == call_ids.size()) unresolved = true;
+            pending.emplace_back(pos, &m);
+        }
+        flush();
+        return out;
+    }
 };
 
 // ── Gemma4 ───────────────────────────────────────────────────────────────────
@@ -918,6 +1063,9 @@ public:
         bool turn_end_on_rendered_content;
     };
     explicit Gemma4ToolFormat(Params p) : p_(p) {}
+    StreamMarks stream_marks() const override {
+        return {"<|tool_call>", {"<|channel>thought", "<channel|>", "<turn|>", "<|tool_response>"}};
+    }
     ToolDialect dialect() const override { return ToolDialect::Gemma4; }
     const char* call_opener() const override { return "<|tool_call>"; }
     std::vector<std::string> extra_stops() const override { return {"<|tool_response>"}; }
@@ -1338,6 +1486,7 @@ const std::vector<Measured>& measured() {
     static const X qwen36   ({true,    X::Preserve::DefaultOff, false, true,  false, false});
     static const X qwen38_9b({true,    X::Preserve::Absent,     false, true,  false, true});
     static const X qwen38_27({true,    X::Preserve::DefaultOn,  true,  false, true,  false});
+    static const Qwen4ToolFormat qwen4;
     static const G gemma4_26b({/*filter_every_properties_map=*/true,  /*turn_end_on_rendered_content=*/false});
     static const G gemma4_12b({/*filter_every_properties_map=*/false, /*turn_end_on_rendered_content=*/true});
     static const std::vector<Measured> rows = {
@@ -1347,6 +1496,7 @@ const std::vector<Measured>& measured() {
         {"55d4931433fe502b", &qwen36},      // Qwen3.6-27B, Qwen3.6-35B-A3B (Unsloth template)
         {"a4aee8afcf2e0711", &qwen38_9b},   // Qwen3.8-9B
         {"12827f24b742ea4e", &qwen38_27},   // Qwen3.8-27B (Unsloth template)
+        {"50383841da44f207", &qwen4},       // Qwen4-35B-A3B (Unsloth template)
         {"85a08664d16d8f3b", &gemma4_26b},  // Gemma 4 26B-A4B-it
         {"36e3a42e5cf14cd0", &gemma4_12b},  // Gemma 4 12B-it
     };

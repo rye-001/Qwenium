@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <fstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <stdexcept>
 #include <functional>
 #include <string_view>
@@ -105,8 +106,13 @@ public:
     // output_norm.weight and output.weight — for a truncated server that reads
     // logits after its last loaded block (--lens-verdict, /v1/verdict). No
     // effect on a full load, which always keeps them.
+    //
+    // `exclude` (default none): names to leave out of `ctx` — the caller
+    // creates those itself (Model's host-mapped tensors live in their own
+    // context, outside the Metal weights buffer).
     void load_tensor_metadata(ggml_context* ctx, std::unordered_map<std::string, ggml_tensor*>& tensors,
-                               uint32_t max_blocks = UINT32_MAX, bool keep_output_head = false);
+                               uint32_t max_blocks = UINT32_MAX, bool keep_output_head = false,
+                               const std::unordered_set<std::string>* exclude = nullptr);
     
     // NEW: Get raw tensor data pointer (for backend copying)
     const void* get_tensor_data(const std::string& name) const;
@@ -137,9 +143,41 @@ public:
     const void* mapped_base() const;
     size_t      mapped_size() const;
 
+    // ── Split GGUFs (llama.cpp gguf-split layout) ───────────────────────────
+    // A file whose metadata declares split.count = N > 1 must be the first
+    // shard, named "<prefix>-00001-of-0000N.gguf"; load_model then maps the
+    // siblings "<prefix>-0000i-of-0000N.gguf" from the same directory and
+    // merges their tensor tables (TensorMetadata::split_idx says which file).
+    // All metadata comes from the first shard. Validation and the weights
+    // hash run over the merged inventory. A missing, mis-numbered or
+    // duplicate-tensor shard fails loud naming the shard.
+    uint32_t split_count() const { return split_count_; }
+
+    // Keep the mapping that holds `tensor_name` alive through
+    // release_file_mapping(): for a tensor the model reads straight from the
+    // mapped file (Model's host-mapped tensors) instead of copying it.
+    void pin_mapping_for(const std::string& tensor_name);
+
 private:
     std::string model_path_;
     std::unique_ptr<FileMapper> file_mapper_;
+    bool shard0_pinned_ = false;
+
+    // Shards 2..N of a split GGUF; extra_shards_[i-1] holds split_idx i.
+    struct Shard {
+        std::string                 path;
+        std::unique_ptr<FileMapper> map;
+        uint64_t                    data_offset = 0;
+        bool                        pinned = false;
+    };
+    std::vector<Shard> extra_shards_;
+    uint32_t           split_count_ = 1;
+
+    // Maps + parses shards 2..N after shard 1's metadata and tensor table.
+    void load_extra_shards();
+    // The mapping and data-section offset holding `meta`'s bytes; fail-loud
+    // if that mapping was released.
+    const std::byte* tensor_bytes(const TensorMetadata& meta, size_t nbytes) const;
     bool is_loaded_;
     bool validate_as_text_model_ = true;  // set by load_model; gates arch + inventory validation
     uint64_t tensor_data_offset_;
@@ -163,7 +201,7 @@ private:
     void skip_gguf_value_from_mem(size_t& offset, GGUFValueType type);
 
     // Read an ARRAY value at `offset` into metadata_.raw_kv under `key`.
-    // Element types GGUFValue models (uint32/int32/float/bool/string) are
+    // Element types GGUFValue models (uint32/int32/float/bool/string/uint64) are
     // stored; any other element type is skipped without storing. Advances
     // `offset` past the whole array either way. See the ARRAY case in
     // parse_metadata for why unmodelled element types are skipped, not refused.

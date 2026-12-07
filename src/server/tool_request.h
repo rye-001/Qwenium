@@ -10,7 +10,11 @@
 // ignored:
 //   tools               1..128 {"type":"function","function":{name, description?,
 //                       parameters?}}; name ^[A-Za-z0-9_-]{1,64}$, unique; "strict":
-//                       true refused (only a top-level schema subset is checked)
+//                       true refused (only a top-level schema subset is checked).
+//                       Absent with tool calls/results in the history: served as
+//                       tool_choice "none" with nothing declared (a client
+//                       summarising a tool conversation); any other tool_choice
+//                       without tools is refused
 //   tool_choice         "auto" (default) | "none" | "required" |
 //                       {"type":"function","function":{"name":N}} — "none"
 //                       renders the request without declaring the tools
@@ -73,5 +77,16 @@ std::string new_tool_call_id();
 // with arguments as a compact JSON string. `new_id` names each call.
 nlohmann::json tool_reply_message(const qinf::tools::ParsedReply& reply,
                                   const std::function<std::string()>& new_id);
+
+// One OpenAI tool call: {id, type:"function", function:{name, arguments}} with
+// arguments a compact JSON string — tool_reply_message's element, and (with an
+// "index") a streamed tool_calls delta.
+nlohmann::json tool_call_json(const qinf::tools::ParsedCall& call, const std::string& id);
+
+// Why a parsed reply breaks the request's tool_choice ("" = it does not):
+// required / named with no call, the wrong function, a call under "none".
+// The text after "tool call: " in the 502 body or the stream's error event.
+std::string tool_choice_violation(const qinf::tools::ParsedReply& reply, const ToolRequest& req,
+                                  const std::string& finish_reason);
 
 }  // namespace qinf::server

@@ -20,8 +20,15 @@
 #   required     tool_choice "required" on a prompt with no reason to call → a call
 #   named        tool_choice naming get_time on a weather question → get_time
 #   think        thinking on + "required" → reasoning_content and the call
-#   refusals     stream / conversation_id / a bad tool name → 400, named
+#   refusals     conversation_id / a bad tool name / stream_options without
+#                stream → 400, named
 #   plain        a request without tools still answers as before
+#   streamed     (docs/plan-streamed-tool-calls.md G2) call, answer, required,
+#                named and think again with stream:true: the assembled stream
+#                equals the non-streamed reply (content, reasoning_content,
+#                calls, finish_reason) and ends with a usage chunk
+#                (include_usage); a call cut by max_tokens ("cut") is a 502
+#                non-streamed and one tool_call_error event streamed
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -65,6 +72,8 @@ check "format" '[[ "$FORMAT" == "hermes-json" || "$FORMAT" == "qwen-xml" || "$FO
 body() { python3 - "$1" <<'PY'
 import json, sys
 case = sys.argv[1]
+streamed = case.endswith("_s")
+if streamed: case = case[:-2]
 tools = [
   {"type": "function", "function": {"name": "get_weather", "description": "Current weather for a city.",
    "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name"}},
@@ -92,8 +101,6 @@ elif case == "think":
     b["tool_choice"] = "required"
     b["enable_thinking"] = True
     b["max_tokens"] = 1500
-elif case == "stream":
-    b["stream"] = True
 elif case == "conversation":
     b["conversation_id"] = "new"
 elif case == "badname":
@@ -101,12 +108,62 @@ elif case == "badname":
 elif case == "plain":
     b = {"messages": [{"role": "user", "content": "Name one ocean. Answer in one word."}],
          "temperature": 0.0, "max_tokens": 40, "enable_thinking": False}
+elif case == "cut":
+    b["tool_choice"] = "required"
+    b["max_tokens"] = 6     # the grammar opens the call; length cuts it
+elif case == "streamopt":
+    b["stream_options"] = {"include_usage": True}   # without stream
+if streamed:
+    b["stream"] = True
+    b["stream_options"] = {"include_usage": True}
 print(json.dumps(b))
 PY
 }
 
 # POST a case; print "<http code> <json>" on one line.
 post() { curl -sS -o "$WORK/$1.json" -w '%{http_code}' "$URL" -H 'Content-Type: application/json' --data "$(body "$1")"; }
+# POST a case streamed ("<case>_s"); the SSE events assembled into the
+# non-streamed shape (message, finish_reason, usage) or {"error": …} if the
+# stream carried an error event. Prints the HTTP code.
+spost() { curl -sS -N -o "$WORK/$1.sse" -w '%{http_code}' "$URL" -H 'Content-Type: application/json' --data "$(body "$1")"
+  python3 - "$WORK/$1.sse" "$WORK/$1.json" <<'PY'
+import json, sys
+msg, fin, usage, err, calls = {"role": "assistant"}, None, None, None, {}
+for line in open(sys.argv[1], encoding="utf-8"):
+    line = line.strip()
+    if not line.startswith("data: ") or line == "data: [DONE]": continue
+    d = json.loads(line[6:])
+    if "error" in d: err = d["error"]; continue
+    if "usage" in d: usage = d["usage"]
+    for ch in d.get("choices", []):
+        de = ch.get("delta", {})
+        for k in ("reasoning_content", "content"):
+            if k in de: msg[k] = msg.get(k, "") + de[k]
+        for tc in de.get("tool_calls", []):
+            c = calls.setdefault(tc["index"], {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+            c["id"] += tc.get("id", ""); c["function"]["name"] += tc["function"].get("name", "")
+            c["function"]["arguments"] += tc["function"].get("arguments", "")
+        if ch.get("finish_reason"): fin = ch["finish_reason"]
+if calls: msg["tool_calls"] = [calls[i] for i in sorted(calls)]
+out = {"error": err} if err else {"choices": [{"message": msg, "finish_reason": fin}], "usage": usage}
+json.dump(out, open(sys.argv[2], "w"))
+PY
+}
+# Streamed twin == non-streamed: content (null ≡ ""), reasoning, calls by name and
+# parsed arguments, finish_reason; and the stream carried usage.
+same() { python3 - "$WORK/$1.json" "$WORK/$1_s.json" <<'PY'
+import json, sys
+a, b = (json.load(open(p)) for p in sys.argv[1:3])
+def norm(d):
+    m, c = d["choices"][0]["message"], d["choices"][0]
+    return (m.get("content") or "", m.get("reasoning_content") or "",
+            [(t["function"]["name"], json.loads(t["function"]["arguments"])) for t in m.get("tool_calls", [])],
+            c["finish_reason"])
+ok = "error" not in b and norm(a) == norm(b) and (b.get("usage") or {}).get("completion_tokens") is not None
+if not ok: print("    non-streamed:", norm(a) if "choices" in a else a, "\n    streamed:   ", b if "error" in b else norm(b), file=sys.stderr)
+sys.exit(0 if ok else 1)
+PY
+}
 # A field of the saved reply, by a Python expression over d (the JSON).
 get() { python3 -c "import json,sys; d=json.load(open('$WORK/$1.json')); print($2)"; }
 
@@ -151,9 +208,19 @@ TREAS="$(get think 'len(d["choices"][0]["message"].get("reasoning_content") or "
 echo "  think -> HTTP $CODE call=$TCALL reasoning=${TREAS} chars"
 check "think" '[[ "$CODE" == "200" && "$TCALL" == "get_weather" && "$TREAS" =~ ^[0-9]+$ && "$TREAS" -gt 0 ]]'
 
-R1="$(post stream)"; R2="$(post conversation)"; R3="$(post badname)"
-echo "  refusals -> stream $R1 '$(get stream 'd["error"]' 2>/dev/null | cut -c1-60)', conversation $R2, badname $R3"
-check "refusals" '[[ "$R1" == "400" && "$R2" == "400" && "$R3" == "400" ]] && grep -q "stream" "$WORK/stream.json" && grep -q "conversation_id" "$WORK/conversation.json" && grep -q "function.name" "$WORK/badname.json"'
+R1="$(post streamopt)"; R2="$(post conversation)"; R3="$(post badname)"
+echo "  refusals -> stream_options $R1 '$(get streamopt 'd["error"]' 2>/dev/null | cut -c1-60)', conversation $R2, badname $R3"
+check "refusals" '[[ "$R1" == "400" && "$R2" == "400" && "$R3" == "400" ]] && grep -q "stream_options" "$WORK/streamopt.json" && grep -q "conversation_id" "$WORK/conversation.json" && grep -q "function.name" "$WORK/badname.json"'
+
+for c in call answer required named think; do
+  CODE="$(spost "${c}_s")"
+  echo "  streamed $c -> HTTP $CODE"
+  check "streamed-$c" '[[ "$CODE" == "200" ]] && same "$c"'
+done
+C1="$(post cut)"; C2="$(spost cut_s)"
+ETYPE="$(get cut_s 'd["error"]["type"]' 2>/dev/null || echo '?')"
+echo "  cut -> non-streamed HTTP $C1 '$(get cut 'd["error"]' 2>/dev/null | cut -c1-70)', streamed HTTP $C2 event=$ETYPE"
+check "streamed-error" '[[ "$C1" == "502" && "$C2" == "200" && "$ETYPE" == "tool_call_error" ]]'
 
 CODE="$(post plain)"
 PLAIN="$(get plain 'd["choices"][0]["message"]["content"]' 2>/dev/null || echo '')"

@@ -3,6 +3,7 @@
 #include "qwen3.h"
 #include "qwen35.h"
 #include "qwen36.h"
+#include "qwen4.h"
 #include "gemma1.h"
 #include "gemma2.h"
 #include "gemma3.h"
@@ -33,7 +34,29 @@ std::mutex& registry_mu()
     static std::mutex m;
     return m;
 }
+
+// Kept apart from ModelEntry: register_model overwrites its entry, and a
+// host-mapped list must survive a re-registration of the recipe.
+std::map<std::string, std::vector<std::string>>& host_mapped()
+{
+    static std::map<std::string, std::vector<std::string>> r;
+    return r;
+}
 } // namespace
+
+void register_host_mapped_tensors(const std::string& architecture,
+                                  std::vector<std::string> tensor_names)
+{
+    std::lock_guard<std::mutex> g(registry_mu());
+    host_mapped()[architecture] = std::move(tensor_names);
+}
+
+std::vector<std::string> lookup_host_mapped_tensors(const std::string& architecture)
+{
+    std::lock_guard<std::mutex> g(registry_mu());
+    auto it = host_mapped().find(architecture);
+    return it == host_mapped().end() ? std::vector<std::string>{} : it->second;
+}
 
 void register_model(const std::string& architecture,
                     ForwardPassFactory  factory,
@@ -179,6 +202,18 @@ void register_builtin_models()
         },
         validate_qwen36_inventory,
         qwen_tokenizer_config(), std::make_unique<QwenChatTemplate>());
+
+    // Qwen4 (Qwen4-35B-A3B): the Qwen 3.5-family blocks under hyper-connections
+    // and QSA sparse attention — models/qwen4.h. Its own chat format (the
+    // effort system turn, "<think>" opened by the generation prompt).
+    register_model("qwen4exp",
+        [](const Model& m, const ModelMetadata* meta, uint32_t ctx, uint32_t bs, ggml_type kvt) {
+            return std::make_unique<Qwen4ForwardPass>(m, meta, ctx, bs, kvt);
+        },
+        validate_qwen4_inventory,
+        qwen_tokenizer_config(), std::make_unique<Qwen4ChatTemplate>());
+    // The 11.5 GB n-gram table is only ever row-gathered: read in place.
+    register_host_mapped_tensors("qwen4exp", {"per_layer_token_embd.weight"});
 
     register_model("gemma",
         [](const Model& m, const ModelMetadata* meta, uint32_t ctx, uint32_t bs, ggml_type kvt) {

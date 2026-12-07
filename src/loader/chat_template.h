@@ -7,6 +7,10 @@
 struct ChatMessage {
     std::string role;
     std::string content;
+    // An assistant turn's reasoning (OpenAI reasoning_content), when the client
+    // sent it back. Only a template that re-renders past reasoning reads it
+    // (Qwen4); the others ignore it, as their trained formats drop it.
+    std::optional<std::string> reasoning = std::nullopt;
 };
 
 // Abstract chat-template renderer.  Each model recipe provides a concrete
@@ -46,6 +50,11 @@ public:
                                std::optional<bool> enable_thinking = std::nullopt) const = 0;
 
     virtual std::string turn_end_suffix() const = 0;
+    // True when render()'s generation prompt itself opens the reasoning block
+    // (Qwen4's ends in "<think>"), so the reply starts INSIDE it: its text up
+    // to the first "</think>" is reasoning, the rest the answer. False for
+    // every template whose model opens the block itself.
+    virtual bool opens_reasoning(std::optional<bool> /*enable_thinking*/) const { return false; }
 };
 
 // ChatML chat template used by all Qwen family architectures.
@@ -104,4 +113,24 @@ public:
                        bool add_assistant_prompt,
                        std::optional<bool> enable_thinking = std::nullopt) const override;
     std::string turn_end_suffix() const override;
+};
+
+// Qwen4 (qwen4exp) — its GGUF template (sha 50383841da44f207), without tools;
+// the tool path renders the same turns in loader/tool_format (Qwen4ToolFormat),
+// and test_tool_format.cpp checks the two agree on every tool-free case.
+//   <|im_start|>system\nReasoning effort is set to E.<|im_end|>\n   (always)
+//   <|im_start|>system|user\nC<|im_end|>\n                          (developer → system)
+//   <|im_start|>assistant\n<think>R</think>C<|im_end|>\n            (R, C trimmed)
+//   generation: <|im_start|>assistant\n<think>   (+ "</think>" when thinking is off)
+// E is "high", or "off" when enable_thinking is false. No "/no_think" soft
+// switch: Qwen4's template has none.
+class Qwen4ChatTemplate : public ChatTemplate {
+public:
+    std::string render(const std::vector<ChatMessage>& history,
+                       bool add_assistant_prompt,
+                       std::optional<bool> enable_thinking = std::nullopt) const override;
+    std::string turn_end_suffix() const override;
+    bool opens_reasoning(std::optional<bool> enable_thinking) const override {
+        return enable_thinking != false;
+    }
 };

@@ -19,6 +19,7 @@
 #include <string>
 
 #include "../../src/loader/tool_format.h"
+#include "../../src/loader/chat_template.h"
 #include "../../src/sampling/grammar_vocab.h"
 
 namespace fs = std::filesystem;
@@ -93,12 +94,14 @@ std::string refusal(const std::string& sha16, const ToolChat& chat) {
 
 // Which kwargs a template has no switch for: rendering would silently ignore
 // them, so they are refused.
-bool has_preserve(const std::string& h) { return h == "55d4931433fe502b" || h == "12827f24b742ea4e"; }
-bool has_effort(const std::string& h)   { return h == "12827f24b742ea4e"; }
+bool has_preserve(const std::string& h) {
+    return h == "55d4931433fe502b" || h == "12827f24b742ea4e" || h == "50383841da44f207";
+}
+bool has_effort(const std::string& h)   { return h == "12827f24b742ea4e" || h == "50383841da44f207"; }
 
 const std::string kQwen35 = "7f0e529032c25183", kQwen38_27 = "12827f24b742ea4e",
                   kGemma26 = "85a08664d16d8f3b", kGemma12 = "36e3a42e5cf14cd0",
-                  kQwen3 = "57f1fd00f0013a2b";
+                  kQwen3 = "57f1fd00f0013a2b", kQwen4 = "50383841da44f207";
 
 }  // namespace
 
@@ -120,7 +123,8 @@ TEST(ToolFormat, DialectPerTemplate) {
     const auto d = [](const std::string& h) { return qinf::tools::lookup_tool_format(h)->dialect(); };
     EXPECT_EQ(d("57f1fd00f0013a2b"), ToolDialect::HermesJson);
     EXPECT_EQ(d("8428c815ac94d820"), ToolDialect::HermesJson);
-    for (const char* h : {"7f0e529032c25183", "55d4931433fe502b", "a4aee8afcf2e0711", "12827f24b742ea4e"})
+    for (const char* h : {"7f0e529032c25183", "55d4931433fe502b", "a4aee8afcf2e0711", "12827f24b742ea4e",
+                          "50383841da44f207"})
         EXPECT_EQ(d(h), ToolDialect::QwenXml) << h;
     EXPECT_EQ(d(kGemma26), ToolDialect::Gemma4);
     EXPECT_EQ(d(kGemma12), ToolDialect::Gemma4);
@@ -128,7 +132,7 @@ TEST(ToolFormat, DialectPerTemplate) {
 
 // G1: byte for byte against Hugging Face's rendering, every template × case.
 TEST(ToolFormat, RendersLikeHuggingFaceOnEveryMeasuredTemplate) {
-    int compared = 0, refused = 0;
+    int compared = 0, refused = 0, template_refused = 0, later_system = 0;
     for (const std::string& h : qinf::tools::measured_tool_templates()) {
         const bool gemma = qinf::tools::lookup_tool_format(h)->dialect() == qinf::tools::ToolDialect::Gemma4;
         for (const ojson& c : cases()["cases"]) {
@@ -142,6 +146,23 @@ TEST(ToolFormat, RendersLikeHuggingFaceOnEveryMeasuredTemplate) {
                 ++refused;
                 continue;
             }
+            // The template itself raises (Qwen4 has no "medium" effort; Qwen3.5 and
+            // 3.8-9B a later system message): refused too.
+            if (fs::exists(kFx / h / (name + ".hf.err"))) {
+                EXPECT_NE(refusal(h, chat), "(rendered, not refused)") << h << "/" << name;
+                ++template_refused;
+                continue;
+            }
+            // A later system message: only Qwen4's template renders it as a turn of
+            // its own; the rest merge or drop it, so it is refused (S5).
+            bool later = false;
+            for (size_t i = 1; i < chat.messages.size(); ++i) later |= chat.messages[i].role == "system";
+            if (later && h != kQwen4) {
+                EXPECT_NE(refusal(h, chat).find("\"system\" only as the first message"), std::string::npos)
+                    << h << "/" << name << ": " << refusal(h, chat);
+                ++later_system;
+                continue;
+            }
             std::string expected = slurp(kFx / h / (name + ".hf.txt"));
             if (gemma) {   // the template's leading bos_token is the tokenizer's BOS
                 ASSERT_EQ(expected.rfind("<bos>", 0), 0u) << h << "/" << name;
@@ -151,8 +172,11 @@ TEST(ToolFormat, RendersLikeHuggingFaceOnEveryMeasuredTemplate) {
             ++compared;
         }
     }
-    EXPECT_EQ(compared, 8 * 27 - refused);
-    EXPECT_EQ(refused, 6 * 1 /*preserve*/ + 7 * 3 /*effort*/);
+    EXPECT_EQ(compared, 9 * 31 - refused - template_refused - later_system);
+    EXPECT_EQ(refused, 6 * 2 /*preserve*/ + 7 * 4 /*effort*/);
+    // Qwen4: effort_medium_no_tools_history; Qwen3.5, 3.8-9B: second_system_message.
+    EXPECT_EQ(template_refused, 3);
+    EXPECT_EQ(later_system, 6);
 }
 
 // The cross-check: llama.cpp's Jinja engine agrees with HF on every rendering
@@ -165,6 +189,10 @@ TEST(ToolFormat, LlamaCppAgreesWithHuggingFaceExceptTheRecordedCases) {
     for (const std::string& h : qinf::tools::measured_tool_templates())
         for (const ojson& c : cases()["cases"]) {
             const std::string name = c["name"].get<std::string>();
+            if (fs::exists(kFx / h / (name + ".hf.err"))) {   // both engines raise
+                EXPECT_TRUE(fs::exists(kFx / h / (name + ".llamacpp.err"))) << h << "/" << name;
+                continue;
+            }
             const bool same = slurp(kFx / h / (name + ".hf.txt")) == slurp(kFx / h / (name + ".llamacpp.txt"));
             EXPECT_EQ(same, differ.count(h + "/" + name) == 0) << h << "/" << name;
         }
@@ -201,6 +229,30 @@ TEST(ToolFormat, RefusesAnEmptyToolListAndANonObjectArgument) {
               "'messages[1].tool_calls[0].function.arguments': expected a JSON object, actual: string");
 }
 
+// A tool conversation with nothing declared and no tools at all (a client
+// summarising it, served as tool_choice "none"): every measured template takes
+// its no-tools branch, so it renders byte for byte as the same chat with its
+// tools present but undeclared — the "none" path G1 gates against HF.
+TEST(ToolFormat, UndeclaredRendersTheSameWithoutTheToolList) {
+    int checked = 0;
+    for (const std::string& h : qinf::tools::measured_tool_templates()) {
+        const auto* f = qinf::tools::lookup_tool_format(h);
+        for (const ojson& c : cases()["cases"]) {
+            ToolChat with = chat_of(c);
+            with.declare_tools = false;
+            ToolChat without = with;
+            without.tools = ojson::array();
+            std::string a, b;
+            try { a = f->render(with); } catch (const std::invalid_argument&) { continue; }
+            EXPECT_NO_THROW(b = f->render(without)) << h << "/" << c["name"].get<std::string>();
+            EXPECT_EQ(a, b) << h << "/" << c["name"].get<std::string>();
+            ++checked;
+        }
+    }
+    EXPECT_GE(checked, 100);
+    RecordProperty("checked", checked);
+}
+
 // T6: Gemma 4 26B's template drops a parameter named like a schema keyword
 // from the declaration the model sees; 12B's renders it.
 TEST(ToolFormat, Gemma26RefusesAParameterTheTemplateWouldDrop) {
@@ -224,6 +276,64 @@ TEST(ToolFormat, RefusesAnUnknownReasoningEffortAndEffortWithThinkingOff) {
     EXPECT_EQ(refusal(kQwen38_27, chat),
               "'reasoning_effort': expected absent when enable_thinking is false (the template ignores it), "
               "actual: \"low\"");
+}
+
+// Qwen4: the effort switches its template raises on, and an explicit "off" —
+// which, like enable_thinking false, closes the think block in the prompt.
+TEST(ToolFormat, Qwen4EffortSwitches) {
+    ToolChat chat = case_named("tools_only");
+    chat.reasoning_effort = "medium";
+    EXPECT_EQ(refusal(kQwen4, chat),
+              "'reasoning_effort': expected \"xhigh\", \"high\", \"low\" or \"off\", actual: \"medium\"");
+    chat.reasoning_effort = "low";
+    chat.enable_thinking = false;
+    EXPECT_EQ(refusal(kQwen4, chat),
+              "'reasoning_effort': expected \"off\" or absent when enable_thinking is false, actual: \"low\"");
+    chat.reasoning_effort = "off";
+    chat.enable_thinking = true;
+    EXPECT_EQ(refusal(kQwen4, chat),
+              "'reasoning_effort': expected not \"off\" when enable_thinking is true, actual: \"off\"");
+    chat.enable_thinking.reset();
+    const std::string off = render(kQwen4, chat);
+    EXPECT_EQ(off.rfind("<|im_start|>system\nReasoning effort is set to off.", 0), 0u) << off;
+    const std::string closed = "<|im_start|>assistant\n<think></think>";
+    EXPECT_EQ(off.substr(off.size() - closed.size()), closed);
+    EXPECT_EQ(render(kQwen4, case_named("tools_think_off")), [&] {
+        ToolChat c = case_named("tools_think_off");
+        c.enable_thinking.reset();
+        c.reasoning_effort = "off";
+        return render(kQwen4, c);
+    }());
+}
+
+// Plain (tool-free) Qwen4 chat renders through loader/chat_template's
+// Qwen4ChatTemplate: byte for byte the HF rendering of every case it can carry
+// — tools undeclared, no call or result in history, no effort/preserve switch.
+TEST(ToolFormat, Qwen4ChatTemplateRendersLikeHuggingFace) {
+    const Qwen4ChatTemplate tmpl;
+    int compared = 0;
+    for (const ojson& c : cases()["cases"]) {
+        if (c.value("declare_tools", true)) continue;
+        const ojson kw = c.value("kwargs", ojson::object());
+        if (kw.contains("reasoning_effort") || kw.contains("preserve_thinking")) continue;
+        bool tool_free = true;
+        std::vector<ChatMessage> history;
+        for (const ojson& m : c["messages"]) {
+            if (m["role"] == "tool" || (m.contains("tool_calls") && !m["tool_calls"].empty())) tool_free = false;
+            ChatMessage cm{m["role"].get<std::string>(),
+                           m["content"].is_string() ? m["content"].get<std::string>() : std::string()};
+            if (m.contains("reasoning_content")) cm.reasoning = m["reasoning_content"].get<std::string>();
+            history.push_back(cm);
+        }
+        if (!tool_free) continue;
+        std::optional<bool> think;
+        if (kw.contains("enable_thinking")) think = kw["enable_thinking"].get<bool>();
+        const std::string name = c["name"].get<std::string>();
+        EXPECT_EQ(tmpl.render(history, true, think), slurp(kFx / kQwen4 / (name + ".hf.txt"))) << name;
+        ++compared;
+    }
+    EXPECT_GE(compared, 4);
+    RecordProperty("qwen4_plain_cases", compared);
 }
 
 // ── P2: parsing the reply (gate G2) ──────────────────────────────────────────

@@ -113,9 +113,29 @@ TEST(ToolRequest, ParsesAFullRequestKeepingTheClientsKeyOrder) {
     EXPECT_TRUE(c.add_generation_prompt);
 }
 
+// tool_choice checked against a parsed reply — the 502 / stream error text.
+TEST(ToolRequest, NamesAToolChoiceViolation) {
+    using qinf::server::ToolRequest;
+    using qinf::server::ToolChoice;
+    using qinf::server::tool_choice_violation;
+    qinf::tools::ParsedReply none_called, called;
+    called.calls.push_back({"get_weather", {{"city", "Paris"}}});
+    ToolRequest req;
+    EXPECT_EQ(tool_choice_violation(called, req, "stop"), "");                 // auto
+    req.choice = ToolChoice::Required;
+    EXPECT_EQ(tool_choice_violation(none_called, req, "length"),
+              "tool_calls: expected a call (tool_choice is \"required\"), actual: none (the reply hit max_tokens)");
+    req.choice = ToolChoice::Named;
+    req.named = "get_time";
+    EXPECT_EQ(tool_choice_violation(called, req, "stop"),
+              "tool_calls[0].name: expected \"get_time\", actual: \"get_weather\"");
+    req.choice = ToolChoice::None;
+    EXPECT_EQ(tool_choice_violation(called, req, "stop"),
+              "tool_calls[0]: expected no call (tool_choice is \"none\"), actual: a call to get_weather");
+}
+
 TEST(ToolRequest, RefusesWhatV1DoesNotServeWithTools) {
-    EXPECT_EQ(refusal(body(kUser, R"("stream":true)")),
-              "'stream': expected false with tools (streamed tool calls are not served in v1), actual: true");
+    EXPECT_EQ(refusal(body(kUser, R"("stream":true)")), "(parsed, not refused)");   // served since 2026-12-06
     EXPECT_EQ(refusal(body(kUser, R"("conversation_id":"new")")),
               "'conversation_id': expected absent with tools (not served in v1), actual: \"new\"");
     EXPECT_EQ(refusal(body(kUser, R"("grammar":"root ::= \"x\"")")),
@@ -153,13 +173,34 @@ TEST(ToolRequest, NoneToolChoiceLeavesTheToolsUndeclared) {
     EXPECT_TRUE(parse_tool_request(body(kUser, R"("tool_choice":"required")")).chat.declare_tools);
 }
 
+// A tool conversation sent without tools (Qwen Code's /compress, 2026-12-07:
+// summarise this history, no tools offered). Admitted as tool_choice "none":
+// the history renders, nothing is declared, a call in the reply is a 502.
+TEST(ToolRequest, HistoryWithoutToolsIsServedAsChoiceNone) {
+    const std::string history = R"([{"role":"user","content":"Weather in Paris?"},
+        {"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function",
+            "function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},
+        {"role":"tool","tool_call_id":"c1","content":"17 C"},
+        {"role":"user","content":"Summarise the conversation."}])";
+    const std::string req = std::string(R"({"messages":)") + history + "}";
+    EXPECT_TRUE(is_tool_request(json::parse(req)));
+    const auto r = parse_tool_request(req);
+    EXPECT_EQ(r.choice, qinf::server::ToolChoice::None);
+    EXPECT_FALSE(r.chat.declare_tools);
+    EXPECT_TRUE(r.chat.tools.is_array());
+    EXPECT_TRUE(r.chat.tools.empty());
+    ASSERT_EQ(r.chat.messages.size(), 4u);
+    EXPECT_EQ(r.chat.messages[1].tool_calls.at(0).name, "get_weather");
+    EXPECT_EQ(refusal(std::string(R"({"messages":)") + history + R"(,"tool_choice":"none"})"),
+              "(parsed, not refused)");
+}
+
 TEST(ToolRequest, RefusesMalformedTools) {
     const auto with_tools = [](const std::string& tools) {
         return std::string(R"({"messages":[{"role":"user","content":"x"}],"tools":)") + tools + "}";
     };
-    EXPECT_EQ(refusal(R"({"messages":[{"role":"tool","tool_call_id":"c","content":"1"}]})"),
-              "'tools': expected the request's tool list (a request with tool calls, tool results or tool_choice "
-              "must send its tools), actual: absent");
+    EXPECT_EQ(refusal(R"({"messages":[{"role":"user","content":"x"}],"tool_choice":"required"})"),
+              "'tools': expected the request's tool list (tool_choice \"required\" needs tools), actual: absent");
     EXPECT_EQ(refusal(with_tools("[]")), "'tools': expected an array of 1 to 128 tools, actual: an array of 0");
     EXPECT_EQ(refusal(with_tools(R"([{"type":"web_search"}])")),
               "'tools[0].type': expected \"function\", actual: \"web_search\"");
@@ -185,9 +226,10 @@ TEST(ToolRequest, RefusesMalformedMessages) {
     };
     EXPECT_EQ(refusal(call(R"({"name":"get_weather","arguments":"{}"})", "")),
               "'messages[1].tool_calls[0].id': expected a non-empty string, actual: absent");
-    EXPECT_EQ(refusal(call(R"({"name":"get_time","arguments":"{}"})")),
-              "'messages[1].tool_calls[0].function.name': expected the name of one of the request's tools, "
-              "actual: \"get_time\"");
+    // A past call to a tool this request does not offer is history, not refused.
+    EXPECT_EQ(refusal(call(R"({"name":"get_time","arguments":"{}"})")), "(parsed, not refused)");
+    EXPECT_EQ(refusal(call(R"({"name":"","arguments":"{}"})")),
+              "'messages[1].tool_calls[0].function.name': expected a non-empty string, actual: \"\"");
     EXPECT_EQ(refusal(call(R"({"name":"get_weather","arguments":"{\"city\": "})")),
               "'messages[1].tool_calls[0].function.arguments': expected a JSON object, as a string, "
               "actual: \"{\\\"city\\\": \"");

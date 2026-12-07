@@ -32,6 +32,7 @@
 
 #include "qwen35.h"                 // Qwen35Config (serves both hybrids)
 #include "../layers/moe.h"          // MoELayer::Hparams
+#include "../layers/deltanet.h"     // DeltaNetOutGate
 #include "../graph_inputs/graph_input.h"  // GraphInputSet
 
 struct ggml_context;
@@ -63,6 +64,13 @@ struct Qwen35LayerCommon {
     // makes the top-k operand a graph input. Set from
     // DecodePolicy::routing_source(), same as use_flash is set from the policy.
     RoutingSource            routing = RoutingSource::Router;
+    // DeltaNet output gate. Silu (default) is Qwen 3.5/3.6 and keeps the fused
+    // kernel; Qwen4 (qwen4exp) sets Sigmoid.
+    DeltaNetOutGate          dn_out_gate = DeltaNetOutGate::Silu;
+    // Prefill only: one mask for all attention layers, already F16 when
+    // use_flash (see build_gated_attention's shared_mask). Null ⇒ one per
+    // layer, registered by register_qwen35_prefill_masks (Qwen 3.6).
+    ggml_tensor*             prefill_mask = nullptr;
 };
 
 // ── Typed graph inputs ──────────────────────────────────────────────────────
@@ -91,6 +99,54 @@ void register_qwen35_prefill_masks(GraphInputSet& inputs, const Qwen35Config& cf
 // GatherIndicesInput, which has exactly one stride policy for this reason.
 void register_qwen35_decode_inputs(GraphInputSet& inputs, const Qwen35Config& cfg,
                                    uint32_t n_ctx_max, bool with_kv_write_indices);
+
+// ── The layer's two blocks, without the residual wiring (D1, 2026-12-05) ────
+//
+// build_qwen35_layer_{prefill,decode} below are `norm → mixer → add → norm →
+// FFN → add`. Qwen4 (qwen4exp) runs the SAME mixer and FFN but replaces both
+// norms and both residual adds with hyper-connections (4 residual streams,
+// layers/hyper_connection). So the two blocks are public and the residual
+// wiring stays with the caller: the plain-residual layer functions below call
+// these, in the same node order as before (gated byte-identical on Qwen 3.6
+// and qwen35), and a hyper-connection recipe wraps them its own way.
+//
+// Input `cur` is the already-normalised (or already-mixed) [n_embd, n_tokens]
+// block input; the return is the block output, before any residual add.
+
+// Token mixer: DeltaNet on SSM layers, gated attention on the rest.
+ggml_tensor* build_qwen35_mixer_prefill(
+    const Qwen35LayerCommon& c,
+    ggml_tensor*             cur,
+    const TransformerBlock&  blk,
+    ggml_tensor*             inp_pos,
+    uint32_t                 n_tokens,
+    uint32_t                 slot_idx,
+    uint32_t                 dn_idx,
+    int                      kv_idx,
+    uint32_t                 il);
+
+ggml_tensor* build_qwen35_mixer_decode(
+    const Qwen35LayerCommon&     c,
+    ggml_tensor*                 cur,
+    const TransformerBlock&      blk,
+    ggml_tensor*                 inp_pos,
+    ggml_tensor*                 kq_mask,
+    ggml_tensor*                 gather_indices,
+    ggml_tensor*                 kv_write_idx,   // nullable (set_rows write path)
+    const std::vector<uint32_t>& slots,
+    const std::vector<int32_t>&  positions,
+    uint32_t                     dn_idx,
+    int                          kv_idx,
+    uint32_t                     il);
+
+// The FFN seam: routed experts when c.moe_hp is non-null, dense SwiGLU when it
+// is null. Refuses fail-loud if that disagrees with cfg->is_moe().
+ggml_tensor* build_qwen35_ffn(
+    const Qwen35LayerCommon& c,
+    ggml_tensor*             cur,
+    const TransformerBlock&  blk,
+    Phase                    phase,
+    uint32_t                 il);
 
 // Prefill: all prompt tokens in one pass, single slot.
 ggml_tensor* build_qwen35_layer_prefill(

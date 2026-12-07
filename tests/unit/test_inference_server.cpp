@@ -8,13 +8,18 @@
 // file pins the matching logic that decides warm-vs-cold and which slot to reuse.
 //
 // Contract under test:
-//   - strict-prefix-append ONLY: a slot is reused iff its ENTIRE retained token
+//   - strict-prefix-append: a slot is reused iff its ENTIRE retained token
 //     stream is a prefix of the request AND strictly shorter than it. A shorter
-//     common prefix (divergence) is a MISS, never a partial rewind — that would
-//     corrupt overwrite-semantics recurrent state on hybrid recipes (CLAUDE.md).
+//     common prefix (divergence) is a MISS, never a blind partial rewind — that
+//     would corrupt overwrite-semantics recurrent state on hybrid recipes
+//     (CLAUDE.md). The one exception: a rewind to the slot's recorded
+//     prompt-end checkpoint, whose recurrent state was saved (P5).
 //   - longest match wins (most KV reused).
 //   - only FREE slots are eligible; active slots are skipped.
-//   - no match ⇒ first free slot, lcp 0 (cold). no free slot ⇒ {-1, 0}.
+//   - no match ⇒ cold (lcp 0) on the free slot cold_slot_pick chooses: an
+//     empty one first, else the one released longest ago — a side request
+//     never evicts the conversation while an older or empty slot is idle.
+//     no free slot ⇒ {-1, 0}.
 
 #include <thread>
 #include <vector>
@@ -109,15 +114,101 @@ TEST(WarmPrefixPick, ActiveMatchingSlotIsSkipped) {
     EXPECT_EQ(p.lcp, 0u);
 }
 
-TEST(WarmPrefixPick, NoFreeMatchFallsBackToFirstFree) {
-    // No free slot's resident is a prefix; fall back to the first FREE slot (1),
-    // cold. Slot 0 is busy and must not be chosen even though it matches.
+TEST(WarmPrefixPick, NoFreeMatchFallsBackToAFreeSlot) {
+    // No free slot's resident is a prefix: cold on a FREE slot. Slot 0 is busy
+    // and must not be chosen even though it matches; of the free ones the
+    // empty slot 2 goes before slot 1, which still holds a warm prefix.
     std::vector<Tokens> residents = {{10, 20, 30}, {7, 7}, {}};
     std::vector<char> active = {1, 0, 0};
     Pick p = InferenceServer::warm_prefix_pick(residents, active,
                                                {10, 20, 30, 40});
-    EXPECT_EQ(p.slot_id, 1);  // first free, not the busy match
+    EXPECT_EQ(p.slot_id, 2);  // empty and free, not the busy match
     EXPECT_EQ(p.lcp, 0u);
+}
+
+// The agent case (Qwen Code, 2026-12-06): slot 0 holds the conversation, just
+// released; a side request with its own system prompt and tools matches
+// nothing. It must go cold to the other slot, so the conversation's next turn
+// still hits — before, it took the first free slot and evicted slot 0.
+TEST(WarmPrefixPick, AColdSideRequestDoesNotEvictTheRecentConversation) {
+    std::vector<Tokens> residents = {{1, 2, 3, 4, 5, 6}, {9, 9}};
+    std::vector<uint64_t> last_used = {7, 3};   // slot 0 released last
+    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(2), {50, 51, 52},
+                                               {}, last_used);
+    EXPECT_EQ(p.slot_id, 1);
+    EXPECT_EQ(p.lcp, 0u);
+}
+
+TEST(ColdSlotPick, EmptyFirstThenLeastRecentlyReleased) {
+    using qinf::InferenceServer;
+    const std::vector<Tokens> warm3 = {{1}, {2}, {3}};
+    EXPECT_EQ(InferenceServer::cold_slot_pick(warm3, all_free(3), {5, 2, 9}), 1);
+    EXPECT_EQ(InferenceServer::cold_slot_pick({{1}, {}, {3}}, all_free(3), {1, 9, 2}), 1);  // empty wins
+    EXPECT_EQ(InferenceServer::cold_slot_pick(warm3, {0, 1, 0}, {5, 1, 9}), 0);              // busy skipped
+    EXPECT_EQ(InferenceServer::cold_slot_pick(warm3, all_free(3)), 0);                       // no ticks: first free
+    EXPECT_EQ(InferenceServer::cold_slot_pick(warm3, {1, 1, 1}, {1, 2, 3}), -1);             // none free
+}
+
+// ── Prompt-end checkpoint rewind (P5, 2026-12-06) ────────────────────────────
+// checkpoints[i] = BOS-free length of slot i's last prompt, where its recurrent
+// state was saved. A request that extends that prompt — but not the reply the
+// slot generated after it — reuses the slot up to the checkpoint, rewind set.
+
+TEST(WarmPrefixPick, CheckpointRewindsPastADivergentReply) {
+    // Prompt [10,20,30] (checkpoint 3), the slot then generated [77,78]. The
+    // next turn re-sends the reply re-tokenized as [70,71] — the stream
+    // diverges at 3, but the prompt still prefixes the request.
+    std::vector<Tokens> residents = {{10, 20, 30, 77, 78}};
+    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(1),
+                                               {10, 20, 30, 70, 71, 40}, {3});
+    EXPECT_EQ(p.slot_id, 0);
+    EXPECT_EQ(p.lcp, 3u);
+    EXPECT_TRUE(p.rewind);
+}
+
+TEST(WarmPrefixPick, WholeStreamHitNeedsNoRewind) {
+    // The reply re-tokenized identically: the whole stream is a prefix, longer
+    // than the checkpoint → append, no restore.
+    std::vector<Tokens> residents = {{10, 20, 30, 77, 78}};
+    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(1),
+                                               {10, 20, 30, 77, 78, 40}, {3});
+    EXPECT_EQ(p.lcp, 5u);
+    EXPECT_FALSE(p.rewind);
+}
+
+TEST(WarmPrefixPick, NoCheckpointKeepsDivergenceCold) {
+    // Same divergence, no checkpoint recorded (0) → cold, as before P5.
+    std::vector<Tokens> residents = {{10, 20, 30, 77, 78}};
+    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(1),
+                                               {10, 20, 30, 70, 71, 40}, {0});
+    EXPECT_EQ(p.lcp, 0u);
+    EXPECT_FALSE(p.rewind);
+}
+
+TEST(WarmPrefixPick, CheckpointNotAPrefixIsCold) {
+    // The request edits the prompt itself (30 → 31): nothing to rewind to.
+    std::vector<Tokens> residents = {{10, 20, 30, 77}};
+    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(1),
+                                               {10, 20, 31, 70}, {3});
+    EXPECT_EQ(p.lcp, 0u);
+}
+
+TEST(WarmPrefixPick, CheckpointEqualToRequestIsNotReused) {
+    // The request IS the old prompt (a retry): no suffix left to prefill → cold.
+    std::vector<Tokens> residents = {{10, 20, 30, 77}};
+    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(1),
+                                               {10, 20, 30}, {3});
+    EXPECT_EQ(p.lcp, 0u);
+}
+
+TEST(WarmPrefixPick, LongestReuseWinsAcrossRewindAndAppend) {
+    // Slot 0: whole-stream hit of 2. Slot 1: checkpoint hit of 3 → slot 1.
+    std::vector<Tokens> residents = {{10, 20}, {10, 20, 30, 77}};
+    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(2),
+                                               {10, 20, 30, 70, 40}, {0, 3});
+    EXPECT_EQ(p.slot_id, 1);
+    EXPECT_EQ(p.lcp, 3u);
+    EXPECT_TRUE(p.rewind);
 }
 
 // ── Warm conversational server: the pure routing classifier ──────────────────
@@ -127,6 +218,21 @@ TEST(WarmPrefixPick, NoFreeMatchFallsBackToFirstFree) {
 // model-on-Metal concern in tests/smoke/server_conversational_smoke.sh.
 
 using Route = InferenceServer::ConvRoute;
+
+// The MISS log's diagnostic: longest shared prefix with any retained stream,
+// busy slots included; -1 when none shares even the first token.
+TEST(ClosestResidentPrefix, LongestSharedPrefixAcrossAllSlots) {
+    const std::vector<std::vector<int32_t>> res = {{1, 2, 9}, {1, 2, 3, 4, 7}, {}};
+    auto m = InferenceServer::closest_resident_prefix(res, {1, 2, 3, 4, 5, 6});
+    EXPECT_EQ(m.slot_id, 1);
+    EXPECT_EQ(m.matched, 4u);
+    m = InferenceServer::closest_resident_prefix(res, {1, 2});  // request shorter
+    EXPECT_EQ(m.slot_id, 0);
+    EXPECT_EQ(m.matched, 2u);
+    m = InferenceServer::closest_resident_prefix(res, {8, 1, 2});
+    EXPECT_EQ(m.slot_id, -1);
+    EXPECT_EQ(m.matched, 0u);
+}
 
 TEST(ClassifyConversation, ModeOnNoIntentIsStateless) {
     // Mode on, but neither create sentinel nor a continue id → stateless

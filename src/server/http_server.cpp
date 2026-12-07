@@ -39,6 +39,7 @@
 #include "server_vision.h"
 #include "embedding_service.h"
 #include "tool_request.h"
+#include "tool_stream.h"
 #include "loader/tool_format.h"
 // Text prefix cache (server §1 decision A follow-on): the shipped, transparent,
 // content-keyed L2 PrefixLibrary wired into the TEXT prefill path — a recurring
@@ -271,6 +272,8 @@ public:
                   << std::endl;
         forward_pass_ = create_forward_pass(
             model_, &srv_meta, max_ctx_per_slot_, max_slots_, kv_type_);
+        prompt_checkpoints_.assign(max_slots_, {});
+        has_prompt_checkpoint_.assign(max_slots_, 0);
         
         scheduler_ = model_.get_scheduler();
 
@@ -534,8 +537,39 @@ public:
         }
 
         server.set_clear_slot([this](int slot_id) {
+            release_prompt_checkpoint(slot_id);
             forward_pass_->clear_slot(slot_id);
         });
+
+        // Prompt-end rewind for --chat-prefix-cache (P5, 2026-12-06): save every
+        // recurrent state of the slot after a prompt's prefill; a later turn
+        // that extends that prompt restores them and cuts the KV back to it.
+        // Wired unconditionally; the server consults it only with the cache on.
+        server.set_prompt_checkpoint(
+            [this](int slot_id, const std::vector<int32_t>& tokens, int start_pos,
+                   size_t checkpoint_at) {
+                qinf::InferenceServer::CheckpointedPrefill r{};
+                r.first_token = run_prefill(slot_id, tokens, start_pos,
+                                            static_cast<long>(checkpoint_at), &r.checkpoint_at);
+                return r;
+            },
+            [this](int slot_id, int rows) {
+                std::lock_guard<std::mutex> lock(model_mutex_);
+                if (!has_prompt_checkpoint_.at(slot_id))
+                    throw std::runtime_error(
+                        "slot " + std::to_string(slot_id) +
+                        ": prompt-end rewind expected a checkpoint, actual: none "
+                        "(server bookkeeping error)");
+                const std::vector<DeltaNetState*> states = forward_pass_->recurrent_states();
+                const auto& ids = prompt_checkpoints_.at(slot_id);
+                if (ids.size() != states.size())
+                    throw std::runtime_error(
+                        "slot " + std::to_string(slot_id) +
+                        ": prompt-end rewind expected " + std::to_string(states.size()) +
+                        " recurrent checkpoints, actual " + std::to_string(ids.size()));
+                for (size_t i = 0; i < states.size(); ++i) states[i]->restore(ids[i]);
+                forward_pass_->set_cache_pos(static_cast<uint32_t>(rows), slot_id);
+            });
 
         // Engine KV append position for a slot (= bos_count + materialized
         // tokens). The warm chat-prefix path (--chat-prefix-cache) appends a
@@ -677,7 +711,12 @@ private:
         slot_grammars_[slot_id] = std::move(grammar);  // null clears any prior grammar
     }
 
-    int run_prefill(int slot_id, const std::vector<int32_t>& tokens, int start_pos) {
+    // checkpoint_at >= 0 (the --chat-prefix-cache prompt-end checkpoint, P5):
+    // feed tokens[0, checkpoint_at) head-less, save every recurrent state of the
+    // slot, then prefill the rest with the head; *got = where it was saved. A
+    // recipe without feed_tokens saves at the end instead (*got = size).
+    int run_prefill(int slot_id, const std::vector<int32_t>& tokens, int start_pos,
+                    long checkpoint_at = -1, size_t* got = nullptr) {
         std::lock_guard<std::mutex> lock(model_mutex_);
 
         // ── Slot-hygiene invariant (fail-loud) ───────────────────────────────
@@ -730,18 +769,35 @@ private:
         }
         const std::vector<int32_t>& seq = prepend_bos ? with_bos : tokens;
 
-        ggml_backend_sched_reset(scheduler_);
-
-        // Use build_prefill_graph with slot_id
-        ggml_cgraph* gf = forward_pass_->build_prefill_graph(seq, start_pos, slot_id);
-        ggml_backend_sched_alloc_graph(scheduler_, gf);
-        forward_pass_->set_prefill_inputs(gf, seq, start_pos);
-        qinf::engine::require_compute_success(
-            ggml_backend_sched_graph_compute(scheduler_, gf), "server_prefill");
-        forward_pass_->advance_cache(seq.size(), slot_id);
+        // The engine's run_prefill, like the prefix-cache path below: the same
+        // build → alloc → inputs → compute → advance sequence this function used
+        // to spell out (byte-identical), plus chunked prefill for recipes that
+        // opt in (E2) — without it a 60 K Qwen4 prompt built one graph and
+        // aborted on GGML_ASSERT(n_nodes < size) (2026-12-06).
+        std::vector<float> logits;
+        if (checkpoint_at < 0) {
+            logits = forward_pass_->run_prefill(seq, start_pos, slot_id, scheduler_);
+        } else {
+            // seq carries the BOS tokens does not, so the cut shifts with it.
+            size_t cut = static_cast<size_t>(checkpoint_at) + (prepend_bos ? 1 : 0);
+            if (!forward_pass_->feed_tokens_supported() || cut >= seq.size()) cut = seq.size();
+            if (cut == seq.size()) {
+                logits = forward_pass_->run_prefill(seq, start_pos, slot_id, scheduler_);
+                save_prompt_checkpoint(slot_id);
+            } else {
+                if (cut > 0)
+                    forward_pass_->feed_tokens(
+                        std::vector<int32_t>(seq.begin(), seq.begin() + static_cast<long>(cut)),
+                        slot_id, scheduler_, start_pos);
+                save_prompt_checkpoint(slot_id);
+                logits = forward_pass_->run_prefill(
+                    std::vector<int32_t>(seq.begin() + static_cast<long>(cut), seq.end()),
+                    start_pos + static_cast<int>(cut), slot_id, scheduler_);
+            }
+            if (got) *got = cut - (prepend_bos && cut > 0 ? 1 : 0);
+        }
 
         // Sample first token
-        std::vector<float> logits = forward_pass_->get_output_logits(gf);
         size_t vocab_size = md.vocab_size;
         std::vector<float> last_token_logits(logits.end() - vocab_size, logits.end());
 
@@ -786,10 +842,10 @@ private:
         // Fail-loud ceiling guard (same shape as the text path), BEFORE touching
         // the KV cache — an over-ceiling prompt would overflow it.
         if (max_ctx_per_slot_ > 0 &&
-            static_cast<int>(full.size()) > max_ctx_per_slot_)
+            static_cast<int>(full.size()) >= max_ctx_per_slot_)
             throw std::runtime_error(
                 "slot " + std::to_string(slot_id) + ": prompt too large; expected: "
-                "<= " + std::to_string(max_ctx_per_slot_) + " tokens, actual: " +
+                "<= " + std::to_string(max_ctx_per_slot_ - 1) + " tokens, actual: " +
                 std::to_string(full.size()));
 
         const uint32_t slot = static_cast<uint32_t>(slot_id);
@@ -1034,6 +1090,32 @@ private:
     std::vector<std::string> vocab_;
     ggml_backend_sched_t scheduler_;
     std::mutex model_mutex_;  // Protects all model operations
+
+    // Per slot: the prompt-end checkpoint ids, one per recurrent_states() entry
+    // in order (empty for a KV-only recipe, which still has a checkpoint: its
+    // rewind is set_cache_pos alone — hence the separate flag).
+    std::vector<std::vector<CheckpointId>> prompt_checkpoints_;
+    std::vector<char> has_prompt_checkpoint_;
+
+    // Caller holds model_mutex_.
+    void save_prompt_checkpoint(int slot_id) {
+        release_prompt_checkpoint(slot_id);
+        auto& ids = prompt_checkpoints_.at(slot_id);
+        for (DeltaNetState* st : forward_pass_->recurrent_states())
+            ids.push_back(st->checkpoint(slot_id));
+        has_prompt_checkpoint_.at(slot_id) = 1;
+    }
+
+    void release_prompt_checkpoint(int slot_id) {
+        if (slot_id < 0 || static_cast<size_t>(slot_id) >= prompt_checkpoints_.size()) return;
+        auto& ids = prompt_checkpoints_[slot_id];
+        if (!ids.empty()) {
+            const std::vector<DeltaNetState*> states = forward_pass_->recurrent_states();
+            for (size_t i = 0; i < ids.size() && i < states.size(); ++i) states[i]->release(ids[i]);
+            ids.clear();
+        }
+        has_prompt_checkpoint_[slot_id] = 0;
+    }
     const ChatTemplate* chat_template_ = nullptr;  // F6: arch-registered renderer
     const qinf::tools::ToolFormat* tool_format_ = nullptr;  // by the GGUF template's hash; null = no tools
     std::string tool_template_sha16_;
@@ -1092,8 +1174,61 @@ static std::string render_chat(const json& messages, const ChatTemplate* tmpl,
         history.push_back(ChatMessage{
             msg.value("role", "user"),
             chat_content_to_text(msg.contains("content") ? msg["content"] : json())});
+        // Read only by a template that re-renders past reasoning (Qwen4).
+        if (msg.contains("reasoning_content") && msg["reasoning_content"].is_string())
+            history.back().reasoning = msg["reasoning_content"].get<std::string>();
     }
     return tmpl->render(history, /*add_assistant_prompt=*/true, enable_thinking);
+}
+
+// A reply that starts INSIDE the reasoning block (the chat template's
+// generation prompt opened it — ChatTemplate::opens_reasoning, Qwen4): the
+// text up to the first "</think>" is reasoning_content, the rest the content.
+// Fed piece by piece for a stream; a "</think>" split across pieces is held
+// back until it resolves. With no closer (the reply hit max_tokens inside its
+// reasoning) everything is reasoning.
+struct ReasoningSplit {
+    bool inside = false;
+    std::string held;
+    // Appends this piece's reasoning and content parts to the two outputs.
+    void feed(const std::string& piece, std::string& reasoning, std::string& content) {
+        if (!inside) { content += piece; return; }
+        held += piece;
+        static const std::string closer = "</think>";
+        const size_t at = held.find(closer);
+        if (at != std::string::npos) {
+            reasoning += held.substr(0, at);
+            content += held.substr(at + closer.size());
+            held.clear();
+            inside = false;
+            return;
+        }
+        size_t keep = 0;   // the longest tail that is a prefix of the closer
+        for (size_t k = std::min(held.size(), closer.size() - 1); k > 0; --k)
+            if (held.compare(held.size() - k, k, closer, 0, k) == 0) { keep = k; break; }
+        reasoning += held.substr(0, held.size() - keep);
+        held.erase(0, held.size() - keep);
+    }
+    void finish(std::string& reasoning) { reasoning += held; held.clear(); }
+};
+
+// The non-streamed plain chat message: Gemma 4 channel framing stripped; a
+// reply that started inside its reasoning split into reasoning_content and
+// content, each trimmed (the template trims both when it re-renders them).
+static json plain_message(const std::string& output, bool reasoning_opened) {
+    const std::string text = ChannelFilter::strip(output);
+    if (!reasoning_opened) return {{"role", "assistant"}, {"content", text}};
+    const auto trim = [](const std::string& t) {
+        const size_t b = t.find_first_not_of(" \t\n\r");
+        return b == std::string::npos ? std::string() : t.substr(b, t.find_last_not_of(" \t\n\r") - b + 1);
+    };
+    ReasoningSplit split{true, {}};
+    std::string reasoning, content;
+    split.feed(text, reasoning, content);
+    split.finish(reasoning);
+    json m = {{"role", "assistant"}, {"content", trim(content)}};
+    if (!trim(reasoning).empty()) m["reasoning_content"] = trim(reasoning);
+    return m;
 }
 
 // Image-aware variant of render_chat. For every message carrying an image_url
@@ -1185,8 +1320,6 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
             return;
         }
 
-        std::cout << "Received prompt: " << prompt << std::endl;
-        std::cout << "Received prompt End" << std::endl;
 
         auto inf_req = std::make_shared<qinf::InferenceRequest>();
         inf_req->prompt = prompt;
@@ -1249,7 +1382,6 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
 
         if (stream) {
             // SSE streaming response
-            res.set_header("Content-Type", "text/event-stream");
             res.set_header("Cache-Control", "no-cache");
             res.set_header("Connection", "keep-alive");
             res.set_header("X-Accel-Buffering", "no");  // Disable nginx buffering
@@ -1262,6 +1394,11 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                     // across tokens, so it must be fed token-by-token, not stripped
                     // per token. Inert for non-Gemma-4 models.
                     ChannelFilter channel_filter;
+                    // Bytes of a character not yet complete: a token can end
+                    // inside one (an emoji spans byte tokens), and a JSON string
+                    // must not — dump() throws, and uncaught on this HTTP thread
+                    // it terminated the server (found 2026-12-06).
+                    std::string utf8_carry;
                     while (true) {
                         int token_id = inf_req->token_queue->pop_blocking();
 
@@ -1276,8 +1413,11 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                             return false;  // Stop
                         }
 
-                        std::string token_text =
-                            channel_filter.feed(inference.decode_token(token_id));
+                        utf8_carry += inference.decode_token(token_id);
+                        const size_t whole = utf8_carry.size() - qinf::server::utf8_incomplete_tail(utf8_carry);
+                        if (whole == 0) continue;
+                        std::string token_text = channel_filter.feed(utf8_carry.substr(0, whole));
+                        utf8_carry.erase(0, whole);
                         if (token_text.empty()) continue;  // suppressed (thought / marker)
 
                         json chunk = {
@@ -1289,7 +1429,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                             }}}
                         };
                         
-                        std::string sse = "data: " + chunk.dump() + "\n\n";
+                        std::string sse = "data: " + chunk.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
                         if (!sink.write(sse.c_str(), sse.size())) {
                             // Client disconnected
                             inf_req->cancelled = true;
@@ -1422,6 +1562,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
         }
 
         auto inf_req = std::make_shared<qinf::InferenceRequest>();
+        bool reasoning_opened = false;   // plain text chat only (ReasoningSplit)
         if (wants_image) {
             // Capability gate (fail-loud, CLAUDE.md): a text-only model cannot
             // consume image input — name the field, the expected capability, and
@@ -1509,6 +1650,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
             inf_req->prompt = render_chat(body["messages"],
                                           integration.chat_template(),
                                           enable_thinking);
+            reasoning_opened = integration.chat_template()->opens_reasoning(enable_thinking);
             // Mark a LEADING system message as the cacheable prefix (no-op unless
             // --prefix-cache is wired). Rendered with the SAME thinking flag so it
             // stays a byte-aligned token-prefix of the full render. Only a system
@@ -1523,8 +1665,6 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                         integration.render_system_prefix(system_content, enable_thinking);
             }
         }
-        std::cout << "Received prompt: " << inf_req->prompt << std::endl;
-        std::cout << "Received prompt End" << std::endl;
         inf_req->skip_template = true;  // already fully <|im_start|>-rendered
         inf_req->max_tokens = body.value("max_tokens", 1024);
         // Conversation continuation handle (--conversational). 'new' starts a
@@ -1569,6 +1709,36 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
         const long created = static_cast<long>(std::time(nullptr));
         const bool stream = body.value("stream", false);
 
+        // stream_options (docs/plan-streamed-tool-calls.md S4): include_usage
+        // adds a final usage chunk; any other key is refused by name, not
+        // ignored, and so is stream_options without stream (as OpenAI does).
+        bool include_usage = false;
+        if (body.contains("stream_options") && !body["stream_options"].is_null()) {
+            const json& so = body["stream_options"];
+            std::string why;
+            if (!stream) {
+                why = "'stream_options': expected absent unless stream is true, actual: present";
+            } else if (!so.is_object()) {
+                why = "'stream_options': expected an object, actual: " + std::string(so.type_name());
+            } else {
+                for (auto it = so.begin(); it != so.end() && why.empty(); ++it) {
+                    if (it.key() != "include_usage")
+                        why = "'stream_options." + it.key() +
+                              "': expected absent (only include_usage is served), actual: present";
+                    else if (!it.value().is_boolean())
+                        why = "'stream_options.include_usage': expected a boolean, actual: " +
+                              std::string(it.value().type_name());
+                    else
+                        include_usage = it.value().get<bool>();
+                }
+            }
+            if (!why.empty()) {
+                res.status = 400;
+                res.set_content(json({{"error", why}}).dump(), "application/json");
+                return;
+            }
+        }
+
         if (!inference.submit(inf_req)) {
             res.status = 503;
             res.set_content(json({{"error", inf_req->error_message.empty()
@@ -1579,32 +1749,59 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
         }
 
         if (stream) {
-            res.set_header("Content-Type", "text/event-stream");
             res.set_header("Cache-Control", "no-cache");
             res.set_header("Connection", "keep-alive");
             res.set_header("X-Accel-Buffering", "no");
 
+            // A streamed tool request (docs/plan-streamed-tool-calls.md):
+            // reasoning and content stream live, calls go out whole once the
+            // reply is parsed. The request outlives this handler (the provider
+            // runs after it returns), so it is held by the lambda.
+            std::shared_ptr<qinf::server::ToolRequest> stream_tools;
+            if (tool_req) stream_tools = std::make_shared<qinf::server::ToolRequest>(*tool_req);
+            const qinf::tools::ToolFormat* fmt = tool_req ? integration.tool_format() : nullptr;
+
             res.set_chunked_content_provider(
                 "text/event-stream",
-                [inf_req, &inference, model_name, created](size_t /*offset*/, httplib::DataSink& sink) {
+                [inf_req, &inference, model_name, created, reasoning_opened, include_usage,
+                 stream_tools, fmt](size_t /*offset*/, httplib::DataSink& sink) {
                     // One stateful channel filter per stream (mirrors the CLI's
                     // per-turn instance): the <|channel> thought-channel span lives
                     // across tokens, so it must be fed token-by-token. Inert for
                     // non-Gemma-4 models.
                     ChannelFilter channel_filter;
-                    // First chunk announces the assistant role (OpenAI convention).
-                    json head = {
-                        {"object", "chat.completion.chunk"},
-                        {"created", created},
-                        {"model", model_name},
-                        {"choices", {{
-                            {"index", 0},
-                            {"delta", {{"role", "assistant"}}},
-                            {"finish_reason", nullptr}
-                        }}}
+                    // Qwen4: the reply starts inside its reasoning block, streamed
+                    // as reasoning_content deltas up to "</think>".
+                    ReasoningSplit split{reasoning_opened, {}};
+                    std::string utf8_carry;
+                    // A tool request instead splits by its format's own parse
+                    // (raw text: the parser reads Gemma's channels itself).
+                    std::unique_ptr<qinf::server::ToolStream> tool_stream;
+                    if (stream_tools)
+                        tool_stream = std::make_unique<qinf::server::ToolStream>(*fmt, stream_tools->chat);
+                    const auto sse = [&](const json& delta, const json& finish) {
+                        const json chunk = {
+                            {"object", "chat.completion.chunk"},
+                            {"created", created},
+                            {"model", model_name},
+                            {"choices", {{{"index", 0}, {"delta", delta}, {"finish_reason", finish}}}}
+                        };
+                        return "data: " + chunk.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
                     };
-                    std::string s = "data: " + head.dump() + "\n\n";
-                    if (!sink.write(s.c_str(), s.size())) { inf_req->cancelled = true; return false; }
+                    const auto send = [&](const std::string& s) {
+                        if (s.empty() || sink.write(s.c_str(), s.size())) return true;
+                        inf_req->cancelled = true;
+                        return false;
+                    };
+                    const auto parts = [&](const std::string& reasoning, const std::string& content) {
+                        std::string out;
+                        if (!reasoning.empty()) out += sse({{"reasoning_content", reasoning}}, nullptr);
+                        if (!content.empty()) out += sse({{"content", content}}, nullptr);
+                        return out;
+                    };
+
+                    // First chunk announces the assistant role (OpenAI convention).
+                    if (!send(sse({{"role", "assistant"}}, nullptr))) return false;
 
                     while (true) {
                         int token_id = inf_req->token_queue->pop_blocking();
@@ -1620,52 +1817,109 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                                     {"type", inf_req->error_status == 503 ? "server_error"
                                                                           : "invalid_request_error"}
                                 }}};
-                                payload = "data: " + err.dump() + "\n\ndata: [DONE]\n\n";
+                                payload = "data: " + err.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\ndata: [DONE]\n\n";
+                                sink.write(payload.c_str(), payload.size());
+                                sink.done();
+                                return false;
+                            }
+                            std::cout << "=========Qwenium Response===========" << std::endl;
+                            std::cout << inf_req->output_text << std::endl;
+                            std::cout << "=========Qwenium Response End===========" << std::endl;
+
+                            json finish_reason = inf_req->finish_reason;
+                            if (tool_stream) {
+                                // The non-streamed 502 cases, as one error event
+                                // (S3): no tool_calls delta for a failed reply.
+                                qinf::server::StreamDelta rest;
+                                qinf::tools::ParsedReply reply;
+                                std::string why;
+                                try {
+                                    reply = tool_stream->finish(inf_req->output_text, rest);
+                                } catch (const qinf::tools::ToolCallError& e) {
+                                    why = e.what();
+                                }
+                                if (why.empty())
+                                    why = qinf::server::tool_choice_violation(reply, *stream_tools,
+                                                                              inf_req->finish_reason);
+                                if (!why.empty()) {
+                                    json err = {{"error", {
+                                        {"message", "tool call: " + why},
+                                        {"type", "tool_call_error"},
+                                        {"raw_output", inf_req->output_text},
+                                        {"finish_reason", inf_req->finish_reason}
+                                    }}};
+                                    payload = "data: " + err.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\ndata: [DONE]\n\n";
+                                    sink.write(payload.c_str(), payload.size());
+                                    sink.done();
+                                    return false;
+                                }
+                                payload += parts(rest.reasoning, rest.content);
+                                for (size_t i = 0; i < reply.calls.size(); ++i) {
+                                    json call = qinf::server::tool_call_json(reply.calls[i],
+                                                                             qinf::server::new_tool_call_id());
+                                    call["index"] = i;
+                                    payload += sse({{"tool_calls", json::array({call})}}, nullptr);
+                                }
+                                if (!reply.calls.empty()) finish_reason = "tool_calls";
                             } else {
+                                // Reasoning held back on a possible "</think>" prefix.
+                                std::string rest;
+                                split.finish(rest);
+                                payload += parts(rest, "");
+                            }
 
-                                std::cout << "=========Qwenium Response===========" << std::endl;
-                                std::cout << inf_req->output_text << std::endl;
-                                std::cout << "=========Qwenium Response End===========" << std::endl;
-
-                                json tail = {
+                            json tail = {
+                                {"object", "chat.completion.chunk"},
+                                {"created", created},
+                                {"model", model_name},
+                                {"choices", {{
+                                    {"index", 0},
+                                    {"delta", json::object()},
+                                    {"finish_reason", finish_reason}
+                                }}}
+                            };
+                            // Echo the conversation handle on the terminal
+                            // chunk so a streaming client can continue.
+                            if (!inf_req->conversation_id.empty())
+                                tail["conversation_id"] = inf_req->conversation_id;
+                            payload += "data: " + tail.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
+                            if (include_usage) {
+                                const json usage_chunk = {
                                     {"object", "chat.completion.chunk"},
                                     {"created", created},
                                     {"model", model_name},
-                                    {"choices", {{
-                                        {"index", 0},
-                                        {"delta", json::object()},
-                                        {"finish_reason", inf_req->finish_reason}
-                                    }}}
+                                    {"choices", json::array()},
+                                    {"usage", {
+                                        {"prompt_tokens", inf_req->prompt_tokens},
+                                        {"completion_tokens", inf_req->completion_tokens},
+                                        {"total_tokens", inf_req->prompt_tokens + inf_req->completion_tokens}
+                                    }}
                                 };
-                                // Echo the conversation handle on the terminal
-                                // chunk so a streaming client can continue.
-                                if (!inf_req->conversation_id.empty())
-                                    tail["conversation_id"] = inf_req->conversation_id;
-                                payload = "data: " + tail.dump() + "\n\ndata: [DONE]\n\n";
+                                payload += "data: " + usage_chunk.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
                             }
+                            payload += "data: [DONE]\n\n";
                             sink.write(payload.c_str(), payload.size());
                             sink.done();
                             return false;
                         }
 
-                        std::string token_text =
-                            channel_filter.feed(inference.decode_token(token_id));
-                        if (token_text.empty()) continue;  // suppressed (thought / marker)
-                        json chunk = {
-                            {"object", "chat.completion.chunk"},
-                            {"created", created},
-                            {"model", model_name},
-                            {"choices", {{
-                                {"index", 0},
-                                {"delta", {{"content", token_text}}},
-                                {"finish_reason", nullptr}
-                            }}}
-                        };
-                        std::string sse = "data: " + chunk.dump() + "\n\n";
-                        if (!sink.write(sse.c_str(), sse.size())) {
-                            inf_req->cancelled = true;
-                            return false;
+                        if (tool_stream) {
+                            const qinf::server::StreamDelta d =
+                                tool_stream->feed(inference.decode_token(token_id));
+                            if (!send(parts(d.reasoning, d.content))) return false;
+                            continue;
                         }
+                        // A character split across tokens waits for its last byte
+                        // (see the completions stream above).
+                        utf8_carry += inference.decode_token(token_id);
+                        const size_t whole = utf8_carry.size() - qinf::server::utf8_incomplete_tail(utf8_carry);
+                        if (whole == 0) continue;
+                        std::string token_text = channel_filter.feed(utf8_carry.substr(0, whole));
+                        utf8_carry.erase(0, whole);
+                        if (token_text.empty()) continue;  // suppressed (thought / marker)
+                        std::string reasoning_part, content_part;
+                        split.feed(token_text, reasoning_part, content_part);
+                        if (!send(parts(reasoning_part, content_part))) return false;
                     }
                     return true;
                 },
@@ -1711,21 +1965,10 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                     bad_gateway(std::string("tool call: ") + e.what());
                     return;
                 }
-                if ((tool_req->choice == qinf::server::ToolChoice::Required ||
-                     tool_req->choice == qinf::server::ToolChoice::Named) && reply.calls.empty()) {
-                    bad_gateway(std::string("tool call: tool_calls: expected a call (tool_choice is ") +
-                                (tool_req->choice == qinf::server::ToolChoice::Named ? "\"" + tool_req->named + "\"" : "\"required\"") +
-                                "), actual: none" + (inf_req->finish_reason == "length" ? " (the reply hit max_tokens)" : ""));
-                    return;
-                }
-                if (tool_req->choice == qinf::server::ToolChoice::Named && reply.calls[0].name != tool_req->named) {
-                    bad_gateway("tool call: tool_calls[0].name: expected \"" + tool_req->named + "\", actual: \"" +
-                                reply.calls[0].name + "\"");
-                    return;
-                }
-                if (tool_req->choice == qinf::server::ToolChoice::None && !reply.calls.empty()) {
-                    bad_gateway("tool call: tool_calls[0]: expected no call (tool_choice is \"none\"), actual: a call to " +
-                                reply.calls[0].name);
+                const std::string violation =
+                    qinf::server::tool_choice_violation(reply, *tool_req, inf_req->finish_reason);
+                if (!violation.empty()) {
+                    bad_gateway("tool call: " + violation);
                     return;
                 }
                 json response = {
@@ -1752,8 +1995,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                     {"index", 0},
                     // Strip Gemma 4 channel framing once over the full assembled
                     // text (stateful; see normalize_output). Inert otherwise.
-                    {"message", {{"role", "assistant"},
-                                 {"content", ChannelFilter::strip(inf_req->output_text)}}},
+                    {"message", plain_message(inf_req->output_text, reasoning_opened)},
                     {"finish_reason", inf_req->finish_reason}
                 }}},
                 {"usage", {

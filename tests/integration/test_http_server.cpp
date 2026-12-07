@@ -822,8 +822,26 @@ TEST_F(HttpServerTest, OversizedPromptFailsLoud) {
     ASSERT_TRUE(body.contains("error"));
     std::string err = body["error"];
     EXPECT_NE(err.find("prompt too large"), std::string::npos);
-    EXPECT_NE(err.find("64"), std::string::npos);   // expected ceiling
+    EXPECT_NE(err.find("63"), std::string::npos);   // expected ceiling: 64 less a row for the reply
     EXPECT_NE(err.find("200"), std::string::npos);  // actual count
+}
+
+// A prompt that fills the context exactly leaves no row for the reply: refused
+// up front, not prefilled and then failed on the first decode row. One token
+// fewer is served.
+TEST_F(HttpServerTest, PromptFillingTheContextIsRefused) {
+    auto client = get_client();
+    auto post = [&](size_t n) {
+        json request = {{"prompt", std::string(n, 'a')}, {"max_tokens", 1}, {"stream", false}};
+        return client.Post("/v1/completions", request.dump(), "application/json");
+    };
+    auto full = post(64);                 // config.max_context
+    ASSERT_TRUE(full);
+    EXPECT_EQ(full->status, 413);
+    EXPECT_NE(full->body.find("expected: <= 63 tokens, actual: 64"), std::string::npos) << full->body;
+    auto fits = post(63);
+    ASSERT_TRUE(fits);
+    EXPECT_EQ(fits->status, 200) << fits->body;
 }
 
 // =============================================================================

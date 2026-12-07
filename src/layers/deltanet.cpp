@@ -46,7 +46,8 @@ ggml_tensor* build_deltanet_layer(
     int             conv_channels,
     int             conv_kernel,
     float           rms_norm_eps,
-    int             il)
+    int             il,
+    DeltaNetOutGate out_gate)
 {
     const int64_t n_seq_tokens = static_cast<int64_t>(n_tokens);
     const int64_t n_seqs       = 1;
@@ -208,7 +209,14 @@ ggml_tensor* build_deltanet_layer(
     // patches/0002 (CPU) and patches/0003 (Metal). The Metal supports_op
     // gate routes back to the CPU forward if any precondition fails.
     ggml_tensor* z_4d  = ggml_reshape_4d(ctx, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs);
-    ggml_tensor* gated = ggml_deltanet_post_state(ctx, output, z_4d, w_norm, rms_norm_eps);
+    ggml_tensor* gated = nullptr;
+    if (out_gate == DeltaNetOutGate::Silu) {
+        gated = ggml_deltanet_post_state(ctx, output, z_4d, w_norm, rms_norm_eps);
+    } else {
+        // Qwen4: same norm, sigmoid gate. Unfused — the patched kernel is silu-only.
+        ggml_tensor* normed = ggml_mul(ctx, ggml_rms_norm(ctx, output, rms_norm_eps), w_norm);
+        gated = ggml_mul(ctx, normed, ggml_sigmoid(ctx, z_4d));
+    }
     dn_set_name(gf, gated, "dn_gated", il);
 
     // ── 8. Output projection ─────────────────────────────────────────────────
@@ -279,7 +287,7 @@ ggml_tensor* DeltaNetLayer::build_prefill(
         n_embd, hp_.d_inner,
         hp_.head_k_dim, hp_.num_k_heads, hp_.num_v_heads, hp_.head_v_dim,
         hp_.conv_channels, hp_.conv_kernel, hp_.rms_norm_eps,
-        static_cast<int>(dn_idx));
+        static_cast<int>(dn_idx), hp_.out_gate);
 }
 
 ggml_tensor* DeltaNetLayer::build_decode(

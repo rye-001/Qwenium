@@ -8,6 +8,7 @@
 
 #include "engine/decode_step.h"
 #include "engine/model.h"
+#include "prompt_budget.h"
 #include "../loader/tokenizer.h"
 #include "../models/forward_pass_base.h"
 #include "../models/model_registry.h"
@@ -149,6 +150,10 @@ int run_session(Model& model, const CliArgs& args,
         tokens = tok->encode(args.prompt);
         if (meta.add_bos_token && meta.bos_token_id >= 0)
             tokens.insert(tokens.begin(), meta.bos_token_id);
+        // Refuse an oversized prompt before prefilling it (see prompt_budget.h).
+        // The resume path above has no prompt: its span is bounded by
+        // feed_tokens' own KV-cache overflow check.
+        require_prompt_fits(tokens.size(), args.context_length);
         gen_start = static_cast<uint32_t>(tokens.size());
 
         std::vector<float> logits = fp->run_prefill(tokens, 0, /*slot=*/0, sched);

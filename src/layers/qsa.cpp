@@ -1,0 +1,182 @@
+#include "qsa.h"
+
+#include "../graph_inputs/qsa_plan_input.h"
+
+#include <cmath>
+#include <cstdio>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include <algorithm>
+
+namespace {
+
+// Queries per flash_attn_ext_rows call (see step 5).
+constexpr int64_t kAttnChunk = 128;
+
+void name_q(ggml_tensor* t, const char* base, int il) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%s.%d", base, il);
+    ggml_set_name(t, buf);
+}
+
+ggml_tensor* input(ggml_context* ctx, ggml_cgraph* gf, ggml_type type, int64_t n0, int64_t n1, const char* name) {
+    ggml_tensor* t = n1 > 0 ? ggml_new_tensor_2d(ctx, type, n0, n1) : ggml_new_tensor_1d(ctx, type, n0);
+    ggml_set_input(t);
+    ggml_set_name(t, name);
+    ggml_build_forward_expand(gf, t);
+    return t;
+}
+
+// [ne0, rows] 2-D view of a [ne0, n_ctx_max, n_slots] cache tensor.
+ggml_tensor* flat_rows(ggml_context* ctx, ggml_tensor* cache) {
+    return ggml_view_2d(ctx, cache, cache->ne[0], cache->ne[1] * cache->ne[2], cache->nb[1], 0);
+}
+
+}  // namespace
+
+QsaPlanTensors build_qsa_plan_tensors(ggml_context* ctx, ggml_cgraph* gf, const QsaStepPlan& p)
+{
+    QsaPlanTensors t;
+    t.kpool = p.kpool; t.n_new = p.n_new; t.n_pool = p.n_pool; t.n_top = p.n_top; t.n_tokens = p.n_tokens;
+    const int64_t T = p.n_tokens;
+    t.step_rows = input(ctx, gf, GGML_TYPE_I64, T, 0, "qsa_step_rows");
+    t.tail_rows = input(ctx, gf, GGML_TYPE_I32, p.tail_len, T, "qsa_tail_rows");
+    t.tail_mask = input(ctx, gf, GGML_TYPE_F16, p.tail_len, T, "qsa_tail_mask");
+    if (p.n_new > 0) {
+        t.new_members = input(ctx, gf, GGML_TYPE_I32, static_cast<int64_t>(p.kpool) * p.n_new, 0, "qsa_new_members");
+        t.new_rep     = input(ctx, gf, GGML_TYPE_I64, p.n_new, 0, "qsa_new_rep");
+        t.new_pos     = input(ctx, gf, GGML_TYPE_I32, static_cast<int64_t>(p.n_pos) * p.n_new, 0, "qsa_new_pos");
+    }
+    if (p.n_pool > 0) {
+        t.pool_rep     = input(ctx, gf, GGML_TYPE_I32, p.n_pool, 0, "qsa_pool_rep");
+        t.pool_members = input(ctx, gf, GGML_TYPE_I32, p.kpool, p.n_pool, "qsa_pool_members");
+        t.pool_mask    = input(ctx, gf, GGML_TYPE_F16, p.n_pool, T, "qsa_pool_mask");
+    }
+    return t;
+}
+
+ggml_tensor* build_qsa_attention(ggml_context* ctx, ggml_cgraph* gf, ggml_tensor* x,
+                                 const QsaAttnWeights& w, const QsaAttnParams& hp,
+                                 ggml_tensor* kv_k, ggml_tensor* kv_v,
+                                 ggml_tensor* idx_k, ggml_tensor* idx_v,
+                                 const QsaPlanTensors& plan, ggml_tensor* inp_pos, int il)
+{
+    const int64_t d = hp.n_embd_head, H = hp.n_head, Hkv = hp.n_head_kv;
+    const int64_t T = x->ne[1];
+    const int64_t di = hp.idx_dim, Hi = hp.idx_heads;
+    const int64_t kp = plan.kpool;
+    if (T != plan.n_tokens)
+        throw std::runtime_error("build_qsa_attention: x tokens expected plan.n_tokens (" + std::to_string(plan.n_tokens) +
+                                 "), actual " + std::to_string(T) + " (layer " + std::to_string(il) + ")");
+    if (kv_k->ne[0] != d * Hkv || idx_k->ne[0] != di)
+        throw std::runtime_error("build_qsa_attention: cache rows expected kv " + std::to_string(d * Hkv) + " / idx " +
+                                 std::to_string(di) + ", actual " + std::to_string(kv_k->ne[0]) + " / " +
+                                 std::to_string(idx_k->ne[0]) + " (layer " + std::to_string(il) + ")");
+
+    // ── 1. Gated attention prologue (as build_gated_attention) ──────────────
+    ggml_tensor* qfull = ggml_mul_mat(ctx, w.q, x);                                   // [2·H·d, T]
+    const size_t es = ggml_element_size(qfull);
+    ggml_tensor* Q = ggml_view_3d(ctx, qfull, d, H, T, es * d * 2, es * d * 2 * H, 0);
+    Q = ggml_mul(ctx, ggml_rms_norm(ctx, Q, hp.rms_eps), w.q_norm);
+    ggml_tensor* gate = ggml_cont_2d(ctx, ggml_view_3d(ctx, qfull, d, H, T, es * d * 2, es * d * 2 * H, es * d), d * H, T);
+    ggml_tensor* K = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w.k, x), d, Hkv, T);
+    K = ggml_mul(ctx, ggml_rms_norm(ctx, K, hp.rms_eps), w.k_norm);
+    ggml_tensor* V = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w.v, x), d, Hkv, T);
+    Q = build_rope_gated(ctx, Q, inp_pos, hp.n_rot, hp.context_length, hp.freq_base, hp.mrope);
+    K = build_rope_gated(ctx, K, inp_pos, hp.n_rot, hp.context_length, hp.freq_base, hp.mrope);
+
+    // ── 2. KV write by absolute row ─────────────────────────────────────────
+    ggml_tensor* k_all = ggml_set_rows(ctx, flat_rows(ctx, kv_k), ggml_reshape_2d(ctx, K, d * Hkv, T), plan.step_rows);
+    ggml_tensor* v_all = ggml_set_rows(ctx, flat_rows(ctx, kv_v), ggml_reshape_2d(ctx, V, d * Hkv, T), plan.step_rows);
+    ggml_build_forward_expand(gf, k_all);
+    ggml_build_forward_expand(gf, v_all);
+
+    // ── 3. Indexer cache: raw keys, then pool the blocks this step completes
+    ggml_tensor* k_raw  = ggml_mul_mat(ctx, w.idx_k, x);                              // [di, T]
+    ggml_tensor* ik_all = ggml_set_rows(ctx, flat_rows(ctx, idx_k), k_raw, plan.step_rows);
+    ggml_build_forward_expand(gf, ik_all);
+    ggml_tensor* iv_all = flat_rows(ctx, idx_v);
+    if (plan.n_new > 0) {
+        ggml_tensor* mem = ggml_get_rows(ctx, ik_all, plan.new_members);              // [di, kp·n_new]
+        mem = ggml_reshape_3d(ctx, mem, di, kp, plan.n_new);
+        ggml_tensor* pooled = nullptr;
+        for (int64_t k = 0; k < kp; ++k) {
+            ggml_tensor* s = ggml_view_2d(ctx, mem, di, plan.n_new, mem->nb[2], k * mem->nb[1]);
+            pooled = pooled ? ggml_add(ctx, pooled, s) : ggml_cont(ctx, s);
+        }
+        pooled = ggml_scale(ctx, pooled, 1.0f / static_cast<float>(kp));
+        pooled = ggml_mul(ctx, ggml_rms_norm(ctx, pooled, hp.rms_eps), w.idx_k_norm);
+        pooled = build_rope_gated(ctx, ggml_reshape_3d(ctx, pooled, di, 1, plan.n_new), plan.new_pos,
+                                  hp.n_rot, hp.context_length, hp.freq_base, hp.mrope);
+        iv_all = ggml_set_rows(ctx, iv_all, ggml_reshape_2d(ctx, pooled, di, plan.n_new), plan.new_rep);
+        ggml_build_forward_expand(gf, iv_all);
+    }
+
+    // ── 4. Score visible blocks, keep the top ones, add the tail ────────────
+    ggml_tensor* sel_rows = plan.tail_rows;                                           // I32 [n_sel, T]
+    ggml_tensor* sel_mask = ggml_cast(ctx, plan.tail_mask, GGML_TYPE_F32);            // F32 [n_sel, T]
+    if (plan.n_pool > 0) {
+        ggml_tensor* pk = ggml_reshape_3d(ctx, ggml_get_rows(ctx, iv_all, plan.pool_rep), di, 1, plan.n_pool);
+        ggml_tensor* qi = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w.idx_q, x), di, Hi, T);
+        qi = ggml_mul(ctx, ggml_rms_norm(ctx, qi, hp.rms_eps), w.idx_q_norm);
+        qi = build_rope_gated(ctx, qi, inp_pos, hp.n_rot, hp.context_length, hp.freq_base, hp.mrope);
+        // Uniform head weights 1/sqrt(d): the reference sums the rectified head scores.
+        ggml_tensor* hw = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, Hi, T),
+                                    1.0f / std::sqrt(static_cast<float>(di)));
+        ggml_tensor* score = ggml_lightning_indexer(ctx, qi, pk, hw, plan.pool_mask);  // [n_pool, T]
+        name_q(score, "qsa_score", il);
+
+        ggml_tensor* top = ggml_top_k(ctx, score, plan.n_top);                       // I32 [n_top, T]
+        ggml_tensor* rows = ggml_get_rows(ctx, plan.pool_members, ggml_reshape_1d(ctx, top, plan.n_top * T));
+        rows = ggml_reshape_2d(ctx, rows, kp * plan.n_top, T);                        // [kp·n_top, T]
+
+        // A picked block is live when visible: its score is finite (≥ 0), an
+        // invisible one is −inf. log(clamp(s + 1, 0, 1)) maps that to 0 / −inf.
+        ggml_tensor* ts = ggml_get_rows(ctx, ggml_reshape_3d(ctx, score, 1, plan.n_pool, T), top); // [1, n_top, T]
+        ggml_tensor* live = ggml_log(ctx, ggml_clamp(ctx, ggml_scale_bias(ctx, ts, 1.0f, 1.0f), 0.0f, 1.0f));
+        live = ggml_reshape_2d(ctx, ggml_repeat_4d(ctx, live, kp, plan.n_top, T, 1), kp * plan.n_top, T);
+
+        sel_rows = ggml_concat(ctx, rows, plan.tail_rows, 0);
+        sel_mask = ggml_concat(ctx, live, sel_mask, 0);
+    }
+    const int64_t n_sel = sel_rows->ne[0];
+    ggml_tensor* mask = ggml_reshape_4d(ctx, ggml_cast(ctx, sel_mask, GGML_TYPE_F16), n_sel, 1, 1, T);
+    sel_rows = ggml_cont(ctx, sel_rows);
+    name_q(sel_rows, "qsa_rows", il);
+
+    // ── 5. Attention over the whole cache, each token its own rows ──────────
+    const int64_t R = kv_k->ne[1] * kv_k->ne[2];
+    ggml_tensor* kh = ggml_permute(ctx, ggml_reshape_3d(ctx, k_all, d, Hkv, R), 0, 2, 1, 3);   // [d, R, Hkv]
+    ggml_tensor* vh = ggml_permute(ctx, ggml_reshape_3d(ctx, v_all, d, Hkv, R), 0, 2, 1, 3);
+    ggml_tensor* q4 = ggml_reshape_4d(ctx, Q, d, 1, H, T);                                       // one slice per token
+    // Metal's row-list kernel gathers each slice's K/V rows into scratch first:
+    // 2·d·n_sel·Hkv bytes per token for K and again for V (~4.7 MB/token here).
+    // Over a whole prefill that is tens of GB, so attend kAttnChunk queries at
+    // a time; each chunk's scratch is freed before the next (llama.cpp
+    // "run attention in sub-ubatch chunks").
+    const float kq_scale = 1.0f / std::sqrt(static_cast<float>(d));
+    std::vector<ggml_tensor*> parts;
+    for (int64_t t0 = 0; t0 < T; t0 += kAttnChunk) {
+        const int64_t c = std::min<int64_t>(kAttnChunk, T - t0);
+        ggml_tensor* qc = ggml_view_4d(ctx, q4, d, 1, H, c, q4->nb[1], q4->nb[2], q4->nb[3], t0 * q4->nb[3]);
+        ggml_tensor* mc = ggml_view_4d(ctx, mask, n_sel, 1, 1, c, mask->nb[1], mask->nb[2], mask->nb[3], t0 * mask->nb[3]);
+        ggml_tensor* rc = ggml_view_2d(ctx, sel_rows, n_sel, c, sel_rows->nb[1], t0 * sel_rows->nb[1]);
+        parts.push_back(ggml_flash_attn_ext_rows(ctx, qc, kh, vh, mc, rc, kq_scale, 0.0f, 0.0f));
+    }
+    while (parts.size() > 1) {                                                        // [d, H, 1, c] along dim 3
+        std::vector<ggml_tensor*> next;
+        for (size_t i = 0; i + 1 < parts.size(); i += 2) next.push_back(ggml_concat(ctx, parts[i], parts[i + 1], 3));
+        if (parts.size() % 2) next.push_back(parts.back());
+        parts.swap(next);
+    }
+    ggml_tensor* att = parts[0];
+    name_q(att, "qsa_attn", il);
+    ggml_tensor* cur = ggml_reshape_2d(ctx, att, d * H, T);
+
+    // ── 6. Gate + output ────────────────────────────────────────────────────
+    cur = ggml_mul(ctx, cur, ggml_sigmoid(ctx, gate));
+    cur = ggml_mul_mat(ctx, w.out, cur);
+    name_q(cur, "qsa_out", il);
+    return cur;
+}

@@ -26,7 +26,11 @@ Qwen35Config Qwen35Config::from_metadata(const ModelMetadata& meta) {
     // serves qwen35 (dense hybrid) and qwen35moe (Qwen 3.6, MoE hybrid) and
     // every message names the key the checkpoint should have carried.
     const std::string p   = meta.architecture;
-    const bool        moe = (meta.architecture == "qwen35moe");
+    // qwen4exp (Qwen4) is this family's layout — DeltaNet + gated attention,
+    // M-RoPE, routed experts, a NextN head — under hyper-connections; its
+    // recipe (qwen4.cpp) reads the same keys under its own prefix.
+    const bool        moe = (meta.architecture == "qwen35moe" ||
+                             meta.architecture == "qwen4exp");
     auto key = [&p](const char* suffix) { return p + suffix; };
 
     const uint32_t ssm_state_size          = meta.raw_kv.get_uint32(key(".ssm.state_size"));
@@ -285,9 +289,22 @@ struct ggml_cgraph* Qwen35ForwardPass::build_prefill_graph(
     ggml_tensor* cur;
 
     // 2. Layer loop
-    // Registered AFTER the image splice above, which is where this recipe has
-    // always put them; qwen36 registers them before. Same set either way.
-    register_qwen35_prefill_masks(graph_inputs_, cfg_, n_layers);
+    // One causal mask for the whole graph, [rows so far + n_tokens, n_tokens],
+    // cast once for flash. Every attention layer of this recipe reads the same
+    // mask, and a mask per layer is a graph leaf per layer — all live at once,
+    // which is what made cold prefill memory 8 x 4 x n² (2026-12-07). Registered
+    // AFTER the image splice above (graph_inputs_ ordering).
+    ggml_tensor* kq_mask = ggml_new_tensor_2d(
+        arena_.ctx(), GGML_TYPE_F32,
+        get_cache_pos(slot_idx) + static_cast<int64_t>(n_tokens), n_tokens);
+    set_tensor_name(gf, kq_mask, "kq_mask");
+    ggml_build_forward_expand(gf, kq_mask);
+    graph_inputs_.add(std::make_unique<AttnMaskInput>("kq_mask", 0u));
+    ggml_tensor* prefill_mask = kq_mask;
+    if (use_flash_attn_prefill()) {
+        prefill_mask = ggml_cast(arena_.ctx(), kq_mask, GGML_TYPE_F16);
+        ggml_set_name(prefill_mask, "kq_mask_f16");
+    }
 
     // The layer body is shared with qwen35moe (Qwen 3.6) — see
     // models/qwen35_family.h. The two recipes ran equivalent copies of it until
@@ -296,7 +313,7 @@ struct ggml_cgraph* Qwen35ForwardPass::build_prefill_graph(
     const Qwen35LayerCommon lc{
         arena_.ctx(), gf, &cfg_, &meta_, kv_cache_.get(), dn_state_.get(),
         /*moe_hp=*/nullptr, use_flash_attn_prefill(),
-        policy_.routing_source()};
+        policy_.routing_source(), DeltaNetOutGate::Silu, prefill_mask};
 
     for (uint32_t il = 0; il < n_layers; ++il) {
         const uint32_t dn_idx = cfg_.is_ssm_layer(il)

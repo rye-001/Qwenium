@@ -68,6 +68,13 @@ private:
     enum class PreTokenizerKind { Gpt2, Qwen2, Qwen35 };
     PreTokenizerKind pre_kind_ = PreTokenizerKind::Gpt2;
 
+    // tiktoken-style BPE (llama.cpp's `ignore_merges`): a pre-token that is
+    // already a vocabulary entry is emitted as that one id, with no merges.
+    // Set by `tokenizer.ggml.pre` = "qwen4" (Qwen4: Qwen35 segmentation +
+    // ignore_merges). Without it, a whole-word entry whose merge path the
+    // merges list does not reach splits into pieces llama.cpp never emits.
+    bool ignore_merges_ = false;
+
     // Gpt2 only. The Qwen kinds cannot use std::regex at all — see
     // pretokenize_qwen().
     std::regex pretokenization_regex_;

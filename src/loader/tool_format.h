@@ -6,7 +6,9 @@
 // Three dialects, one per text protocol (split, not parameterised — no call
 // site uses two of them together):
 //   HermesJson — Qwen3:            <tool_call>\n{"name": …, "arguments": …}\n</tool_call>
-//   QwenXml    — Qwen3.5/3.6/3.8:  <tool_call>\n<function=N>\n<parameter=K>\nV\n</parameter>…
+//   QwenXml    — Qwen3.5/3.6/3.8, Qwen4:  <tool_call>\n<function=N>\n<parameter=K>\nV\n</parameter>…
+//                (Qwen4 shares the call body, parser and grammar; its turn
+//                structure differs enough to be its own renderer)
 //   Gemma4     — Gemma 4:          <|tool_call>call:N{k:<|"|>v<|"|>}<tool_call|>
 // The per-checkpoint differences inside a dialect (thinking default, whether
 // past reasoning is re-rendered, the reasoning-effort sentence, how a scalar
@@ -117,9 +119,21 @@ struct ToolGrammar {
     bool        gate_start_inside = false;   // the generation prompt opened the block
 };
 
+// The markers a streamed reply is split on (docs/plan-streamed-tool-calls.md
+// S2). Streaming stops at the call opener. A tail of the text that could still
+// become any marker is held back — the reasoning delimiters (Gemma's opener
+// with its "thought" label, which parse drops only once whole) and the turn
+// ends parse tolerates at the end. Which part is reasoning and which is
+// content stays parse()'s decision.
+struct StreamMarks {
+    std::string              call_opener;   // = call_opener()
+    std::vector<std::string> held;          // reasoning delimiters, turn ends
+};
+
 class ToolFormat {
 public:
     virtual ~ToolFormat() = default;
+    virtual StreamMarks stream_marks() const = 0;
     virtual ToolDialect dialect() const = 0;
 
     // The whole prompt for a tool request, ending in the generation prompt when

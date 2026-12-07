@@ -361,6 +361,25 @@ public:
     // model that prepends BOS at pos 0 (Gemma -it) stays consistent. Engine
     // truth; required only when chat_prefix_cache is on.
     using GetCachePosFunc = std::function<int(int slot_id)>;
+    // Prompt-end rewind (--chat-prefix-cache, P5 2026-12-06).
+    // checkpointed prefill: prefill_ (same arguments, same first token), but
+    // save the slot's recurrent state — replacing any earlier checkpoint —
+    // once tokens[0, checkpoint_at) are in. Returns the first token and the
+    // index the checkpoint was actually taken at (an integration that cannot
+    // split the prefill takes it at the end, tokens.size()).
+    // rewind: restore that checkpoint and set the slot's KV append position to
+    // `rows`. Both optional and set together; unset ⇒ append-only reuse.
+    struct CheckpointedPrefill { int first_token; size_t checkpoint_at; };
+    using CheckpointedPrefillFunc = std::function<CheckpointedPrefill(
+        int slot_id, const std::vector<int32_t>& tokens, int start_pos, size_t checkpoint_at)>;
+    using RewindSlotFunc = std::function<void(int slot_id, int rows)>;
+    // How far before a prompt's end its checkpoint is taken: the generation
+    // prompt can carry a scaffold the re-rendered history never contains —
+    // Qwen's empty think block "<think>\n\n</think>\n\n", Gemma 4's
+    // "<|channel>thought\n<channel|>", 4 tokens each — so a checkpoint AT the
+    // end would never be a prefix of the next turn. llama.cpp's server takes
+    // its checkpoint 4 tokens before the end for the same reason (PR 20288).
+    static constexpr size_t kCheckpointTail = 4;
     // True iff `token` ends generation. The model has a SET of stop tokens
     // (primary EOS plus family end-of-turn markers, e.g. Gemma 4 IT's <turn|>),
     // not one — checking only the primary EOS lets a model emit its turn-ender,
@@ -414,7 +433,9 @@ public:
 
     InferenceServer(const Config& config)
         : config_(config), slots_(config.max_slots),
-          slot_resident_tokens_(config.max_slots) {
+          slot_resident_tokens_(config.max_slots),
+          slot_last_used_(config.max_slots, 0),
+          slot_checkpoint_len_(config.max_slots, 0) {
         slot_conversation_.resize(config.max_slots);
         for (int i = 0; i < config.max_slots; ++i) {
             slots_[i].slot_id = i;
@@ -447,40 +468,109 @@ public:
     void set_clear_slot(ClearSlotFunc fn) { clear_slot_ = std::move(fn); }
     // Required when Config::chat_prefix_cache is on; harmless otherwise.
     void set_get_cache_pos(GetCachePosFunc fn) { get_cache_pos_ = std::move(fn); }
+    void set_prompt_checkpoint(CheckpointedPrefillFunc prefill, RewindSlotFunc rewind) {
+        checkpointed_prefill_ = std::move(prefill);
+        rewind_slot_ = std::move(rewind);
+    }
     void set_is_stop_token(IsStopTokenFunc fn) { is_stop_token_ = std::move(fn); }
 
     // Result of warm slot selection: the chosen slot and how many of its
     // retained tokens are reused (lcp). lcp > 0 ⇒ warm hit (append the suffix);
     // lcp == 0 ⇒ cold (prefill the whole prompt). slot_id == -1 ⇒ no free slot.
-    struct WarmPick { int slot_id; size_t lcp; };
+    // rewind ⇒ the hit is the slot's prompt-end checkpoint, not its whole
+    // retained stream: restore it and cut the KV back to lcp before appending.
+    struct WarmPick { int slot_id; size_t lcp; bool rewind = false; };
 
     // Prefix-aware slot routing (pure; unit-tested in test_inference_server.cpp).
     // Among the FREE slots (active[i] == 0), pick the one whose retained token
     // stream is the LONGEST strict prefix of `tokens` (resident non-empty,
     // shorter than tokens, and a byte-prefix of it). That slot's KV is reused as
-    // a warm prefix. If none qualifies, return the first free slot with lcp 0
-    // (cold). Strict-prefix-append ONLY: a shorter common prefix (divergence) is
-    // never reused — rewinding would corrupt overwrite-semantics recurrent state
-    // on hybrid recipes (CLAUDE.md KV-vs-recurrent invariant).
+    // a warm prefix. If none qualifies, the request goes cold to the free slot
+    // cold_slot_pick chooses (`last_used` as there). Strict-prefix-append ONLY: a shorter common prefix (divergence) is
+    // never reused by a blind rewind — that would corrupt overwrite-semantics
+    // recurrent state on hybrid recipes (CLAUDE.md KV-vs-recurrent invariant).
+    //
+    // The one rewind allowed (P5, 2026-12-06): back to a recorded checkpoint.
+    // checkpoints[i] (BOS-free length, 0 = none) marks where slot i's recurrent
+    // state was saved — the end of its last prompt. If residents[i][0, c) is a
+    // strict prefix of `tokens`, the slot is reusable up to c with rewind set.
+    // This is the hit a thinking model actually produces: a re-sent reply never
+    // re-tokenizes to the ids the slot generated, but the prompt that preceded
+    // it is still a prefix of the next turn. A whole-stream hit wins a tie (no
+    // restore needed). Empty `checkpoints` ⇒ append-only, as before.
     static WarmPick warm_prefix_pick(
             const std::vector<std::vector<int32_t>>& residents,
             const std::vector<char>& active,
-            const std::vector<int32_t>& tokens) {
-        int best = -1, any_free = -1;
+            const std::vector<int32_t>& tokens,
+            const std::vector<size_t>& checkpoints = {},
+            const std::vector<uint64_t>& last_used = {}) {
+        int best = -1;
         size_t best_lcp = 0;
+        bool best_rewind = false;
+        auto is_prefix = [&](const std::vector<int32_t>& res, size_t n) {
+            return n > 0 && n <= res.size() && n < tokens.size() &&
+                   std::equal(res.begin(), res.begin() + static_cast<long>(n), tokens.begin());
+        };
         for (size_t i = 0; i < residents.size(); ++i) {
             if (active[i]) continue;
-            if (any_free < 0) any_free = static_cast<int>(i);
             const auto& res = residents[i];
-            if (!res.empty() && res.size() < tokens.size() &&
-                std::equal(res.begin(), res.end(), tokens.begin()) &&
-                res.size() > best_lcp) {
+            if (is_prefix(res, res.size()) && res.size() > best_lcp) {
                 best = static_cast<int>(i);
                 best_lcp = res.size();
+                best_rewind = false;
+            }
+            const size_t c = i < checkpoints.size() ? checkpoints[i] : 0;
+            if (c < res.size() && is_prefix(res, c) && c > best_lcp) {
+                best = static_cast<int>(i);
+                best_lcp = c;
+                best_rewind = true;
             }
         }
-        if (best >= 0) return {best, best_lcp};
-        return {any_free, 0};
+        if (best >= 0) return {best, best_lcp, best_rewind};
+        return {cold_slot_pick(residents, active, last_used), 0, false};
+    }
+
+    // The free slot a request that reuses nothing takes (pure; unit-tested):
+    // an empty one first, else the one released longest ago (last_used[i] is a
+    // release tick, larger = more recent; empty `last_used` = the first free).
+    // A cold request must not evict a warm conversation while an idle slot is
+    // empty or older: an agent's side request (Qwen Code's memory pass, its own
+    // system prompt and tools) shares no prefix with the conversation and used
+    // to take slot 0 — the conversation's — leaving its next turn to prefill
+    // ~100 K tokens cold. -1 = no free slot.
+    static int cold_slot_pick(const std::vector<std::vector<int32_t>>& residents,
+                              const std::vector<char>& active,
+                              const std::vector<uint64_t>& last_used = {}) {
+        int pick = -1;
+        for (size_t i = 0; i < residents.size(); ++i) {
+            if (active[i]) continue;
+            if (residents[i].empty()) return static_cast<int>(i);
+            if (pick < 0 || (i < last_used.size() &&
+                             last_used[i] < last_used[static_cast<size_t>(pick)]))
+                pick = static_cast<int>(i);
+        }
+        return pick;
+    }
+
+    // The longest token prefix `tokens` shares with any slot's retained stream,
+    // busy slots included (pure; unit-tested). Diagnostic only, for the MISS
+    // log line: it tells "the client edited its history at token N" apart from
+    // "nothing cached matches". Never used for routing — reuse stays
+    // strict-prefix-append or checkpoint (warm_prefix_pick). slot -1 = no
+    // retained stream shares even its first token.
+    struct PrefixMatch { int slot_id; size_t matched; };
+    static PrefixMatch closest_resident_prefix(
+            const std::vector<std::vector<int32_t>>& residents,
+            const std::vector<int32_t>& tokens) {
+        PrefixMatch best{-1, 0};
+        for (size_t i = 0; i < residents.size(); ++i) {
+            const auto& res = residents[i];
+            const size_t n = std::min(res.size(), tokens.size());
+            size_t m = 0;
+            while (m < n && res[m] == tokens[m]) ++m;
+            if (m > best.matched) best = {static_cast<int>(i), m};
+        }
+        return best;
     }
 
     // ── Warm conversational server (--conversational) ────────────────────────
@@ -637,6 +727,10 @@ private:
     }
 
     int find_free_slot() {
+        // With the chat cache on, idle slots hold warm prefixes: take the
+        // cheapest one to lose (cold_slot_pick), not simply the first.
+        if (config_.chat_prefix_cache)
+            return cold_slot_pick(slot_resident_tokens_, slot_active_flags(), slot_last_used_);
         for (int i = 0; i < config_.max_slots; ++i) {
             if (!slots_[i].active) return i;
         }
@@ -660,6 +754,7 @@ private:
     // pointer stays put. Reads slot.context_tokens — call BEFORE slot.reset().
     void release_slot_kv(int slot_id) {
         Slot& slot = slots_[slot_id];
+        slot_last_used_[slot_id] = ++use_clock_;
         // Conversational slot (--conversational): snapshot the turn into the
         // conversation log + closer and KEEP the KV live + bound (warm for the
         // next turn) instead of the transparent retain/clear below.
@@ -687,6 +782,7 @@ private:
                 slot.context_tokens.begin(), slot.context_tokens.begin() + keep);
         } else if (clear_slot_) {
             clear_slot_(slot_id);
+            slot_checkpoint_len_[slot_id] = 0;
         }
     }
 
@@ -706,7 +802,26 @@ private:
         if (bound || !slot_resident_tokens_[slot_id].empty()) {
             if (clear_slot_) clear_slot_(slot_id);
             slot_resident_tokens_[slot_id].clear();
+            slot_checkpoint_len_[slot_id] = 0;
         }
+    }
+
+    // A warm-text prefill of `part` (= the prompt's tokens[done, n)) at
+    // start_pos, recording a prompt-end checkpoint when rewind is wired: the
+    // next turn of the conversation re-sends the reply as text, which rarely
+    // re-tokenizes to the generated ids, but this prompt — up to its last
+    // kCheckpointTail tokens — stays its prefix, so the slot can rewind here.
+    // The checkpoint is never placed before `done` (the part already in KV).
+    int warm_prefill(int slot_id, const std::vector<int32_t>& part, int start_pos, size_t done) {
+        slot_checkpoint_len_[slot_id] = 0;
+        const size_t n = done + part.size();
+        const size_t want = n > kCheckpointTail ? n - kCheckpointTail : 0;
+        if (!checkpointed_prefill_ || !rewind_slot_ || want == 0)
+            return prefill_(slot_id, part, start_pos);
+        const size_t at = want > done ? want - done : 0;
+        const CheckpointedPrefill r = checkpointed_prefill_(slot_id, part, start_pos, at);
+        slot_checkpoint_len_[slot_id] = done + r.checkpoint_at;
+        return r.first_token;
     }
 
     // Install a freshly-prefilled request into its slot and deliver the first
@@ -721,6 +836,11 @@ private:
         slot.context_tokens = std::move(tokens);
         slot.prompt_n = slot.context_tokens.size();
         slot.last_token = first_token;
+        // One line per prompt: its token count, not its text (the rendered
+        // prompt can be ~150 KB and carries the client's content).
+        std::cout << "[server-prompt] slot=" << slot_id
+                  << " prompt_tokens=" << slot.prompt_n
+                  << " max_tokens=" << req->max_tokens << std::endl;
         slot.tokens_generated = 1;
         slot.active = true;
         active_slot_ids_.insert(slot_id);
@@ -870,6 +990,7 @@ private:
             slot_conversation_[chosen].clear();
         }
         slot_resident_tokens_[chosen].clear();
+        slot_checkpoint_len_[chosen] = 0;
         return chosen;
     }
 
@@ -960,10 +1081,13 @@ private:
         }
 
         req->prompt_tokens = static_cast<int>(tokens.size());
-        if (config_.max_context > 0 && req->prompt_tokens > config_.max_context)
+        // One row is kept for the reply: a prompt that fills the context would
+        // be prefilled in full and fail on the first decode row. The CLI uses
+        // the same bound (src/cli/prompt_budget.h).
+        if (config_.max_context > 0 && req->prompt_tokens >= config_.max_context)
             return fail_request(req, "slot " + std::to_string(slot_id) +
                 ": prompt too large; expected: <= " +
-                std::to_string(config_.max_context) + " tokens, actual: " +
+                std::to_string(config_.max_context - 1) + " tokens, actual: " +
                 std::to_string(req->prompt_tokens));
 
         if (prefill_pos == 0 && clear_slot_) clear_slot_(slot_id);  // reset KV+recurrent
@@ -1000,14 +1124,27 @@ private:
         const bool warm_text = is_warm_text_request(*req);
         std::vector<int32_t> warm_tokens;
         size_t warm_lcp = 0;
+        bool warm_rewind = false;
+        PrefixMatch miss_match{-1, 0};      // closest retained prefix on a MISS
+        size_t miss_match_checkpoint = 0;   // that slot's prompt end (0 = none)
         int slot_id;
         if (warm_text) {
             warm_tokens = (req->skip_template && raw_tokenize_)
                 ? raw_tokenize_(req->prompt) : tokenize_(req->prompt);
             const WarmPick pick = warm_prefix_pick(
-                slot_resident_tokens_, slot_active_flags(), warm_tokens);
+                slot_resident_tokens_, slot_active_flags(), warm_tokens,
+                slot_checkpoint_len_, slot_last_used_);
             slot_id = pick.slot_id;
             warm_lcp = pick.lcp;
+            warm_rewind = pick.rewind;
+            if (pick.lcp == 0) {
+                // Before the cold slot's stream is cleared: logged on the MISS.
+                miss_match = closest_resident_prefix(slot_resident_tokens_, warm_tokens);
+                if (miss_match.slot_id >= 0)
+                    miss_match_checkpoint = slot_checkpoint_len_.size() >
+                        static_cast<size_t>(miss_match.slot_id)
+                        ? slot_checkpoint_len_[static_cast<size_t>(miss_match.slot_id)] : 0;
+            }
         } else {
             slot_id = find_free_slot();
         }
@@ -1093,10 +1230,10 @@ private:
             // completion (release_slot_kv), so the next turn can reuse it.
             tokens = std::move(warm_tokens);
             req->prompt_tokens = static_cast<int>(tokens.size());
-            if (config_.max_context > 0 && req->prompt_tokens > config_.max_context) {
+            if (config_.max_context > 0 && req->prompt_tokens >= config_.max_context) {
                 req->error_message =
                     "slot " + std::to_string(slot_id) +
-                    ": prompt too large; expected: <= " + std::to_string(config_.max_context) +
+                    ": prompt too large; expected: <= " + std::to_string(config_.max_context - 1) +
                     " tokens, actual: " + std::to_string(req->prompt_tokens);
                 req->finish_reason = "error";
                 req->token_queue->finish();  // slot not consumed
@@ -1112,24 +1249,45 @@ private:
                     req->token_queue->finish();  // slot not consumed
                     return;
                 }
+                // A checkpoint hit first cuts the slot back to its last prompt
+                // end: recurrent state restored, KV position = bos + lcp (the
+                // rows past it are rewritten by the suffix).
+                if (warm_rewind) {
+                    const int bos = kv_bos_count_ >= 0 ? kv_bos_count_ : 0;
+                    rewind_slot_(slot_id, bos + static_cast<int>(warm_lcp));
+                    slot_resident_tokens_[slot_id].resize(warm_lcp);
+                }
                 const int pos = get_cache_pos_(slot_id);
                 const std::vector<int32_t> suffix(
                     tokens.begin() + static_cast<long>(warm_lcp), tokens.end());
-                first_token = prefill_(slot_id, suffix, pos);
+                first_token = warm_prefill(slot_id, suffix, pos, warm_lcp);
                 std::cout << "[chat-cache] HIT slot=" << slot_id << ": reused "
-                          << warm_lcp << " tokens, prefilled " << suffix.size()
+                          << warm_lcp << " tokens"
+                          << (warm_rewind ? " (rewound to its prompt-end checkpoint)" : "")
+                          << ", prefilled " << suffix.size()
                           << " suffix at pos " << pos << std::endl;
             } else {
                 clear_retained_if_any(slot_id);  // drop stale KV; prefill at 0
-                first_token = prefill_(slot_id, tokens, /*start_pos=*/0);
+                first_token = warm_prefill(slot_id, tokens, /*start_pos=*/0, 0);
                 // Observe the model's leading-BOS count once: after a pos-0
                 // prefill of N tokens the KV is at bos + N (the callback prepends
                 // BOS for Gemma -it). Needed to retain exactly the materialized KV.
                 if (get_cache_pos_ && kv_bos_count_ < 0)
                     kv_bos_count_ = get_cache_pos_(slot_id) - static_cast<int>(tokens.size());
                 std::cout << "[chat-cache] MISS slot=" << slot_id << ": prefilled "
-                          << tokens.size() << " tokens cold" << std::endl;
+                          << tokens.size() << " tokens cold";
+                if (miss_match.slot_id < 0) {
+                    std::cout << " (no cached prefix matches)";
+                } else {
+                    std::cout << " (closest cache: slot " << miss_match.slot_id
+                              << " matched " << miss_match.matched << " tokens";
+                    if (miss_match_checkpoint > 0)
+                        std::cout << ", its prompt ended at " << miss_match_checkpoint;
+                    std::cout << ")";
+                }
+                std::cout << std::endl;
             }
+
         } else {
             // Tokenize prompt. skip_template requests (chat-completions, already
             // fully <|im_start|>-rendered) bypass the single-user-turn wrap.
@@ -1141,10 +1299,10 @@ private:
             // Fail-loud guard: an oversized prompt would overflow the per-slot KV
             // cache (a downstream GGML_ASSERT abort). Reject it here with a named
             // error naming the slot, the expected ceiling, and the actual count.
-            if (config_.max_context > 0 && req->prompt_tokens > config_.max_context) {
+            if (config_.max_context > 0 && req->prompt_tokens >= config_.max_context) {
                 req->error_message =
                     "slot " + std::to_string(slot_id) +
-                    ": prompt too large; expected: <= " + std::to_string(config_.max_context) +
+                    ": prompt too large; expected: <= " + std::to_string(config_.max_context - 1) +
                     " tokens, actual: " + std::to_string(req->prompt_tokens);
                 req->finish_reason = "error";
                 req->token_queue->finish();  // slot not consumed
@@ -1542,6 +1700,8 @@ private:
     BatchedDecodeFunc batched_decode_;
     ClearSlotFunc clear_slot_;
     GetCachePosFunc get_cache_pos_;   // engine KV append position (chat prefix cache)
+    CheckpointedPrefillFunc checkpointed_prefill_;  // prompt-end rewind (chat prefix cache, P5)
+    RewindSlotFunc rewind_slot_;
     IsStopTokenFunc is_stop_token_;
     SpeculativeDecodeFunc speculative_decode_;      // optional; --speculative
     SpeculativeEligibleFunc speculative_eligible_;  // optional; false => grammar active
@@ -1557,6 +1717,14 @@ private:
     // requests so the next turn of a conversation reuses the longest matching
     // prefix. Never consulted while a slot is active.
     std::vector<std::vector<int32_t>> slot_resident_tokens_;
+    // Release tick per slot (use_clock_ at its last release_slot_kv): which
+    // idle warm slot a cold request evicts — the oldest (cold_slot_pick).
+    std::vector<uint64_t> slot_last_used_;
+    uint64_t use_clock_ = 0;
+    // Per slot: BOS-free length of the prompt whose end the slot's recurrent
+    // state was checkpointed at (0 = no checkpoint). Always ≤ the resident's
+    // length while set; reset wherever the resident is dropped.
+    std::vector<size_t> slot_checkpoint_len_;
     // Leading-BOS count the prefill prepends at pos 0 (0 for Qwen, 1 for Gemma
     // -it). Model-global, so captured once at the first cold prefill:
     // get_cache_pos - prefilled_token_count. Used to retain EXACTLY the

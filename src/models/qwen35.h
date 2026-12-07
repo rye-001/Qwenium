@@ -124,6 +124,13 @@ public:
     // build_prefill_graph.
     bool feed_tokens_supported() const override { return true; }
 
+    // Prompts longer than one chunk prefill chunk by chunk (run_prefill /
+    // feed_tokens): DeltaNet conv + recurrent state and the KV rows carry over.
+    // Not while an image is armed — the splice needs its whole span in one
+    // graph; the multimodal orchestrator gives the image its own batch and the
+    // armed embeddings are consumed by that batch's build.
+    bool supports_chunked_prefill() const override { return image_embd_.empty(); }
+
     // Decode graph is persistent-capable: every step-varying quantity is a
     // graph-input value (P1, docs/plan-persistent-decode-graph.md).
     bool supports_persistent_decode() const override { return true; }

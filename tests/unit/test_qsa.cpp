@@ -1,0 +1,150 @@
+// test_qsa.cpp — layers/qsa on the CPU backend, tiny shapes. No model file.
+//
+// When every complete block is selected (n_pool ≤ top blocks), QSA is dense
+// causal attention: token t attends rows 0..t. That is the property checked
+// here against a scalar gated-attention reference. Positions are all zero so
+// the (M-)RoPE is the identity and the reference needs no rotation. Which
+// blocks the indexer picks when it must choose is covered end to end against
+// llama.cpp (docs/plan-qwen4-qsa.md, P2 gate), not here.
+
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <vector>
+
+#include "../../src/layers/qsa.h"
+#include "../../src/graph_inputs/qsa_plan_input.h"
+
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+
+namespace {
+
+constexpr int kE = 8, kD = 4, kH = 2, kHkv = 1, kDi = 4, kHi = 2, kT = 6, kCtx = 8, kPool = 2;
+constexpr float kEps = 1e-6f;
+
+std::vector<float> fill(size_t n, float seed) {
+    std::vector<float> v(n);
+    for (size_t i = 0; i < n; ++i) v[i] = std::sin(seed + 0.71f * (float)i);
+    return v;
+}
+double sigm(double x) { return 1.0 / (1.0 + std::exp(-x)); }
+
+struct W {
+    std::vector<float> x  = fill((size_t)kE * kT, 0.3f);
+    std::vector<float> q  = fill((size_t)kE * 2 * kH * kD, 1.1f);   // [E, 2·H·d] q|gate per head
+    std::vector<float> qn = fill(kD, 2.2f);
+    std::vector<float> k  = fill((size_t)kE * kHkv * kD, 3.3f);
+    std::vector<float> kn = fill(kD, 4.4f);
+    std::vector<float> v  = fill((size_t)kE * kHkv * kD, 5.5f);
+    std::vector<float> o  = fill((size_t)kH * kD * kE, 6.6f);
+    std::vector<float> iq = fill((size_t)kE * kHi * kDi, 7.7f);
+    std::vector<float> ik = fill((size_t)kE * kDi, 8.8f);
+    std::vector<float> iqn = fill(kDi, 9.1f);
+    std::vector<float> ikn = fill(kDi, 9.9f);
+};
+
+std::vector<double> mv(const std::vector<float>& w, int in, int out, const double* x) {
+    std::vector<double> y(out, 0.0);
+    for (int r = 0; r < out; ++r) for (int i = 0; i < in; ++i) y[r] += (double)w[(size_t)r * in + i] * x[i];
+    return y;
+}
+void rms(double* v, int n, const std::vector<float>& g) {
+    double ss = 0; for (int i = 0; i < n; ++i) ss += v[i] * v[i];
+    const double inv = 1.0 / std::sqrt(ss / n + kEps);
+    for (int i = 0; i < n; ++i) v[i] *= inv * g[i];
+}
+
+// Dense causal gated attention, the same projections and norms.
+std::vector<double> reference(const W& w) {
+    std::vector<std::vector<double>> Q(kT), G(kT), K(kT), V(kT);
+    for (int t = 0; t < kT; ++t) {
+        std::vector<double> x(w.x.begin() + (size_t)t * kE, w.x.begin() + (size_t)(t + 1) * kE);
+        std::vector<double> qf = mv(w.q, kE, 2 * kH * kD, x.data());
+        Q[t].resize(kH * kD); G[t].resize(kH * kD);
+        for (int h = 0; h < kH; ++h)
+            for (int i = 0; i < kD; ++i) { Q[t][h * kD + i] = qf[h * 2 * kD + i]; G[t][h * kD + i] = qf[h * 2 * kD + kD + i]; }
+        for (int h = 0; h < kH; ++h) rms(&Q[t][h * kD], kD, w.qn);
+        K[t] = mv(w.k, kE, kHkv * kD, x.data()); rms(K[t].data(), kD, w.kn);
+        V[t] = mv(w.v, kE, kHkv * kD, x.data());
+    }
+    std::vector<double> out((size_t)kE * kT);
+    for (int t = 0; t < kT; ++t) {
+        std::vector<double> att(kH * kD, 0.0);
+        for (int h = 0; h < kH; ++h) {
+            std::vector<double> s(t + 1);
+            double mx = -1e300;
+            for (int j = 0; j <= t; ++j) {
+                double a = 0; for (int i = 0; i < kD; ++i) a += Q[t][h * kD + i] * K[j][i];
+                s[j] = a / std::sqrt((double)kD); mx = std::max(mx, s[j]);
+            }
+            double z = 0; for (double& a : s) { a = std::exp(a - mx); z += a; }
+            for (int j = 0; j <= t; ++j) for (int i = 0; i < kD; ++i) att[h * kD + i] += s[j] / z * V[j][i];
+        }
+        for (int i = 0; i < kH * kD; ++i) att[i] *= sigm(G[t][i]);
+        std::vector<double> y = mv(w.o, kH * kD, kE, att.data());
+        for (int e = 0; e < kE; ++e) out[(size_t)t * kE + e] = y[e];
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST(Qsa, AllBlocksSelectedIsDenseCausalAttention) {
+    const W w;
+    std::vector<uint32_t> slot(kT, 0), row(kT);
+    for (int t = 0; t < kT; ++t) row[t] = t;
+    QsaStepPlan plan = make_qsa_plan(slot, row, kCtx, kPool, /*top_blocks=*/512, /*n_pos=*/1);
+    ASSERT_EQ(plan.n_top, plan.n_pool);                           // everything selectable is selected
+
+    ggml_init_params p{ 2048 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context* ctx = ggml_init(p);
+    auto t2 = [&](int a, int b) { return ggml_new_tensor_2d(ctx, GGML_TYPE_F32, a, b); };
+    auto t1 = [&](int a) { return ggml_new_tensor_1d(ctx, GGML_TYPE_F32, a); };
+    ggml_tensor* x = t2(kE, kT);
+    QsaAttnWeights qw{t2(kE, 2 * kH * kD), t1(kD), t2(kE, kHkv * kD), t1(kD), t2(kE, kHkv * kD), t2(kH * kD, kE),
+                      t2(kE, kHi * kDi), t2(kE, kDi), t1(kDi), t1(kDi)};
+    ggml_tensor* kv_k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kHkv * kD, kCtx, 1);
+    ggml_tensor* kv_v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kHkv * kD, kCtx, 1);
+    ggml_tensor* ix_k = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kDi, kCtx, 1);
+    ggml_tensor* ix_v = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kDi, kCtx, 1);
+    ggml_tensor* pos  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kT);
+
+    ggml_cgraph* gf = ggml_new_graph(ctx);
+    const QsaPlanTensors pt = build_qsa_plan_tensors(ctx, gf, plan);
+    const QsaAttnParams hp{kD, kH, kHkv, kD, kHi, kDi, 10000.0f, kCtx, kEps, MRopeSections{}};
+    ggml_tensor* out = build_qsa_attention(ctx, gf, x, qw, hp, kv_k, kv_v, ix_k, ix_v, pt, pos, 0);
+    ggml_set_output(out);
+    ggml_build_forward_expand(gf, out);
+
+    ggml_backend_t be = ggml_backend_cpu_init();
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+    auto set = [](ggml_tensor* t, const std::vector<float>& v) { ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(float)); };
+    set(x, w.x); set(qw.q, w.q); set(qw.q_norm, w.qn); set(qw.k, w.k); set(qw.k_norm, w.kn); set(qw.v, w.v);
+    set(qw.out, w.o); set(qw.idx_q, w.iq); set(qw.idx_k, w.ik); set(qw.idx_q_norm, w.iqn); set(qw.idx_k_norm, w.ikn);
+    for (ggml_tensor* c : {kv_k, kv_v, ix_k, ix_v}) ggml_backend_tensor_memset(c, 0, 0, ggml_nbytes(c));
+    const std::vector<int32_t> zeros(kT, 0);
+    ggml_backend_tensor_set(pos, zeros.data(), 0, zeros.size() * sizeof(int32_t));
+    StepContext step; step.gf = gf;
+    QsaPlanInput(plan).set_input(step);
+    ASSERT_EQ(ggml_backend_graph_compute(be, gf), GGML_STATUS_SUCCESS);
+
+    std::vector<float> got((size_t)kE * kT);
+    ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+    const std::vector<double> want = reference(w);
+    for (size_t i = 0; i < got.size(); ++i) EXPECT_NEAR(got[i], want[i], 2e-2) << "i=" << i;   // F16 KV
+
+    // The raw indexer key of every row was written; the pooled keys of the
+    // complete blocks (rows 1, 3, 5) are non-zero, the others untouched.
+    std::vector<float> pooled((size_t)kDi * kCtx);
+    ggml_backend_tensor_get(ix_v, pooled.data(), 0, pooled.size() * sizeof(float));
+    auto nonzero = [&](int r) { for (int i = 0; i < kDi; ++i) if (pooled[(size_t)r * kDi + i] != 0.0f) return true; return false; };
+    EXPECT_TRUE(nonzero(1)); EXPECT_TRUE(nonzero(3)); EXPECT_TRUE(nonzero(5));
+    EXPECT_FALSE(nonzero(0)); EXPECT_FALSE(nonzero(2)); EXPECT_FALSE(nonzero(6));
+
+    ggml_backend_buffer_free(buf);
+    ggml_backend_free(be);
+    ggml_free(ctx);
+}

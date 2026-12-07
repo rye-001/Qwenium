@@ -10,6 +10,9 @@ add_library(qinf-layers STATIC
     routing_trace.cpp
     norm.cpp
     ple.cpp           # Per-Layer Embeddings (Gemma 4 family)
+    hyper_connection.cpp  # Qwen4 multi-stream residual
+    ngram_embedding.cpp   # Qwen4 n-gram hash embedding
+    qsa.cpp               # Qwen4 QSA sparse attention
     transformer_block.cpp
 )
 

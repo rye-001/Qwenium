@@ -51,10 +51,13 @@ protected:
         fp->set_prefill_inputs(gf, tokens, 0);
         ggml_backend_sched_graph_compute(sched, gf);
 
+        // The prefill builds the output head on the LAST token only, so this
+        // is one row, not one per prompt token. Indexing row (n-1) read past
+        // the end of the vector: garbage logits (LogitsStayFinite flaked) or a
+        // SIGBUS once the read crossed into an unmapped page (2026-12-05).
         std::vector<float> all_logits = fp->get_output_logits(gf);
-        size_t offset = (tokens.size() - 1) * meta.vocab_size;
-        std::vector<float> logits(all_logits.begin() + offset,
-                                   all_logits.begin() + offset + meta.vocab_size);
+        EXPECT_GE(all_logits.size(), meta.vocab_size);
+        std::vector<float> logits(all_logits.end() - meta.vocab_size, all_logits.end());
         fp->advance_cache(tokens.size(), 0);
         int pos = tokens.size();
 
@@ -142,10 +145,10 @@ TEST_F(Qwen35GenerationTest, LogitsStayFinite) {
     fp->set_prefill_inputs(gf, tokens, 0);
     ggml_backend_sched_graph_compute(sched, gf);
 
+    // One row: the prefill head is built on the last token only (see generate()).
     std::vector<float> all_logits = fp->get_output_logits(gf);
-    size_t offset = (tokens.size() - 1) * meta.vocab_size;
-    std::vector<float> logits(all_logits.begin() + offset,
-                               all_logits.begin() + offset + meta.vocab_size);
+    ASSERT_GE(all_logits.size(), meta.vocab_size);
+    std::vector<float> logits(all_logits.end() - meta.vocab_size, all_logits.end());
     fp->advance_cache(tokens.size(), 0);
     int pos = tokens.size();
 

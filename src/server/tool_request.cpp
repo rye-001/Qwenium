@@ -113,20 +113,24 @@ ToolRequest parse_tool_request(const std::string& request_body) {
     ToolRequest out;
     qinf::tools::ToolChat& chat = out.chat;
 
-    // Refused with tools (v1).
-    if (body.value("stream", false))
-        refuse("stream", "false with tools (streamed tool calls are not served in v1)", "true");
+    // Refused with tools. (stream:true is served since 2026-12-06:
+    // server/tool_stream, docs/plan-streamed-tool-calls.md.)
     if (present(body, "conversation_id") && body["conversation_id"] != "")
         refuse("conversation_id", "absent with tools (not served in v1)", describe(body["conversation_id"]));
     if (present(body, "grammar") && body["grammar"] != "")
         refuse("grammar", "absent with tools (the tool format is the output constraint)", "a grammar");
 
-    // tools
-    if (!present(body, "tools"))
-        refuse("tools", "the request's tool list (a request with tool calls, tool results or tool_choice "
-                        "must send its tools)", "absent");
-    const ojson& tools = body["tools"];
-    if (!tools.is_array() || tools.empty() || tools.size() > 128)
+    // tools. Absent with tool calls or results in the history: the client
+    // offers no tools this turn (Qwen Code's /compress summarises a tool
+    // conversation without them; OpenAI accepts it). The history renders as
+    // usual, nothing is declared, and the reply is held to tool_choice "none".
+    // Any other tool_choice needs a tool list and stays refused.
+    const bool history_only = !present(body, "tools");
+    if (history_only && present(body, "tool_choice") && body["tool_choice"] != "none")
+        refuse("tools", "the request's tool list (tool_choice " + describe(body["tool_choice"]) +
+                        " needs tools)", "absent");
+    const ojson tools = history_only ? ojson::array() : body["tools"];
+    if (!history_only && (!tools.is_array() || tools.empty() || tools.size() > 128))
         refuse("tools", "an array of 1 to 128 tools", describe(tools));
     std::set<std::string> names;
     for (size_t i = 0; i < tools.size(); ++i) {
@@ -182,6 +186,7 @@ ToolRequest parse_tool_request(const std::string& request_body) {
     // no-tools branch) — declaring them and banning the call opener
     // degenerates Gemma 4 (docs/plan-tool-calling.md P5). A call the model
     // makes anyway is a 502.
+    if (history_only) out.choice = ToolChoice::None;
     chat.declare_tools = out.choice != ToolChoice::None;
     if (present(body, "parallel_tool_calls") && body["parallel_tool_calls"] != true)
         refuse("parallel_tool_calls", "true or absent (false is not enforced in v1)",
@@ -225,8 +230,13 @@ ToolRequest parse_tool_request(const std::string& request_body) {
                 const std::string id = c["id"].get<std::string>();
                 if (!call_ids.insert(id).second) refuse(ck + ".id", "an id no other call uses", "\"" + id + "\"");
                 const ojson& f = c["function"];
-                if (!f.contains("name") || !f["name"].is_string() || !names.count(f["name"].get<std::string>()))
-                    refuse(ck + ".function.name", "the name of one of the request's tools",
+                // A past call may name a tool this request no longer offers: an
+                // agent's side request (Qwen Code's memory pass) resends the
+                // history with fewer tools. Rendering a past call needs no schema,
+                // and OpenAI accepts it, so only the model's new calls are held to
+                // the request's tools (ToolFormat::parse).
+                if (!f.contains("name") || !f["name"].is_string() || f["name"] == "")
+                    refuse(ck + ".function.name", "a non-empty string",
                            f.contains("name") ? describe(f["name"]) : "absent");
                 ojson args = ojson::object();
                 if (present(f, "arguments")) {
@@ -305,13 +315,29 @@ json tool_reply_message(const qinf::tools::ParsedReply& reply, const std::functi
     if (!reply.reasoning.empty()) msg["reasoning_content"] = reply.reasoning;
     if (!reply.calls.empty()) {
         json calls = json::array();
-        for (const auto& c : reply.calls)
-            calls.push_back({{"id", new_id()},
-                             {"type", "function"},
-                             {"function", {{"name", c.name}, {"arguments", c.arguments.dump()}}}});
+        for (const auto& c : reply.calls) calls.push_back(tool_call_json(c, new_id()));
         msg["tool_calls"] = std::move(calls);
     }
     return msg;
+}
+
+json tool_call_json(const qinf::tools::ParsedCall& call, const std::string& id) {
+    return {{"id", id},
+            {"type", "function"},
+            {"function", {{"name", call.name}, {"arguments", call.arguments.dump()}}}};
+}
+
+std::string tool_choice_violation(const qinf::tools::ParsedReply& reply, const ToolRequest& req,
+                                  const std::string& finish_reason) {
+    if ((req.choice == ToolChoice::Required || req.choice == ToolChoice::Named) && reply.calls.empty())
+        return std::string("tool_calls: expected a call (tool_choice is ") +
+               (req.choice == ToolChoice::Named ? "\"" + req.named + "\"" : "\"required\"") +
+               "), actual: none" + (finish_reason == "length" ? " (the reply hit max_tokens)" : "");
+    if (req.choice == ToolChoice::Named && reply.calls[0].name != req.named)
+        return "tool_calls[0].name: expected \"" + req.named + "\", actual: \"" + reply.calls[0].name + "\"";
+    if (req.choice == ToolChoice::None && !reply.calls.empty())
+        return "tool_calls[0]: expected no call (tool_choice is \"none\"), actual: a call to " + reply.calls[0].name;
+    return "";
 }
 
 }  // namespace qinf::server

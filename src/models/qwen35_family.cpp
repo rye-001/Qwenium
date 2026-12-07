@@ -65,41 +65,6 @@ void name_layer_tensor(ggml_tensor* t, const char* base, uint32_t il) {
     ggml_set_name(t, buf);
 }
 
-// The FFN seam. moe_hp non-null ⇒ routed experts; null ⇒ dense SwiGLU.
-// Checked against cfg->is_moe() so a mis-wired recipe fails loudly here rather
-// than silently building the wrong feed-forward.
-ggml_tensor* build_family_ffn(const Qwen35LayerCommon& c,
-                              ggml_tensor* cur,
-                              const TransformerBlock& blk,
-                              Phase phase,
-                              uint32_t il) {
-    const bool want_moe = c.cfg->is_moe();
-    if (want_moe != (c.moe_hp != nullptr))
-        throw std::runtime_error(
-            std::string("build_qwen35_layer: slot \"moe_hp\" expected ") +
-            (want_moe ? "non-null (cfg.is_moe()==true)"
-                      : "null (cfg.is_moe()==false)") +
-            ", actual: " + (c.moe_hp ? "non-null" : "null") +
-            " — layer " + std::to_string(il));
-
-    if (!want_moe)
-        return build_ffn_swiglu(c.ctx, c.gf, cur, blk.ffn_gate_weight,
-                                blk.ffn_up_weight, blk.ffn_down_weight,
-                                static_cast<int>(il));
-
-    MoELayer moe(blk.moe_router_weight,
-                 blk.moe_exp_gate_weight,
-                 blk.moe_exp_up_weight,
-                 blk.moe_exp_down_weight,
-                 blk.moe_shexp_gate_w,
-                 blk.moe_shexp_up_weight,
-                 blk.moe_shexp_down_weight,
-                 blk.moe_shexp_gate,
-                 *c.moe_hp,
-                 c.routing);
-    return moe.build(c.ctx, c.gf, cur, phase, static_cast<int>(il));
-}
-
 // Rotated width: the declared partial-RoPE dimension when present, else the
 // full head dimension. qwen35moe always declares it (asserted > 0 in the
 // config factory), so this reduces to the declared value there.
@@ -122,7 +87,8 @@ DeltaNetLayer::Hparams deltanet_hparams(const Qwen35LayerCommon& c) {
         static_cast<int>(cfg.ssm_inner_size +
                          2 * cfg.ssm_group_count * cfg.ssm_state_size),
         static_cast<int>(cfg.ssm_conv_kernel),
-        m.rms_norm_eps
+        m.rms_norm_eps,
+        c.dn_out_gate
     };
 }
 
@@ -156,9 +122,44 @@ void register_qwen35_decode_inputs(GraphInputSet& inputs, const Qwen35Config& cf
         inputs.add(std::make_unique<KvWriteIndicesInput>(n_ctx_max));
 }
 
-ggml_tensor* build_qwen35_layer_prefill(
+// The FFN seam. moe_hp non-null ⇒ routed experts; null ⇒ dense SwiGLU.
+// Checked against cfg->is_moe() so a mis-wired recipe fails loudly here rather
+// than silently building the wrong feed-forward.
+ggml_tensor* build_qwen35_ffn(const Qwen35LayerCommon& c,
+                             ggml_tensor* cur,
+                             const TransformerBlock& blk,
+                             Phase phase,
+                             uint32_t il) {
+    const bool want_moe = c.cfg->is_moe();
+    if (want_moe != (c.moe_hp != nullptr))
+        throw std::runtime_error(
+            std::string("build_qwen35_layer: slot \"moe_hp\" expected ") +
+            (want_moe ? "non-null (cfg.is_moe()==true)"
+                      : "null (cfg.is_moe()==false)") +
+            ", actual: " + (c.moe_hp ? "non-null" : "null") +
+            " — layer " + std::to_string(il));
+
+    if (!want_moe)
+        return build_ffn_swiglu(c.ctx, c.gf, cur, blk.ffn_gate_weight,
+                                blk.ffn_up_weight, blk.ffn_down_weight,
+                                static_cast<int>(il));
+
+    MoELayer moe(blk.moe_router_weight,
+                 blk.moe_exp_gate_weight,
+                 blk.moe_exp_up_weight,
+                 blk.moe_exp_down_weight,
+                 blk.moe_shexp_gate_w,
+                 blk.moe_shexp_up_weight,
+                 blk.moe_shexp_down_weight,
+                 blk.moe_shexp_gate,
+                 *c.moe_hp,
+                 c.routing);
+    return moe.build(c.ctx, c.gf, cur, phase, static_cast<int>(il));
+}
+
+ggml_tensor* build_qwen35_mixer_prefill(
     const Qwen35LayerCommon& c,
-    ggml_tensor*             inpL,
+    ggml_tensor*             cur,
     const TransformerBlock&  blk,
     ggml_tensor*             inp_pos,
     uint32_t                 n_tokens,
@@ -169,11 +170,6 @@ ggml_tensor* build_qwen35_layer_prefill(
 {
     const Qwen35Config&  cfg = *c.cfg;
     const ModelMetadata& m   = *c.meta;
-    ggml_tensor* const inpSA = inpL;
-
-    ggml_tensor* cur = build_rms_norm(c.ctx, inpL, blk.attn_norm_weight,
-                                      m.rms_norm_eps, static_cast<int>(il));
-    name_layer_tensor(cur, "attn_norm", il);
 
     if (cfg.is_ssm_layer(il)) {
         cur = build_deltanet_layer(
@@ -192,7 +188,8 @@ ggml_tensor* build_qwen35_layer_prefill(
                              2 * cfg.ssm_group_count * cfg.ssm_state_size),
             static_cast<int>(cfg.ssm_conv_kernel),
             m.rms_norm_eps,
-            static_cast<int>(il));
+            static_cast<int>(il),
+            c.dn_out_gate);
     } else {
         cur = build_gated_attention(
             c.ctx, c.gf, c.kv_cache, cur, inp_pos, kv_idx, n_tokens, slot_idx,
@@ -208,8 +205,33 @@ ggml_tensor* build_qwen35_layer_prefill(
             static_cast<int>(m.context_length),
             m.rms_norm_eps,
             cfg.mrope_sections,
-            c.use_flash);
+            c.use_flash,
+            c.prefill_mask);
     }
+
+    return cur;
+}
+
+ggml_tensor* build_qwen35_layer_prefill(
+    const Qwen35LayerCommon& c,
+    ggml_tensor*             inpL,
+    const TransformerBlock&  blk,
+    ggml_tensor*             inp_pos,
+    uint32_t                 n_tokens,
+    uint32_t                 slot_idx,
+    uint32_t                 dn_idx,
+    int                      kv_idx,
+    uint32_t                 il)
+{
+    const ModelMetadata& m   = *c.meta;
+    ggml_tensor* const inpSA = inpL;
+
+    ggml_tensor* cur = build_rms_norm(c.ctx, inpL, blk.attn_norm_weight,
+                                      m.rms_norm_eps, static_cast<int>(il));
+    name_layer_tensor(cur, "attn_norm", il);
+
+    cur = build_qwen35_mixer_prefill(c, cur, blk, inp_pos, n_tokens, slot_idx,
+                                     dn_idx, kv_idx, il);
 
     cur = ggml_add(c.ctx, cur, inpSA);
     name_layer_tensor(cur, "attn_residual", il);
@@ -219,7 +241,7 @@ ggml_tensor* build_qwen35_layer_prefill(
                          static_cast<int>(il));
     name_layer_tensor(cur, "post_attn_norm", il);
 
-    cur = build_family_ffn(c, cur, blk, Phase::Prefill, il);
+    cur = build_qwen35_ffn(c, cur, blk, Phase::Prefill, il);
     name_layer_tensor(cur, "ffn_out", il);
 
     cur = ggml_add(c.ctx, cur, ffn_residual);
@@ -227,9 +249,9 @@ ggml_tensor* build_qwen35_layer_prefill(
     return cur;
 }
 
-ggml_tensor* build_qwen35_layer_decode(
+ggml_tensor* build_qwen35_mixer_decode(
     const Qwen35LayerCommon&     c,
-    ggml_tensor*                 inpL,
+    ggml_tensor*                 cur,
     const TransformerBlock&      blk,
     ggml_tensor*                 inp_pos,
     ggml_tensor*                 kq_mask,
@@ -243,10 +265,6 @@ ggml_tensor* build_qwen35_layer_decode(
 {
     const Qwen35Config&  cfg = *c.cfg;
     const ModelMetadata& m   = *c.meta;
-    ggml_tensor* const inpSA = inpL;
-
-    ggml_tensor* cur = build_rms_norm(c.ctx, inpL, blk.attn_norm_weight,
-                                      m.rms_norm_eps, static_cast<int>(il));
 
     if (cfg.is_ssm_layer(il)) {
         // One token per slot: the DeltaNet decode path takes the slot vector.
@@ -281,12 +299,39 @@ ggml_tensor* build_qwen35_layer_decode(
             c.use_flash);
     }
 
+    return cur;
+}
+
+ggml_tensor* build_qwen35_layer_decode(
+    const Qwen35LayerCommon&     c,
+    ggml_tensor*                 inpL,
+    const TransformerBlock&      blk,
+    ggml_tensor*                 inp_pos,
+    ggml_tensor*                 kq_mask,
+    ggml_tensor*                 gather_indices,
+    ggml_tensor*                 kv_write_idx,
+    const std::vector<uint32_t>& slots,
+    const std::vector<int32_t>&  positions,
+    uint32_t                     dn_idx,
+    int                          kv_idx,
+    uint32_t                     il)
+{
+    const ModelMetadata& m   = *c.meta;
+    ggml_tensor* const inpSA = inpL;
+
+    ggml_tensor* cur = build_rms_norm(c.ctx, inpL, blk.attn_norm_weight,
+                                      m.rms_norm_eps, static_cast<int>(il));
+
+    cur = build_qwen35_mixer_decode(c, cur, blk, inp_pos, kq_mask, gather_indices,
+                                    kv_write_idx, slots, positions, dn_idx,
+                                    kv_idx, il);
+
     cur = ggml_add(c.ctx, cur, inpSA);
 
     ggml_tensor* const ffn_residual = cur;
     cur = build_rms_norm(c.ctx, cur, blk.ffn_norm_weight, m.rms_norm_eps,
                          static_cast<int>(il));
-    cur = build_family_ffn(c, cur, blk, Phase::Decode, il);
+    cur = build_qwen35_ffn(c, cur, blk, Phase::Decode, il);
     cur = ggml_add(c.ctx, cur, ffn_residual);
     return cur;
 }

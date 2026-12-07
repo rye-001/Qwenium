@@ -287,6 +287,17 @@ target_link_libraries(tool-format-tests PRIVATE qinf-loader sampling GTest::gtes
 target_compile_features(tool-format-tests PRIVATE cxx_std_17)
 gtest_discover_tests(tool-format-tests)
 
+# A tool reply streamed (server/tool_stream) equals the non-streamed parse on
+# every measured template (docs/plan-streamed-tool-calls.md G1).
+add_executable(tool-stream-tests
+    unit/test_tool_stream.cpp
+)
+target_compile_definitions(tool-stream-tests PRIVATE
+    QINF_TEST_FIXTURES_DIR="${PROJECT_SOURCE_DIR}/tests/fixtures")
+target_link_libraries(tool-stream-tests PRIVATE qinf-server GTest::gtest_main)
+target_compile_features(tool-stream-tests PRIVATE cxx_std_17)
+gtest_discover_tests(tool-stream-tests)
+
 # Chat-request tool fields refused by name (docs/plan-tool-calling.md P0).
 add_executable(tool-request-tests
     unit/test_tool_request.cpp
@@ -1031,6 +1042,21 @@ target_compile_definitions(gemma4-tokenizer-tests PRIVATE
 target_compile_features(gemma4-tokenizer-tests PRIVATE cxx_std_17)
 gtest_discover_tests(gemma4-tokenizer-tests)
 
+# Qwen4 tokenizer: `qwen4` pre = Qwen35 segmentation + ignore_merges.
+# Toy vocabulary, no model file.
+add_executable(qwen4-tokenizer-tests
+    unit/test_tokenizer_qwen4.cpp
+)
+target_link_libraries(qwen4-tokenizer-tests PRIVATE
+    GTest::gtest_main
+    qinf-loader
+    qinf-models
+)
+target_compile_definitions(qwen4-tokenizer-tests PRIVATE
+    QINF_TEST_FIXTURES_DIR="${PROJECT_SOURCE_DIR}/tests/fixtures")
+target_compile_features(qwen4-tokenizer-tests PRIVATE cxx_std_17)
+gtest_discover_tests(qwen4-tokenizer-tests)
+
 add_executable(gemma4-chat-template-tests
     unit/test_chat_template_gemma4.cpp
 )
@@ -1249,6 +1275,16 @@ target_link_libraries(chat-input-tests PRIVATE GTest::gtest_main)
 target_compile_features(chat-input-tests PRIVATE cxx_std_17)
 gtest_discover_tests(chat-input-tests)
 
+# The CLI's pre-prefill prompt-size guard (src/cli/prompt_budget.h — header
+# only, so nothing to compile alongside it). Pure comparison; the modes that
+# call it are covered end to end by the integration tests.
+add_executable(prompt-budget-tests
+    unit/test_prompt_budget.cpp
+)
+target_link_libraries(prompt-budget-tests PRIVATE GTest::gtest_main)
+target_compile_features(prompt-budget-tests PRIVATE cxx_std_17)
+gtest_discover_tests(prompt-budget-tests)
+
 # The CLI's --embed path (src/cli/embed_mode.cpp compiled directly). Pure
 # helpers always; end to end against the llama.cpp fixture with
 # EMBEDDINGGEMMA2_MODEL_PATH.
@@ -1442,6 +1478,24 @@ target_link_libraries(ple-tests PRIVATE
 )
 target_compile_features(ple-tests PRIVATE cxx_std_17)
 gtest_discover_tests(ple-tests)
+
+# Qwen4 modules: hyper-connections, the n-gram embedding graph, and the n-gram
+# hash + per-slot history (graph_inputs). Scalar references; no model file.
+add_executable(qwen4-module-tests
+    unit/test_hyper_connection.cpp
+    unit/test_ngram_embedding.cpp
+    unit/test_ngram_rows_input.cpp
+    unit/test_qsa_plan_input.cpp
+    unit/test_qsa.cpp
+)
+target_link_libraries(qwen4-module-tests PRIVATE
+    GTest::gtest_main
+    qinf-layers
+    qinf-graph-inputs
+    ggml
+)
+target_compile_features(qwen4-module-tests PRIVATE cxx_std_17)
+gtest_discover_tests(qwen4-module-tests)
 
 # KV cache reference-mode tests ──────────────────────────────────────
 # Covers: synthetic state-isolation — the last N layers are configured as

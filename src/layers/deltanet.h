@@ -34,6 +34,13 @@
 struct ggml_context;
 struct ggml_cgraph;
 
+// Output gate on the gated RMSNorm: out = rms_norm(o) * w_norm * act(z).
+//   Silu    — Qwen 3.5 / 3.6 (fused ggml_deltanet_post_state, patches 0002/0003).
+//   Sigmoid — Qwen4 (qwen4exp): llama.cpp's "one numerical difference from
+//             Qwen3.5's GDN". Built from plain ops: the fused kernel has silu
+//             baked in.
+enum class DeltaNetOutGate { Silu, Sigmoid };
+
 // ── Free function (internal / legacy call sites) ──────────────────────────────
 
 // Build the full GatedDeltaNet subgraph for one layer, single-slot prefill.
@@ -66,7 +73,8 @@ ggml_tensor* build_deltanet_layer(
     int             conv_channels,
     int             conv_kernel,
     float           rms_norm_eps,
-    int             il);          // physical layer index (for tensor naming)
+    int             il,           // physical layer index (for tensor naming)
+    DeltaNetOutGate out_gate = DeltaNetOutGate::Silu);
 
 // ── DeltaNetLayer class (canonical Phase 3 interface) ────────────────────────
 
@@ -82,6 +90,7 @@ public:
         int   conv_channels;
         int   conv_kernel;
         float rms_norm_eps;
+        DeltaNetOutGate out_gate = DeltaNetOutGate::Silu;
     };
 
     // All weight tensors are borrowed references; DeltaNetLayer does not own them.

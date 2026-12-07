@@ -15,6 +15,8 @@ add_library(qinf-graph-inputs STATIC
     image_embeddings_input.cpp
     image_embedding_section.cpp
     routing_replay_input.cpp
+    ngram_rows_input.cpp
+    qsa_plan_input.cpp
 )
 
 target_include_directories(qinf-graph-inputs PUBLIC
