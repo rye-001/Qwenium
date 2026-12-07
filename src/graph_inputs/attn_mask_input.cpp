@@ -3,6 +3,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -17,8 +18,18 @@ void AttnMaskInput::set_input(const StepContext& step) {
     const int64_t span_lo   = bidi_start_;
     const int64_t span_hi   = bidi_start_ + static_cast<int64_t>(bidi_len_);  // exclusive
 
-    std::vector<float> mask(static_cast<size_t>(n_kv) * n_rows);
+    // Filled and uploaded a block of rows at a time through one bounded host
+    // buffer. A whole n_kv x n_rows buffer per call grew with the position on
+    // chunked prefill ((pos + 2048) x 2048 floats, ~0.7 GB at 85 K), and the
+    // allocator kept every freed block because the next one was larger: ~14 GB
+    // of host heap after one cold 85 K prompt (2026-12-07, Qwen3.8-9B).
+    // Same bytes, same layout; at most kBlockFloats floats live at once.
+    constexpr size_t kBlockFloats = size_t{4} << 20;  // 16 MiB of F32
+    const size_t rows_per_block =
+        std::max<size_t>(1, kBlockFloats / std::max<uint32_t>(n_kv, 1));
+    std::vector<float> block(std::min(n_rows, rows_per_block) * static_cast<size_t>(n_kv));
     for (size_t r = 0; r < n_rows; ++r) {
+        float* row = block.data() + (r % rows_per_block) * n_kv;
         const int64_t q_pos = step.row_pos(r);
         // `j` indexes KV ROWS, so the causal and window tests must compare it
         // against this query's ROW, not its rope position. The two are the same
@@ -40,9 +51,14 @@ void AttnMaskInput::set_input(const StepContext& step) {
                                    static_cast<int64_t>(j) >= span_lo &&
                                    static_cast<int64_t>(j) < span_hi;
             const bool allow = (q_in_span && j_in_span) || (causal && in_win);
-            mask[r * n_kv + j] = allow ? 0.0f : -INFINITY;
+            row[j] = allow ? 0.0f : -INFINITY;
+        }
+        // Upload when the block is full or this is the last row.
+        if ((r + 1) % rows_per_block == 0 || r + 1 == n_rows) {
+            const size_t first = r - (r % rows_per_block);
+            const size_t count = r + 1 - first;
+            ggml_backend_tensor_set(t, block.data(), first * n_kv * sizeof(float),
+                                    count * n_kv * sizeof(float));
         }
     }
-    ggml_backend_tensor_set(t, mask.data(), 0,
-                            static_cast<size_t>(n_kv) * n_rows * sizeof(float));
 }

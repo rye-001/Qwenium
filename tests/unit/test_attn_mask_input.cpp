@@ -103,6 +103,32 @@ TEST(AttnMaskInput, SlidingWindowMatchesReference) {
             EXPECT_FLOAT_EQ(got[r * n_kv + j], ref(r, j, window));
 }
 
+// Wide masks are filled and uploaded in blocks of rows through one bounded
+// buffer (16 MiB of F32). n_kv just over 1 Mi gives 3 rows per block, so 7 rows
+// cross two block edges and end on a partial block: every row must still land
+// at its own offset, bit-identical to the reference.
+TEST(AttnMaskInput, WideMaskUploadedInBlocksMatchesReference) {
+    const uint32_t n_kv = (1u << 20) + 3, n_rows = 7;
+    Harness h(n_kv, n_rows, "kq_mask.wide");
+
+    std::vector<int32_t> toks(n_rows, 0);
+    StepContext step;
+    step.gf = h.gf;
+    step.tokens = &toks;
+    step.pos = n_kv - n_rows;  // a chunk at the end of the cache
+
+    AttnMaskInput in("kq_mask.wide", 0u);
+    in.set_input(step);
+
+    std::vector<float> got(static_cast<size_t>(n_kv) * n_rows);
+    ggml_backend_tensor_get(h.mask, got.data(), 0, got.size() * sizeof(float));
+    size_t mismatches = 0;
+    for (uint32_t r = 0; r < n_rows; ++r)
+        for (uint32_t j = 0; j < n_kv; ++j)
+            if (got[static_cast<size_t>(r) * n_kv + j] != ref(step.pos + r, j, 0)) ++mismatches;
+    EXPECT_EQ(mismatches, 0u);
+}
+
 TEST(AttnMaskInput, BatchedExplicitPositions) {
     const uint32_t n_kv = 10, n_rows = 3;
     Harness h(n_kv, n_rows, "kq_mask_b");
