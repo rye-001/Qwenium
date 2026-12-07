@@ -815,6 +815,11 @@ private:
         slot.context_tokens = std::move(tokens);
         slot.prompt_n = slot.context_tokens.size();
         slot.last_token = first_token;
+        // One line per prompt: its token count, not its text (the rendered
+        // prompt can be ~150 KB and carries the client's content).
+        std::cout << "[server-prompt] slot=" << slot_id
+                  << " prompt_tokens=" << slot.prompt_n
+                  << " max_tokens=" << req->max_tokens << std::endl;
         slot.tokens_generated = 1;
         slot.active = true;
         active_slot_ids_.insert(slot_id);

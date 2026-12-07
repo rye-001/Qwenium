@@ -1320,8 +1320,6 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
             return;
         }
 
-        std::cout << "Received prompt: " << prompt << std::endl;
-        std::cout << "Received prompt End" << std::endl;
 
         auto inf_req = std::make_shared<qinf::InferenceRequest>();
         inf_req->prompt = prompt;
@@ -1667,8 +1665,6 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                         integration.render_system_prefix(system_content, enable_thinking);
             }
         }
-        std::cout << "Received prompt: " << inf_req->prompt << std::endl;
-        std::cout << "Received prompt End" << std::endl;
         inf_req->skip_template = true;  // already fully <|im_start|>-rendered
         inf_req->max_tokens = body.value("max_tokens", 1024);
         // Conversation continuation handle (--conversational). 'new' starts a
