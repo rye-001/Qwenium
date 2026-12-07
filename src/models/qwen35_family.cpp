@@ -205,7 +205,8 @@ ggml_tensor* build_qwen35_mixer_prefill(
             static_cast<int>(m.context_length),
             m.rms_norm_eps,
             cfg.mrope_sections,
-            c.use_flash);
+            c.use_flash,
+            c.prefill_mask);
     }
 
     return cur;

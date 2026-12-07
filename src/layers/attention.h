@@ -268,7 +268,13 @@ ggml_tensor* build_gated_attention(
     float            rms_norm_eps,
     // Default-inactive so existing call sites keep NEOX behaviour verbatim.
     const MRopeSections& mrope = MRopeSections{},
-    bool                 use_flash = false);
+    bool                 use_flash = false,
+    // One prefill mask shared by every attention layer of the graph,
+    // [pos + n_tokens, n_tokens], owned and filled by the caller (F16 when
+    // use_flash, else F32). Null (default) ⇒ this layer creates its own
+    // "kq_mask.{il}". Per-layer masks are graph leafs, which the allocator
+    // keeps live together: 4 bytes x n_kv x n_tokens x n_layers.
+    ggml_tensor*         shared_mask = nullptr);
 
 // Decode / batched multi-slot gated attention.
 // Same gated projections/norms/gating as above, but operates on a batch of

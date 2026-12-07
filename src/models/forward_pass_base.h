@@ -100,9 +100,11 @@ public:
         // chunk take the unchanged single-graph path (byte-identical). Recipes
         // opt in (supports_chunked_prefill) once gated: a chunk boundary inside
         // an armed image span would split it. Not with hidden_out/routing
-        // capture, which want every position from one graph.
+        // capture, all-position logits or armed attention taps, which want
+        // every position from one graph.
         if (supports_chunked_prefill() && kPrefillChunk > 0 && tokens.size() > kPrefillChunk &&
-            hidden_out == nullptr && routing_capture_ == nullptr) {
+            hidden_out == nullptr && routing_capture_ == nullptr &&
+            policy_.slice_prefill_head && policy_.attention_taps.empty()) {
             size_t off = 0;
             for (; tokens.size() - off > kPrefillChunk; off += kPrefillChunk) {
                 const std::vector<int32_t> chunk(tokens.begin() + off, tokens.begin() + off + kPrefillChunk);

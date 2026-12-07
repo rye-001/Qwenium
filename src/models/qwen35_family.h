@@ -67,6 +67,10 @@ struct Qwen35LayerCommon {
     // DeltaNet output gate. Silu (default) is Qwen 3.5/3.6 and keeps the fused
     // kernel; Qwen4 (qwen4exp) sets Sigmoid.
     DeltaNetOutGate          dn_out_gate = DeltaNetOutGate::Silu;
+    // Prefill only: one mask for all attention layers, already F16 when
+    // use_flash (see build_gated_attention's shared_mask). Null ⇒ one per
+    // layer, registered by register_qwen35_prefill_masks (Qwen 3.6).
+    ggml_tensor*             prefill_mask = nullptr;
 };
 
 // ── Typed graph inputs ──────────────────────────────────────────────────────

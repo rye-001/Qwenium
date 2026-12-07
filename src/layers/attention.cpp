@@ -550,7 +550,8 @@ ggml_tensor* build_gated_attention(
     int              context_length,
     float            rms_norm_eps,
     const MRopeSections& mrope,
-    bool             use_flash)
+    bool             use_flash,
+    ggml_tensor*     shared_mask)
 {
     // A. Joint Q+Gate projection
     ggml_tensor* Qcur_full = ggml_mul_mat(ctx, w_q, cur);
@@ -608,20 +609,31 @@ ggml_tensor* build_gated_attention(
         n_embd_head, n_head_kv, n_kv,
         ggml_row_size(v_full->type, n_embd_head), ggml_row_size(v_full->type, n_embd_kv), 0);
 
-    ggml_tensor* kq_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_kv, n_tokens);
-    set_name(kq_mask, "kq_mask", il);
-    ggml_build_forward_expand(gf, kq_mask);
+    ggml_tensor* mha_mask = shared_mask;
+    if (shared_mask) {
+        const ggml_type want = use_flash ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        if (shared_mask->ne[0] != n_kv || shared_mask->ne[1] != n_tokens || shared_mask->type != want)
+            throw std::runtime_error(
+                "build_gated_attention: layer " + std::to_string(il) + " slot 'shared_mask': expected " +
+                ggml_type_name(want) + " [" + std::to_string(n_kv) + ", " + std::to_string(n_tokens) +
+                "], got: " + ggml_type_name(shared_mask->type) + " [" +
+                std::to_string(shared_mask->ne[0]) + ", " + std::to_string(shared_mask->ne[1]) + "]");
+    } else {
+        ggml_tensor* kq_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_kv, n_tokens);
+        set_name(kq_mask, "kq_mask", il);
+        ggml_build_forward_expand(gf, kq_mask);
 
-    // Flash attention needs an F16 mask. Unlike the decode path — where the
-    // recipe owns one mask for the whole graph and casts it once — the prefill
-    // mask is built HERE, per layer, at [n_kv x n_tokens]. So the cast is per
-    // layer too. It is O(n^2) bytes, but so is the kq it replaces, and flash
-    // never materializes that: see docs/decode-gap-status.md §18 for the
-    // measurement rather than the argument.
-    ggml_tensor* mha_mask = kq_mask;
-    if (use_flash) {
-        mha_mask = ggml_cast(ctx, kq_mask, GGML_TYPE_F16);
-        set_name(mha_mask, "kq_mask_f16", il);
+        // Flash attention needs an F16 mask. Unlike the decode path — where the
+        // recipe owns one mask for the whole graph and casts it once — the prefill
+        // mask is built HERE, per layer, at [n_kv x n_tokens]. So the cast is per
+        // layer too. It is O(n^2) bytes, but so is the kq it replaces, and flash
+        // never materializes that: see docs/decode-gap-status.md §18 for the
+        // measurement rather than the argument.
+        mha_mask = kq_mask;
+        if (use_flash) {
+            mha_mask = ggml_cast(ctx, kq_mask, GGML_TYPE_F16);
+            set_name(mha_mask, "kq_mask_f16", il);
+        }
     }
 
     cur = build_attn_mha(ctx, gf, Qcur, k_view, v_view, mha_mask, nullptr, kq_scale, cache_pos, il, 0.0f, use_flash);
