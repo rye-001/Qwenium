@@ -173,13 +173,34 @@ TEST(ToolRequest, NoneToolChoiceLeavesTheToolsUndeclared) {
     EXPECT_TRUE(parse_tool_request(body(kUser, R"("tool_choice":"required")")).chat.declare_tools);
 }
 
+// A tool conversation sent without tools (Qwen Code's /compress, 2026-12-07:
+// summarise this history, no tools offered). Admitted as tool_choice "none":
+// the history renders, nothing is declared, a call in the reply is a 502.
+TEST(ToolRequest, HistoryWithoutToolsIsServedAsChoiceNone) {
+    const std::string history = R"([{"role":"user","content":"Weather in Paris?"},
+        {"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function",
+            "function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},
+        {"role":"tool","tool_call_id":"c1","content":"17 C"},
+        {"role":"user","content":"Summarise the conversation."}])";
+    const std::string req = std::string(R"({"messages":)") + history + "}";
+    EXPECT_TRUE(is_tool_request(json::parse(req)));
+    const auto r = parse_tool_request(req);
+    EXPECT_EQ(r.choice, qinf::server::ToolChoice::None);
+    EXPECT_FALSE(r.chat.declare_tools);
+    EXPECT_TRUE(r.chat.tools.is_array());
+    EXPECT_TRUE(r.chat.tools.empty());
+    ASSERT_EQ(r.chat.messages.size(), 4u);
+    EXPECT_EQ(r.chat.messages[1].tool_calls.at(0).name, "get_weather");
+    EXPECT_EQ(refusal(std::string(R"({"messages":)") + history + R"(,"tool_choice":"none"})"),
+              "(parsed, not refused)");
+}
+
 TEST(ToolRequest, RefusesMalformedTools) {
     const auto with_tools = [](const std::string& tools) {
         return std::string(R"({"messages":[{"role":"user","content":"x"}],"tools":)") + tools + "}";
     };
-    EXPECT_EQ(refusal(R"({"messages":[{"role":"tool","tool_call_id":"c","content":"1"}]})"),
-              "'tools': expected the request's tool list (a request with tool calls, tool results or tool_choice "
-              "must send its tools), actual: absent");
+    EXPECT_EQ(refusal(R"({"messages":[{"role":"user","content":"x"}],"tool_choice":"required"})"),
+              "'tools': expected the request's tool list (tool_choice \"required\" needs tools), actual: absent");
     EXPECT_EQ(refusal(with_tools("[]")), "'tools': expected an array of 1 to 128 tools, actual: an array of 0");
     EXPECT_EQ(refusal(with_tools(R"([{"type":"web_search"}])")),
               "'tools[0].type': expected \"function\", actual: \"web_search\"");

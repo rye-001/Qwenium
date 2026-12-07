@@ -10,7 +10,11 @@
 // ignored:
 //   tools               1..128 {"type":"function","function":{name, description?,
 //                       parameters?}}; name ^[A-Za-z0-9_-]{1,64}$, unique; "strict":
-//                       true refused (only a top-level schema subset is checked)
+//                       true refused (only a top-level schema subset is checked).
+//                       Absent with tool calls/results in the history: served as
+//                       tool_choice "none" with nothing declared (a client
+//                       summarising a tool conversation); any other tool_choice
+//                       without tools is refused
 //   tool_choice         "auto" (default) | "none" | "required" |
 //                       {"type":"function","function":{"name":N}} — "none"
 //                       renders the request without declaring the tools

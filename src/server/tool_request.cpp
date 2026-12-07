@@ -120,12 +120,17 @@ ToolRequest parse_tool_request(const std::string& request_body) {
     if (present(body, "grammar") && body["grammar"] != "")
         refuse("grammar", "absent with tools (the tool format is the output constraint)", "a grammar");
 
-    // tools
-    if (!present(body, "tools"))
-        refuse("tools", "the request's tool list (a request with tool calls, tool results or tool_choice "
-                        "must send its tools)", "absent");
-    const ojson& tools = body["tools"];
-    if (!tools.is_array() || tools.empty() || tools.size() > 128)
+    // tools. Absent with tool calls or results in the history: the client
+    // offers no tools this turn (Qwen Code's /compress summarises a tool
+    // conversation without them; OpenAI accepts it). The history renders as
+    // usual, nothing is declared, and the reply is held to tool_choice "none".
+    // Any other tool_choice needs a tool list and stays refused.
+    const bool history_only = !present(body, "tools");
+    if (history_only && present(body, "tool_choice") && body["tool_choice"] != "none")
+        refuse("tools", "the request's tool list (tool_choice " + describe(body["tool_choice"]) +
+                        " needs tools)", "absent");
+    const ojson tools = history_only ? ojson::array() : body["tools"];
+    if (!history_only && (!tools.is_array() || tools.empty() || tools.size() > 128))
         refuse("tools", "an array of 1 to 128 tools", describe(tools));
     std::set<std::string> names;
     for (size_t i = 0; i < tools.size(); ++i) {
@@ -181,6 +186,7 @@ ToolRequest parse_tool_request(const std::string& request_body) {
     // no-tools branch) — declaring them and banning the call opener
     // degenerates Gemma 4 (docs/plan-tool-calling.md P5). A call the model
     // makes anyway is a 502.
+    if (history_only) out.choice = ToolChoice::None;
     chat.declare_tools = out.choice != ToolChoice::None;
     if (present(body, "parallel_tool_calls") && body["parallel_tool_calls"] != true)
         refuse("parallel_tool_calls", "true or absent (false is not enforced in v1)",

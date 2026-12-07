@@ -687,7 +687,10 @@ since 2026-12-06, below).
   - Validated into a `ToolChat` before anything is queued, every refusal
     naming the field (400):
     - `tools`: 1–128 functions with valid, unique names. `strict:true` is
-      refused.
+      refused. Absent while the history holds tool calls or results (a
+      client summarising a tool conversation — Qwen Code's `/compress`):
+      served as `tool_choice` `none`, nothing declared; any other
+      `tool_choice` without tools is refused.
     - `tool_choice`: `auto`, `none`, `required`, or a named function.
     - `parallel_tool_calls:false` is refused.
     - Messages: one leading system message (Qwen4: any number, each its own

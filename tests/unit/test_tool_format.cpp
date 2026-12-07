@@ -229,6 +229,30 @@ TEST(ToolFormat, RefusesAnEmptyToolListAndANonObjectArgument) {
               "'messages[1].tool_calls[0].function.arguments': expected a JSON object, actual: string");
 }
 
+// A tool conversation with nothing declared and no tools at all (a client
+// summarising it, served as tool_choice "none"): every measured template takes
+// its no-tools branch, so it renders byte for byte as the same chat with its
+// tools present but undeclared — the "none" path G1 gates against HF.
+TEST(ToolFormat, UndeclaredRendersTheSameWithoutTheToolList) {
+    int checked = 0;
+    for (const std::string& h : qinf::tools::measured_tool_templates()) {
+        const auto* f = qinf::tools::lookup_tool_format(h);
+        for (const ojson& c : cases()["cases"]) {
+            ToolChat with = chat_of(c);
+            with.declare_tools = false;
+            ToolChat without = with;
+            without.tools = ojson::array();
+            std::string a, b;
+            try { a = f->render(with); } catch (const std::invalid_argument&) { continue; }
+            EXPECT_NO_THROW(b = f->render(without)) << h << "/" << c["name"].get<std::string>();
+            EXPECT_EQ(a, b) << h << "/" << c["name"].get<std::string>();
+            ++checked;
+        }
+    }
+    EXPECT_GE(checked, 100);
+    RecordProperty("checked", checked);
+}
+
 // T6: Gemma 4 26B's template drops a parameter named like a schema keyword
 // from the declaration the model sees; 12B's renders it.
 TEST(ToolFormat, Gemma26RefusesAParameterTheTemplateWouldDrop) {

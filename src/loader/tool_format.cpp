@@ -225,7 +225,10 @@ std::vector<std::pair<std::string, const ojson*>> dictsort(const ojson& obj) {
 // (Qwen4); every other measured template merges or drops a later one, so it
 // is refused there.
 void check_chat(const ToolChat& chat, bool system_anywhere = false) {
-    if (!chat.tools.is_array() || chat.tools.empty())
+    // Undeclared tools (tool_choice none, or a history-only request with no
+    // tools — a client summarising a tool conversation) render the template's
+    // no-tools branch, so the list may be empty then.
+    if (!chat.tools.is_array() || (chat.declare_tools && chat.tools.empty()))
         refuse("tools", "a non-empty array", chat.tools.is_array() ? "an empty array" : chat.tools.type_name());
     for (size_t i = 0; i < chat.tools.size(); ++i) {
         const ojson& t = chat.tools[i];
