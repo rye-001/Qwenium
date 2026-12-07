@@ -552,6 +552,27 @@ public:
         return pick;
     }
 
+    // The longest token prefix `tokens` shares with any slot's retained stream,
+    // busy slots included (pure; unit-tested). Diagnostic only, for the MISS
+    // log line: it tells "the client edited its history at token N" apart from
+    // "nothing cached matches". Never used for routing — reuse stays
+    // strict-prefix-append or checkpoint (warm_prefix_pick). slot -1 = no
+    // retained stream shares even its first token.
+    struct PrefixMatch { int slot_id; size_t matched; };
+    static PrefixMatch closest_resident_prefix(
+            const std::vector<std::vector<int32_t>>& residents,
+            const std::vector<int32_t>& tokens) {
+        PrefixMatch best{-1, 0};
+        for (size_t i = 0; i < residents.size(); ++i) {
+            const auto& res = residents[i];
+            const size_t n = std::min(res.size(), tokens.size());
+            size_t m = 0;
+            while (m < n && res[m] == tokens[m]) ++m;
+            if (m > best.matched) best = {static_cast<int>(i), m};
+        }
+        return best;
+    }
+
     // ── Warm conversational server (--conversational) ────────────────────────
     // The reserved conversation_id a client sends to START a conversation; the
     // server replaces it with a real minted id in the response. An absent/empty
@@ -1104,6 +1125,8 @@ private:
         std::vector<int32_t> warm_tokens;
         size_t warm_lcp = 0;
         bool warm_rewind = false;
+        PrefixMatch miss_match{-1, 0};      // closest retained prefix on a MISS
+        size_t miss_match_checkpoint = 0;   // that slot's prompt end (0 = none)
         int slot_id;
         if (warm_text) {
             warm_tokens = (req->skip_template && raw_tokenize_)
@@ -1114,6 +1137,14 @@ private:
             slot_id = pick.slot_id;
             warm_lcp = pick.lcp;
             warm_rewind = pick.rewind;
+            if (pick.lcp == 0) {
+                // Before the cold slot's stream is cleared: logged on the MISS.
+                miss_match = closest_resident_prefix(slot_resident_tokens_, warm_tokens);
+                if (miss_match.slot_id >= 0)
+                    miss_match_checkpoint = slot_checkpoint_len_.size() >
+                        static_cast<size_t>(miss_match.slot_id)
+                        ? slot_checkpoint_len_[static_cast<size_t>(miss_match.slot_id)] : 0;
+            }
         } else {
             slot_id = find_free_slot();
         }
@@ -1244,7 +1275,17 @@ private:
                 if (get_cache_pos_ && kv_bos_count_ < 0)
                     kv_bos_count_ = get_cache_pos_(slot_id) - static_cast<int>(tokens.size());
                 std::cout << "[chat-cache] MISS slot=" << slot_id << ": prefilled "
-                          << tokens.size() << " tokens cold" << std::endl;
+                          << tokens.size() << " tokens cold";
+                if (miss_match.slot_id < 0) {
+                    std::cout << " (no cached prefix matches)";
+                } else {
+                    std::cout << " (closest cache: slot " << miss_match.slot_id
+                              << " matched " << miss_match.matched << " tokens";
+                    if (miss_match_checkpoint > 0)
+                        std::cout << ", its prompt ended at " << miss_match_checkpoint;
+                    std::cout << ")";
+                }
+                std::cout << std::endl;
             }
 
         } else {

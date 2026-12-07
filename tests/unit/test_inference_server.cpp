@@ -219,6 +219,21 @@ TEST(WarmPrefixPick, LongestReuseWinsAcrossRewindAndAppend) {
 
 using Route = InferenceServer::ConvRoute;
 
+// The MISS log's diagnostic: longest shared prefix with any retained stream,
+// busy slots included; -1 when none shares even the first token.
+TEST(ClosestResidentPrefix, LongestSharedPrefixAcrossAllSlots) {
+    const std::vector<std::vector<int32_t>> res = {{1, 2, 9}, {1, 2, 3, 4, 7}, {}};
+    auto m = InferenceServer::closest_resident_prefix(res, {1, 2, 3, 4, 5, 6});
+    EXPECT_EQ(m.slot_id, 1);
+    EXPECT_EQ(m.matched, 4u);
+    m = InferenceServer::closest_resident_prefix(res, {1, 2});  // request shorter
+    EXPECT_EQ(m.slot_id, 0);
+    EXPECT_EQ(m.matched, 2u);
+    m = InferenceServer::closest_resident_prefix(res, {8, 1, 2});
+    EXPECT_EQ(m.slot_id, -1);
+    EXPECT_EQ(m.matched, 0u);
+}
+
 TEST(ClassifyConversation, ModeOnNoIntentIsStateless) {
     // Mode on, but neither create sentinel nor a continue id → stateless
     // (invariant 1: no handle, zero conversation state).
