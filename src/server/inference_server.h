@@ -842,6 +842,7 @@ public:
             // 2. If nothing active, wait for requests
             if (active_slot_ids_.empty()) {
                 auto req = request_queue_.pop_or_wait(std::chrono::milliseconds(100));
+                if (req) stats_.queue_depth = request_queue_.size();
                 if (req && !req->cancelled) {
                     assign_to_slot(req);
                 }
