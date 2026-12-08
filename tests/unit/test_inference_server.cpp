@@ -17,7 +17,8 @@
 //   - longest match wins (most KV reused).
 //   - only FREE slots are eligible; active slots are skipped.
 //   - no match ⇒ cold (lcp 0) on the free slot cold_slot_pick chooses: an
-//     empty one first, else the one released longest ago — a side request
+//     empty one first, else the lowest keep score (GreedyDual-Size: eviction
+//     clock + rebuild cost at release) — a side request
 //     never evicts the conversation while an older or empty slot is idle.
 //     no free slot ⇒ {-1, 0}.
 
@@ -134,23 +135,23 @@ TEST(WarmPrefixPick, NoFreeMatchFallsBackToAFreeSlot) {
 // still hits — before, it took the first free slot and evicted slot 0.
 TEST(WarmPrefixPick, AColdSideRequestDoesNotEvictTheRecentConversation) {
     std::vector<Tokens> residents = {{1, 2, 3, 4, 5, 6}, {9, 9}};
-    std::vector<uint64_t> last_used = {7, 3};   // slot 0 released last
+    std::vector<uint64_t> keep_score = {7, 3};  // slot 0 the costlier to lose
     Pick p = InferenceServer::warm_prefix_pick(residents, all_free(2), {50, 51, 52},
-                                               {}, last_used);
+                                               {}, keep_score);
     EXPECT_EQ(p.slot_id, 1);
     EXPECT_EQ(p.lcp, 0u);
 }
 
-// The 2026-12-08 case: slot 1 holds the conversation, released longest ago;
+// The 2026-12-08 case: slot 1 holds the conversation, lowest keep score;
 // slot 2 holds a side request. The side request comes back with its tail
 // edited (no strict prefix, so cold) — it must overwrite its own old version
 // on slot 2, not evict the conversation on slot 1.
 TEST(WarmPrefixPick, AColdNearCopyOverwritesItsOldVersion) {
     std::vector<Tokens> residents = {{4, 4}, {1, 2, 3, 4, 5, 6}, {70, 71, 72, 73, 74, 75}};
-    std::vector<uint64_t> last_used = {5, 2, 9};  // slot 1 released longest ago
+    std::vector<uint64_t> keep_score = {5, 2, 9};  // slot 1 scores lowest
     Pick p = InferenceServer::warm_prefix_pick(residents, all_free(3),
                                                {70, 71, 72, 73, 99, 98, 97},
-                                               {}, last_used);
+                                               {}, keep_score);
     EXPECT_EQ(p.slot_id, 2);
     EXPECT_EQ(p.lcp, 0u);  // still cold: the edit is inside the old stream
 }
@@ -166,7 +167,54 @@ TEST(SupersededSlotPick, HalfTheRequestOrNoPick) {
     EXPECT_EQ(InferenceServer::superseded_slot_pick(res, all_free(3), {5, 6}), -1);
 }
 
-TEST(ColdSlotPick, EmptyFirstThenLeastRecentlyReleased) {
+// The live misfire (2026-12-08): a 20-token side request shares an 11-token
+// header with a 36-token conversation — over half of the request, under half
+// of the conversation's prompt. Not its earlier version: no pick. The same
+// share against a slot whose last prompt ended at 18 is a near-copy.
+TEST(SupersededSlotPick, AHeaderShareDoesNotSupersedeALongerConversation) {
+    Tokens conv(36), side(20);
+    for (int i = 0; i < 36; ++i) conv[i] = i + 1;
+    for (int i = 0; i < 20; ++i) side[i] = i < 11 ? i + 1 : 500 + i;
+    EXPECT_EQ(InferenceServer::superseded_slot_pick({conv}, all_free(1), side), -1);
+    EXPECT_EQ(InferenceServer::superseded_slot_pick({conv}, all_free(1), side, {36}), -1);
+    Tokens short_prev(conv.begin(), conv.begin() + 18);
+    EXPECT_EQ(InferenceServer::superseded_slot_pick({short_prev}, all_free(1), side), 0);
+    // A checkpoint short of the stream's end is the prompt that counts.
+    EXPECT_EQ(InferenceServer::superseded_slot_pick({conv}, all_free(1), side, {20}), 0);
+}
+
+// GreedyDual-Size, replayed from the live trace (2026-12-08): the 80.7 K
+// conversation on slot 0 was released first, then two side requests (22.1 K,
+// 21.3 K). By recency slot 0 went to a 912-token side request; by keep score
+// (clock 0 + tokens held) the cheaper side slot goes instead.
+TEST(ColdSlotPick, ACheapSideSlotGoesBeforeTheConversation) {
+    const std::vector<Tokens> warm3 = {{1}, {2}, {3}};
+    const std::vector<uint64_t> score = {0 + 80742, 0 + 22067, 0 + 21258};
+    EXPECT_EQ(InferenceServer::cold_slot_pick(warm3, all_free(3), score), 2);
+}
+
+// The clock is what ages an expensive prefix nobody returns to. Applying the
+// server's rule — an eviction raises the clock to the evicted score; a release
+// scores clock + tokens — a stream of 1 K side requests over two side slots
+// eventually evicts a stale 10 K slot instead of churning the side slots
+// forever.
+TEST(ColdSlotPick, AStaleExpensiveSlotAgesOut) {
+    const std::vector<Tokens> warm3 = {{1}, {2}, {3}};
+    std::vector<uint64_t> score = {10000, 1000, 1000};  // slot 0: stale 10 K
+    uint64_t clock = 0;
+    int evictions_before_slot0 = 0;
+    for (int i = 0; i < 100; ++i) {
+        const int s = InferenceServer::cold_slot_pick(warm3, all_free(3), score);
+        clock = std::max(clock, score[static_cast<size_t>(s)]);
+        if (s == 0) break;
+        score[static_cast<size_t>(s)] = clock + 1000;  // the side request's release
+        ++evictions_before_slot0;
+    }
+    EXPECT_GT(evictions_before_slot0, 5);   // kept while it was worth more
+    EXPECT_LT(evictions_before_slot0, 100); // but not forever
+}
+
+TEST(ColdSlotPick, EmptyFirstThenLowestKeepScore) {
     using qinf::InferenceServer;
     const std::vector<Tokens> warm3 = {{1}, {2}, {3}};
     EXPECT_EQ(InferenceServer::cold_slot_pick(warm3, all_free(3), {5, 2, 9}), 1);

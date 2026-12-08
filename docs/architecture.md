@@ -871,10 +871,19 @@ since 2026-12-06, below).
   other slot and turn 2 reused 14,062 tokens, 30 prefilled. Qwen Code's
   `-c` resume re-renders its first message with a fresh `git status`, so a
   resumed session misses early in its prompt, whatever the server does.
-  A cold request that shares at least half of its tokens with a free slot's
-  stream is that stream's edited re-send (a side request with its tail
-  changed); it overwrites that slot (`superseded_slot_pick`) before
-  `cold_slot_pick` is asked. On Qwen4 with 3 slots (2026-12-08) such a
+  Which warm slot a cold request evicts is GreedyDual-Size (2026-12-08):
+  at release a slot scores the eviction clock plus the tokens it holds, a
+  cold request takes an empty slot or else the lowest score, and the clock
+  rises to each evicted score. By recency alone a 912-token side request had
+  evicted an 80.7 K conversation (its next turn prefilled 81,530 tokens
+  cold); by cost the cheaper side slot goes, and a large prefix nobody
+  returns to still ages out as the clock passes it.
+  A cold request whose shared prefix with a free slot is at least half of
+  the request and at least half of that slot's last prompt is that slot's
+  edited re-send (a side request with its tail changed); it overwrites that
+  slot (`superseded_slot_pick`) before `cold_slot_pick` is asked. Both halves
+  are needed: a side request shares a ~10.8 K system-and-tools header with
+  the conversation, half of itself but a third of the conversation. On Qwen4 with 3 slots (2026-12-08) such a
   re-send had taken the least-recently-released slot — the conversation's.
 
 **Speculative decoding (opt-in `--speculative [pld|mtp|suffix]`, off by

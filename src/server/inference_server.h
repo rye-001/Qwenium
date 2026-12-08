@@ -455,7 +455,7 @@ public:
     InferenceServer(const Config& config)
         : config_(config), slots_(config.max_slots),
           slot_resident_tokens_(config.max_slots),
-          slot_last_used_(config.max_slots, 0),
+          slot_keep_score_(config.max_slots, 0),
           slot_checkpoint_len_(config.max_slots, 0) {
         slot_conversation_.resize(config.max_slots);
         for (int i = 0; i < config.max_slots; ++i) {
@@ -508,7 +508,7 @@ public:
     // shorter than tokens, and a byte-prefix of it). That slot's KV is reused as
     // a warm prefix. If none qualifies, the request goes cold to the free slot
     // holding its near-copy (superseded_slot_pick), else to the one
-    // cold_slot_pick chooses (`last_used` as there). Strict-prefix-append ONLY: a shorter common prefix (divergence) is
+    // cold_slot_pick chooses (`keep_score` as there). Strict-prefix-append ONLY: a shorter common prefix (divergence) is
     // never reused by a blind rewind — that would corrupt overwrite-semantics
     // recurrent state on hybrid recipes (CLAUDE.md KV-vs-recurrent invariant).
     //
@@ -525,7 +525,7 @@ public:
             const std::vector<char>& active,
             const std::vector<int32_t>& tokens,
             const std::vector<size_t>& checkpoints = {},
-            const std::vector<uint64_t>& last_used = {}) {
+            const std::vector<uint64_t>& keep_score = {}) {
         int best = -1;
         size_t best_lcp = 0;
         bool best_rewind = false;
@@ -549,26 +549,30 @@ public:
             }
         }
         if (best >= 0) return {best, best_lcp, best_rewind};
-        const int stale = superseded_slot_pick(residents, active, tokens);
+        const int stale = superseded_slot_pick(residents, active, tokens, checkpoints);
         if (stale >= 0) return {stale, 0, false, true};
-        return {cold_slot_pick(residents, active, last_used), 0, false};
+        return {cold_slot_pick(residents, active, keep_score), 0, false};
     }
 
-    // A cold request that is a near-copy of a free slot's stream — it shares
-    // at least half of its own tokens with it — goes to THAT slot (pure;
-    // unit-tested). That stream is the request's earlier version, edited
+    // A cold request that is a near-copy of a free slot's stream — the shared
+    // prefix is at least half of the request AND at least half of that slot's
+    // last prompt (its checkpoint; the whole stream if none) — goes to THAT
+    // slot (pure; unit-tested). That stream is the request's earlier version, edited
     // before its checkpoint: an agent re-sends a side request with its tail
     // changed, or rewrites an older message of its conversation. Overwriting
     // the superseded version costs nothing; taking the least-recently-released
     // slot instead evicted the user's live conversation (Qwen Code on Qwen4,
     // 2026-12-08: a 16,587-token side request matching 15,281 tokens of slot 2
     // went to slot 1 and the 25 K conversation's next turn prefilled cold).
-    // The longest share wins; a share under half — a common system-prompt
-    // header, ~60 tokens — is no evidence and leaves the choice to
-    // cold_slot_pick. -1 = no free near-copy.
+    // The longest share wins. Both halves are needed: a 20 K side request
+    // shares a 10.8 K system-and-tools header with a 37 K conversation — half
+    // of the request, but under a third of the conversation, which is not its
+    // earlier version and must not be evicted (live, 2026-12-08). A share under
+    // either half leaves the choice to cold_slot_pick. -1 = no free near-copy.
     static int superseded_slot_pick(const std::vector<std::vector<int32_t>>& residents,
                                     const std::vector<char>& active,
-                                    const std::vector<int32_t>& tokens) {
+                                    const std::vector<int32_t>& tokens,
+                                    const std::vector<size_t>& checkpoints = {}) {
         int pick = -1;
         size_t pick_shared = 0;
         for (size_t i = 0; i < residents.size(); ++i) {
@@ -577,7 +581,10 @@ public:
             const size_t n = std::min(res.size(), tokens.size());
             size_t m = 0;
             while (m < n && res[m] == tokens[m]) ++m;
-            if (m > 0 && 2 * m >= tokens.size() && m > pick_shared) {
+            const size_t c = i < checkpoints.size() ? checkpoints[i] : 0;
+            const size_t old_prompt = (c > 0 && c <= res.size()) ? c : res.size();
+            if (m > 0 && 2 * m >= tokens.size() && 2 * m >= old_prompt &&
+                m > pick_shared) {
                 pick = static_cast<int>(i);
                 pick_shared = m;
             }
@@ -664,22 +671,28 @@ public:
     }
 
     // The free slot a request that reuses nothing takes (pure; unit-tested):
-    // an empty one first, else the one released longest ago (last_used[i] is a
-    // release tick, larger = more recent; empty `last_used` = the first free).
-    // A cold request must not evict a warm conversation while an idle slot is
-    // empty or older: an agent's side request (Qwen Code's memory pass, its own
-    // system prompt and tools) shares no prefix with the conversation and used
-    // to take slot 0 — the conversation's — leaving its next turn to prefill
-    // ~100 K tokens cold. -1 = no free slot.
+    // an empty one first, else the one with the lowest keep score (empty
+    // `keep_score` = the first free). The server keeps the scores GreedyDual-
+    // Size style (release_slot_kv, note_cold_eviction): a slot's score is the
+    // eviction clock at its last release plus its rebuild cost — the tokens it
+    // retains — and the clock rises to the score of each slot a cold request
+    // evicts. A cheap slot goes before an expensive one, and an expensive one
+    // nobody returns to still ages out as the clock passes it.
+    //
+    // History: the first free slot evicted the conversation for any side
+    // request (2026-12-06); least-recently-released then let a 912-token side
+    // request evict an 80.7 K conversation whose last turn happened to end
+    // before two side requests did (Qwen4, 2026-12-08: its next turn prefilled
+    // 81,530 tokens cold). -1 = no free slot.
     static int cold_slot_pick(const std::vector<std::vector<int32_t>>& residents,
                               const std::vector<char>& active,
-                              const std::vector<uint64_t>& last_used = {}) {
+                              const std::vector<uint64_t>& keep_score = {}) {
         int pick = -1;
         for (size_t i = 0; i < residents.size(); ++i) {
             if (active[i]) continue;
             if (residents[i].empty()) return static_cast<int>(i);
-            if (pick < 0 || (i < last_used.size() &&
-                             last_used[i] < last_used[static_cast<size_t>(pick)]))
+            if (pick < 0 || (i < keep_score.size() &&
+                             keep_score[i] < keep_score[static_cast<size_t>(pick)]))
                 pick = static_cast<int>(i);
         }
         return pick;
@@ -859,11 +872,20 @@ private:
         }
     }
 
+    // A cold request is about to overwrite a slot that still holds a warm
+    // prefix (not its own earlier version): advance the eviction clock to that
+    // slot's keep score, so prefixes kept longer than they are used age out.
+    void note_cold_eviction(int slot_id) {
+        if (slot_resident_tokens_[static_cast<size_t>(slot_id)].empty()) return;
+        eviction_clock_ = std::max(eviction_clock_,
+                                   slot_keep_score_[static_cast<size_t>(slot_id)]);
+    }
+
     int find_free_slot() {
         // With the chat cache on, idle slots hold warm prefixes: take the
         // cheapest one to lose (cold_slot_pick), not simply the first.
         if (config_.chat_prefix_cache)
-            return cold_slot_pick(slot_resident_tokens_, slot_active_flags(), slot_last_used_);
+            return cold_slot_pick(slot_resident_tokens_, slot_active_flags(), slot_keep_score_);
         for (int i = 0; i < config_.max_slots; ++i) {
             if (!slots_[i].active) return i;
         }
@@ -887,7 +909,9 @@ private:
     // pointer stays put. Reads slot.context_tokens — call BEFORE slot.reset().
     void release_slot_kv(int slot_id) {
         Slot& slot = slots_[slot_id];
-        slot_last_used_[slot_id] = ++use_clock_;
+        // GreedyDual-Size keep score: the eviction clock plus this slot's
+        // rebuild cost, the tokens it holds (see cold_slot_pick).
+        slot_keep_score_[slot_id] = eviction_clock_ + slot.context_tokens.size();
         // Conversational slot (--conversational): snapshot the turn into the
         // conversation log + closer and KEEP the KV live + bound (warm for the
         // next turn) instead of the transparent retain/clear below.
@@ -1270,7 +1294,7 @@ private:
                 ? raw_tokenize_(req->prompt) : tokenize_(req->prompt);
             const WarmPick pick = warm_prefix_pick(
                 slot_resident_tokens_, slot_active_flags(), warm_tokens,
-                slot_checkpoint_len_, slot_last_used_);
+                slot_checkpoint_len_, slot_keep_score_);
             slot_id = pick.slot_id;
             warm_lcp = pick.lcp;
             warm_rewind = pick.rewind;
@@ -1287,6 +1311,8 @@ private:
             slot_id = find_free_slot();
         }
         if (slot_id < 0) return;
+        if (config_.chat_prefix_cache && warm_lcp == 0 && !warm_superseded)
+            note_cold_eviction(slot_id);
 
         req->started_at = std::chrono::steady_clock::now();
 
@@ -1911,10 +1937,11 @@ private:
     // requests so the next turn of a conversation reuses the longest matching
     // prefix. Never consulted while a slot is active.
     std::vector<std::vector<int32_t>> slot_resident_tokens_;
-    // Release tick per slot (use_clock_ at its last release_slot_kv): which
-    // idle warm slot a cold request evicts — the oldest (cold_slot_pick).
-    std::vector<uint64_t> slot_last_used_;
-    uint64_t use_clock_ = 0;
+    // GreedyDual-Size keep score per slot (eviction_clock_ + retained tokens at
+    // its last release_slot_kv): which idle warm slot a cold request evicts —
+    // the lowest (cold_slot_pick). The clock rises to each evicted score.
+    std::vector<uint64_t> slot_keep_score_;
+    uint64_t eviction_clock_ = 0;
     // Per slot: BOS-free length of the prompt whose end the slot's recurrent
     // state was checkpointed at (0 = no checkpoint). Always ≤ the resident's
     // length while set; reset wherever the resident is dropped.
