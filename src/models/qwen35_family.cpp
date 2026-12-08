@@ -105,14 +105,6 @@ void register_qwen35_common_inputs(GraphInputSet& inputs, const Qwen35Config& cf
         inputs.add(std::make_unique<PositionsInput>());
 }
 
-void register_qwen35_prefill_masks(GraphInputSet& inputs, const Qwen35Config& cfg,
-                                   uint32_t n_layers) {
-    for (uint32_t il = 0; il < n_layers; ++il)
-        if (!cfg.is_ssm_layer(il))
-            inputs.add(std::make_unique<AttnMaskInput>(
-                "kq_mask." + std::to_string(il), 0u));
-}
-
 void register_qwen35_decode_inputs(GraphInputSet& inputs, const Qwen35Config& cfg,
                                    uint32_t n_ctx_max, bool with_kv_write_indices) {
     register_qwen35_common_inputs(inputs, cfg);
@@ -191,6 +183,12 @@ ggml_tensor* build_qwen35_mixer_prefill(
             static_cast<int>(il),
             c.dn_out_gate);
     } else {
+        // Without it build_gated_attention would make a per-layer mask that no
+        // recipe of this family registers an input for: never filled.
+        if (!c.prefill_mask)
+            throw std::runtime_error(
+                "build_qwen35_mixer_prefill: slot 'prefill_mask': expected non-null on "
+                "attention layer " + std::to_string(il) + ", actual: null");
         cur = build_gated_attention(
             c.ctx, c.gf, c.kv_cache, cur, inp_pos, kv_idx, n_tokens, slot_idx,
             static_cast<int>(il),

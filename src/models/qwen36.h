@@ -12,7 +12,8 @@
 //   DeltaNetState    — 30 layers, backend-backed recurrent + conv state
 //
 // Graph shape: one monolithic ggml_cgraph per prefill call (≈2400 nodes,
-//   well within the 16 384-node budget).
+//   well within the 16 384-node budget); a prompt longer than kPrefillChunk
+//   runs as several such calls (supports_chunked_prefill).
 
 #include "forward_pass_base.h"
 #include "i_mtp_draftable.h"
@@ -64,6 +65,14 @@ public:
         int pos, uint32_t slot_idx = 0, bool want_logits = true) override;
 
     bool feed_tokens_supported() const override { return true; }
+
+    // Prompts longer than one chunk prefill chunk by chunk (run_prefill /
+    // feed_tokens): DeltaNet conv + recurrent state and the KV rows carry over.
+    // Not while an image is armed — the splice needs its whole span in one
+    // graph; the multimodal orchestrator gives the image its own batch and the
+    // armed embeddings are consumed by that batch's build. The MTP head is not
+    // involved: mtp_draft builds and computes its own one-token graph.
+    bool supports_chunked_prefill() const override { return image_embd_.empty(); }
 
     // ── Seam B (P4 of docs/plan-qwen35-vision-impl.md) ───────────────────────
     // Arm precomputed image-token embeddings for the next prefill. The recipe
