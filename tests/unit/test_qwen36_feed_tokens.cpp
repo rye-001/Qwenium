@@ -229,10 +229,17 @@ TEST_F(Qwen36FeedTokensTest, DISABLED_MidDecodeDifferentialBitwise) {
 //
 // A prompt longer than kPrefillChunk runs as several graphs. The reference is
 // the SAME recipe with the opt-in turned off, i.e. one graph over the whole
-// prompt. Same contract and ceiling as the feed_tokens differential above:
-// every greedy token equal, max |logit diff| < kFeedTokensMaxAbsDiff. A chunk
-// that lost the DeltaNet conv/recurrent state or the earlier KV rows is far
-// outside both.
+// prompt. Every greedy token equal, plus a coarse logit ceiling: the
+// feed_tokens one (kFeedTokensMaxAbsDiff) materialized,
+// kChunkedFlashMaxAbsDiff under flash. A chunk that lost the DeltaNet
+// conv/recurrent state or the earlier KV rows should break the token rule.
+//
+// Flash ceiling 3.0 (owner decision, 2026-12-08). Flash on this MoE model is
+// batch-shape sensitive on logits far below the top one. Measured on the 35B
+// Q2_K_XL (M5 Pro), identical tokens throughout: chunked vs one-shot up to
+// 2.24, while flash one-shot vs materialized one-shot, no chunking at all, is
+// already up to 1.90.
+static constexpr float kChunkedFlashMaxAbsDiff = 3.0f;
 
 // Every attention layer of the graph reads one mask, not one each.
 TEST_F(Qwen36FeedTokensTest, PrefillGraphHasOneSharedMask) {
@@ -366,7 +373,8 @@ void expect_chunked_matches_one_shot(Model& model, const ChunkCase& c) {
         worst = std::max(worst, d);
         const size_t ta = argmax_of(a), tb = argmax_of(b);
         ASSERT_EQ(ta, tb) << "greedy token split at step " << step;
-        ASSERT_LT(d, kFeedTokensMaxAbsDiff) << "step " << step;
+        ASSERT_LT(d, c.flash ? kChunkedFlashMaxAbsDiff : kFeedTokensMaxAbsDiff)
+            << "step " << step;
         if (step == 16) break;
         const int32_t t = static_cast<int32_t>(ta);
         text += model.get_tokenizer()->decode(t);
