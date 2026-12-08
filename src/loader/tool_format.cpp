@@ -1434,6 +1434,32 @@ private:
         return out;
     }
 
+    // JSON Schema's nullable spelling, `"type": [T, "null"]` (Qwen Code 0.29.4
+    // sends it for read_file's offset/limit/pages), rewritten to the OpenAPI
+    // spelling this template has a field for: `"type": T, "nullable": true`.
+    // The reference template would upper-case the list's Python repr instead
+    // ("['INTEGER', 'NULL']"); this renders what the schema means. Any other
+    // type list (two non-null types) is left as is and type_upper refuses it.
+    static ojson nullable_type_lists(const ojson& schema) {
+        if (schema.is_array()) {
+            ojson out = ojson::array();
+            for (const auto& v : schema) out.push_back(nullable_type_lists(v));
+            return out;
+        }
+        if (!schema.is_object()) return schema;
+        ojson out = ojson::object();
+        for (auto it = schema.begin(); it != schema.end(); ++it) out[it.key()] = nullable_type_lists(it.value());
+        const auto t = schema.find("type");
+        if (t != schema.end() && t->is_array() && t->size() == 2 && (*t)[0].is_string() && (*t)[1].is_string()) {
+            const std::string a = (*t)[0].get<std::string>(), b = (*t)[1].get<std::string>();
+            if ((a == "null") != (b == "null")) {
+                out["type"] = a == "null" ? b : a;
+                out["nullable"] = true;
+            }
+        }
+        return out;
+    }
+
     // format_function_declaration.
     std::string declaration(const ojson& tool, const std::string& at) const {
         const ojson& f = tool["function"];
@@ -1444,8 +1470,9 @@ private:
             s += py_str(f["description"], at + ".function.description");
         s += kQ;
         if (truthy(f, "parameters")) {
-            const ojson& params = f["parameters"];
-            if (!params.is_object()) refuse(at + ".function.parameters", "an object", params.type_name());
+            if (!f["parameters"].is_object())
+                refuse(at + ".function.parameters", "an object", f["parameters"].type_name());
+            const ojson params = nullable_type_lists(f["parameters"]);
             s += ",parameters:{";
             if (truthy(params, "properties")) {
                 if (!params["properties"].is_object())
