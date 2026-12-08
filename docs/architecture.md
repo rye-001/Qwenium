@@ -857,6 +857,11 @@ since 2026-12-06, below).
   other slot and turn 2 reused 14,062 tokens, 30 prefilled. Qwen Code's
   `-c` resume re-renders its first message with a fresh `git status`, so a
   resumed session misses early in its prompt, whatever the server does.
+  A cold request that shares at least half of its tokens with a free slot's
+  stream is that stream's edited re-send (a side request with its tail
+  changed); it overwrites that slot (`superseded_slot_pick`) before
+  `cold_slot_pick` is asked. On Qwen4 with 3 slots (2026-12-08) such a
+  re-send had taken the least-recently-released slot — the conversation's.
 
 **Speculative decoding (opt-in `--speculative [pld|mtp|suffix]`, off by
 default).** The draft sources, the verify/rewind mechanics, and the

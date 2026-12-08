@@ -486,6 +486,7 @@ public:
     // stream is the LONGEST strict prefix of `tokens` (resident non-empty,
     // shorter than tokens, and a byte-prefix of it). That slot's KV is reused as
     // a warm prefix. If none qualifies, the request goes cold to the free slot
+    // holding its near-copy (superseded_slot_pick), else to the one
     // cold_slot_pick chooses (`last_used` as there). Strict-prefix-append ONLY: a shorter common prefix (divergence) is
     // never reused by a blind rewind — that would corrupt overwrite-semantics
     // recurrent state on hybrid recipes (CLAUDE.md KV-vs-recurrent invariant).
@@ -527,7 +528,40 @@ public:
             }
         }
         if (best >= 0) return {best, best_lcp, best_rewind};
+        const int stale = superseded_slot_pick(residents, active, tokens);
+        if (stale >= 0) return {stale, 0, false};
         return {cold_slot_pick(residents, active, last_used), 0, false};
+    }
+
+    // A cold request that is a near-copy of a free slot's stream — it shares
+    // at least half of its own tokens with it — goes to THAT slot (pure;
+    // unit-tested). That stream is the request's earlier version, edited
+    // before its checkpoint: an agent re-sends a side request with its tail
+    // changed, or rewrites an older message of its conversation. Overwriting
+    // the superseded version costs nothing; taking the least-recently-released
+    // slot instead evicted the user's live conversation (Qwen Code on Qwen4,
+    // 2026-12-08: a 16,587-token side request matching 15,281 tokens of slot 2
+    // went to slot 1 and the 25 K conversation's next turn prefilled cold).
+    // The longest share wins; a share under half — a common system-prompt
+    // header, ~60 tokens — is no evidence and leaves the choice to
+    // cold_slot_pick. -1 = no free near-copy.
+    static int superseded_slot_pick(const std::vector<std::vector<int32_t>>& residents,
+                                    const std::vector<char>& active,
+                                    const std::vector<int32_t>& tokens) {
+        int pick = -1;
+        size_t pick_shared = 0;
+        for (size_t i = 0; i < residents.size(); ++i) {
+            if (active[i]) continue;
+            const auto& res = residents[i];
+            const size_t n = std::min(res.size(), tokens.size());
+            size_t m = 0;
+            while (m < n && res[m] == tokens[m]) ++m;
+            if (m > 0 && 2 * m >= tokens.size() && m > pick_shared) {
+                pick = static_cast<int>(i);
+                pick_shared = m;
+            }
+        }
+        return pick;
     }
 
     // The free slot a request that reuses nothing takes (pure; unit-tested):

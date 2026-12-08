@@ -139,6 +139,31 @@ TEST(WarmPrefixPick, AColdSideRequestDoesNotEvictTheRecentConversation) {
     EXPECT_EQ(p.lcp, 0u);
 }
 
+// The 2026-12-08 case: slot 1 holds the conversation, released longest ago;
+// slot 2 holds a side request. The side request comes back with its tail
+// edited (no strict prefix, so cold) — it must overwrite its own old version
+// on slot 2, not evict the conversation on slot 1.
+TEST(WarmPrefixPick, AColdNearCopyOverwritesItsOldVersion) {
+    std::vector<Tokens> residents = {{4, 4}, {1, 2, 3, 4, 5, 6}, {70, 71, 72, 73, 74, 75}};
+    std::vector<uint64_t> last_used = {5, 2, 9};  // slot 1 released longest ago
+    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(3),
+                                               {70, 71, 72, 73, 99, 98, 97},
+                                               {}, last_used);
+    EXPECT_EQ(p.slot_id, 2);
+    EXPECT_EQ(p.lcp, 0u);  // still cold: the edit is inside the old stream
+}
+
+// A share under half the request is a common header, not an earlier version:
+// the choice stays with cold_slot_pick. A busy near-copy is never taken.
+TEST(SupersededSlotPick, HalfTheRequestOrNoPick) {
+    const std::vector<Tokens> res = {{1, 2, 3, 9}, {1, 2, 8}, {}};
+    EXPECT_EQ(InferenceServer::superseded_slot_pick(res, all_free(3), {1, 2, 3, 4, 5, 6}), 0);  // 3 of 6
+    EXPECT_EQ(InferenceServer::superseded_slot_pick(res, all_free(3), {1, 2, 3, 4, 5, 6, 7}), -1); // 3 of 7
+    EXPECT_EQ(InferenceServer::superseded_slot_pick(res, {1, 0, 0}, {1, 2, 3, 4, 5, 6}), -1);  // 0 busy, 1 shares 2
+    EXPECT_EQ(InferenceServer::superseded_slot_pick(res, {1, 0, 0}, {1, 2, 8, 4}), 1);
+    EXPECT_EQ(InferenceServer::superseded_slot_pick(res, all_free(3), {5, 6}), -1);
+}
+
 TEST(ColdSlotPick, EmptyFirstThenLeastRecentlyReleased) {
     using qinf::InferenceServer;
     const std::vector<Tokens> warm3 = {{1}, {2}, {3}};
