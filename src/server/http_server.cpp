@@ -1403,9 +1403,9 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                         int token_id = inf_req->token_queue->pop_blocking();
 
                         if (token_id == qinf::TokenQueue::QUEUE_END) {
-                            std::cout << "=========Qwenium Response===========" << std::endl;
-                            std::cout << inf_req->output_text << std::endl;
-                            std::cout << "=========Qwenium Response End===========" << std::endl;
+                            // The reply's size, not its text (it carries the client's content).
+                            std::cout << "[server-response] completion_tokens=" << inf_req->completion_tokens
+                                      << " chars=" << inf_req->output_text.size() << std::endl;
                             // Send final event
                             std::string done_event = "data: [DONE]\n\n";
                             sink.write(done_event.c_str(), done_event.size());
@@ -1459,9 +1459,9 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                 res.set_content(json({{"error", inf_req->error_message}}).dump(), "application/json");
                 return;
             }
-            std::cout << "=========Qwenium Response===========" << std::endl;
-            std::cout << inf_req->output_text << std::endl;
-            std::cout << "=========Qwenium Response End===========" << std::endl;
+            // The reply's size, not its text (it carries the client's content).
+            std::cout << "[server-response] completion_tokens=" << inf_req->completion_tokens
+                      << " chars=" << inf_req->output_text.size() << std::endl;
 
 
             json response = {
@@ -1822,9 +1822,9 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                                 sink.done();
                                 return false;
                             }
-                            std::cout << "=========Qwenium Response===========" << std::endl;
-                            std::cout << inf_req->output_text << std::endl;
-                            std::cout << "=========Qwenium Response End===========" << std::endl;
+                            // The reply's size, not its text (it carries the client's content).
+                            std::cout << "[server-response] completion_tokens=" << inf_req->completion_tokens
+                                      << " chars=" << inf_req->output_text.size() << std::endl;
 
                             json finish_reason = inf_req->finish_reason;
                             if (tool_stream) {
@@ -1938,9 +1938,9 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                 res.set_content(json({{"error", inf_req->error_message}}).dump(), "application/json");
                 return;
             }
-            std::cout << "=========Qwenium Response===========" << std::endl;
-            std::cout << inf_req->output_text << std::endl;
-            std::cout << "=========Qwenium Response End===========" << std::endl;
+            // The reply's size, not its text (it carries the client's content).
+            std::cout << "[server-response] completion_tokens=" << inf_req->completion_tokens
+                      << " chars=" << inf_req->output_text.size() << std::endl;
 
             const json usage = {
                 {"prompt_tokens", inf_req->prompt_tokens},
