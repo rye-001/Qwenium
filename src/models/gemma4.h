@@ -263,6 +263,10 @@ private:
     std::vector<BlockWeights> block_w_;
 
     // Resolve a per-block tensor by suffix (mirror of Gemma3's helper).
+    // rope_freqs.weight [rope_dim_global / 2]: the global layers' RoPE
+    // frequency factors (proportional RoPE). Null only with no global layer.
+    ggml_tensor* rope_freqs_ = nullptr;
+
     ggml_tensor* require_tensor(uint32_t il, const char* suffix) const;
     ggml_tensor* maybe_tensor  (uint32_t il, const char* suffix) const;
 

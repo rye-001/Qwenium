@@ -38,8 +38,9 @@ ggml_tensor* build_softcap(ggml_context* ctx, ggml_tensor* x, float cap)
 }
 
 // ── build_rope_pruned ────────────────────────────────────────────────────────
-// p-RoPE (Gemma 4 global layers): rotate only the first n_rot dimensions of
-// each head; the remaining (head_dim - n_rot) dimensions pass through unchanged.
+// Rotate only the first n_rot dimensions of each head; the remaining
+// (head_dim - n_rot) dimensions pass through unchanged. Gemma 4's p-RoPE is
+// NOT this alone: it is n_rot = head_dim plus freq_factors (see attention.h).
 //
 // ggml_rope_ext with `n_dims = n_rot` already implements this exact behavior:
 // the kernel rotates dims [0, n_rot) and copies dims [n_rot, head_dim) verbatim.
@@ -52,11 +53,16 @@ ggml_tensor* build_rope_pruned(
     ggml_tensor*  inp_pos,
     int           n_rot,
     int           context_len,
-    float         freq_base)
+    float         freq_base,
+    ggml_tensor*  freq_factors)
 {
+    if (freq_factors && (freq_factors->type != GGML_TYPE_F32 || freq_factors->ne[0] != n_rot / 2))
+        throw std::runtime_error(
+            "build_rope_pruned: 'freq_factors': expected F32 [" + std::to_string(n_rot / 2) +
+            "], got: " + ggml_type_name(freq_factors->type) + " [" + std::to_string(freq_factors->ne[0]) + "]");
     // Argument order matches the existing call in transformer_block.cpp:
     //   freq_base, freq_scale=1, ext_factor=0, attn_factor=1, beta_fast=32, beta_slow=1
-    return ggml_rope_ext(ctx, x, inp_pos, /*freq_factors=*/nullptr,
+    return ggml_rope_ext(ctx, x, inp_pos, freq_factors,
                          n_rot, GGML_ROPE_TYPE_NEOX, context_len,
                          freq_base, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
 }
