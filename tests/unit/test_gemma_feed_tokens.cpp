@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -140,6 +141,39 @@ static void headless_graph_has_no_logits(Model& model) {
         << "Phase 3 — recipe must report feed_tokens supported";
 }
 
+// Prefill builds one KQ mask per distinct window, not one per layer: masks are
+// graph leafs, all live at once. Read off the graph as every distinct
+// "kq_mask*" tensor any node consumes (the F32 inputs, plus their F16 casts
+// under flash), on a cold slot and again on a warm one.
+template <typename FP>
+static void prefill_builds_one_mask_per_window(Model& model, size_t n_windows) {
+    const auto& meta = model.get_metadata();
+    const std::vector<int32_t> tokens = {1, 2, 3, 4, 5, 6, 7, 8};
+    ggml_backend_sched_t sched = model.get_scheduler();
+
+    for (const bool flash : {false, true}) {
+        FP fp(model, &meta, 512, 1);
+        if (flash) fp.set_attn_impl(ForwardPassBase::AttnImpl::Flash);
+        for (const int pos : {0, static_cast<int>(tokens.size())}) {
+            ggml_backend_sched_reset(sched);
+            ggml_cgraph* gf = fp.build_prefill_graph(tokens, pos, 0);
+            std::set<const ggml_tensor*> masks;
+            for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                const ggml_tensor* node = ggml_graph_node(gf, i);
+                for (const ggml_tensor* src : node->src)
+                    if (src && std::strncmp(src->name, "kq_mask", 7) == 0) masks.insert(src);
+            }
+            EXPECT_EQ(masks.size(), n_windows * (flash ? 2 : 1))
+                << "flash=" << flash << " pos=" << pos;
+            for (const ggml_tensor* m : masks) {
+                EXPECT_EQ(m->ne[0], pos + static_cast<int64_t>(tokens.size())) << m->name;
+                EXPECT_EQ(m->ne[1], static_cast<int64_t>(tokens.size())) << m->name;
+            }
+            if (pos == 0) fp.run_prefill(tokens, 0, 0, sched);  // warm the slot
+        }
+    }
+}
+
 static void expect_token_stable(const DiffResult& r, const char* recipe) {
     EXPECT_TRUE(r.token_stable)
         << recipe << ": feed_tokens(span) flipped the greedily-sampled token "
@@ -169,7 +203,7 @@ static void expect_bitwise(const DiffResult& r, const char* recipe) {
 
 // ── Per-recipe fixtures: one model load per suite, self-skipping ─────────────
 
-#define GEMMA_FEED_TOKENS_SUITE(SUITE, FP, ENVVAR, DEFAULT_PATH)             \
+#define GEMMA_FEED_TOKENS_SUITE(SUITE, FP, N_WINDOWS, ENVVAR, DEFAULT_PATH)  \
     class SUITE : public ::testing::Test {                                  \
     protected:                                                              \
         static void SetUpTestSuite() {                                      \
@@ -185,6 +219,10 @@ static void expect_bitwise(const DiffResult& r, const char* recipe) {
     };                                                                      \
     std::unique_ptr<Model> SUITE::model_ = nullptr;                         \
                                                                             \
+    TEST_F(SUITE, PrefillBuildsOneMaskPerWindow) {                          \
+        if (!model_) GTEST_SKIP() << ENVVAR " model not found — skipping";  \
+        prefill_builds_one_mask_per_window<FP>(*model_, N_WINDOWS);         \
+    }                                                                       \
     TEST_F(SUITE, HeadlessGraphHasNoLogits) {                               \
         if (!model_) GTEST_SKIP() << ENVVAR " model not found — skipping";  \
         headless_graph_has_no_logits<FP>(*model_);                          \
@@ -198,11 +236,11 @@ static void expect_bitwise(const DiffResult& r, const char* recipe) {
         expect_bitwise(run_mid_decode_diff<FP>(*model_), #SUITE);           \
     }
 
-GEMMA_FEED_TOKENS_SUITE(Gemma1FeedTokensTest, Gemma1ForwardPass,
+GEMMA_FEED_TOKENS_SUITE(Gemma1FeedTokensTest, Gemma1ForwardPass, 1,
                         "GEMMA1_MODEL_PATH", "./Gemma_2b_it_v1p1.gguf")
-GEMMA_FEED_TOKENS_SUITE(Gemma2FeedTokensTest, Gemma2ForwardPass,
+GEMMA_FEED_TOKENS_SUITE(Gemma2FeedTokensTest, Gemma2ForwardPass, 2,
                         "GEMMA2_MODEL_PATH", "./Gemma_2b_it_v2.gguf")
-GEMMA_FEED_TOKENS_SUITE(Gemma3FeedTokensTest, Gemma3ForwardPass,
+GEMMA_FEED_TOKENS_SUITE(Gemma3FeedTokensTest, Gemma3ForwardPass, 2,
                         "GEMMA3_MODEL_PATH", "./gemma-3-1b-it-BF16.gguf")
-GEMMA_FEED_TOKENS_SUITE(Gemma4FeedTokensTest, Gemma4ForwardPass,
+GEMMA_FEED_TOKENS_SUITE(Gemma4FeedTokensTest, Gemma4ForwardPass, 2,
                         "GEMMA4_MODEL_PATH", "./gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf")

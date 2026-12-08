@@ -96,9 +96,10 @@ ggml_cgraph* Gemma1ForwardPass::build_prefill_graph(
     graph_inputs_.clear();
     graph_inputs_.add(std::make_unique<TokensInput>());
     graph_inputs_.add(std::make_unique<PositionsInput>());
-    for (uint32_t il = 0; il < static_cast<uint32_t>(n_layers); ++il)
-        graph_inputs_.add(std::make_unique<AttnMaskInput>(
-            "kq_mask." + std::to_string(il), 0u));
+    const std::vector<ggml_tensor*> layer_masks = build_prefill_layer_masks(
+        gf, std::vector<uint32_t>(n_layers, 0u),
+        kv_cache_->get_pos(slot_idx) + static_cast<uint32_t>(n_tokens),
+        static_cast<uint32_t>(n_tokens));
 
     // 2. Transformer stack.
     TransformerBlockHparams blk_hp;
@@ -138,7 +139,8 @@ ggml_cgraph* Gemma1ForwardPass::build_prefill_graph(
                                        w, blk_hp, il, slot_idx,
                                        static_cast<uint32_t>(n_tokens),
                                        /*ple_residual=*/nullptr,
-                                       /*use_flash=*/use_flash_attn_prefill());
+                                       /*use_flash=*/use_flash_attn_prefill(),
+                                       /*shared_mask=*/layer_masks[il]);
         // Diagnostic: keep each layer's output alive so we can compare per-layer.
         char dbg[64];
         std::snprintf(dbg, sizeof(dbg), "layer_out.%u", il);

@@ -179,7 +179,7 @@ public:
     // Consumed (moved out) by the next build_prefill_graph; re-arm to repeat.
     //
     // Unlike Gemma 3, image attention is plain causal here — there is NO
-    // bidirectional image span. The existing per-layer AttnMaskInput is already
+    // bidirectional image span. The window masks (AttnMaskInput) are already
     // correct; this hook touches only the residual stream.
     void set_image_embeddings(std::vector<float> embd,
                               int32_t span_start,
@@ -269,8 +269,8 @@ private:
     // Phase descriptor selecting the attention path inside build_block. The
     // block body (QKV proj, QK-norm, V-norm, RoPE, dual-FFN/MoE) is identical
     // for prefill and batched decode; ONLY the attention call differs. Prefill
-    // leaves slots == nullptr and uses slot_idx; decode sets slots/positions/
-    // layer_masks/gather_indices (the batched scatter-gather inputs).
+    // leaves slots == nullptr and uses slot_idx + layer_masks; decode also sets
+    // slots/positions/gather_indices (the batched scatter-gather inputs).
     struct AttnPhase {
         uint32_t                          slot_idx      = 0;        // prefill
         const std::vector<uint32_t>*      slots         = nullptr;  // non-null ⇒ decode
