@@ -659,6 +659,20 @@ path already converges on, so no exit route silently skips it; fail-loud if the
 path cannot be appended to, because a logging flag that quietly does nothing is
 worse than no flag.
 
+**Request trace (`--request-trace <path>`, off by default; 2026-12-08).** One
+JSON line per finished request, without content: how the prompt was served
+(`route`: `warm-hit`, `warm-rewind`, `cold`, `cold-superseded`, `stateless`,
+`conversational`, `image`, `system-prefix-cache`), tokens reused, the closest
+cached prefix on a miss, queue / prefill / total milliseconds, finish reason,
+and the prompt as FNV-1a hashes of every 256-token prefix plus the positions
+of stop tokens (message ends). Equal k-th hashes mean two prompts agree on
+their first (k+1)·256 tokens, so a week of agent traffic can be replayed
+offline (repeats, where edits land, what more checkpoints or an SSD prefix
+store would save) without storing the client's work. Written from
+`log_slot_end` like `--token-log`; requests refused before a slot ran are
+not traced. The path is checked before the model loads (fail-loud); a write
+that fails later goes to stderr and serving continues.
+
 It records **ids, not text, and that is the point**: re-tokenizing logged text
 yields a different sequence than the model saw (chat-template rendering, special
 tokens, thinking scaffold), while every analysis this log exists to serve —
@@ -1045,7 +1059,7 @@ shape — `input` a string or an array of up to 2048 strings, `encoding_format`
 default), `usage.prompt_tokens` — plus `/health` and `/v1/models` (id = the
 file name). The generation routes are not registered, and every generation-only
 flag (caches, `--conversational`, `--speculative`, `--kv-type`, `--slots`,
-`--token-log`) is refused before the load.
+`--token-log`, `--request-trace`) is refused before the load.
 
 **Images (2026-10-16):** `--mmproj` with `--embed` loads the model's
 gemma4v image tower. The tower is refused unless it is gemma4v and the recipe

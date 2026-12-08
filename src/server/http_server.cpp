@@ -2135,6 +2135,7 @@ int main(int argc, char* argv[]) {
     bool chat_prefix_cache = false;      // text: opt-in warm per-slot KV reuse (chat)
     bool conversational = false;         // text: opt-in warm conversational server (explicit handle)
     std::string token_log_path;          // --token-log: append token ids per completed request (off by default)
+    std::string request_trace_path;      // --request-trace: append routing/timing per finished request, no content (off by default)
     bool flash_attn = false;             // opt-in: flash attention on prefill and decode
     // --kv-type <f32|f16|q8_0|q4_0> (--kv-f16 is the kept alias). Quantized
     // types are flash-only; see state/kv_cache_simple.h.
@@ -2199,6 +2200,9 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--token-log") {
             if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
             token_log_path = argv[++i];
+        } else if (arg == "--request-trace") {
+            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
+            request_trace_path = argv[++i];
         } else if (arg == "--conversational") {
             conversational = true;
         } else if (arg == "--flash-attn") {
@@ -2269,6 +2273,9 @@ int main(int argc, char* argv[]) {
                       << "  --chat-prefix-cache       Opt-in: retain each slot's KV "
                          "and prefill only the new turn of a growing conversation "
                          "(transparent, token-identical; text path)\n"
+                      << "  --request-trace PATH      Opt-in: append one JSON line per "
+                         "finished request -- how its prompt was served, queue/prefill/"
+                         "total time, prefix hashes. No text, no token ids\n"
                       << "  --conversational          Opt-in: warm conversational "
                          "server. A conversation_id ('new' to start) retains KV "
                          "across turns and appends only the new turn (chat.cpp-grade; "
@@ -2337,6 +2344,7 @@ int main(int argc, char* argv[]) {
             {chat_prefix_cache,               "--chat-prefix-cache"},
             {conversational,                  "--conversational"},
             {!token_log_path.empty(),         "--token-log"},
+            {!request_trace_path.empty(),     "--request-trace"},
             {speculative,                     "--speculative"},
             {kv_type != GGML_TYPE_F32,        "--kv-type / --kv-f16"},
             {slots_set,                       "--slots"},
@@ -2348,6 +2356,20 @@ int main(int argc, char* argv[]) {
                           << c.flag << " given" << std::endl;
                 return 1;
             }
+    }
+
+    // Checked before the load: a bad trace path fails in a second, not after it.
+    if (!request_trace_path.empty()) {
+        std::ofstream probe(request_trace_path, std::ios::app);
+        if (!probe) {
+            std::cerr << "Fatal error: --request-trace: expected an appendable file, "
+                         "actual '" << request_trace_path << "' cannot be opened"
+                      << std::endl;
+            return 1;
+        }
+        std::cout << "Request trace ON (--request-trace " << request_trace_path
+                  << "): one JSON line per finished request, counts and prefix "
+                     "hashes only." << std::endl;
     }
 
     // Setup signal handling
@@ -2414,6 +2436,7 @@ int main(int argc, char* argv[]) {
         config.request_timeout = std::chrono::seconds(300);
         config.chat_prefix_cache = chat_prefix_cache;  // opt-in warm per-slot KV reuse
         config.token_log_path = token_log_path;        // opt-in token-id request log
+        config.request_trace_path = request_trace_path; // opt-in routing/timing trace
         if (!token_log_path.empty())
             std::cout << "Token log ON (--token-log " << token_log_path
                       << "): one JSON object per completed request. Token IDS are "

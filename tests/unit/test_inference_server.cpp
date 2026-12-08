@@ -21,6 +21,8 @@
 //     never evicts the conversation while an older or empty slot is idle.
 //     no free slot ⇒ {-1, 0}.
 
+#include <cstdio>
+#include <fstream>
 #include <thread>
 #include <vector>
 
@@ -415,3 +417,64 @@ TEST(StopInFlight, TimeoutEndsTheRequestWithReasonTimeout) {
     EXPECT_TRUE(r->error_message.empty());  // a cut-off answer, not a refusal
     EXPECT_GT(r->completion_tokens, 0);
 }
+
+// ── --request-trace ──────────────────────────────────────────────────────────
+// Counts, routing and prefix hashes only — never token ids or text.
+
+TEST(RequestTrace, PrefixBlockHashesAgreeExactlyOverTheSharedBlocks) {
+    std::vector<int32_t> a(700), b(700);
+    for (int i = 0; i < 700; ++i) a[i] = b[i] = i * 7 + 1;
+    b[600] = 99999;  // differ inside the third block
+    const auto ha = InferenceServer::prefix_block_hashes(a, a.size(), 256);
+    const auto hb = InferenceServer::prefix_block_hashes(b, b.size(), 256);
+    ASSERT_EQ(ha.size(), 2u);  // 700 tokens = 2 full blocks
+    EXPECT_EQ(ha, hb);         // the edit at 600 is past both
+    b[300] = 5;
+    const auto hc = InferenceServer::prefix_block_hashes(b, b.size(), 256);
+    EXPECT_EQ(hc[0], ha[0]);
+    EXPECT_NE(hc[1], ha[1]);
+    EXPECT_NE(InferenceServer::prompt_hash(a, 700), InferenceServer::prompt_hash(b, 700));
+    EXPECT_EQ(InferenceServer::prompt_hash(a, 700), InferenceServer::prompt_hash(a, 700));
+}
+
+TEST(RequestTrace, OneLinePerFinishedRequestWithoutContent) {
+    const std::string path = ::testing::TempDir() + "qwenium_request_trace_test.jsonl";
+    std::remove(path.c_str());
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    c.request_trace_path = path;
+    InferenceServer s(c);
+    s.set_tokenize([](const std::string&) { return std::vector<int32_t>{11, 9, 13, 14}; });
+    s.set_detokenize([](int) { return std::string("x"); });
+    s.set_prefill([](int, const std::vector<int32_t>&, int) { return 7; });
+    s.set_batched_decode([](const std::vector<int32_t>& t, const std::vector<int>&) {
+        return std::vector<int>(t.size(), 9);  // the stop token
+    });
+    s.set_is_stop_token([](int t) { return t == 9; });
+    s.set_get_cache_pos([](int) { return 0; });
+    s.set_clear_slot([](int) {});
+    std::thread loop([&s] { s.run(); });
+
+    auto r = std::make_shared<qinf::InferenceRequest>();
+    r->prompt = "secret prompt text";
+    r->max_tokens = 16;
+    ASSERT_TRUE(s.submit(r));
+    while (r->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {}
+    s.stop();
+    loop.join();
+
+    std::ifstream in(path);
+    std::string line, extra;
+    ASSERT_TRUE(std::getline(in, line));
+    EXPECT_FALSE(std::getline(in, extra));  // exactly one line
+    EXPECT_NE(line.find("\"route\":\"stateless\""), std::string::npos) << line;
+    EXPECT_NE(line.find("\"finish\":\"stop\""), std::string::npos) << line;
+    EXPECT_NE(line.find("\"prompt\":4,"), std::string::npos) << line;
+    EXPECT_NE(line.find("\"generated\":2,"), std::string::npos) << line;
+    EXPECT_NE(line.find("\"stop_positions\":[1]"), std::string::npos) << line;
+    EXPECT_NE(line.find("\"prefix_hashes\":[]"), std::string::npos) << line;  // < 1 block
+    EXPECT_EQ(line.find("secret"), std::string::npos);
+    EXPECT_EQ(line.find("[11,"), std::string::npos);  // no token ids
+    std::remove(path.c_str());
+}
+

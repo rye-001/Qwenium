@@ -159,6 +159,17 @@ struct InferenceRequest {
     // Timing info (set by server)
     std::chrono::steady_clock::time_point submitted_at;
     std::chrono::steady_clock::time_point started_at;
+
+    // --request-trace bookkeeping, written by the inference thread. Counts and
+    // routing only, never content: how the prompt was served and when.
+    struct Trace {
+        const char* route = "stateless";  // see InferenceServer::write_request_trace
+        size_t reused = 0;                // prompt tokens served from a slot's cache
+        int    closest_slot = -1;         // warm MISS: slot sharing the longest prefix
+        size_t closest_matched = 0;       //   ...how many leading tokens it shares
+        size_t closest_checkpoint = 0;    //   ...where that slot's last prompt ended
+        std::chrono::steady_clock::time_point prefilled_at;  // first token sampled
+    } trace;
 };
 
 // =============================================================================
@@ -313,6 +324,16 @@ public:
         // -- a replay needs the turn terminator -- so the two numbers differ by
         // one on a "stop" finish. Do not treat them as the same quantity.
         std::string token_log_path;
+
+        // Request trace (--request-trace <path>). Empty = disabled. One JSON
+        // line per finished request: how its prompt was served (route, tokens
+        // reused, the closest cached prefix on a miss), queue / prefill / total
+        // time, finish reason, and its prompt as 64-bit hashes of every
+        // 256-token prefix plus the positions of stop tokens (message ends).
+        // No token ids and no text: a week of agent traffic can be replayed
+        // offline (which prefixes repeat, where edits land, what a checkpoint
+        // or an SSD cache would have saved) without storing the client's work.
+        std::string request_trace_path;
     };
 
     // Callback types for integration with your existing code
@@ -479,7 +500,7 @@ public:
     // lcp == 0 ⇒ cold (prefill the whole prompt). slot_id == -1 ⇒ no free slot.
     // rewind ⇒ the hit is the slot's prompt-end checkpoint, not its whole
     // retained stream: restore it and cut the KV back to lcp before appending.
-    struct WarmPick { int slot_id; size_t lcp; bool rewind = false; };
+    struct WarmPick { int slot_id; size_t lcp; bool rewind = false; bool superseded = false; };
 
     // Prefix-aware slot routing (pure; unit-tested in test_inference_server.cpp).
     // Among the FREE slots (active[i] == 0), pick the one whose retained token
@@ -529,7 +550,7 @@ public:
         }
         if (best >= 0) return {best, best_lcp, best_rewind};
         const int stale = superseded_slot_pick(residents, active, tokens);
-        if (stale >= 0) return {stale, 0, false};
+        if (stale >= 0) return {stale, 0, false, true};
         return {cold_slot_pick(residents, active, last_used), 0, false};
     }
 
@@ -562,6 +583,84 @@ public:
             }
         }
         return pick;
+    }
+
+    // ── --request-trace (pure parts unit-tested) ─────────────────────────────
+    static constexpr size_t kTraceBlock = 256;
+
+    // FNV-1a over the token ids, emitted after every full `block` tokens: equal
+    // k-th hashes mean the two prompts agree on their first (k+1)*block tokens.
+    static std::vector<uint64_t> prefix_block_hashes(const std::vector<int32_t>& tokens,
+                                                     size_t n, size_t block) {
+        std::vector<uint64_t> out;
+        uint64_t h = 1469598103934665603ull;
+        n = std::min(n, tokens.size());
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t v = static_cast<uint32_t>(tokens[i]);
+            for (int b = 0; b < 4; ++b) {
+                h ^= (v >> (8 * b)) & 0xffu;
+                h *= 1099511628211ull;
+            }
+            if (block > 0 && (i + 1) % block == 0) out.push_back(h);
+        }
+        return out;
+    }
+
+    // Hash of the whole first n tokens (same FNV-1a), for exact-repeat checks.
+    static uint64_t prompt_hash(const std::vector<int32_t>& tokens, size_t n) {
+        const auto all = prefix_block_hashes(tokens, std::min(n, tokens.size()),
+                                             std::min(n, tokens.size()));
+        return all.empty() ? 0 : all.back();
+    }
+
+    struct TraceLine {
+        long long t_ms = 0;            // wall clock at request start (unix ms)
+        int slot = -1;
+        std::string route, finish, where;
+        size_t prompt = 0, reused = 0;
+        int closest_slot = -1;
+        size_t closest_matched = 0, closest_checkpoint = 0;
+        int max_tokens = 0, generated = 0;
+        long long queue_ms = 0, prefill_ms = 0, total_ms = 0;
+        bool grammar = false;
+        std::vector<uint64_t> prefix_hashes;
+        uint64_t prompt_hash = 0;
+        std::vector<size_t> stop_positions;
+    };
+
+    static std::string format_trace_line(const TraceLine& t) {
+        auto hex = [](uint64_t v) {
+            static const char* d = "0123456789abcdef";
+            std::string s(16, '0');
+            for (int i = 15; i >= 0; --i) { s[static_cast<size_t>(i)] = d[v & 0xf]; v >>= 4; }
+            return s;
+        };
+        std::string o = "{\"t_ms\":" + std::to_string(t.t_ms) +
+            ",\"slot\":" + std::to_string(t.slot) +
+            ",\"route\":\"" + t.route + "\"" +
+            ",\"finish\":\"" + t.finish + "\"" +
+            ",\"where\":\"" + t.where + "\"" +
+            ",\"prompt\":" + std::to_string(t.prompt) +
+            ",\"reused\":" + std::to_string(t.reused) +
+            ",\"closest_slot\":" + std::to_string(t.closest_slot) +
+            ",\"closest_matched\":" + std::to_string(t.closest_matched) +
+            ",\"closest_checkpoint\":" + std::to_string(t.closest_checkpoint) +
+            ",\"max_tokens\":" + std::to_string(t.max_tokens) +
+            ",\"generated\":" + std::to_string(t.generated) +
+            ",\"queue_ms\":" + std::to_string(t.queue_ms) +
+            ",\"prefill_ms\":" + std::to_string(t.prefill_ms) +
+            ",\"total_ms\":" + std::to_string(t.total_ms) +
+            ",\"grammar\":" + (t.grammar ? "true" : "false") +
+            ",\"block\":" + std::to_string(kTraceBlock) +
+            ",\"prompt_hash\":\"" + hex(t.prompt_hash) + "\"" +
+            ",\"prefix_hashes\":[";
+        for (size_t i = 0; i < t.prefix_hashes.size(); ++i)
+            o += (i ? ",\"" : "\"") + hex(t.prefix_hashes[i]) + "\"";
+        o += "],\"stop_positions\":[";
+        for (size_t i = 0; i < t.stop_positions.size(); ++i)
+            o += (i ? "," : "") + std::to_string(t.stop_positions[i]);
+        o += "]}";
+        return o;
     }
 
     // The free slot a request that reuses nothing takes (pure; unit-tested):
@@ -870,6 +969,7 @@ private:
         slot.context_tokens = std::move(tokens);
         slot.prompt_n = slot.context_tokens.size();
         slot.last_token = first_token;
+        req->trace.prefilled_at = std::chrono::steady_clock::now();
         // One line per prompt: its token count, not its text (the rendered
         // prompt can be ~150 KB and carries the client's content).
         std::cout << "[server-prompt] slot=" << slot_id
@@ -1138,6 +1238,8 @@ private:
         centry.last_used = std::chrono::steady_clock::now();
         slot_conversation_[slot_id] = id;
 
+        req->trace.route = "conversational";
+        req->trace.reused = tokens.size() - prefill_tokens.size();
         activate_slot(slot_id, req, std::move(tokens), first_token);
     }
 
@@ -1159,6 +1261,7 @@ private:
         std::vector<int32_t> warm_tokens;
         size_t warm_lcp = 0;
         bool warm_rewind = false;
+        bool warm_superseded = false;
         PrefixMatch miss_match{-1, 0};      // closest retained prefix on a MISS
         size_t miss_match_checkpoint = 0;   // that slot's prompt end (0 = none)
         int slot_id;
@@ -1171,6 +1274,7 @@ private:
             slot_id = pick.slot_id;
             warm_lcp = pick.lcp;
             warm_rewind = pick.rewind;
+            warm_superseded = pick.superseded;
             if (pick.lcp == 0) {
                 // Before the cold slot's stream is cleared: logged on the MISS.
                 miss_match = closest_resident_prefix(slot_resident_tokens_, warm_tokens);
@@ -1223,6 +1327,7 @@ private:
             // A previous warm turn may have retained KV on this slot; an image
             // prefill writes at pos 0, so drop it first (chat-cache off ⇒ no-op).
             clear_retained_if_any(slot_id);
+            req->trace.route = "image";
             try {
                 first_token = multimodal_prefill_(slot_id, *req, /*start_pos=*/0, tokens);
             } catch (const std::exception& e) {
@@ -1244,6 +1349,7 @@ private:
             // result is byte-identical to the plain prefill below (transparent);
             // a foreign/stale cached blob is refused fail-loud, never re-used.
             clear_retained_if_any(slot_id);  // pos-0 prefill needs a clean slot
+            req->trace.route = "system-prefix-cache";
             try {
                 first_token = cached_text_prefill_(slot_id, *req, /*start_pos=*/0, tokens);
             } catch (const std::exception& e) {
@@ -1295,6 +1401,8 @@ private:
                 const std::vector<int32_t> suffix(
                     tokens.begin() + static_cast<long>(warm_lcp), tokens.end());
                 first_token = warm_prefill(slot_id, suffix, pos, warm_lcp);
+                req->trace.route = warm_rewind ? "warm-rewind" : "warm-hit";
+                req->trace.reused = warm_lcp;
                 std::cout << "[chat-cache] HIT slot=" << slot_id << ": reused "
                           << warm_lcp << " tokens"
                           << (warm_rewind ? " (rewound to its prompt-end checkpoint)" : "")
@@ -1308,6 +1416,10 @@ private:
                 // BOS for Gemma -it). Needed to retain exactly the materialized KV.
                 if (get_cache_pos_ && kv_bos_count_ < 0)
                     kv_bos_count_ = get_cache_pos_(slot_id) - static_cast<int>(tokens.size());
+                req->trace.route = warm_superseded ? "cold-superseded" : "cold";
+                req->trace.closest_slot = miss_match.slot_id;
+                req->trace.closest_matched = miss_match.matched;
+                req->trace.closest_checkpoint = miss_match_checkpoint;
                 std::cout << "[chat-cache] MISS slot=" << slot_id << ": prefilled "
                           << tokens.size() << " tokens cold";
                 if (miss_match.slot_id < 0) {
@@ -1446,6 +1558,54 @@ private:
                   << " timeout=" << config_.request_timeout.count() << "s"
                   << std::endl;
         write_token_log(slot);
+        write_request_trace(slot, where);
+    }
+
+    // One line per finished request (deliver, stop, timeout, cancel — every
+    // path through log_slot_end). Requests refused before a slot ran (bad
+    // grammar, prompt too large, cancelled while queued) are not traced; their
+    // reason is on stdout. The path is checked at startup (fail-loud); a write
+    // that fails later is reported on stderr and serving goes on — a full disk
+    // must not take down the user's server.
+    void write_request_trace(const Slot& slot, const char* where) {
+        if (config_.request_trace_path.empty()) return;
+        using namespace std::chrono;
+        const auto& req = *slot.request;
+        const auto now = steady_clock::now();
+        const auto ms = [](steady_clock::duration d) {
+            return static_cast<long long>(duration_cast<milliseconds>(d).count());
+        };
+        const size_t pn = std::min(slot.prompt_n, slot.context_tokens.size());
+        TraceLine t;
+        t.total_ms = ms(now - req.started_at);
+        t.t_ms = static_cast<long long>(duration_cast<milliseconds>(
+                     system_clock::now().time_since_epoch()).count()) - t.total_ms;
+        t.slot = slot.slot_id;
+        t.route = req.trace.route;
+        t.finish = req.finish_reason;
+        t.where = where;
+        t.prompt = pn;
+        t.reused = req.trace.reused;
+        t.closest_slot = req.trace.closest_slot;
+        t.closest_matched = req.trace.closest_matched;
+        t.closest_checkpoint = req.trace.closest_checkpoint;
+        t.max_tokens = req.max_tokens;
+        t.generated = slot.tokens_generated;
+        t.queue_ms = ms(req.started_at - req.submitted_at);
+        t.prefill_ms = ms(req.trace.prefilled_at - req.started_at);
+        t.grammar = !req.grammar.empty();
+        t.prefix_hashes = prefix_block_hashes(slot.context_tokens, pn, kTraceBlock);
+        t.prompt_hash = prompt_hash(slot.context_tokens, pn);
+        if (is_stop_token_)
+            for (size_t i = 0; i < pn; ++i)
+                if (is_stop_token_(slot.context_tokens[i])) t.stop_positions.push_back(i);
+        std::ofstream out(config_.request_trace_path, std::ios::app);
+        if (out) out << format_trace_line(t) << "\n";
+        if (!out)
+            std::cerr << "[request-trace] error: slot " << slot.slot_id
+                      << ": expected an appendable file, actual '"
+                      << config_.request_trace_path << "' failed; request not traced"
+                      << std::endl;
     }
 
     // One JSON object per completed request, appended to config_.token_log_path.
