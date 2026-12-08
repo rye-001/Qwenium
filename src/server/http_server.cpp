@@ -1294,7 +1294,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
         json response = {
             {"status", "ok"},
             {"active_slots", inference.stats().active_slots.load()},
-            {"queue_depth", inference.stats().queue_depth.load()},
+            {"queue_depth", inference.queue_depth()},
             {"requests_completed", inference.stats().requests_completed.load()},
             {"tokens_generated", inference.stats().tokens_generated.load()}
         };

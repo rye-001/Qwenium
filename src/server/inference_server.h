@@ -279,7 +279,9 @@ struct ServerStats {
     std::atomic<uint64_t> requests_cancelled{0};
     std::atomic<uint64_t> tokens_generated{0};
     std::atomic<uint64_t> active_slots{0};
-    std::atomic<uint64_t> queue_depth{0};
+    // Queue depth is not a stat copy: a copy written after push() raced the
+    // scheduler's pop and could stay stale at 1 on an idle server. Read the
+    // live queue with InferenceServer::queue_depth().
 };
 
 // =============================================================================
@@ -770,7 +772,6 @@ public:
             return false;
         }
         stats_.requests_received++;
-        stats_.queue_depth = request_queue_.size();
         return true;
     }
 
@@ -794,6 +795,9 @@ public:
 
     // Get stats (thread-safe)
     const ServerStats& stats() const { return stats_; }
+
+    // Requests waiting for a slot, read live under the queue's lock.
+    uint64_t queue_depth() const { return request_queue_.size(); }
 
     // Start inference loop (blocks - run in dedicated thread)
     // Backstop: this runs as a bare std::thread, so an escaping exception is
@@ -842,7 +846,6 @@ public:
             // 2. If nothing active, wait for requests
             if (active_slot_ids_.empty()) {
                 auto req = request_queue_.pop_or_wait(std::chrono::milliseconds(100));
-                if (req) stats_.queue_depth = request_queue_.size();
                 if (req && !req->cancelled) {
                     assign_to_slot(req);
                 }
@@ -866,7 +869,6 @@ private:
     void assign_requests_to_slots() {
         std::shared_ptr<InferenceRequest> req;
         while (active_slot_ids_.size() < (size_t)config_.max_slots && request_queue_.try_pop(req)) {
-            stats_.queue_depth = request_queue_.size();
             if (!req->cancelled) {
                 assign_to_slot(req);
             }

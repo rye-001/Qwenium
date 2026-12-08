@@ -404,7 +404,7 @@ protected:
             json response = {
                 {"status", "ok"},
                 {"active_slots", server_->stats().active_slots.load()},
-                {"queue_depth", server_->stats().queue_depth.load()}
+                {"queue_depth", server_->queue_depth()}
             };
             res.set_content(response.dump(), "application/json");
         });
