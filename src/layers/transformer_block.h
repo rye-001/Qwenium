@@ -128,4 +128,6 @@ ggml_tensor* build_transformer_layer(
     ggml_tensor*                   ple_residual = nullptr,
     // Opt-in flash attention (--flash-attn) for this PREFILL layer. Not
     // byte-identical; see build_attn_mha.
-    bool                           use_flash = false);
+    bool                           use_flash = false,
+    // Optional recipe-owned attention mask; see build_attention's shared_mask.
+    ggml_tensor*                   shared_mask = nullptr);

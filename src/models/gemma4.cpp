@@ -487,7 +487,8 @@ ggml_tensor* Gemma4ForwardPass::build_block(
                               /*il=*/static_cast<int>(il),
                               head_dim, head_dim, n_kv_heads,
                               /*softcap=*/0.0f,
-                              /*use_flash=*/use_flash_attn_prefill());
+                              /*use_flash=*/use_flash_attn_prefill(),
+                              /*shared_mask=*/(*phase.layer_masks)[il]);
     }
 
     cur = ggml_mul_mat(arena_.ctx(), w.attn_output, cur);
@@ -615,10 +616,13 @@ ggml_cgraph* Gemma4ForwardPass::build_prefill_graph(
     add_routing_replay_input();
     graph_inputs_.add(std::make_unique<TokensInput>());
     graph_inputs_.add(std::make_unique<PositionsInput>());
+    // One mask per distinct window (global + sliding). Both caches advance in
+    // lockstep, so one n_kv serves either layer kind.
+    std::vector<uint32_t> layer_windows(n_layers);
     for (uint32_t il = 0; il < n_layers; ++il)
-        graph_inputs_.add(std::make_unique<AttnMaskInput>(
-            "kq_mask." + std::to_string(il),
-            config_.is_global[il] ? 0u : config_.sliding_window));
+        layer_windows[il] = config_.is_global[il] ? 0u : config_.sliding_window;
+    const std::vector<ggml_tensor*> layer_masks = build_prefill_layer_masks(
+        gf, layer_windows, get_cache_pos(slot_idx) + n_tokens, n_tokens);
 
     // 2b. Image-token embedding substitution (IImageEmbeddable, Seam B — the one
     //     C3 boundary site between this recipe and the vision subsystem). The
@@ -638,7 +642,8 @@ ggml_cgraph* Gemma4ForwardPass::build_prefill_graph(
 
     // 3. Transformer stack (manual composition; build_transformer_layer
     //    can't host this — see the gemma4.h scope comment).
-    const AttnPhase prefill_phase{ /*slot_idx=*/slot_idx };
+    const AttnPhase prefill_phase{
+        /*slot_idx=*/slot_idx, /*slots=*/nullptr, /*positions=*/nullptr, &layer_masks };
     for (uint32_t il = 0; il < n_layers; ++il) {
         inpL = build_block(gf, inpL, inp_pos, il, n_tokens, prefill_phase);
         char dbg[64];

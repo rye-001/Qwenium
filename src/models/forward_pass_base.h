@@ -755,6 +755,18 @@ protected:
         const std::vector<uint32_t>& layer_windows,
         uint32_t n_kv_len, uint32_t n_tokens);
 
+    // The prefill counterpart: one [n_kv, n_tokens] mask per DISTINCT window,
+    // returned per layer. Registers one AttnMaskInput per distinct mask
+    // ("kq_mask.w<window>"); the bidi span is the same for every layer of one
+    // graph, so the window alone identifies a mask. Under flash prefill the
+    // returned tensors are F16 casts, one per distinct mask. A mask per layer
+    // costs layers x 4 x n^2 bytes, since masks are leafs and all live at once.
+    std::vector<ggml_tensor*> build_prefill_layer_masks(
+        ggml_cgraph* gf,
+        const std::vector<uint32_t>& layer_windows,
+        uint32_t n_kv, uint32_t n_tokens,
+        int32_t bidi_start = -1, uint32_t bidi_len = 0);
+
     void set_tensor_name(ggml_cgraph* gf, ggml_tensor* tensor, const char* name, int il = -1) const;
 
 public:

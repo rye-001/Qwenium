@@ -118,7 +118,12 @@ ggml_tensor* build_attention(
     int               head_dim_v,
     int               n_head_kv,
     float             softcap = 0.0f,
-    bool              use_flash = false);
+    bool              use_flash = false,
+    // Optional recipe-owned mask, [pos + n_tokens, n_tokens], F32 — or F16
+    // when use_flash. Null ⇒ this layer builds "kq_mask.{il}". Per-layer masks
+    // are graph leafs, which the allocator keeps all live at once, so a recipe
+    // shares one per distinct mask pattern (same as build_gated_attention).
+    ggml_tensor*      shared_mask = nullptr);
 
 // Encoder attention: one pass over a whole sequence, no KV cache.
 // Q/K/V come straight from this pass's projections. The mask is the CALLER's:

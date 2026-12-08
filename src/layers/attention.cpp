@@ -285,7 +285,8 @@ ggml_tensor* build_attention(
     int              head_dim_v,
     int              n_head_kv,
     float            softcap,
-    bool             use_flash)
+    bool             use_flash,
+    ggml_tensor*     shared_mask)
 {
     const uint32_t pos  = kv_cache->get_pos(slot_idx);
     const uint32_t n_kv = pos + n_tokens;
@@ -326,21 +327,31 @@ ggml_tensor* build_attention(
     set_name(k, "k_view", il);
     set_name(v, "v_view", il);
 
-    // 4. Build the causal mask for the full sequence
-    ggml_tensor* kq_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_kv, n_tokens);
-    set_name(kq_mask, "kq_mask", il);
-    ggml_build_forward_expand(gf, kq_mask);
+    // 4. Build the causal mask for the full sequence, unless the recipe owns it.
+    ggml_tensor* mha_mask = shared_mask;
+    if (shared_mask) {
+        const ggml_type want = use_flash ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        if (shared_mask->ne[0] != n_kv || shared_mask->ne[1] != n_tokens || shared_mask->type != want)
+            throw std::runtime_error(
+                "build_attention: layer " + std::to_string(il) + " slot 'shared_mask': expected " +
+                ggml_type_name(want) + " [" + std::to_string(n_kv) + ", " + std::to_string(n_tokens) +
+                "], got: " + ggml_type_name(shared_mask->type) + " [" +
+                std::to_string(shared_mask->ne[0]) + ", " + std::to_string(shared_mask->ne[1]) + "]");
+    } else {
+        ggml_tensor* kq_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_kv, n_tokens);
+        set_name(kq_mask, "kq_mask", il);
+        ggml_build_forward_expand(gf, kq_mask);
 
-    // Flash attention needs an F16 mask. Unlike the decode path — where the
-    // recipe owns one mask for the whole graph and casts it once — the prefill
-    // mask is built HERE, per layer, at [n_kv x n_tokens]. So the cast is per
-    // layer too. It is O(n^2) bytes, but so is the kq it replaces, and flash
-    // never materializes that: see docs/decode-gap-status.md §18 for the
-    // measurement rather than the argument.
-    ggml_tensor* mha_mask = kq_mask;
-    if (use_flash) {
-        mha_mask = ggml_cast(ctx, kq_mask, GGML_TYPE_F16);
-        set_name(mha_mask, "kq_mask_f16", il);
+        // Flash attention needs an F16 mask. This per-layer mask is O(n^2)
+        // bytes, but so is the kq it replaces, and flash never materializes
+        // that: see docs/decode-gap-status.md §18 for the measurement rather
+        // than the argument. Masks are all live at once, so a deep recipe
+        // passes shared_mask instead.
+        mha_mask = kq_mask;
+        if (use_flash) {
+            mha_mask = ggml_cast(ctx, kq_mask, GGML_TYPE_F16);
+            set_name(mha_mask, "kq_mask_f16", il);
+        }
     }
 
     // 5. Run MHA

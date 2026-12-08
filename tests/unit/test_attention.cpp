@@ -10,7 +10,8 @@
 // actually call have no direct unit test; they are covered at recipe level by
 // test_qwen35_forward_attn, test_qwen36_forward and the bitwise recipe gates.
 // The exception is build_uncached_attention (2026-10-07, the encoder path):
-// checked below against a plain C++ softmax(QK^T)V, GQA included.
+// checked below against a plain C++ softmax(QK^T)V, GQA included. And
+// build_attention's shared_mask seam, as graph-build checks (bottom).
 
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -26,6 +27,7 @@
 
 #include "../../src/layers/attention.h"
 #include "../../src/layers/layer.h"
+#include "../../src/state/kv_cache_simple.h"
 
 // ── MRopeSections::from_widths (P2 of docs/plan-qwen35-vision-impl.md) ───────
 //
@@ -353,4 +355,65 @@ TEST(UncachedAttention, RefusesKvShorterThanTheSequenceOrAWrongMask) {
     EXPECT_THROW(build_uncached_attention(ctx, gf, q, k5, v5, m4, 1.0f, 0), std::runtime_error);
     EXPECT_THROW(build_uncached_attention(ctx, gf, q, k5, v5, nullptr, 1.0f, 0), std::runtime_error);
     ggml_free(ctx);
+}
+
+// ── build_attention shared_mask ──────────────────────────────────────────────
+// A recipe-owned prefill mask replaces the per-layer one (masks are graph
+// leafs, all live at once). Graph-build checks only: no compute, no model.
+
+namespace {
+struct CachedAttnCtx {
+    ggml_context*   ctx;
+    ggml_cgraph*    gf;
+    ggml_tensor    *q, *k, *v;
+    simple_kv_cache cache{ /*n_layers=*/2, /*n_ctx=*/64, /*n_batch=*/1, 8 * 2, 8 * 2 };
+    static constexpr int kTok = 5;
+    CachedAttnCtx() {
+        ggml_init_params p{ 128 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ctx = ggml_init(p);
+        gf  = ggml_new_graph(ctx);
+        q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 8, 4, kTok);
+        k = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 8, 2, kTok);
+        v = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 8, 2, kTok);
+    }
+    ~CachedAttnCtx() { ggml_free(ctx); }
+    ggml_tensor* build(int il, ggml_tensor* mask, bool use_flash = false) {
+        ggml_tensor* out = build_attention(ctx, gf, &cache, q, k, v, il, 0.5f, kTok, /*slot=*/0,
+                                           il, 8, 8, 2, 0.0f, use_flash, mask);
+        ggml_build_forward_expand(gf, out);
+        return out;
+    }
+};
+}  // namespace
+
+TEST(BuildAttentionSharedMask, ReplacesThePerLayerMask) {
+    CachedAttnCtx c;
+    ggml_tensor* mask = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F32, c.kTok, c.kTok);
+    ggml_set_name(mask, "shared");
+    c.build(0, mask);
+    c.build(1, mask);
+    EXPECT_EQ(ggml_graph_get_tensor(c.gf, "kq_mask.0"), nullptr);
+    EXPECT_EQ(ggml_graph_get_tensor(c.gf, "kq_mask.1"), nullptr);
+    EXPECT_EQ(ggml_graph_get_tensor(c.gf, "shared"), mask);
+}
+
+TEST(BuildAttentionSharedMask, NullStillBuildsOnePerLayer) {
+    CachedAttnCtx c;
+    c.build(0, nullptr);
+    c.build(1, nullptr);
+    EXPECT_NE(ggml_graph_get_tensor(c.gf, "kq_mask.0"), nullptr);
+    EXPECT_NE(ggml_graph_get_tensor(c.gf, "kq_mask.1"), nullptr);
+}
+
+TEST(BuildAttentionSharedMask, RefusesWrongShapeOrTypeNamingTheSlot) {
+    CachedAttnCtx c;
+    ggml_tensor* short_mask = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F32, c.kTok - 1, c.kTok);
+    ggml_tensor* f32 = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F32, c.kTok, c.kTok);
+    EXPECT_THROW(c.build(0, short_mask), std::runtime_error);
+    try {
+        c.build(1, f32, /*use_flash=*/true);
+        FAIL() << "expected a throw: flash needs an F16 mask";
+    } catch (const std::runtime_error& e) {
+        EXPECT_NE(std::string(e.what()).find("shared_mask"), std::string::npos) << e.what();
+    }
 }
