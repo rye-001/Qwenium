@@ -22,14 +22,17 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "engine/model.h"
+#include "../../src/loader/tokenizer.h"
 #include "../../src/models/qwen36.h"
 #include "../../src/models/model_registry.h"
 
@@ -220,4 +223,214 @@ TEST_F(Qwen36FeedTokensTest, DISABLED_MidDecodeDifferentialBitwise) {
         << "reduction order, not an adapter defect). The resolved contract "
         << "is token-stable, global — this strict bitwise variant is kept "
         << "as a diagnostic tool, not a shipping gate.";
+}
+
+// ── Chunked prefill (qwen36, after qwen35's 2026-12-07 change) ───────────────
+//
+// A prompt longer than kPrefillChunk runs as several graphs. The reference is
+// the SAME recipe with the opt-in turned off, i.e. one graph over the whole
+// prompt. Same contract and ceiling as the feed_tokens differential above:
+// every greedy token equal, max |logit diff| < kFeedTokensMaxAbsDiff. A chunk
+// that lost the DeltaNet conv/recurrent state or the earlier KV rows is far
+// outside both.
+
+// Every attention layer of the graph reads one mask, not one each.
+TEST_F(Qwen36FeedTokensTest, PrefillGraphHasOneSharedMask) {
+    SKIP_IF_NO_MODEL();
+    const auto& meta = model_->get_metadata();
+    Qwen36ForwardPass fp(*model_, &meta, 512, 1);
+    const std::vector<int32_t> tokens = {1, 2, 3, 4, 5, 6, 7, 8};
+    for (bool flash : {false, true}) {
+        fp.set_prefill_attn_impl(flash ? DecodePolicy::AttnImpl::Flash
+                                       : DecodePolicy::AttnImpl::Materialized);
+        ggml_cgraph* gf = fp.build_prefill_graph(tokens, 0, 0);
+        const ggml_tensor* mask = ggml_graph_get_tensor(gf, "kq_mask");
+        ASSERT_NE(mask, nullptr);
+        EXPECT_EQ(mask->ne[0], 8);
+        EXPECT_EQ(mask->ne[1], 8);
+        EXPECT_EQ(ggml_graph_get_tensor(gf, "kq_mask_f16") != nullptr, flash);
+        for (uint32_t il = 0; il < meta.block_count; ++il)
+            EXPECT_EQ(ggml_graph_get_tensor(gf, ("kq_mask." + std::to_string(il)).c_str()),
+                      nullptr) << "per-layer mask on layer " << il;
+    }
+}
+
+namespace {
+
+// Records the width of every prefill graph, so a test cannot pass with the
+// chunked pass having quietly run one graph.
+class RecordingQwen36 : public Qwen36ForwardPass {
+public:
+    using Qwen36ForwardPass::Qwen36ForwardPass;
+    std::vector<size_t> widths;
+    ggml_cgraph* build_prefill_graph(const std::vector<int32_t>& tokens, int pos,
+                                     uint32_t slot_idx, bool want_logits) override {
+        widths.push_back(tokens.size());
+        return Qwen36ForwardPass::build_prefill_graph(tokens, pos, slot_idx, want_logits);
+    }
+};
+
+class OneShotQwen36 : public RecordingQwen36 {
+public:
+    using RecordingQwen36::RecordingQwen36;
+    bool supports_chunked_prefill() const override { return false; }
+};
+
+// Order-ledger text ending in an unfinished lookup, cut to exactly n tokens.
+std::vector<int32_t> ledger_prompt(Model& model, size_t n) {
+    static const char* cities[] = {"Hamburg", "Lyon", "Porto", "Gdansk", "Turin"};
+    std::string text;
+    for (int i = 0; i < static_cast<int>(n) / 8; ++i)
+        text += "Order " + std::to_string(1000 + i) + " shipped from " +
+                cities[(i * 3) % 5] + " with " + std::to_string((i * 37) % 91 + 2) +
+                " crates.\n";
+    std::vector<int32_t> ids = model.get_tokenizer()->encode(text);
+    const std::vector<int32_t> tail =
+        model.get_tokenizer()->encode("\nOrder 1003 shipped from");
+    if (ids.size() + tail.size() < n)
+        throw std::runtime_error("ledger_prompt: expected >= " + std::to_string(n) +
+                                 " tokens, actual " + std::to_string(ids.size()));
+    ids.resize(n - tail.size());
+    ids.insert(ids.end(), tail.begin(), tail.end());
+    return ids;
+}
+
+size_t argmax_of(const std::vector<float>& v) {
+    return static_cast<size_t>(std::max_element(v.begin(), v.end()) - v.begin());
+}
+
+struct ChunkCase {
+    bool   flash         = false;
+    size_t head          = 0;      // run first, so the long span starts at pos > 0
+    size_t span          = 6500;   // the long span (3 chunk boundaries)
+    size_t fed           = 0;      // of the span, feed_tokens first (server checkpoint)
+    bool   output_hidden = false;  // the MTP-mode graph: "hidden_out" marked
+    bool   image         = false;  // a 4x4 synthetic image span before everything
+};
+
+// Both passes run the same calls, then 16 greedy tokens in lockstep.
+void expect_chunked_matches_one_shot(Model& model, const ChunkCase& c) {
+    const auto& meta = model.get_metadata();
+    ggml_backend_sched_t sched = model.get_scheduler();
+    const std::vector<int32_t> all = ledger_prompt(model, c.head + c.span);
+    const std::vector<int32_t> head(all.begin(), all.begin() + c.head);
+    const std::vector<int32_t> prompt(all.begin() + c.head, all.end());
+
+    constexpr uint32_t kImgSide = 4, kImgRows = kImgSide * kImgSide;
+    const size_t rows = all.size() + (c.image ? kImgRows : 0);
+
+    const ggml_type kv = c.flash ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    const uint32_t ctx = static_cast<uint32_t>(rows) + 64;
+    RecordingQwen36 chunked(model, &meta, ctx, 1, kv);
+    OneShotQwen36   oneshot(model, &meta, ctx, 1, kv);
+    ASSERT_TRUE(chunked.supports_chunked_prefill());
+    ASSERT_GT(c.span - c.fed, ForwardPassBase::kPrefillChunk);
+
+    auto run = [&](Qwen36ForwardPass& fp) {
+        if (c.flash) fp.set_prefill_attn_impl(DecodePolicy::AttnImpl::Flash);
+        fp.set_output_hidden(c.output_hidden);
+        if (c.image) {
+            // As drive_prefill_chunks does: arm, record rows vs positions, feed.
+            std::vector<float> embd(kImgRows * meta.embedding_length);
+            for (size_t i = 0; i < embd.size(); ++i)
+                embd[i] = 0.01f * static_cast<float>(static_cast<int>(i % 7) - 3);
+            fp.set_image_embeddings(std::move(embd), 0, kImgRows, kImgSide, kImgSide);
+            fp.note_span_rows_vs_positions(
+                0, kImgRows, fp.image_span_is_2d() ? kImgSide : kImgRows);
+            fp.feed_tokens(std::vector<int32_t>(kImgRows, all[0]), 0, sched, 0);
+        }
+        if (!head.empty()) fp.run_prefill(head, fp.get_rope_pos(0), 0, sched);
+        if (c.fed > 0)
+            fp.feed_tokens({prompt.begin(), prompt.begin() + c.fed}, 0, sched,
+                           fp.get_rope_pos(0));
+        return fp.run_prefill({prompt.begin() + c.fed, prompt.end()},
+                              fp.get_rope_pos(0), 0, sched);
+    };
+    std::vector<float> a = run(chunked);
+    std::vector<float> b = run(oneshot);
+    for (size_t w : chunked.widths) ASSERT_LE(w, ForwardPassBase::kPrefillChunk);
+    ASSERT_GT(chunked.widths.size(), oneshot.widths.size());
+    ASSERT_EQ(*std::max_element(oneshot.widths.begin(), oneshot.widths.end()),
+              std::max(c.fed, c.span - c.fed));
+    ASSERT_EQ(chunked.get_cache_pos(0), rows);
+    ASSERT_EQ(oneshot.get_cache_pos(0), rows);
+    ASSERT_EQ(chunked.get_rope_pos(0), oneshot.get_rope_pos(0));
+
+    float first = 0.0f, worst = 0.0f;
+    std::string text;
+    for (int step = 0; step <= 16; ++step) {
+        ASSERT_EQ(a.size(), b.size());
+        float d = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i) d = std::max(d, std::fabs(a[i] - b[i]));
+        if (step == 0) first = d;
+        worst = std::max(worst, d);
+        const size_t ta = argmax_of(a), tb = argmax_of(b);
+        ASSERT_EQ(ta, tb) << "greedy token split at step " << step;
+        ASSERT_LT(d, kFeedTokensMaxAbsDiff) << "step " << step;
+        if (step == 16) break;
+        const int32_t t = static_cast<int32_t>(ta);
+        text += model.get_tokenizer()->decode(t);
+        a = chunked.run_prefill({t}, chunked.get_rope_pos(0), 0, sched);
+        b = oneshot.run_prefill({t}, oneshot.get_rope_pos(0), 0, sched);
+    }
+    std::printf("[chunked] flash=%d head=%zu span=%zu fed=%zu hidden=%d image=%d "
+                "next-token max|diff|=%g worst-over-17=%g graphs=%zu/%zu text=\"%s\"\n",
+                c.flash ? 1 : 0, c.head, c.span, c.fed, c.output_hidden ? 1 : 0,
+                c.image ? 1 : 0, first, worst, chunked.widths.size(),
+                oneshot.widths.size(), text.c_str());
+}
+
+}  // namespace
+
+TEST_F(Qwen36FeedTokensTest, ChunkedPrefillMatchesOneShot) {
+    SKIP_IF_NO_MODEL();
+    expect_chunked_matches_one_shot(*model_, ChunkCase{});
+}
+
+TEST_F(Qwen36FeedTokensTest, ChunkedPrefillMatchesOneShotFlash) {
+    SKIP_IF_NO_MODEL();
+    ChunkCase c;
+    c.flash = true;
+    expect_chunked_matches_one_shot(*model_, c);
+}
+
+// A warm turn (long span at pos > 0) split by the server's prompt checkpoint:
+// feed_tokens itself chunks, then run_prefill chunks the remainder.
+TEST_F(Qwen36FeedTokensTest, ChunkedPrefillFromWarmSlotThroughCheckpoint) {
+    SKIP_IF_NO_MODEL();
+    ChunkCase c;
+    c.flash = true;
+    c.head  = 300;
+    c.fed   = 4300;
+    expect_chunked_matches_one_shot(*model_, c);
+}
+
+// --speculative mtp arms the hidden output for the whole session; the prompt
+// prefill takes no hidden_out, so it still chunks.
+TEST_F(Qwen36FeedTokensTest, ChunkedPrefillWithMtpHiddenOutputArmed) {
+    SKIP_IF_NO_MODEL();
+    ChunkCase c;
+    c.flash         = true;
+    c.output_hidden = true;
+    expect_chunked_matches_one_shot(*model_, c);
+}
+
+// Long text after an image: KV rows and rope positions differ (M-RoPE), and
+// every later chunk's mask must be built over rows.
+TEST_F(Qwen36FeedTokensTest, ChunkedPrefillAfterImageSpan) {
+    SKIP_IF_NO_MODEL();
+    ChunkCase c;
+    c.flash = true;
+    c.image = true;
+    expect_chunked_matches_one_shot(*model_, c);
+}
+
+TEST_F(Qwen36FeedTokensTest, ArmedImageDisablesChunking) {
+    SKIP_IF_NO_MODEL();
+    const auto& meta = model_->get_metadata();
+    Qwen36ForwardPass fp(*model_, &meta, 512, 1);
+    EXPECT_TRUE(fp.supports_chunked_prefill());
+    fp.set_image_embeddings(std::vector<float>(4 * meta.embedding_length, 0.0f), 0, 4, 2, 2);
+    EXPECT_FALSE(fp.supports_chunked_prefill())
+        << "a chunk boundary inside an armed image span would split it";
 }

@@ -68,8 +68,10 @@ struct Qwen35LayerCommon {
     // kernel; Qwen4 (qwen4exp) sets Sigmoid.
     DeltaNetOutGate          dn_out_gate = DeltaNetOutGate::Silu;
     // Prefill only: one mask for all attention layers, already F16 when
-    // use_flash (see build_gated_attention's shared_mask). Null ⇒ one per
-    // layer, registered by register_qwen35_prefill_masks (Qwen 3.6).
+    // use_flash (see build_gated_attention's shared_mask). Owned and registered
+    // by the recipe. Required by the prefill mixer on an attention layer; null
+    // is for callers that never reach one (decode; Qwen4, whose attention is
+    // QSA).
     ggml_tensor*             prefill_mask = nullptr;
 };
 
@@ -79,19 +81,13 @@ struct Qwen35LayerCommon {
 // verbatim, and that duplication is where the Stride::NKvLen gather defect came
 // from — qwen36 selected the wrong per-slot stride while qwen35 had it right
 // (architecture.md §12). One declaration site, one stride, one place to be
-// wrong. The prefill masks are a SEPARATE call because the two recipes register
-// them at different points relative to the image splice, and that ordering is
-// load-bearing (§7: graph_inputs_ must be cleared before build_image_substitution).
+// wrong. The prefill mask is not declared here: each recipe creates and
+// registers its one mask after its image splice (§7: graph_inputs_ must be
+// cleared before build_image_substitution).
 
 // clear + tokens + positions. The positions input is M-RoPE-aware: a recipe
 // whose GGUF declares rope.dimension_sections needs four components per token.
 void register_qwen35_common_inputs(GraphInputSet& inputs, const Qwen35Config& cfg);
-
-// One causal mask per full-attention layer, named "kq_mask.{il}" to match what
-// build_gated_attention emits. Qwen 3.5-family uses one uniform causal mask —
-// no sliding window.
-void register_qwen35_prefill_masks(GraphInputSet& inputs, const Qwen35Config& cfg,
-                                   uint32_t n_layers);
 
 // The whole decode input set: common inputs, the batched mask, the KV gather
 // indices, and (when the persistent-graph write path is armed) the set_rows

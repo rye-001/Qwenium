@@ -153,21 +153,26 @@ decode 38–48 tok/s (llama.cpp 64), peak footprint 27 GB at 124 K.
 **Chunked prefill (2026-12-06, E2).** `ForwardPassBase::run_prefill` splits a
 prompt longer than `kPrefillChunk` (2048) into head-less `feed_tokens` chunks
 plus a final chunk with the head, for recipes that opt in
-(`supports_chunked_prefill`; Qwen4, and the `qwen35` recipe since 2026-12-07).
-Prompts within one chunk take the single-graph path, and recipes that do not
-opt in are untouched (`qwen35moe` / Qwen 3.6 35B and every Gemma). A caller
-that needs every position from one graph — hidden-state or routing capture,
-all-position logits, armed attention taps — is not chunked by `run_prefill`.
-An image span must not straddle a boundary: `qwen35` opts out while embeddings
-are armed, so the multimodal orchestrator's image batch stays one graph and the
-text around it chunks. `qwen35` also builds **one** attention mask per prefill
-graph, shared by its attention layers (`build_gated_attention`'s `shared_mask`):
+(`supports_chunked_prefill`; Qwen4, the `qwen35` recipe since 2026-12-07, and
+`qwen35moe` / Qwen 3.6 35B since 2026-12-08). Prompts within one chunk take the
+single-graph path, and recipes that do not opt in are untouched (every Gemma).
+A caller that needs every position from one graph — hidden-state or routing
+capture, all-position logits, armed attention taps — is not chunked by
+`run_prefill`. An image span must not straddle a boundary: `qwen35` and
+`qwen35moe` opt out while embeddings are armed, so the multimodal
+orchestrator's image batch stays one graph and the text around it chunks. The
+Qwen 3.6 MTP head takes no part: `mtp_draft` runs its own one-token graph, and
+a session with the MTP hidden output armed still chunks its prompt (that
+prefill takes no `hidden_out`). `qwen35` and `qwen35moe` also build **one**
+attention mask per prefill graph, shared by the attention layers
+(`build_gated_attention`'s `shared_mask`):
 masks are graph leafs, all live at once, so a mask per layer cost
 4 bytes × layers × rows × batch — 33 bytes × n² on a cold 8-attention-layer
 Qwen 3.8-9B, past 48 GB near 30 K tokens. Measured after (M5 Pro, flash,
 `-c 131072 -s 2 --kv-f16`): peak over idle +1.4 GB at 24 K, +8.4 GB at 64 K,
 +8.5 GB at 124 K. It levels off, but the step above 24 K is larger than the
-mask accounts for (6 bytes × rows × 2048) and is not yet explained. Without
+mask accounts for (6 bytes × rows × 2048) and is not yet explained (these are
+Qwen 3.8-9B numbers; the 35B has not been measured). Without
 flash the materialized KQ matrix also grows with rows (heads × 4 × rows ×
 2048), so long contexts want `--flash-attn`. `feed_tokens` chunks the same
 way, and the server's text prefill goes through `run_prefill` (until
