@@ -428,6 +428,12 @@ TEST(StopInFlight, ActiveAndQueuedRequestsFinishWithANamedError) {
         EXPECT_EQ(r->error_message, "server is shutting down");
         EXPECT_EQ(r->error_status, 503);
     }
+    // Both ends under exactly one outcome: failed, not silently dropped.
+    EXPECT_EQ(s.stats().requests_received.load(), 2u);
+    EXPECT_EQ(s.stats().requests_failed.load(), 2u);
+    EXPECT_EQ(s.stats().requests_completed.load(), 0u);
+    EXPECT_EQ(s.stats().requests_cancelled.load(), 0u);
+    EXPECT_EQ(s.stats().requests_timed_out.load(), 0u);
 }
 
 TEST(StopInFlight, SubmitAfterStopIsRefusedWithAReason) {
@@ -464,6 +470,30 @@ TEST(StopInFlight, TimeoutEndsTheRequestWithReasonTimeout) {
     EXPECT_EQ(r->finish_reason, "timeout");
     EXPECT_TRUE(r->error_message.empty());  // a cut-off answer, not a refusal
     EXPECT_GT(r->completion_tokens, 0);
+    EXPECT_EQ(s.stats().requests_timed_out.load(), 1u);
+    EXPECT_EQ(s.stats().requests_cancelled.load(), 0u);
+}
+
+// A client cancel must not be counted as a timeout (and vice versa): the two
+// used to share requests_cancelled, so /health could not tell them apart.
+TEST(StopInFlight, ClientCancelBumpsCancelledNotTimedOut) {
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    InferenceServer s(c);
+    wire_endless_decoder(s);
+    std::thread loop([&s] { s.run(); });
+
+    auto r = endless_request();
+    ASSERT_TRUE(s.submit(r));
+    ASSERT_NE(r->token_queue->pop_blocking(), qinf::TokenQueue::QUEUE_END);  // decoding
+    r->cancelled = true;
+    while (r->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {}
+    s.stop();
+    loop.join();
+
+    EXPECT_EQ(r->finish_reason, "cancelled");
+    EXPECT_EQ(s.stats().requests_cancelled.load(), 1u);
+    EXPECT_EQ(s.stats().requests_timed_out.load(), 0u);
 }
 
 // /health read active_slots 0 while a long cold prefill ran (the slot joined
@@ -493,6 +523,208 @@ TEST(ServerStats, ASlotBeingPrefilledCountsAsActive) {
     EXPECT_EQ(s.stats().active_slots.load(), 1u);
     s.stop();
     loop.join();
+}
+
+// ── Request accounting: every accepted request ends under exactly one outcome ──
+// requests_received == completed + cancelled + timed_out + failed. The gap
+// behind the bug report: a client that gives up while the server is busy (a
+// long cold prefill on another slot) had its queued request popped and dropped
+// silently — no counter, no [server-stop] line, no trace line.
+
+TEST(RequestAccounting, CancelledWhileQueuedIsCountedLoggedAndTraced) {
+    const std::string path =
+        ::testing::TempDir() + "qwenium_accounting_cancelled_queued.jsonl";
+    std::remove(path.c_str());
+    InferenceServer::Config c;
+    c.max_slots = 2;
+    c.request_trace_path = path;
+    InferenceServer s(c);
+    wire_endless_decoder(s);
+    std::atomic<bool> in_prefill{false}, release{false};
+    s.set_prefill([&](int, const std::vector<int32_t>&, int) {
+        in_prefill = true;
+        while (!release) std::this_thread::yield();
+        return 7;
+    });
+    std::thread loop([&s] { s.run(); });
+
+    // A holds the loop inside its prefill; B stays queued behind it — the
+    // exact shape of "the client gives up during a long cold prefill".
+    auto a = endless_request();
+    ASSERT_TRUE(s.submit(a));
+    while (!in_prefill) std::this_thread::yield();
+    auto b = endless_request();
+    ASSERT_TRUE(s.submit(b));
+    EXPECT_EQ(s.queue_depth(), 1u);
+    b->cancelled = true;  // the client gives up
+    release = true;
+
+    while (b->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {}
+
+    s.stop();
+    loop.join();
+
+    // B counted as cancelled; A (still decoding) ends at shutdown as failed.
+    EXPECT_EQ(b->finish_reason, "cancelled");
+    EXPECT_EQ(s.stats().requests_received.load(), 2u);
+    EXPECT_EQ(s.stats().requests_cancelled.load(), 1u);
+    EXPECT_EQ(s.stats().requests_completed.load(), 0u);
+    EXPECT_EQ(s.stats().requests_timed_out.load(), 0u);
+    EXPECT_EQ(s.stats().requests_failed.load(), 1u);  // A, at shutdown
+
+    // B is visible in --request-trace even though it never reached a slot.
+    std::ifstream in(path);
+    std::string line;
+    bool found = false;
+    while (std::getline(in, line)) {
+        if (line.find("\"finish\":\"cancelled\"") != std::string::npos &&
+            line.find("\"where\":\"cancelled-queued\"") != std::string::npos) {
+            found = true;
+            EXPECT_NE(line.find("\"slot\":-1,"), std::string::npos) << line;
+        }
+    }
+    EXPECT_TRUE(found);
+    std::remove(path.c_str());
+}
+
+TEST(RequestAccounting, RejectedRequestIsCountedFailedAndTraced) {
+    const std::string path =
+        ::testing::TempDir() + "qwenium_accounting_rejected.jsonl";
+    std::remove(path.c_str());
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    c.max_context = 2;  // the fake tokenizer emits 3 tokens → over the ceiling
+    c.request_trace_path = path;
+    InferenceServer s(c);
+    wire_endless_decoder(s);
+    std::thread loop([&s] { s.run(); });
+
+    auto r = endless_request();
+    ASSERT_TRUE(s.submit(r));
+    while (r->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {}
+
+    s.stop();
+    loop.join();
+
+    EXPECT_EQ(r->finish_reason, "error");
+    EXPECT_NE(r->error_message.find("prompt too large"), std::string::npos)
+        << r->error_message;
+    EXPECT_EQ(s.stats().requests_received.load(), 1u);
+    EXPECT_EQ(s.stats().requests_failed.load(), 1u);
+    EXPECT_EQ(s.stats().requests_completed.load(), 0u);
+    EXPECT_EQ(s.stats().requests_cancelled.load(), 0u);
+    EXPECT_EQ(s.stats().requests_timed_out.load(), 0u);
+
+    std::ifstream in(path);
+    std::string line;
+    ASSERT_TRUE(std::getline(in, line));
+    EXPECT_NE(line.find("\"finish\":\"error\""), std::string::npos) << line;
+    EXPECT_NE(line.find("\"where\":\"rejected\""), std::string::npos) << line;
+    EXPECT_NE(line.find("\"slot\":-1,"), std::string::npos) << line;
+    // Refused after started_at was set but before any prefill: no timing
+    // may come out negative (prefilled_at is unset).
+    EXPECT_NE(line.find("\"prefill_ms\":0,"), std::string::npos) << line;
+    EXPECT_EQ(line.find("\"queue_ms\":-"), std::string::npos) << line;
+    EXPECT_EQ(line.find("\"total_ms\":-"), std::string::npos) << line;
+    std::remove(path.c_str());
+}
+
+TEST(RequestAccounting, DecodeComputeFailureIsCountedFailedAndTraced) {
+    const std::string path =
+        ::testing::TempDir() + "qwenium_accounting_decode_error.jsonl";
+    std::remove(path.c_str());
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    c.request_trace_path = path;
+    InferenceServer s(c);
+    wire_endless_decoder(s);
+    s.set_batched_decode([](const std::vector<int32_t>&, const std::vector<int>&)
+                             -> std::vector<int> {
+        throw std::runtime_error("metal command buffer failure");
+    });
+    std::thread loop([&s] { s.run(); });
+
+    auto r = endless_request();
+    ASSERT_TRUE(s.submit(r));
+    while (r->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {}
+
+    s.stop();
+    loop.join();
+
+    EXPECT_EQ(r->finish_reason, "error");
+    EXPECT_NE(r->error_message.find("metal command buffer failure"),
+              std::string::npos)
+        << r->error_message;
+    EXPECT_EQ(s.stats().requests_received.load(), 1u);
+    EXPECT_EQ(s.stats().requests_failed.load(), 1u);
+
+    std::ifstream in(path);
+    std::string line;
+    ASSERT_TRUE(std::getline(in, line));
+    EXPECT_NE(line.find("\"finish\":\"error\""), std::string::npos) << line;
+    EXPECT_NE(line.find("\"where\":\"decode-error\""), std::string::npos) << line;
+    EXPECT_NE(line.find("\"slot\":0,"), std::string::npos) << line;
+    std::remove(path.c_str());
+}
+
+TEST(RequestAccounting, EveryAcceptedRequestEndsUnderExactlyOneOutcome) {
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    c.max_context = 4;  // "big" tokenizes to 5 tokens → rejected; the rest to 3
+    InferenceServer s(c);
+    s.set_tokenize([](const std::string& p) {
+        return p == "big" ? std::vector<int32_t>{1, 2, 3, 4, 5}
+                          : std::vector<int32_t>{1, 2, 3};
+    });
+    s.set_detokenize([](int) { return std::string("x"); });
+    s.set_prefill([](int, const std::vector<int32_t>&, int) { return 7; });
+    std::atomic<bool> in_decode{false}, release{false};
+    s.set_batched_decode([&](const std::vector<int32_t>& t, const std::vector<int>&) {
+        in_decode = true;
+        while (!release) std::this_thread::yield();
+        return std::vector<int>(t.size(), 7);
+    });
+    s.set_is_stop_token([](int) { return false; });
+    s.set_get_cache_pos([](int) { return 0; });
+    s.set_clear_slot([](int) {});
+    std::thread loop([&s] { s.run(); });
+
+    // A holds the only slot inside a decode step; B (cancelled) and C
+    // (oversized) queue behind it — one of each outcome in a single run.
+    auto a = endless_request();
+    a->max_tokens = 2;  // first token from prefill, second from the gated decode
+    ASSERT_TRUE(s.submit(a));
+    while (!in_decode) std::this_thread::yield();
+
+    auto b = endless_request();
+    auto big = endless_request();
+    big->prompt = "big";
+    ASSERT_TRUE(s.submit(b));
+    ASSERT_TRUE(s.submit(big));
+    EXPECT_EQ(s.queue_depth(), 2u);
+    b->cancelled = true;
+    release = true;
+
+    while (a->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {}
+    while (b->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {}
+    while (big->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {}
+
+    s.stop();
+    loop.join();
+
+    EXPECT_EQ(a->finish_reason, "length");
+    EXPECT_EQ(b->finish_reason, "cancelled");
+    EXPECT_EQ(big->finish_reason, "error");
+
+    const auto& st = s.stats();
+    EXPECT_EQ(st.requests_received.load(), 3u);
+    EXPECT_EQ(st.requests_completed.load(), 1u);
+    EXPECT_EQ(st.requests_cancelled.load(), 1u);
+    EXPECT_EQ(st.requests_timed_out.load(), 0u);
+    EXPECT_EQ(st.requests_failed.load(), 1u);
+    EXPECT_EQ(st.requests_received.load(),
+              st.requests_completed.load() + st.requests_cancelled.load() +
+                  st.requests_timed_out.load() + st.requests_failed.load());
 }
 
 // ── --request-trace ──────────────────────────────────────────────────────────

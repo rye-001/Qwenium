@@ -1295,7 +1295,11 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
             {"status", "ok"},
             {"active_slots", inference.stats().active_slots.load()},
             {"queue_depth", inference.queue_depth()},
+            {"requests_received", inference.stats().requests_received.load()},
             {"requests_completed", inference.stats().requests_completed.load()},
+            {"requests_cancelled", inference.stats().requests_cancelled.load()},
+            {"requests_timed_out", inference.stats().requests_timed_out.load()},
+            {"requests_failed", inference.stats().requests_failed.load()},
             {"tokens_generated", inference.stats().tokens_generated.load()}
         };
         res.set_content(response.dump(), "application/json");

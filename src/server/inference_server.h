@@ -274,9 +274,17 @@ struct Slot {
 // ServerStats: Observable metrics
 // =============================================================================
 struct ServerStats {
+    // Accounting invariant: every request submit() accepted ends under
+    // exactly one outcome — requests_received == completed + cancelled +
+    // timed_out + failed. failed covers the requests that were accepted but
+    // ended in a named error (rejected before a slot ran, failed at shutdown,
+    // decode compute failure); they are neither a completion, a client
+    // cancel, nor a timeout.
     std::atomic<uint64_t> requests_received{0};
     std::atomic<uint64_t> requests_completed{0};
     std::atomic<uint64_t> requests_cancelled{0};
+    std::atomic<uint64_t> requests_timed_out{0};
+    std::atomic<uint64_t> requests_failed{0};
     std::atomic<uint64_t> tokens_generated{0};
     std::atomic<uint64_t> active_slots{0};
     // Queue depth is not a stat copy: a copy written after push() raced the
@@ -825,13 +833,13 @@ public:
     // waits on that thread: SIGTERM during a request never exited.
     // Slots and KV are left as they are; the process is on its way out.
     void fail_unfinished(const std::string& why) {
-        auto fail = [&](const std::shared_ptr<InferenceRequest>& req) {
+        auto fail = [&](const std::shared_ptr<InferenceRequest>& req, int slot_id) {
             req->error_status = 503;  // the request was fine; the server is going away
-            fail_request(req, why);
+            fail_request(req, why, slot_id, "shutdown");
         };
-        for (const auto& req : request_queue_.close()) fail(req);
+        for (const auto& req : request_queue_.close()) fail(req, -1);
         for (int slot_id : active_slot_ids_)
-            if (slots_[slot_id].request) fail(slots_[slot_id].request);
+            if (slots_[slot_id].request) fail(slots_[slot_id].request, slot_id);
     }
 
     void run_loop() {
@@ -846,8 +854,9 @@ public:
             // 2. If nothing active, wait for requests
             if (active_slot_ids_.empty()) {
                 auto req = request_queue_.pop_or_wait(std::chrono::milliseconds(100));
-                if (req && !req->cancelled) {
-                    assign_to_slot(req);
+                if (req) {
+                    if (req->cancelled) finish_cancelled_queued(req);
+                    else assign_to_slot(req);
                 }
                 continue;
             }
@@ -869,17 +878,31 @@ private:
     void assign_requests_to_slots() {
         std::shared_ptr<InferenceRequest> req;
         while (active_slot_ids_.size() < (size_t)config_.max_slots && request_queue_.try_pop(req)) {
-            if (!req->cancelled) {
-                // The slot being prefilled counts as active for /health while
-                // the prefill runs (a long cold prefill otherwise reads as
-                // "0 active, N queued" — a busy server that looks hung).
-                // activate_slot recounts once the slot decodes; the line after
-                // the call recounts when the request ended without one.
-                stats_.active_slots = active_slot_ids_.size() + 1;
-                assign_to_slot(req);
-                stats_.active_slots = active_slot_ids_.size();
+            if (req->cancelled) {
+                finish_cancelled_queued(req);
+                continue;
             }
+            // The slot being prefilled counts as active for /health while
+            // the prefill runs (a long cold prefill otherwise reads as
+            // "0 active, N queued" — a busy server that looks hung).
+            // activate_slot recounts once the slot decodes; the line after
+            // the call recounts when the request ended without one.
+            stats_.active_slots = active_slot_ids_.size() + 1;
+            assign_to_slot(req);
+            stats_.active_slots = active_slot_ids_.size();
         }
+    }
+
+    // A request the client gave up on while it was still queued: counted,
+    // logged, and traced like every other outcome. It used to be popped and
+    // dropped silently — the accounting gap behind "received > completed +
+    // cancelled + timed_out" when a client abandons requests during a long
+    // cold prefill on another slot.
+    void finish_cancelled_queued(const std::shared_ptr<InferenceRequest>& req) {
+        req->finish_reason = "cancelled";
+        log_request_end(req, -1, "cancelled-queued");
+        req->token_queue->finish();
+        stats_.requests_cancelled++;
     }
 
     // A cold request is about to overwrite a slot that still holds a warm
@@ -1034,13 +1057,18 @@ private:
     }
 
     // ── Warm conversational server: execution (--conversational) ─────────────
-    // Fail a conversational request fail-loud: a named error, queue finished,
-    // slot NOT consumed. Void so callers can `return fail_request(...)`.
+    // Fail a request fail-loud: a named error, queue finished, slot NOT
+    // consumed. Counted, logged, and traced like every other outcome — a
+    // request the server accepted must never vanish without a trace. Void so
+    // callers can `return fail_request(...)`.
     void fail_request(const std::shared_ptr<InferenceRequest>& req,
-                      const std::string& message) {
+                      const std::string& message, int slot_id = -1,
+                      const char* where = "rejected") {
         req->error_message = message;
         req->finish_reason = "error";
         req->token_queue->finish();
+        log_request_end(req, slot_id, where);
+        stats_.requests_failed++;
     }
 
     // Opaque conversation id, "conv_"-prefixed so it never collides with the
@@ -1214,7 +1242,8 @@ private:
             ? raw_tokenize_(req->prompt) : tokenize_(req->prompt);
 
         const int slot_id = warm ? conv->slot : pick_slot_for_conversation();
-        if (slot_id < 0) return;  // every slot active (run loop shouldn't allow it)
+        if (slot_id < 0)  // every slot active (run loop shouldn't allow it)
+            return fail_request(req, "internal error: no free slot available");
 
         req->started_at = std::chrono::steady_clock::now();
         if (prepare_slot_) {
@@ -1320,7 +1349,8 @@ private:
         } else {
             slot_id = find_free_slot();
         }
-        if (slot_id < 0) return;
+        if (slot_id < 0)
+            return fail_request(req, "internal error: no free slot available");
         if (config_.chat_prefix_cache && warm_lcp == 0 && !warm_superseded)
             note_cold_eviction(slot_id);
 
@@ -1334,10 +1364,7 @@ private:
             try {
                 prepare_slot_(slot_id, *req);
             } catch (const std::exception& e) {
-                req->error_message = e.what();
-                req->finish_reason = "error";
-                req->token_queue->finish();  // slot not consumed
-                return;
+                return fail_request(req, e.what());  // slot not consumed
             }
         }
 
@@ -1351,14 +1378,11 @@ private:
             // so slot bookkeeping below is unchanged. Decode after this is identical
             // text decode over the spliced KV cache.
             if (!multimodal_prefill_) {
-                req->error_message =
+                return fail_request(req,
                     "slot " + std::to_string(slot_id) +
                     ": parameter 'image': expected a vision-capable server "
                     "(started with --mmproj), actual: no multimodal prefill "
-                    "configured (text-only server)";
-                req->finish_reason = "error";
-                req->token_queue->finish();  // slot not consumed
-                return;
+                    "configured (text-only server)");  // slot not consumed
             }
             // A previous warm turn may have retained KV on this slot; an image
             // prefill writes at pos 0, so drop it first (chat-cache off ⇒ no-op).
@@ -1370,10 +1394,7 @@ private:
                 // Fail-loud: malformed image, capability mismatch, or over-ceiling
                 // prompt. The callback guards before touching the slot KV, so the
                 // slot is not consumed.
-                req->error_message = e.what();
-                req->finish_reason = "error";
-                req->token_queue->finish();
-                return;
+                return fail_request(req, e.what());
             }
             req->prompt_tokens = static_cast<int>(tokens.size());
         } else if (cached_text_prefill_ && !req->cacheable_prefix_text.empty()) {
@@ -1389,10 +1410,7 @@ private:
             try {
                 first_token = cached_text_prefill_(slot_id, *req, /*start_pos=*/0, tokens);
             } catch (const std::exception& e) {
-                req->error_message = e.what();
-                req->finish_reason = "error";
-                req->token_queue->finish();  // slot not consumed
-                return;
+                return fail_request(req, e.what());  // slot not consumed
             }
             req->prompt_tokens = static_cast<int>(tokens.size());
         } else if (warm_text) {
@@ -1407,23 +1425,17 @@ private:
             tokens = std::move(warm_tokens);
             req->prompt_tokens = static_cast<int>(tokens.size());
             if (config_.max_context > 0 && req->prompt_tokens >= config_.max_context) {
-                req->error_message =
+                return fail_request(req,
                     "slot " + std::to_string(slot_id) +
                     ": prompt too large; expected: <= " + std::to_string(config_.max_context - 1) +
-                    " tokens, actual: " + std::to_string(req->prompt_tokens);
-                req->finish_reason = "error";
-                req->token_queue->finish();  // slot not consumed
-                return;
+                    " tokens, actual: " + std::to_string(req->prompt_tokens));  // slot not consumed
             }
             if (warm_lcp > 0) {
                 if (!get_cache_pos_) {
-                    req->error_message =
+                    return fail_request(req,
                         "slot " + std::to_string(slot_id) +
                         ": '--chat-prefix-cache': expected a get_cache_pos "
-                        "callback, actual: none (server wiring error)";
-                    req->finish_reason = "error";
-                    req->token_queue->finish();  // slot not consumed
-                    return;
+                        "callback, actual: none (server wiring error)");  // slot not consumed
                 }
                 // A checkpoint hit first cuts the slot back to its last prompt
                 // end: recurrent state restored, KV position = bos + lcp (the
@@ -1482,13 +1494,10 @@ private:
             // cache (a downstream GGML_ASSERT abort). Reject it here with a named
             // error naming the slot, the expected ceiling, and the actual count.
             if (config_.max_context > 0 && req->prompt_tokens >= config_.max_context) {
-                req->error_message =
+                return fail_request(req,
                     "slot " + std::to_string(slot_id) +
                     ": prompt too large; expected: <= " + std::to_string(config_.max_context - 1) +
-                    " tokens, actual: " + std::to_string(req->prompt_tokens);
-                req->finish_reason = "error";
-                req->token_queue->finish();  // slot not consumed
-                return;
+                    " tokens, actual: " + std::to_string(req->prompt_tokens));  // slot not consumed
             }
 
             // Stateless: every request prefills its full prompt fresh at
@@ -1514,10 +1523,7 @@ private:
                 // later request routed here would fail on the same debris —
                 // one failure would poison the slot for the process lifetime.
                 if (clear_slot_) clear_slot_(slot_id);
-                req->error_message = e.what();
-                req->finish_reason = "error";
-                req->token_queue->finish();  // slot not consumed
-                return;
+                return fail_request(req, e.what());  // slot not consumed
             }
         }
 
@@ -1598,50 +1604,86 @@ private:
     }
 
     // One line per finished request (deliver, stop, timeout, cancel — every
-    // path through log_slot_end). Requests refused before a slot ran (bad
-    // grammar, prompt too large, cancelled while queued) are not traced; their
-    // reason is on stdout. The path is checked at startup (fail-loud); a write
-    // that fails later is reported on stderr and serving goes on — a full disk
-    // must not take down the user's server.
+    // path through log_slot_end), plus every request that never reached a slot
+    // (rejected, cancelled while queued, failed at shutdown — log_request_end,
+    // traced with slot -1 and no materialized tokens). The path is checked at
+    // startup (fail-loud); a write that fails later is reported on stderr and
+    // serving goes on — a full disk must not take down the user's server.
     void write_request_trace(const Slot& slot, const char* where) {
+        write_request_trace(slot.request, slot.slot_id, slot.prompt_n,
+                            slot.context_tokens, slot.tokens_generated, where);
+    }
+
+    // The core writer, shared with the slot-less requests above. Every field
+    // keeps its meaning; a request that never started (no started_at) has no
+    // prefill, and its whole life is queue time.
+    void write_request_trace(const std::shared_ptr<InferenceRequest>& req,
+                             int slot_id, size_t prompt_n,
+                             const std::vector<int32_t>& context_tokens,
+                             int generated, const char* where) {
         if (config_.request_trace_path.empty()) return;
         using namespace std::chrono;
-        const auto& req = *slot.request;
         const auto now = steady_clock::now();
         const auto ms = [](steady_clock::duration d) {
             return static_cast<long long>(duration_cast<milliseconds>(d).count());
         };
-        const size_t pn = std::min(slot.prompt_n, slot.context_tokens.size());
+        const size_t pn = std::min(prompt_n, context_tokens.size());
+        const bool started = req->started_at.time_since_epoch().count() != 0;
         TraceLine t;
-        t.total_ms = ms(now - req.started_at);
+        t.total_ms = ms(now - (started ? req->started_at : req->submitted_at));
         t.t_ms = static_cast<long long>(duration_cast<milliseconds>(
                      system_clock::now().time_since_epoch()).count()) - t.total_ms;
-        t.slot = slot.slot_id;
-        t.route = req.trace.route;
-        t.finish = req.finish_reason;
+        t.slot = slot_id;
+        t.route = req->trace.route;
+        t.finish = req->finish_reason;
         t.where = where;
         t.prompt = pn;
-        t.reused = req.trace.reused;
-        t.closest_slot = req.trace.closest_slot;
-        t.closest_matched = req.trace.closest_matched;
-        t.closest_checkpoint = req.trace.closest_checkpoint;
-        t.max_tokens = req.max_tokens;
-        t.generated = slot.tokens_generated;
-        t.queue_ms = ms(req.started_at - req.submitted_at);
-        t.prefill_ms = ms(req.trace.prefilled_at - req.started_at);
-        t.grammar = !req.grammar.empty();
-        t.prefix_hashes = prefix_block_hashes(slot.context_tokens, pn, kTraceBlock);
-        t.prompt_hash = prompt_hash(slot.context_tokens, pn);
+        t.reused = req->trace.reused;
+        t.closest_slot = req->trace.closest_slot;
+        t.closest_matched = req->trace.closest_matched;
+        t.closest_checkpoint = req->trace.closest_checkpoint;
+        t.max_tokens = req->max_tokens;
+        t.generated = generated;
+        t.queue_ms = started ? ms(req->started_at - req->submitted_at) : 0;
+        // A request refused after it started (e.g. prompt too large) never
+        // prefilled: prefilled_at is unset, and the difference would be a
+        // large negative number.
+        const bool prefilled = req->trace.prefilled_at.time_since_epoch().count() != 0;
+        t.prefill_ms = (started && prefilled) ? ms(req->trace.prefilled_at - req->started_at) : 0;
+        t.grammar = !req->grammar.empty();
+        t.prefix_hashes = prefix_block_hashes(context_tokens, pn, kTraceBlock);
+        t.prompt_hash = prompt_hash(context_tokens, pn);
         if (is_stop_token_)
             for (size_t i = 0; i < pn; ++i)
-                if (is_stop_token_(slot.context_tokens[i])) t.stop_positions.push_back(i);
+                if (is_stop_token_(context_tokens[i])) t.stop_positions.push_back(i);
         std::ofstream out(config_.request_trace_path, std::ios::app);
         if (out) out << format_trace_line(t) << "\n";
         if (!out)
-            std::cerr << "[request-trace] error: slot " << slot.slot_id
+            std::cerr << "[request-trace] error: slot " << slot_id
                       << ": expected an appendable file, actual '"
                       << config_.request_trace_path << "' failed; request not traced"
                       << std::endl;
+    }
+
+    // The [server-stop] line + trace line for a request that never reached a
+    // slot: the same visibility every slot-served request gets, so no accepted
+    // request can end without a line in the log and in --request-trace.
+    void log_request_end(const std::shared_ptr<InferenceRequest>& req,
+                         int slot_id, const char* where) {
+        const auto& r = *req;
+        const bool started = r.started_at.time_since_epoch().count() != 0;
+        const auto start = started ? r.started_at : r.submitted_at;
+        const double elapsed_s = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - start).count();
+        std::cout << "[server-stop] slot=" << slot_id
+                  << " reason=" << r.finish_reason
+                  << " where=" << where
+                  << " gen=" << r.completion_tokens
+                  << " max_tokens=" << r.max_tokens
+                  << " elapsed=" << elapsed_s << "s"
+                  << " timeout=" << config_.request_timeout.count() << "s"
+                  << std::endl;
+        write_request_trace(req, slot_id, 0, {}, 0, where);
     }
 
     // One JSON object per completed request, appended to config_.token_log_path.
@@ -1729,7 +1771,9 @@ private:
                 if (slot.request) {
                     slot.request->error_message = e.what();
                     slot.request->finish_reason = "error";
+                    log_slot_end(slot, "decode-error");
                     slot.request->token_queue->finish();
+                    stats_.requests_failed++;
                 }
                 // Same teardown the normal completion path uses.
                 release_slot_kv(slot_id);
@@ -1765,7 +1809,7 @@ private:
                 log_slot_end(slot, "timeout");
                 slots_to_remove.push_back(slot_id);
                 slot.request->token_queue->finish();
-                stats_.requests_cancelled++;
+                stats_.requests_timed_out++;
                 continue;
             }
 
@@ -1855,7 +1899,9 @@ private:
             // this slot's request gets a named error, the slot is released.
             slot.request->error_message = e.what();
             slot.request->finish_reason = "error";
+            log_slot_end(slot, "decode-error");
             slot.request->token_queue->finish();
+            stats_.requests_failed++;
             teardown();
             return;
         }
@@ -1881,7 +1927,7 @@ private:
             slot.request->finish_reason = "timeout";
             log_slot_end(slot, "timeout");
             slot.request->token_queue->finish();
-            stats_.requests_cancelled++;
+            stats_.requests_timed_out++;
             teardown();
             return;
         }

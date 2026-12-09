@@ -98,8 +98,10 @@ target_link_libraries(qwenium-server PRIVATE
 curl http://localhost:8080/health
 ```
 ```json
-{"status": "ok", "active_slots": 2, "queue_depth": 0, "tokens_generated": 1234}
+{"status": "ok", "active_slots": 2, "queue_depth": 0, "requests_received": 157, "requests_completed": 147, "requests_cancelled": 5, "requests_timed_out": 4, "requests_failed": 1, "tokens_generated": 1234}
 ```
+
+`requests_received` always equals `requests_completed + requests_cancelled + requests_timed_out + requests_failed`: every accepted request ends under exactly one outcome. `requests_failed` counts requests that were accepted but ended in a named error (rejected before a slot ran, failed at shutdown, decode compute failure).
 
 **Non-Streaming Completion**
 ```bash
