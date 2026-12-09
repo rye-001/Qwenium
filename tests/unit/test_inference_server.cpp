@@ -466,6 +466,35 @@ TEST(StopInFlight, TimeoutEndsTheRequestWithReasonTimeout) {
     EXPECT_GT(r->completion_tokens, 0);
 }
 
+// /health read active_slots 0 while a long cold prefill ran (the slot joined
+// the count only once it decoded), so a busy server looked hung. The prefill
+// below blocks until the test has read the count.
+TEST(ServerStats, ASlotBeingPrefilledCountsAsActive) {
+    InferenceServer::Config c;
+    c.max_slots = 2;
+    InferenceServer s(c);
+    wire_endless_decoder(s);
+    std::atomic<bool> in_prefill{false}, release{false};
+    s.set_prefill([&](int, const std::vector<int32_t>&, int) {
+        in_prefill = true;
+        while (!release) std::this_thread::yield();
+        return 7;
+    });
+    std::thread loop([&s] { s.run(); });
+
+    auto r = endless_request();
+    ASSERT_TRUE(s.submit(r));
+    while (!in_prefill) std::this_thread::yield();
+    EXPECT_EQ(s.stats().active_slots.load(), 1u);
+    EXPECT_EQ(s.queue_depth(), 0u);
+
+    release = true;
+    ASSERT_NE(r->token_queue->pop_blocking(), qinf::TokenQueue::QUEUE_END);  // decoding
+    EXPECT_EQ(s.stats().active_slots.load(), 1u);
+    s.stop();
+    loop.join();
+}
+
 // ── --request-trace ──────────────────────────────────────────────────────────
 // Counts, routing and prefix hashes only — never token ids or text.
 

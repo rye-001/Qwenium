@@ -870,7 +870,14 @@ private:
         std::shared_ptr<InferenceRequest> req;
         while (active_slot_ids_.size() < (size_t)config_.max_slots && request_queue_.try_pop(req)) {
             if (!req->cancelled) {
+                // The slot being prefilled counts as active for /health while
+                // the prefill runs (a long cold prefill otherwise reads as
+                // "0 active, N queued" — a busy server that looks hung).
+                // activate_slot recounts once the slot decodes; the line after
+                // the call recounts when the request ended without one.
+                stats_.active_slots = active_slot_ids_.size() + 1;
                 assign_to_slot(req);
+                stats_.active_slots = active_slot_ids_.size();
             }
         }
     }
