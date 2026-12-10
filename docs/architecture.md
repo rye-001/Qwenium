@@ -1600,8 +1600,8 @@ Current, verified against the tree at time of writing:
   (`snapshot_recurrent` throws — the n-gram conv history is a second recurrent
   state the single-`DeltaNetState` rollback would not restore); the persistent
   decode graph and flash attention (not enabled, not tested). Tool calling,
-  streamed and not, is served (§6) but has not been run against a real
-  agent client. Two shape choices to revisit: the n-gram conv history reuses
+  streamed and not, is served (§6) and in daily use by Qwen Code (0.29)
+  since 2026-12-07. Two shape choices to revisit: the n-gram conv history reuses
   `DeltaNetState` as a conv-only row (a 1-float recurrent part), and
   `Model::assign_tensor_pointers` has a `qwen4exp` early return so the recipe
   binds its own weights via `Model::find_tensor` instead of growing

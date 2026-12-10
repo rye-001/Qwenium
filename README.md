@@ -74,8 +74,8 @@ registered client's gate passes
 
 ## What it does
 
-- **Multi-family support** — Qwen 2/2.5/3/3.5/3.6/3.8 and Gemma 1/2/3/4, sharing the same layer modules and serving stack.
-- **Hybrid architectures** — Pure transformer (Qwen3, Gemma), attention + SSM/GatedDeltaNet (Qwen3.5/3.8, one recipe), DeltaNet + attention + MoE (Qwen3.6), and per-layer embeddings + sliding-window attention (Gemma 3/4).
+- **Multi-family support** — Qwen 2/2.5/3/3.5/3.6/3.8/4 and Gemma 1/2/3/4, sharing the same layer modules and serving stack.
+- **Hybrid architectures** — Pure transformer (Qwen3, Gemma), attention + SSM/GatedDeltaNet (Qwen3.5/3.8, one recipe), DeltaNet + attention + MoE (Qwen3.6), the same layout under hyper-connections, an n-gram hash embedding and QSA sparse attention (Qwen4), and per-layer embeddings + sliding-window attention (Gemma 3/4).
 - **Attention taps** — the post-softmax attention rows of any layer and head, read from the same forward pass at no extra compute, on every recipe; with layer truncation, partial model load and MoE routing capture/replay for readers that need only part of the stack; clients read them through the `engine/readout` API. See [Built for receipts](#built-for-receipts).
 - **Vision (multimodal)** — Image input for Gemma 3 (SigLIP encoder), Gemma 4 (`gemma4uv` projector), and the Qwen 3.5/3.6/3.8 family (`qwen3vl` encoder + merger, in-ViT M-RoPE) via a `--mmproj` GGUF, in both the CLI (`--image`) and the server (OpenAI `image_url` content).
 - **Batched inference** — Slot-based KV cache with batched decode, up to 10 concurrent slots; the Qwen DeltaNet hybrids enforce that ceiling with a fail-loud guard rather than a silent degradation (aborts at 11 slots on Qwen 3.6, 15 on Qwen 3.5/3.8). Throughput gain is strongly model-dependent — ~4× measured on Qwen 2.5 Coder 14B Q4 (dense transformer), only a ~1.6× ceiling on the Qwen 3.6 hybrid; see [Performance](#performance).
@@ -96,6 +96,7 @@ registered client's gate passes
 | Qwen 3.5 (9B / 4B / 0.8B) | Attention + SSM | Q4 / Q8 / BF16 | ~9 GB / ~4 GB / ~1.4 GB | ✅ |
 | Qwen 3.8 (27B / 9B) | Attention + SSM, same `qwen35` recipe as 3.5; 27B carries a NextN/MTP head (not yet used for drafting) and vision (`qwen3vl` mmproj) | Q3_K_M / Q8_0 | ~14 GB / ~9 GB | ✅ |
 | Qwen 3.6 35B-A3B | DeltaNet + Attention + MoE; vision via `qwen3vl` mmproj | Q2 / Q3 | ~13–16 GB | ✅ |
+| Qwen 4 35B-A3B | DeltaNet + QSA sparse attention + MoE, hyper-connections (4 residual streams), n-gram hash embedding; up to 128K context per slot; text + tool calling (no vision or MTP yet) | UD-Q2_K_XL | ~16 GB on the GPU (+ an 11.5 GB n-gram table read in place from the GGUF) | ✅ |
 | Gemma 1 (2B / 7B) | Transformer | Q4 / Q8 | ~1.5 GB / ~5 GB | ✅ |
 | Gemma 2 (2B / 9B) | Transformer + logit soft-cap | Q4 / Q8 | ~1.5 GB / ~6 GB | ✅ |
 | Gemma 3 (4B) | Transformer + sliding-window; vision via SigLIP mmproj | Q4 / Q8 | ~3 GB | ✅ |
@@ -170,6 +171,9 @@ src/
 │   ├── moe.*                    #   Mixture-of-Experts dispatch (3x mul_mat_id)
 │   ├── norm.*                   #   Shared RMS-norm helper (+ Gemma (1+w) variant)
 │   ├── ple.*                    #   Per-layer embeddings (Gemma 4)
+│   ├── qsa.*                    #   QSA sparse attention: block indexer + top-k rows (Qwen4)
+│   ├── hyper_connection.*       #   Hyper-connections: 4 residual streams (Qwen4)
+│   ├── ngram_embedding.*        #   N-gram hash embedding (Qwen4)
 │   ├── layer.h                  #   Shared vocabulary: Phase, AttentionKind, LayerSpec
 │   └── transformer_block.*      #   Per-layer composer (norm → attn → FFN → residual)
 ├── state/                       # Per-sequence state (KV + recurrent)
@@ -182,6 +186,7 @@ src/
 │   ├── qwen3.*                  #   Qwen2/2.5/3 (pure transformer)
 │   ├── qwen35.*                 #   Qwen3.5 / 3.8 (attention + SSM)
 │   ├── qwen36.*                 #   Qwen3.6 (DeltaNet + attention + MoE)
+│   ├── qwen4.*                  #   Qwen4 (Qwen3.6 layout + hyper-connections, n-gram embedding, QSA)
 │   └── gemma1-4.*               #   Gemma family (logit soft-cap, sliding-window, PLE, pruned RoPE)
 ├── graph_inputs/                # Typed graph inputs (tokens, positions, masks, image embeddings)
 ├── vision/                      # Image → soft-token encoders (SigLIP, gemma4uv, qwen3vl)
