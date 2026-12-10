@@ -98,10 +98,14 @@ target_link_libraries(qwenium-server PRIVATE
 curl http://localhost:8080/health
 ```
 ```json
-{"status": "ok", "active_slots": 2, "queue_depth": 0, "requests_received": 157, "requests_completed": 147, "requests_cancelled": 5, "requests_timed_out": 4, "requests_failed": 1, "tokens_generated": 1234}
+{"status": "ok", "active_slots": 2, "queue_depth": 0, "requests_received": 157, "requests_completed": 147, "requests_cancelled": 5, "requests_timed_out": 4, "requests_repetition": 2, "requests_failed": 1, "tokens_generated": 1234}
 ```
 
-`requests_received` always equals `requests_completed + requests_cancelled + requests_timed_out + requests_failed`: every accepted request ends under exactly one outcome. `requests_failed` counts requests that were accepted but ended in a named error (rejected before a slot ran, failed at shutdown, decode compute failure).
+`requests_received` always equals `requests_completed + requests_cancelled + requests_timed_out + requests_repetition + requests_failed`: every accepted request ends under exactly one outcome. `requests_failed` counts requests that were accepted but ended in a named error (rejected before a slot ran, failed at shutdown, decode compute failure). `requests_repetition` counts generations the runaway guard ended (see below).
+
+**Runaway guard.** On by default. A generation whose most recent tokens are one block of up to 512 tokens repeated at least 8 times over at least 2048 tokens (checked every 64 generated tokens, generated tokens only) is ended early instead of running to `max_tokens` or the request timeout. Clients see `finish_reason: "length"`; the log line is `[server-stop] ... reason=repetition` and `--request-trace` records `"finish":"repetition"`. `--no-repetition-guard` turns it off.
+
+**Request timeout.** Measured in time the machine was awake (`CLOCK_UPTIME_RAW` on macOS, `CLOCK_MONOTONIC` on Linux), so a laptop that sleeps with requests in flight does not time them out on wake. The `[server-stop]` line prints `elapsed` (wall) and `awake` (what the timeout used).
 
 **Non-Streaming Completion**
 ```bash
@@ -149,7 +153,8 @@ In `http_server.cpp` main():
 qwenium::InferenceServer::Config config;
 config.max_slots = 10;           // Max concurrent generations
 config.max_queue_depth = 100;    // Reject requests if queue exceeds this
-config.request_timeout = 120s;   // Kill requests after this duration
+config.request_timeout = 120s;   // Kill requests after this much awake time
+config.repetition_guard = true;  // End verbatim-loop generations early (--no-repetition-guard)
 config.system_prompt_len = 0;    // If using prefix caching
 ```
 

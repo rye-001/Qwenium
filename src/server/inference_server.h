@@ -18,8 +18,33 @@
 #include <stdexcept>
 #include <iostream>
 #include <algorithm>
+#include <ctime>
 
 namespace qinf {
+
+// Time the machine was awake, as a monotonic count. The request timeout reads
+// this clock and no other: std::chrono::steady_clock keeps counting through
+// system sleep on macOS (it is mach_continuous_time), so a lid closed for ten
+// minutes timed out every request in flight at the next wake. CLOCK_UPTIME_RAW
+// stops while the machine sleeps; on Linux CLOCK_MONOTONIC already does.
+inline std::chrono::nanoseconds awake_clock_now() {
+#if defined(__APPLE__)
+    return std::chrono::nanoseconds(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+#else
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return std::chrono::seconds(ts.tv_sec) + std::chrono::nanoseconds(ts.tv_nsec);
+#endif
+}
+
+// The finish reason a client sees. "repetition" is the scheduler's own
+// outcome (a generation that fell into a verbatim loop, see
+// InferenceServer::tail_is_verbatim_loop); to a client the answer was cut off,
+// which OpenAI calls "length". Every other reason passes through unchanged
+// ("timeout" stays outside OpenAI's enum on purpose).
+inline std::string client_finish_reason(const std::string& internal) {
+    return internal == "repetition" ? std::string("length") : internal;
+}
 
 // Forward declarations - these come from your existing codebase
 class Model;
@@ -152,13 +177,16 @@ struct InferenceRequest {
     int         prompt_tokens     = 0;   // Tokens in the (templated) prompt
     int         completion_tokens = 0;   // Tokens generated so far
     std::string output_text;             // Canonical completion (stop-truncated)
-    std::string finish_reason;           // "stop" | "length" | "timeout" | "cancelled" | "error"
+    std::string finish_reason;           // "stop" | "length" | "repetition" | "timeout" | "cancelled" | "error"
     std::string error_message;           // Non-empty => fail-loud: request rejected with a named reason
     int         error_status = 0;        // HTTP status for error_message; 0 => the route's 413 (a refused request)
 
     // Timing info (set by server)
     std::chrono::steady_clock::time_point submitted_at;
     std::chrono::steady_clock::time_point started_at;
+    // started_at on the awake clock (awake_clock_now): what the request
+    // timeout measures from. steady_clock above stays for the trace and logs.
+    std::chrono::nanoseconds started_awake{0};
 
     // --request-trace bookkeeping, written by the inference thread. Counts and
     // routing only, never content: how the prompt was served and when.
@@ -276,14 +304,17 @@ struct Slot {
 struct ServerStats {
     // Accounting invariant: every request submit() accepted ends under
     // exactly one outcome — requests_received == completed + cancelled +
-    // timed_out + failed. failed covers the requests that were accepted but
-    // ended in a named error (rejected before a slot ran, failed at shutdown,
-    // decode compute failure); they are neither a completion, a client
-    // cancel, nor a timeout.
+    // timed_out + repetition + failed. failed covers the requests that were
+    // accepted but ended in a named error (rejected before a slot ran, failed
+    // at shutdown, decode compute failure); they are neither a completion, a
+    // client cancel, nor a timeout. repetition is a generation the runaway
+    // guard ended because it fell into a verbatim loop: not a completion (the
+    // answer is cut off), not a timeout (it was stopped early on purpose).
     std::atomic<uint64_t> requests_received{0};
     std::atomic<uint64_t> requests_completed{0};
     std::atomic<uint64_t> requests_cancelled{0};
     std::atomic<uint64_t> requests_timed_out{0};
+    std::atomic<uint64_t> requests_repetition{0};
     std::atomic<uint64_t> requests_failed{0};
     std::atomic<uint64_t> tokens_generated{0};
     std::atomic<uint64_t> active_slots{0};
@@ -302,6 +333,16 @@ public:
         int max_queue_depth = 100;  // 0 = unlimited
         int max_context = 0;        // Per-slot prompt-token ceiling; 0 = no limit (fail-loud guard)
         std::chrono::seconds request_timeout{60};
+        // The clock the request timeout reads, replaceable so a test can make
+        // the machine "sleep" without sleeping it. Default: time awake only.
+        std::function<std::chrono::nanoseconds()> awake_clock = awake_clock_now;
+        // Runaway guard (--no-repetition-guard turns it off). A slot whose most
+        // recent generated tokens are one block of 1..512 tokens repeated at
+        // least 8 times over at least 2048 tokens is in a verbatim loop and
+        // ends with finish_reason "repetition" instead of running to
+        // max_tokens or the request timeout. Qwen Code sends max_tokens of
+        // 32768-64000, so nothing else stops a loop. See tail_is_verbatim_loop.
+        bool repetition_guard = true;
         // Opt-in transparent warm-KV prefix reuse for multi-turn chat
         // (--chat-prefix-cache). When on, a finished slot's KV is RETAINED (not
         // cleared) and the next text request that starts with exactly that token
@@ -600,6 +641,45 @@ public:
             }
         }
         return pick;
+    }
+
+    // ── Runaway guard (--no-repetition-guard turns it off) ───────────────────
+    // A generation that has fallen into a verbatim loop never ends by itself
+    // (Qwen Code sends max_tokens 32768-64000), so it ran to the request
+    // timeout: 14,619 tokens of one repeated block in the 2026-12-08 trace.
+    //
+    // The rule is deliberately conservative, because code legitimately
+    // repeats (tables, boilerplate, indentation runs): the most recent
+    // generated tokens are one block of p tokens (1 <= p <= kLoopMaxPeriod)
+    // repeated back to back at least kLoopMinRepeats times, and that span is
+    // at least kLoopMinSpan tokens. Generated tokens only, never the prompt.
+    static constexpr size_t kLoopMaxPeriod  = 512;
+    static constexpr size_t kLoopMinRepeats = 8;
+    static constexpr size_t kLoopMinSpan    = 2048;
+    // The check runs when the generated count is a multiple of this, so its
+    // cost (below) is paid once per 64 tokens, not once per token.
+    static constexpr int    kLoopCheckEvery = 64;
+
+    // True iff v[begin..end) ends in a verbatim loop under the rule above.
+    // Work is bounded: per period p it compares backwards from the end and
+    // stops at the first mismatch or after max(kLoopMinSpan, 8p) tokens, so
+    // one call touches at most 512 * 4096 tokens, and normal text mismatches
+    // at the first comparison of almost every p.
+    static bool tail_is_verbatim_loop(const std::vector<int32_t>& v, size_t begin) {
+        const size_t end = v.size();
+        if (end < begin + kLoopMinSpan) return false;
+        const size_t n = end - begin;
+        for (size_t p = 1; p <= kLoopMaxPeriod; ++p) {
+            const size_t span = std::max(kLoopMinSpan, kLoopMinRepeats * p);
+            if (n < span) break;  // larger periods need even more tokens
+            // v[i] == v[i - p] for the last span - p positions <=> the last
+            // `span` tokens are one block of p repeated span / p times.
+            size_t i = end;
+            const size_t stop = end - (span - p);
+            while (i > stop && v[i - 1] == v[i - 1 - p]) --i;
+            if (i == stop) return true;
+        }
+        return false;
     }
 
     // ── --request-trace (pure parts unit-tested) ─────────────────────────────
@@ -1040,7 +1120,7 @@ private:
         if (deliver_token(slot, first_token)) {
             log_slot_end(slot, "first-token");
             req->token_queue->finish();
-            stats_.requests_completed++;
+            count_delivered_end(*req);
             release_slot_kv(slot_id);
             slots_[slot_id].reset();
             active_slot_ids_.erase(slot_id);
@@ -1246,6 +1326,7 @@ private:
             return fail_request(req, "internal error: no free slot available");
 
         req->started_at = std::chrono::steady_clock::now();
+        req->started_awake = config_.awake_clock();
         if (prepare_slot_) {
             try { prepare_slot_(slot_id, *req); }
             catch (const std::exception& e) { return fail_request(req, e.what()); }
@@ -1355,6 +1436,7 @@ private:
             note_cold_eviction(slot_id);
 
         req->started_at = std::chrono::steady_clock::now();
+        req->started_awake = config_.awake_clock();
 
         // Configure this slot's sampler + grammar from the request BEFORE prefill
         // samples the first token, so the whole generation — first token included
@@ -1580,23 +1662,50 @@ private:
             req.finish_reason = "length";
             return true;
         }
+
+        // Runaway guard: every delivery path (first token, batched, speculative)
+        // comes through here, so one check covers all of them.
+        if (config_.repetition_guard &&
+            slot.tokens_generated % kLoopCheckEvery == 0 &&
+            slot.context_tokens.size() >= slot.prompt_n &&
+            tail_is_verbatim_loop(slot.context_tokens, slot.prompt_n)) {
+            req.finish_reason = "repetition";
+            return true;
+        }
         return false;
     }
 
+    // A request deliver_token ended: "repetition" is its own outcome, every
+    // other reason (stop, length) is a completion.
+    void count_delivered_end(const InferenceRequest& req) {
+        if (req.finish_reason == "repetition") stats_.requests_repetition++;
+        else stats_.requests_completed++;
+    }
+
+    // The request timeout, on the awake clock (see Config::awake_clock).
+    bool request_timed_out(const InferenceRequest& req) const {
+        return config_.awake_clock() - req.started_awake > config_.request_timeout;
+    }
+
     // DEBUG: one line at every generation-end boundary, naming the reason and
-    // the numbers that tell them apart — elapsed≈timeout ⇒ timed out;
+    // the numbers that tell them apart — awake≈timeout ⇒ timed out (elapsed
+    // is wall time and runs past awake by however long the machine slept);
     // gen==max_tokens ⇒ length; reason="stop" mid-sentence ⇒ an EOS/stop-seq
     // hit. If the server dies WITHOUT printing this first, the decode path threw.
     void log_slot_end(const Slot& slot, const char* where) {
         const auto& req = *slot.request;
         const double elapsed_s = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - req.started_at).count();
+        // The timeout's own measure: elapsed minus any time the machine slept.
+        const double awake_s = std::chrono::duration<double>(
+            config_.awake_clock() - req.started_awake).count();
         std::cout << "[server-stop] slot=" << slot.slot_id
                   << " reason=" << req.finish_reason
                   << " where=" << where
                   << " gen=" << slot.tokens_generated
                   << " max_tokens=" << req.max_tokens
                   << " elapsed=" << elapsed_s << "s"
+                  << " awake=" << awake_s << "s"
                   << " timeout=" << config_.request_timeout.count() << "s"
                   << std::endl;
         write_token_log(slot);
@@ -1803,8 +1912,7 @@ private:
             }
 
             // Check for timeout
-            auto elapsed = std::chrono::steady_clock::now() - slot.request->started_at;
-            if (elapsed > config_.request_timeout) {
+            if (request_timed_out(*slot.request)) {
                 slot.request->finish_reason = "timeout";
                 log_slot_end(slot, "timeout");
                 slots_to_remove.push_back(slot_id);
@@ -1819,7 +1927,7 @@ private:
                 log_slot_end(slot, "deliver");
                 slots_to_remove.push_back(slot_id);
                 slot.request->token_queue->finish();
-                stats_.requests_completed++;
+                count_delivered_end(*slot.request);
             }
         }
 
@@ -1872,8 +1980,8 @@ private:
             if (deliver_token(slot, slot.last_token)) {
                 log_slot_end(slot, "deliver-speculative");
                 slot.request->token_queue->finish();
+                count_delivered_end(*slot.request);
                 teardown();
-                stats_.requests_completed++;
                 return;
             }
         }
@@ -1922,8 +2030,7 @@ private:
             teardown();
             return;
         }
-        auto elapsed = std::chrono::steady_clock::now() - slot.request->started_at;
-        if (elapsed > config_.request_timeout) {
+        if (request_timed_out(*slot.request)) {
             slot.request->finish_reason = "timeout";
             log_slot_end(slot, "timeout");
             slot.request->token_queue->finish();
@@ -1937,8 +2044,8 @@ private:
             if (deliver_token(slot, tok)) {
                 log_slot_end(slot, "deliver-speculative");
                 slot.request->token_queue->finish();
+                count_delivered_end(*slot.request);
                 teardown();
-                stats_.requests_completed++;
                 return;
             }
         }

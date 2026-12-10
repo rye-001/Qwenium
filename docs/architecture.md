@@ -622,6 +622,33 @@ loads, without `SO_REUSEPORT`, so a busy port is a fail-loud exit naming it,
 not a second listener. Per-slot sampler state (temperature,
 seed) and per-slot GBNF grammar are honored on the server path.
 
+**Runaway guard (`--no-repetition-guard` turns it off; 2026-12-10).** Qwen
+Code sends `max_tokens` 32768–64000, so a generation that falls into a loop
+ran to the 300 s timeout (14,619 tokens of one repeated block in the
+2026-12-08 trace). `deliver_token` — the one place every path (first token,
+batched, speculative) delivers through — checks every 64 generated tokens
+whether the generated tokens (never the prompt) end in one block of
+1 ≤ p ≤ 512 tokens repeated back to back at least 8 times over at least
+2048 tokens (`InferenceServer::tail_is_verbatim_loop`; code repeats
+legitimately, hence the high bar). A hit ends the request with internal
+finish reason `repetition`: `[server-stop] … reason=repetition`, a trace line
+with `finish:"repetition"`, and its own outcome counter `requests_repetition`
+(`/health`; the accounting invariant is received = completed + cancelled +
+timed_out + repetition + failed). The client sees `finish_reason: "length"`
+(`client_finish_reason`, applied at every finish_reason site in
+`http_server.cpp`): the answer was cut off. Tokens already streamed stay
+streamed. The slot's KV is released like any other finish.
+
+**The request timeout counts awake time.** `std::chrono::steady_clock` keeps
+counting through system sleep on macOS, so a lid closed for >300 s timed out
+every request in flight at the next dark wake (four requests with `elapsed`
+920–1093 s on 2026-12-09). The timeout check reads
+`Config::awake_clock` instead (default `awake_clock_now()`:
+`CLOCK_UPTIME_RAW` on macOS, `CLOCK_MONOTONIC` on Linux — both stop while
+asleep), against `InferenceRequest::started_awake`. `steady_clock` stays for
+the trace's millisecond fields and `[server-stop] elapsed=`; the line also
+prints `awake=`, the figure the timeout used.
+
 **Warm paths.** Prefill is the dominant repeated cost in this workload, so the
 server has three opt-in, mutually-layered KV-reuse mechanisms — kept separate
 on purpose (revisit before adding a fourth):
@@ -822,7 +849,8 @@ since 2026-12-06, below).
   - `finish_reason` is `"tool_calls"` when there are calls.
   - Otherwise `finish_reason` is the engine's own reason, as on `/v1/completions`:
     `"stop"`, `"length"` or `"timeout"` (outside OpenAI's enum on purpose; a
-    timed-out answer is cut off, not complete).
+    timed-out answer is cut off, not complete). A request the runaway guard
+    ended (internal reason `repetition`) is reported as `"length"`.
   - Output that does not parse as the format, a call that breaks the
     checked schema subset, or a call under `none` gives **502**
     `{error, raw_output, finish_reason, usage}`. It is never returned as an
@@ -1095,7 +1123,8 @@ shape — `input` a string or an array of up to 2048 strings, `encoding_format`
 default), `usage.prompt_tokens` — plus `/health` and `/v1/models` (id = the
 file name). The generation routes are not registered, and every generation-only
 flag (caches, `--conversational`, `--speculative`, `--kv-type`, `--slots`,
-`--token-log`, `--request-trace`) is refused before the load.
+`--token-log`, `--request-trace`, `--no-repetition-guard`) is refused before
+the load.
 
 **Images (2026-10-16):** `--mmproj` with `--embed` loads the model's
 gemma4v image tower. The tower is refused unless it is gemma4v and the recipe

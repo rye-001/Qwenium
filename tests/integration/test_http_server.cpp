@@ -409,6 +409,7 @@ protected:
                 {"requests_completed", server_->stats().requests_completed.load()},
                 {"requests_cancelled", server_->stats().requests_cancelled.load()},
                 {"requests_timed_out", server_->stats().requests_timed_out.load()},
+                {"requests_repetition", server_->stats().requests_repetition.load()},
                 {"requests_failed", server_->stats().requests_failed.load()},
                 {"tokens_generated", server_->stats().tokens_generated.load()}
             };
@@ -859,6 +860,7 @@ TEST_F(HttpServerTest, HealthCountersBalanceAfterMixedTraffic) {
         const auto sum = body["requests_completed"].get<uint64_t>() +
                          body["requests_cancelled"].get<uint64_t>() +
                          body["requests_timed_out"].get<uint64_t>() +
+                         body["requests_repetition"].get<uint64_t>() +
                          body["requests_failed"].get<uint64_t>();
         if (body["requests_received"].get<uint64_t>() == 2 && sum == 2) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -868,6 +870,7 @@ TEST_F(HttpServerTest, HealthCountersBalanceAfterMixedTraffic) {
     EXPECT_EQ(body["requests_failed"].get<uint64_t>(), 1u);
     EXPECT_EQ(body["requests_cancelled"].get<uint64_t>(), 0u);
     EXPECT_EQ(body["requests_timed_out"].get<uint64_t>(), 0u);
+    EXPECT_EQ(body["requests_repetition"].get<uint64_t>(), 0u);
 }
 
 // A prompt that fills the context exactly leaves no row for the reply: refused

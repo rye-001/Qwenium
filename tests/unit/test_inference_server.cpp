@@ -381,16 +381,27 @@ TEST(ClassifyConversation, KnownContinuableEvictedRebuilds) {
 // SIGTERM during a request used to hang the server: stop() ended the loop but
 // left the request's token queue open, its HTTP thread waited in pop_blocking
 // forever, and http.stop() waited on that thread. Fake callbacks, no model:
-// the decoder emits token 7 forever, so the request ends only by stop().
+// the decoder never emits a stop token, so the request ends only by stop().
 
 namespace {
 
+// A token stream with no period: a multiplicative hash of a running counter.
+// (A constant token would be a loop, and the runaway guard now ends those.)
+int aperiodic_token(uint64_t n) {
+    uint32_t x = static_cast<uint32_t>(n) * 2654435761u;
+    x ^= x >> 15;
+    return 100 + static_cast<int>(x % 50000);
+}
+
 void wire_endless_decoder(InferenceServer& s) {
+    auto counter = std::make_shared<std::atomic<uint64_t>>(0);
     s.set_tokenize([](const std::string&) { return std::vector<int32_t>{1, 2, 3}; });
     s.set_detokenize([](int) { return std::string("x"); });
     s.set_prefill([](int, const std::vector<int32_t>&, int) { return 7; });
-    s.set_batched_decode([](const std::vector<int32_t>& t, const std::vector<int>&) {
-        return std::vector<int>(t.size(), 7);
+    s.set_batched_decode([counter](const std::vector<int32_t>& t, const std::vector<int>&) {
+        std::vector<int> out(t.size());
+        for (auto& o : out) o = aperiodic_token(counter->fetch_add(1));
+        return out;
     });
     s.set_is_stop_token([](int) { return false; });
     s.set_get_cache_pos([](int) { return 0; });
@@ -722,9 +733,11 @@ TEST(RequestAccounting, EveryAcceptedRequestEndsUnderExactlyOneOutcome) {
     EXPECT_EQ(st.requests_cancelled.load(), 1u);
     EXPECT_EQ(st.requests_timed_out.load(), 0u);
     EXPECT_EQ(st.requests_failed.load(), 1u);
+    EXPECT_EQ(st.requests_repetition.load(), 0u);
     EXPECT_EQ(st.requests_received.load(),
               st.requests_completed.load() + st.requests_cancelled.load() +
-                  st.requests_timed_out.load() + st.requests_failed.load());
+                  st.requests_timed_out.load() + st.requests_repetition.load() +
+                  st.requests_failed.load());
 }
 
 // ── --request-trace ──────────────────────────────────────────────────────────
@@ -787,3 +800,359 @@ TEST(RequestTrace, OneLinePerFinishedRequestWithoutContent) {
     std::remove(path.c_str());
 }
 
+
+// ── Runaway guard: a generation in a verbatim loop ends early ───────────────
+// Rule: the last generated tokens are one block of p (1..512) tokens repeated
+// at least 8 times over at least 2048 tokens; checked every 64 generated
+// tokens; generated tokens only. Code repeats legitimately, so every threshold
+// has a test on each side.
+
+namespace {
+
+Tokens repeat_block(size_t p, size_t times, int32_t first = 1000) {
+    Tokens out;
+    for (size_t t = 0; t < times; ++t)
+        for (size_t i = 0; i < p; ++i) out.push_back(first + static_cast<int32_t>(i));
+    return out;
+}
+
+Tokens noise(size_t n, uint64_t seed = 0) {
+    Tokens out;
+    for (size_t i = 0; i < n; ++i) out.push_back(aperiodic_token(seed + i));
+    return out;
+}
+
+Tokens concat(Tokens a, const Tokens& b) {
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+}
+
+}  // namespace
+
+TEST(RepetitionRule, ABlockRepeatedOverTheSpanIsALoop) {
+    EXPECT_TRUE(InferenceServer::tail_is_verbatim_loop(repeat_block(37, 56), 0));  // 2072 tokens
+    EXPECT_TRUE(InferenceServer::tail_is_verbatim_loop(repeat_block(1, 2048), 0));
+    EXPECT_TRUE(InferenceServer::tail_is_verbatim_loop(repeat_block(300, 8), 0));  // 2400, 8 repeats
+    EXPECT_TRUE(InferenceServer::tail_is_verbatim_loop(repeat_block(512, 8), 0));  // 4096, 8 repeats
+}
+
+TEST(RepetitionRule, ALoopAfterOrderlyTextIsStillALoop) {
+    EXPECT_TRUE(InferenceServer::tail_is_verbatim_loop(
+        concat(noise(900), repeat_block(37, 56)), 0));
+}
+
+TEST(RepetitionRule, ARepeatBelowTheSpanIsNotALoop) {
+    EXPECT_FALSE(InferenceServer::tail_is_verbatim_loop(repeat_block(37, 20), 0));   // 740
+    EXPECT_FALSE(InferenceServer::tail_is_verbatim_loop(repeat_block(1, 2047), 0));  // one short
+}
+
+TEST(RepetitionRule, FewerThanEightRepeatsIsNotALoop) {
+    EXPECT_FALSE(InferenceServer::tail_is_verbatim_loop(repeat_block(300, 7), 0));  // 2100 tokens, 7 repeats
+    EXPECT_FALSE(InferenceServer::tail_is_verbatim_loop(repeat_block(512, 7), 0));  // 3584 tokens
+}
+
+TEST(RepetitionRule, ALongPeriodPastTheCapIsNotALoop) {
+    EXPECT_FALSE(InferenceServer::tail_is_verbatim_loop(repeat_block(513, 8), 0));
+}
+
+TEST(RepetitionRule, ABrokenLoopIsNotALoop) {
+    Tokens v = repeat_block(37, 56);
+    v.back() += 1;  // the loop ends one token ago
+    EXPECT_FALSE(InferenceServer::tail_is_verbatim_loop(v, 0));
+}
+
+TEST(RepetitionRule, LongNonRepeatingOutputIsNotALoop) {
+    EXPECT_FALSE(InferenceServer::tail_is_verbatim_loop(noise(20000), 0));
+}
+
+TEST(RepetitionRule, ThePromptIsNeverCounted) {
+    // 3000 identical tokens of prompt, then 100 fresh generated tokens: the
+    // loop is in the prompt, not in what the model generated.
+    const Tokens prompt = repeat_block(1, 3000, 5);
+    const Tokens v = concat(prompt, noise(100));
+    EXPECT_FALSE(InferenceServer::tail_is_verbatim_loop(v, prompt.size()));
+    // ...and a loop that is in the generated part counts from `begin`.
+    EXPECT_TRUE(InferenceServer::tail_is_verbatim_loop(
+        concat(prompt, repeat_block(37, 56)), prompt.size()));
+}
+
+TEST(RepetitionRule, ClientsSeeLengthAndNothingElseChanges) {
+    EXPECT_EQ(qinf::client_finish_reason("repetition"), "length");
+    for (const char* r : {"stop", "length", "timeout", "cancelled", "error"})
+        EXPECT_EQ(qinf::client_finish_reason(r), r);
+}
+
+namespace {
+
+constexpr int kBlock = 37;
+
+int looped_token(uint64_t i) { return 500 + static_cast<int>(i % kBlock); }
+
+// A decoder that emits looped_token(0), looped_token(1), ... for one slot.
+void wire_looping_decoder(InferenceServer& s) {
+    s.set_tokenize([](const std::string&) { return std::vector<int32_t>{1, 2, 3}; });
+    s.set_detokenize([](int) { return std::string("x"); });
+    s.set_prefill([](int, const std::vector<int32_t>&, int) { return looped_token(0); });
+    auto i = std::make_shared<std::atomic<uint64_t>>(1);
+    s.set_batched_decode([i](const std::vector<int32_t>& t, const std::vector<int>&) {
+        std::vector<int> out(t.size());
+        for (auto& o : out) o = looped_token(i->fetch_add(1));
+        return out;
+    });
+    s.set_is_stop_token([](int) { return false; });
+    s.set_get_cache_pos([](int) { return 0; });
+    s.set_clear_slot([](int) {});
+}
+
+// The same stream through the speculative path: 4 tokens per step, the 5th
+// carried to the next step (Slot::last_token_pending), as the real decoder does.
+void wire_speculative_looping_decoder(InferenceServer& s) {
+    wire_looping_decoder(s);
+    s.set_speculative_decode([](int, int32_t, const std::vector<int32_t>&,
+                                const std::vector<int32_t>& generated) {
+        InferenceServer::SpeculativeStepResult r;
+        const uint64_t k = generated.size();  // includes last_token
+        for (uint64_t j = 0; j < 4; ++j) r.delivered_tokens.push_back(looped_token(k + j));
+        r.has_next = true;
+        r.next_token = looped_token(k + 4);
+        return r;
+    });
+}
+
+bool trace_has(const std::string& path, const std::string& needle) {
+    std::ifstream in(path);
+    std::string line;
+    while (std::getline(in, line))
+        if (line.find(needle) != std::string::npos) return true;
+    return false;
+}
+
+std::string run_one(InferenceServer& s, const std::shared_ptr<qinf::InferenceRequest>& r) {
+    testing::internal::CaptureStdout();
+    std::thread loop([&s] { s.run(); });
+    EXPECT_TRUE(s.submit(r));
+    while (r->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {}
+    s.stop();
+    loop.join();
+    return testing::internal::GetCapturedStdout();
+}
+
+void expect_one_outcome(const InferenceServer& s, uint64_t completed, uint64_t repetition) {
+    const auto& st = s.stats();
+    EXPECT_EQ(st.requests_received.load(), 1u);
+    EXPECT_EQ(st.requests_completed.load(), completed);
+    EXPECT_EQ(st.requests_repetition.load(), repetition);
+    EXPECT_EQ(st.requests_timed_out.load(), 0u);
+    EXPECT_EQ(st.requests_cancelled.load(), 0u);
+    EXPECT_EQ(st.requests_failed.load(), 0u);
+    EXPECT_EQ(st.requests_received.load(),
+              st.requests_completed.load() + st.requests_cancelled.load() +
+                  st.requests_timed_out.load() + st.requests_repetition.load() +
+                  st.requests_failed.load());
+}
+
+}  // namespace
+
+TEST(RunawayGuard, ALoopedGenerationEndsWithRepetitionCountedLoggedAndTraced) {
+    const std::string path = ::testing::TempDir() + "qwenium_runaway_batched.jsonl";
+    std::remove(path.c_str());
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    c.request_trace_path = path;
+    c.request_timeout = std::chrono::seconds(60);
+    InferenceServer s(c);
+    wire_looping_decoder(s);
+    auto r = endless_request();  // max_tokens 2^30
+    const std::string out = run_one(s, r);
+
+    EXPECT_EQ(r->finish_reason, "repetition");
+    EXPECT_TRUE(r->error_message.empty());
+    // Ended at the first check where the span reached 2048 tokens: 2048.
+    EXPECT_GE(r->completion_tokens, 2048);
+    EXPECT_LE(r->completion_tokens, 2048 + 64);
+    expect_one_outcome(s, /*completed=*/0, /*repetition=*/1);
+    EXPECT_NE(out.find("[server-stop]"), std::string::npos) << out;
+    EXPECT_NE(out.find("reason=repetition"), std::string::npos) << out;
+    EXPECT_TRUE(trace_has(path, "\"finish\":\"repetition\""));
+    std::remove(path.c_str());
+}
+
+TEST(RunawayGuard, TheSpeculativePathEndsALoopToo) {
+    const std::string path = ::testing::TempDir() + "qwenium_runaway_speculative.jsonl";
+    std::remove(path.c_str());
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    c.request_trace_path = path;
+    c.request_timeout = std::chrono::seconds(60);
+    InferenceServer s(c);
+    wire_speculative_looping_decoder(s);
+    auto r = endless_request();
+    const std::string out = run_one(s, r);
+
+    EXPECT_EQ(r->finish_reason, "repetition");
+    EXPECT_GE(r->completion_tokens, 2048);
+    EXPECT_LE(r->completion_tokens, 2048 + 64);
+    expect_one_outcome(s, 0, 1);
+    EXPECT_NE(out.find("reason=repetition"), std::string::npos) << out;
+    EXPECT_NE(out.find("where=deliver-speculative"), std::string::npos) << out;
+    EXPECT_TRUE(trace_has(path, "\"finish\":\"repetition\""));
+    std::remove(path.c_str());
+}
+
+TEST(RunawayGuard, ALongNonRepeatingAnswerIsNotCut) {
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    InferenceServer s(c);
+    wire_endless_decoder(s);  // aperiodic tokens
+    auto r = endless_request();
+    r->max_tokens = 6000;
+    run_one(s, r);
+
+    EXPECT_EQ(r->finish_reason, "length");
+    EXPECT_EQ(r->completion_tokens, 6000);
+    expect_one_outcome(s, 1, 0);
+}
+
+TEST(RunawayGuard, AShortRepeatBelowTheThresholdsIsNotCut) {
+    // 740 tokens of the 37-block (20 repeats, far under the 2048 span), then
+    // aperiodic text to max_tokens: no check ever sees a qualifying tail.
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    InferenceServer s(c);
+    wire_endless_decoder(s);
+    auto i = std::make_shared<std::atomic<uint64_t>>(1);
+    s.set_prefill([](int, const std::vector<int32_t>&, int) { return looped_token(0); });
+    s.set_batched_decode([i](const std::vector<int32_t>& t, const std::vector<int>&) {
+        std::vector<int> out(t.size());
+        for (auto& o : out) {
+            const uint64_t n = i->fetch_add(1);
+            o = n < 740 ? looped_token(n) : aperiodic_token(n);
+        }
+        return out;
+    });
+    auto r = endless_request();
+    r->max_tokens = 4000;
+    run_one(s, r);
+
+    EXPECT_EQ(r->finish_reason, "length");
+    EXPECT_EQ(r->completion_tokens, 4000);
+    expect_one_outcome(s, 1, 0);
+}
+
+TEST(RunawayGuard, TheFlagOffLetsTheLoopRunToMaxTokens) {
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    c.repetition_guard = false;
+    InferenceServer s(c);
+    wire_looping_decoder(s);
+    auto r = endless_request();
+    r->max_tokens = 6000;
+    run_one(s, r);
+
+    EXPECT_EQ(r->finish_reason, "length");
+    EXPECT_EQ(r->completion_tokens, 6000);
+    expect_one_outcome(s, 1, 0);
+}
+
+TEST(RunawayGuard, TheGuardIsOnByDefault) {
+    EXPECT_TRUE(InferenceServer::Config{}.repetition_guard);
+}
+
+// ── Request timeout counts awake time, not wall time across sleep ───────────
+// Config::awake_clock is what the timeout reads; a test replaces it. "The
+// machine slept" is a clock that stays still while real time passes.
+
+TEST(AwakeTimeout, WallTimePassingWhileTheMachineSleepsDoesNotTimeOutTheRequest) {
+    std::atomic<int64_t> awake_ns{0};
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    c.request_timeout = std::chrono::seconds(1);
+    c.awake_clock = [&awake_ns] { return std::chrono::nanoseconds(awake_ns.load()); };
+    InferenceServer s(c);
+    wire_endless_decoder(s);
+    auto n = std::make_shared<std::atomic<uint64_t>>(0);
+    s.set_batched_decode([n](const std::vector<int32_t>& t, const std::vector<int>&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));  // a slow decoder keeps the queue small
+        return std::vector<int>(t.size(), aperiodic_token(n->fetch_add(1)));
+    });
+    std::thread loop([&s] { s.run(); });
+
+    auto r = endless_request();
+    ASSERT_TRUE(s.submit(r));
+    ASSERT_NE(r->token_queue->pop_blocking(), qinf::TokenQueue::QUEUE_END);
+    // More than the whole timeout of real time passes; the awake clock does not move.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+    EXPECT_EQ(s.stats().requests_timed_out.load(), 0u);
+    EXPECT_EQ(s.stats().active_slots.load(), 1u);
+
+    // Awake time now passes the limit: the request times out.
+    awake_ns = 1'500'000'000;
+    while (r->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {}
+    s.stop();
+    loop.join();
+
+    EXPECT_EQ(r->finish_reason, "timeout");
+    EXPECT_EQ(s.stats().requests_timed_out.load(), 1u);
+    EXPECT_EQ(s.stats().requests_completed.load(), 0u);
+    EXPECT_EQ(s.stats().requests_repetition.load(), 0u);
+}
+
+TEST(AwakeTimeout, AwakeTimePastTheLimitTimesOutTheBatchedPath) {
+    std::atomic<int64_t> awake_ns{0};
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    c.request_timeout = std::chrono::seconds(60);
+    c.awake_clock = [&awake_ns] { return std::chrono::nanoseconds(awake_ns.load()); };
+    InferenceServer s(c);
+    wire_endless_decoder(s);
+    // Each decode step is 10 awake-ms: 6000 steps pass the 60 s limit,
+    // in a few milliseconds of real time.
+    auto base = std::make_shared<std::atomic<uint64_t>>(0);
+    s.set_batched_decode([&awake_ns, base](const std::vector<int32_t>& t, const std::vector<int>&) {
+        awake_ns += 10'000'000;
+        std::vector<int> out(t.size());
+        for (auto& o : out) o = aperiodic_token(base->fetch_add(1));
+        return out;
+    });
+    auto r = endless_request();
+    run_one(s, r);
+
+    EXPECT_EQ(r->finish_reason, "timeout");
+    EXPECT_GT(r->completion_tokens, 5000);
+    EXPECT_LT(r->completion_tokens, 7000);
+    EXPECT_EQ(s.stats().requests_timed_out.load(), 1u);
+}
+
+TEST(AwakeTimeout, TheSpeculativePathReadsTheAwakeClockToo) {
+    std::atomic<int64_t> awake_ns{0};
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    c.request_timeout = std::chrono::seconds(60);
+    c.repetition_guard = false;  // the fake stream loops; this test is about the clock
+    c.awake_clock = [&awake_ns] { return std::chrono::nanoseconds(awake_ns.load()); };
+    InferenceServer s(c);
+    wire_speculative_looping_decoder(s);
+    s.set_speculative_decode([&awake_ns](int, int32_t, const std::vector<int32_t>&,
+                                         const std::vector<int32_t>& generated) {
+        awake_ns += 10'000'000;
+        InferenceServer::SpeculativeStepResult r;
+        const uint64_t k = generated.size();
+        for (uint64_t j = 0; j < 4; ++j) r.delivered_tokens.push_back(looped_token(k + j));
+        r.has_next = true;
+        r.next_token = looped_token(k + 4);
+        return r;
+    });
+    auto r = endless_request();
+    run_one(s, r);
+
+    EXPECT_EQ(r->finish_reason, "timeout");
+    EXPECT_EQ(s.stats().requests_timed_out.load(), 1u);
+}
+
+TEST(AwakeTimeout, TheDefaultClockIsMonotonicAndAdvances) {
+    const auto a = qinf::awake_clock_now();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const auto b = qinf::awake_clock_now();
+    EXPECT_GT(b, a);
+    EXPECT_LT(b - a, std::chrono::seconds(5));
+}

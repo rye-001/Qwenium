@@ -1299,6 +1299,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
             {"requests_completed", inference.stats().requests_completed.load()},
             {"requests_cancelled", inference.stats().requests_cancelled.load()},
             {"requests_timed_out", inference.stats().requests_timed_out.load()},
+            {"requests_repetition", inference.stats().requests_repetition.load()},
             {"requests_failed", inference.stats().requests_failed.load()},
             {"tokens_generated", inference.stats().tokens_generated.load()}
         };
@@ -1476,7 +1477,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                     // for non-Gemma-4 models.
                     {"text", ChannelFilter::strip(inf_req->output_text)},
                     {"index", 0},
-                    {"finish_reason", inf_req->finish_reason}
+                    {"finish_reason", qinf::client_finish_reason(inf_req->finish_reason)}
                 }}},
                 {"usage", {
                     {"prompt_tokens", inf_req->prompt_tokens},
@@ -1830,7 +1831,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                             std::cout << "[server-response] completion_tokens=" << inf_req->completion_tokens
                                       << " chars=" << inf_req->output_text.size() << std::endl;
 
-                            json finish_reason = inf_req->finish_reason;
+                            json finish_reason = qinf::client_finish_reason(inf_req->finish_reason);
                             if (tool_stream) {
                                 // The non-streamed 502 cases, as one error event
                                 // (S3): no tool_calls delta for a failed reply.
@@ -1844,13 +1845,13 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                                 }
                                 if (why.empty())
                                     why = qinf::server::tool_choice_violation(reply, *stream_tools,
-                                                                              inf_req->finish_reason);
+                                                                              qinf::client_finish_reason(inf_req->finish_reason));
                                 if (!why.empty()) {
                                     json err = {{"error", {
                                         {"message", "tool call: " + why},
                                         {"type", "tool_call_error"},
                                         {"raw_output", inf_req->output_text},
-                                        {"finish_reason", inf_req->finish_reason}
+                                        {"finish_reason", qinf::client_finish_reason(inf_req->finish_reason)}
                                     }}};
                                     payload = "data: " + err.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\ndata: [DONE]\n\n";
                                     sink.write(payload.c_str(), payload.size());
@@ -1959,7 +1960,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                     res.status = 502;
                     res.set_content(json({{"error", why},
                                           {"raw_output", inf_req->output_text},
-                                          {"finish_reason", inf_req->finish_reason},
+                                          {"finish_reason", qinf::client_finish_reason(inf_req->finish_reason)},
                                           {"usage", usage}}).dump(), "application/json");
                 };
                 qinf::tools::ParsedReply reply;
@@ -1970,7 +1971,8 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                     return;
                 }
                 const std::string violation =
-                    qinf::server::tool_choice_violation(reply, *tool_req, inf_req->finish_reason);
+                    qinf::server::tool_choice_violation(reply, *tool_req,
+                                                        qinf::client_finish_reason(inf_req->finish_reason));
                 if (!violation.empty()) {
                     bad_gateway("tool call: " + violation);
                     return;
@@ -1982,8 +1984,9 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                     {"choices", {{
                         {"index", 0},
                         {"message", qinf::server::tool_reply_message(reply, qinf::server::new_tool_call_id)},
-                        {"finish_reason", reply.calls.empty() ? inf_req->finish_reason
-                                                              : std::string("tool_calls")}
+                        {"finish_reason", reply.calls.empty()
+                                              ? qinf::client_finish_reason(inf_req->finish_reason)
+                                              : std::string("tool_calls")}
                     }}},
                     {"usage", usage}
                 };
@@ -2000,7 +2003,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                     // Strip Gemma 4 channel framing once over the full assembled
                     // text (stateful; see normalize_output). Inert otherwise.
                     {"message", plain_message(inf_req->output_text, reasoning_opened)},
-                    {"finish_reason", inf_req->finish_reason}
+                    {"finish_reason", qinf::client_finish_reason(inf_req->finish_reason)}
                 }}},
                 {"usage", {
                     {"prompt_tokens", inf_req->prompt_tokens},
@@ -2140,6 +2143,7 @@ int main(int argc, char* argv[]) {
     bool conversational = false;         // text: opt-in warm conversational server (explicit handle)
     std::string token_log_path;          // --token-log: append token ids per completed request (off by default)
     std::string request_trace_path;      // --request-trace: append routing/timing per finished request, no content (off by default)
+    bool repetition_guard = true;        // --no-repetition-guard clears it: end verbatim-loop generations early
     bool flash_attn = false;             // opt-in: flash attention on prefill and decode
     // --kv-type <f32|f16|q8_0|q4_0> (--kv-f16 is the kept alias). Quantized
     // types are flash-only; see state/kv_cache_simple.h.
@@ -2207,6 +2211,8 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--request-trace") {
             if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
             request_trace_path = argv[++i];
+        } else if (arg == "--no-repetition-guard") {
+            repetition_guard = false;
         } else if (arg == "--conversational") {
             conversational = true;
         } else if (arg == "--flash-attn") {
@@ -2280,6 +2286,11 @@ int main(int argc, char* argv[]) {
                       << "  --request-trace PATH      Opt-in: append one JSON line per "
                          "finished request -- how its prompt was served, queue/prefill/"
                          "total time, prefix hashes. No text, no token ids\n"
+                      << "  --no-repetition-guard     Turn off the runaway guard. By "
+                         "default a generation whose last tokens are one block "
+                         "(<=512 tokens) repeated >=8 times over >=2048 tokens ends "
+                         "early with finish_reason \"length\" (logged and traced as "
+                         "\"repetition\") instead of running to max_tokens\n"
                       << "  --conversational          Opt-in: warm conversational "
                          "server. A conversation_id ('new' to start) retains KV "
                          "across turns and appends only the new turn (chat.cpp-grade; "
@@ -2349,6 +2360,7 @@ int main(int argc, char* argv[]) {
             {conversational,                  "--conversational"},
             {!token_log_path.empty(),         "--token-log"},
             {!request_trace_path.empty(),     "--request-trace"},
+            {!repetition_guard,               "--no-repetition-guard"},
             {speculative,                     "--speculative"},
             {kv_type != GGML_TYPE_F32,        "--kv-type / --kv-f16"},
             {slots_set,                       "--slots"},
@@ -2441,6 +2453,11 @@ int main(int argc, char* argv[]) {
         config.chat_prefix_cache = chat_prefix_cache;  // opt-in warm per-slot KV reuse
         config.token_log_path = token_log_path;        // opt-in token-id request log
         config.request_trace_path = request_trace_path; // opt-in routing/timing trace
+        config.repetition_guard = repetition_guard;     // on by default; --no-repetition-guard
+        if (!repetition_guard)
+            std::cout << "Runaway guard OFF (--no-repetition-guard): a looping "
+                         "generation runs to max_tokens or the request timeout."
+                      << std::endl;
         if (!token_log_path.empty())
             std::cout << "Token log ON (--token-log " << token_log_path
                       << "): one JSON object per completed request. Token IDS are "
