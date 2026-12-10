@@ -274,6 +274,18 @@ public:
             model_, &srv_meta, max_ctx_per_slot_, max_slots_, kv_type_);
         prompt_checkpoints_.assign(max_slots_, {});
         has_prompt_checkpoint_.assign(max_slots_, 0);
+        boundary_checkpoints_.assign(max_slots_, {});
+        has_boundary_checkpoint_.assign(max_slots_, 0);
+        {
+            // What one recurrent checkpoint costs in host RAM: every slot can
+            // hold a prompt-end and a reuse-boundary one (--chat-prefix-cache).
+            size_t cp_bytes = 0;
+            for (DeltaNetState* st : forward_pass_->recurrent_states())
+                cp_bytes += st->checkpoint_bytes();
+            std::cout << "Recurrent checkpoint: " << cp_bytes << " bytes ("
+                      << (cp_bytes / (1024.0 * 1024.0)) << " MiB) per checkpoint; "
+                      << "up to 2 per slot with --chat-prefix-cache" << std::endl;
+        }
         
         scheduler_ = model_.get_scheduler();
 
@@ -538,8 +550,50 @@ public:
 
         server.set_clear_slot([this](int slot_id) {
             release_prompt_checkpoint(slot_id);
+            release_boundary_checkpoint(slot_id);
             forward_pass_->clear_slot(slot_id);
         });
+
+        // Slot fork (--chat-prefix-cache, 2026-12-10): copy a decoding slot's
+        // state up to one of its checkpoints into a free slot. The scheduler
+        // decides when and where; this only moves state. Wired unconditionally;
+        // consulted only with the cache on and --no-slot-fork absent.
+        server.set_slot_fork(
+            [this](int src, int dst, int rows, qinf::InferenceServer::ForkFrom from) {
+                std::lock_guard<std::mutex> lock(model_mutex_);
+                // KV rows [0, rows) of every cache (and, on a hybrid, the source's
+                // CURRENT recurrent state, which is mid-decode and wrong: it is
+                // overwritten just below by the checkpointed one).
+                forward_pass_->clone_slot(static_cast<uint32_t>(src),
+                                          static_cast<uint32_t>(dst),
+                                          static_cast<uint32_t>(rows));
+                if (from != qinf::InferenceServer::ForkFrom::KvOnly) {
+                    const bool boundary = from == qinf::InferenceServer::ForkFrom::ReuseBoundary;
+                    const char* name = boundary ? "reuse-boundary" : "prompt-end";
+                    const auto& has = boundary ? has_boundary_checkpoint_ : has_prompt_checkpoint_;
+                    const auto& all = boundary ? boundary_checkpoints_ : prompt_checkpoints_;
+                    if (!has.at(src))
+                        throw std::runtime_error(
+                            "slot " + std::to_string(src) + ": fork expected a " + name +
+                            " checkpoint, actual: none (server bookkeeping error)");
+                    const std::vector<DeltaNetState*> states = forward_pass_->recurrent_states();
+                    const auto& ids = all.at(src);
+                    if (ids.size() != states.size())
+                        throw std::runtime_error(
+                            "slot " + std::to_string(src) + ": fork expected " +
+                            std::to_string(states.size()) + " " + name +
+                            " recurrent checkpoints, actual " + std::to_string(ids.size()));
+                    for (size_t i = 0; i < states.size(); ++i)
+                        states[i]->restore_into(ids[i], static_cast<uint32_t>(dst));
+                }
+                forward_pass_->set_cache_pos(static_cast<uint32_t>(rows), static_cast<uint32_t>(dst));
+                forward_pass_->reset_rope_pos(static_cast<uint32_t>(dst));
+            },
+            [this](int slot_id) {
+                std::lock_guard<std::mutex> lock(model_mutex_);
+                save_boundary_checkpoint(slot_id);
+            },
+            /*kv_only=*/forward_pass_->recurrent_states().empty());
 
         // Prompt-end rewind for --chat-prefix-cache (P5, 2026-12-06): save every
         // recurrent state of the slot after a prompt's prefill; a later turn
@@ -1104,6 +1158,31 @@ private:
         for (DeltaNetState* st : forward_pass_->recurrent_states())
             ids.push_back(st->checkpoint(slot_id));
         has_prompt_checkpoint_.at(slot_id) = 1;
+    }
+
+    // The reuse-boundary checkpoints: the state before the suffix a warm request
+    // prefilled, per slot, same layout as prompt_checkpoints_. Taken only on a
+    // hybrid recipe (a KV-only fork needs none). Caller holds model_mutex_.
+    std::vector<std::vector<CheckpointId>> boundary_checkpoints_;
+    std::vector<char> has_boundary_checkpoint_;
+
+    void save_boundary_checkpoint(int slot_id) {
+        release_boundary_checkpoint(slot_id);
+        auto& ids = boundary_checkpoints_.at(slot_id);
+        for (DeltaNetState* st : forward_pass_->recurrent_states())
+            ids.push_back(st->checkpoint(slot_id));
+        has_boundary_checkpoint_.at(slot_id) = 1;
+    }
+
+    void release_boundary_checkpoint(int slot_id) {
+        if (slot_id < 0 || static_cast<size_t>(slot_id) >= boundary_checkpoints_.size()) return;
+        auto& ids = boundary_checkpoints_[slot_id];
+        if (!ids.empty()) {
+            const std::vector<DeltaNetState*> states = forward_pass_->recurrent_states();
+            for (size_t i = 0; i < ids.size() && i < states.size(); ++i) states[i]->release(ids[i]);
+            ids.clear();
+        }
+        has_boundary_checkpoint_[slot_id] = 0;
     }
 
     void release_prompt_checkpoint(int slot_id) {
@@ -2140,6 +2219,7 @@ int main(int argc, char* argv[]) {
     std::string image_prefix_cache_dir;  // V2: opt-in disk image-prefix KV cache
     std::string prefix_cache_dir;        // text: opt-in disk system-prefix KV cache
     bool chat_prefix_cache = false;      // text: opt-in warm per-slot KV reuse (chat)
+    bool slot_fork = true;               // --no-slot-fork clears it: no copy of a decoding slot's prefix
     bool conversational = false;         // text: opt-in warm conversational server (explicit handle)
     std::string token_log_path;          // --token-log: append token ids per completed request (off by default)
     std::string request_trace_path;      // --request-trace: append routing/timing per finished request, no content (off by default)
@@ -2205,6 +2285,8 @@ int main(int argc, char* argv[]) {
             prefix_cache_dir = argv[++i];
         } else if (arg == "--chat-prefix-cache") {
             chat_prefix_cache = true;
+        } else if (arg == "--no-slot-fork") {
+            slot_fork = false;
         } else if (arg == "--token-log") {
             if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
             token_log_path = argv[++i];
@@ -2283,6 +2365,10 @@ int main(int argc, char* argv[]) {
                       << "  --chat-prefix-cache       Opt-in: retain each slot's KV "
                          "and prefill only the new turn of a growing conversation "
                          "(transparent, token-identical; text path)\n"
+                      << "  --no-slot-fork            With --chat-prefix-cache: do not "
+                         "copy a still-decoding slot's prefix into a free slot for "
+                         "a request that forks its conversation (it is then "
+                         "prefilled cold). Default: copy\n"
                       << "  --request-trace PATH      Opt-in: append one JSON line per "
                          "finished request -- how its prompt was served, queue/prefill/"
                          "total time, prefix hashes. No text, no token ids\n"
@@ -2361,6 +2447,7 @@ int main(int argc, char* argv[]) {
             {!token_log_path.empty(),         "--token-log"},
             {!request_trace_path.empty(),     "--request-trace"},
             {!repetition_guard,               "--no-repetition-guard"},
+            {!slot_fork,                      "--no-slot-fork"},
             {speculative,                     "--speculative"},
             {kv_type != GGML_TYPE_F32,        "--kv-type / --kv-f16"},
             {slots_set,                       "--slots"},
@@ -2451,6 +2538,7 @@ int main(int argc, char* argv[]) {
         config.max_context = integration.max_ctx_per_slot();  // fail-loud guard on prompt size
         config.request_timeout = std::chrono::seconds(300);
         config.chat_prefix_cache = chat_prefix_cache;  // opt-in warm per-slot KV reuse
+        config.slot_fork = slot_fork;                  // on unless --no-slot-fork
         config.token_log_path = token_log_path;        // opt-in token-id request log
         config.request_trace_path = request_trace_path; // opt-in routing/timing trace
         config.repetition_guard = repetition_guard;     // on by default; --no-repetition-guard
@@ -2465,7 +2553,9 @@ int main(int argc, char* argv[]) {
                       << std::endl;
         if (chat_prefix_cache)
             std::cout << "Text: chat prefix cache ON (--chat-prefix-cache): warm "
-                         "per-slot KV reuse for growing conversations" << std::endl;
+                         "per-slot KV reuse for growing conversations"
+                      << (slot_fork ? "; slot fork ON" : "; slot fork OFF (--no-slot-fork)")
+                      << std::endl;
         // Warm conversational server (--conversational). Excludes
         // --chat-prefix-cache: both manage warm prefix KV and would race over the
         // same slots — pick one (the doc's consolidation-watch).

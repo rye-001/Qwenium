@@ -607,7 +607,7 @@ The server is two classes of thread with exactly two lock boundaries:
 The engine seam is dependency-inverted: `InferenceServer` holds no reference
 to the model or ggml — it calls `std::function` callbacks (`prefill`,
 `batched_decode`, `clear_slot`, `tokenize`, `speculative_decode`,
-`speculative_eligible`, …) wired at startup. The shared vocabulary across the
+`speculative_eligible`, `slot_fork`, …) wired at startup. The shared vocabulary across the
 seam is `slot_id` + token vectors, which is what makes the queueing/slot logic
 unit-testable with fake engines. The two speculative callbacks
 (`InferenceServer::set_speculative_decode` / `set_speculative_eligible`) are
@@ -656,7 +656,7 @@ on purpose (revisit before adding a fourth):
 | Flag | What it reuses | Contract |
 |---|---|---|
 | `--prefix-cache <dir>` | A fixed system-prompt block, from disk (`prefix_library`), across restarts | transparent **on dense models only** (see below); hash- and version-gated |
-| `--chat-prefix-cache` | The longest strict-prefix of a slot's retained KV, in RAM, across requests — or, failing that, the slot's last prompt up to its **prompt-end checkpoint** | transparent **on dense models only** (see below); hybrid-safe (a rewind goes only to a checkpoint whose recurrent state was saved); hits on thinking models since 2026-12-06 (P5, below) |
+| `--chat-prefix-cache` | The longest strict-prefix of a slot's retained KV, in RAM, across requests — or, failing that, the slot's last prompt up to its **prompt-end checkpoint** | transparent **on dense models only** (see below); hybrid-safe (a rewind goes only to a checkpoint whose recurrent state was saved); hits on thinking models since 2026-12-06 (P5, below); a request that forks a still-decoding conversation copies its prefix instead of prefilling cold (slot fork, below; `--no-slot-fork` turns it off) |
 | `--conversational` | The whole conversation's KV via an explicit `conversation_id` handle | **a semantics change, not a cache**: retains the reasoning scaffold like `chat.cpp`, so warm ≠ cold by construction; create/continue-delta/recover protocol; `DELETE /v1/conversations[/{id}]` to clear |
 
 **"Transparent" is a DENSE result, and the qualifier is measured, not
@@ -706,6 +706,88 @@ llama.cpp near-ties (0.430/0.317, 0.236/0.138; the warm token is llama.cpp's
 top-1 both times). `server_chat_cache_smoke.sh`: Qwen 3.5-0.8B 0 → 3 of 3
 warm hits, Gemma 3 1B 3 of 3, answers byte-identical to flag-off.
 
+### Prefix reuse patterns
+
+| Pattern | In Qwenium |
+|---|---|
+| No shared prefix | cold prefill |
+| Multi-turn continuation | warm hit (`--chat-prefix-cache`, `--conversational`) |
+| Fork / branch (same history, different tail) | copy-on-fork (`--no-slot-fork` turns it off) |
+| Shared prefix across users | `--prefix-cache` (disk); pinned prefix parked: `qemmi-tasks/tasks/2026-12-10-server-pinned-shared-prefix.md` |
+| Parallel sampling (one prompt, N answers) | not served |
+
+Continuation and the disk cache are described under **Warm paths** and
+**Prompt-end checkpoint (P5)** above; this section adds the fork.
+
+**Slot fork (`--chat-prefix-cache`, on unless `--no-slot-fork`; 2026-12-10).**
+An agent forks its live conversation: same history, a different tail,
+while the conversation's own slot is still decoding. `warm_prefix_pick`
+skips active slots, so the fork paid a cold prefill of the whole prompt —
+Qwen Code on Qwen4, 3 slots: 53,251 tokens cold, 58 s, while slot 1 had
+51,299 of them in its KV; the main answer took 127 s instead of ~11 s.
+Now, on a would-be cold miss (`warm_prefix_pick` lcp 0) whose closest prefix
+is in an *active* slot, the scheduler copies that slot's state up to a safe
+boundary into the free slot the cold request would take, and prefills only
+the rest. The decision is the pure `InferenceServer::slot_fork_pick`:
+- *Source.* A slot decoding a plain warm text request, matched against its
+  **prompt** (`context_tokens[0, prompt_n)` — not the previous turn's
+  retained stream that `slot_resident_tokens_` still shows while it runs).
+- *Boundary.* KV rows `[0, c)` never change while a slot decodes past `c`, so
+  KV can be cloned at any `c`. Recurrent state overwrites itself every token
+  and exists only at checkpoints, so a hybrid forks at the longest of two:
+  the source's **prompt-end** checkpoint (P5), and a new **reuse-boundary**
+  checkpoint — the state before the suffix its current request prefilled,
+  saved just before that prefill. The reuse boundary is where a fork usually
+  diverges (the end of the previous turn: 51,299; the prompt ended at 51,800).
+  A KV-only recipe (every Gemma) forks at any `c`: the whole shared length.
+  Always ≥ 1 suffix token left; below 2048 tokens (`slot_fork_min_tokens`) no
+  fork. Only when no free slot holds a better warm hit (lcp 0); the
+  destination is the cold/superseded pick, so it is the cheapest slot to lose.
+- *Seam.* `InferenceServer::set_slot_fork(ForkSlotFunc, SaveBoundaryFunc,
+  kv_only)`. `ForkSlotFunc(src, dst, rows, ForkFrom)`: `rows` = leading BOS +
+  tokens. The integration (`http_server.cpp`) clones the KV rows of every
+  cache with `ForwardPassBase::clone_slot` (which also copies the source's
+  *current* recurrent state, mid-decode and wrong), then overwrites each
+  recurrent state with the source's chosen checkpoint through
+  `DeltaNetState::restore_into(id, dst)` (the additive state API: restore into
+  any slot), and sets the destination's KV position. The scheduler then
+  prefills the suffix through the warm path and saves the destination's own
+  checkpoints as usual. Gemma 4's two caches (sliding, global) are both full
+  length and cloned together; Qwen4's indexer cache and n-gram history are
+  rewritten past the cut exactly as in a same-slot rewind. A throw ends the
+  request with a named error and clears the destination.
+- *Trace and log.* `route: "fork"`, `reused` = the boundary, `closest_slot` =
+  the source; `[chat-cache] FORK slot=D from slot=S at pos=c, prefilled N suffix`.
+- *Cost.* A second recurrent checkpoint per slot in host RAM (logged at
+  startup as "Recurrent checkpoint: … per checkpoint"), taken before every
+  warm hit's suffix prefill; none on a KV-only recipe. Measured: Qwen 3.6-35B-A3B
+  65,863,680 bytes (62.8 MiB), Qwen4-35B-A3B 66,158,596 bytes (63.1 MiB, DeltaNet +
+  n-gram conv), Qwen 3.5-0.8B 20.2 MB, Gemma 0. `--no-slot-fork` takes neither the
+  copy nor the checkpoint.
+- *Gate (M5 Pro, `--chat-prefix-cache --slots 3`, temperature 0, source still
+  decoding).* B's greedy output with the fork equals `--no-slot-fork` on Qwen
+  3.5-0.8B, Gemma 3 1B and Gemma 4 12B (KV only, both caches). On Qwen4 and Qwen
+  3.6 (MoE) it equals the same request served as an ordinary warm hit on the
+  idle slot, bit for bit, while differing from the cold prefill late in the
+  thought — the warm-vs-cold boundary effect described above, not fork state.
+- *Not covered.* A fork whose source has already finished (idle slot) still
+  goes cold unless the prompt-end checkpoint matches; and the copy is a
+  prefill-boundary perturbation like any warm hit (§ transparent, above):
+  dense and KV-only stacks agree with `--no-slot-fork`, MoE may not.
+
+**Future: pinned shared prefix.** If a workload appears where many requests
+share one long prompt, it is not a new server or scheduler. It is a new prefix
+source (a pinned prefix that eviction never touches: a reserved slot or a saved
+copy) plus one pick rule in the existing scheduler, seeded by the same
+slot-copy step the slot fork adds. When it lands, merge the prefix-reuse flags
+(`--prefix-cache`, `--chat-prefix-cache`, `--conversational`, `--no-slot-fork`)
+into one model, sources plus one pick policy; do not add a fifth flag. The
+reference design for that merge is SGLang's RadixAttention (every cached prefix
+in one tree). Parked task:
+`qemmi-tasks/tasks/2026-12-10-server-pinned-shared-prefix.md`.
+
+### Request logs, tools, speculation and embeddings
+
 **Token-id request log (`--token-log <path>`, off by default).** One JSON object
 appended per completed request: prompt ids, generated ids, counts, finish reason,
 whether a grammar was active. Written from `log_slot_end`, which every completion
@@ -715,7 +797,7 @@ worse than no flag.
 
 **Request trace (`--request-trace <path>`, off by default; 2026-12-08).** One
 JSON line per finished request, without content: how the prompt was served
-(`route`: `warm-hit`, `warm-rewind`, `cold`, `cold-superseded`, `stateless`,
+(`route`: `warm-hit`, `warm-rewind`, `fork`, `cold`, `cold-superseded`, `stateless`,
 `conversational`, `image`, `system-prefix-cache`), tokens reused, the closest
 cached prefix on a miss, queue / prefill / total milliseconds, finish reason,
 and the prompt as FNV-1a hashes of every 256-token prefix plus the positions
@@ -1123,8 +1205,8 @@ shape — `input` a string or an array of up to 2048 strings, `encoding_format`
 default), `usage.prompt_tokens` — plus `/health` and `/v1/models` (id = the
 file name). The generation routes are not registered, and every generation-only
 flag (caches, `--conversational`, `--speculative`, `--kv-type`, `--slots`,
-`--token-log`, `--request-trace`, `--no-repetition-guard`) is refused before
-the load.
+`--token-log`, `--request-trace`, `--no-repetition-guard`, `--no-slot-fork`)
+is refused before the load.
 
 **Images (2026-10-16):** `--mmproj` with `--embed` loads the model's
 gemma4v image tower. The tower is refused unless it is gemma4v and the recipe

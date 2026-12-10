@@ -350,6 +350,15 @@ public:
         // Default off: stateless, every prompt prefilled whole. See
         // docs/plan-chat-prefix-cache.md.
         bool chat_prefix_cache = false;
+        // Slot fork (--no-slot-fork turns it off; only meaningful with
+        // chat_prefix_cache). A request whose closest retained prefix lives in
+        // a slot that is still decoding (an agent forks its live conversation:
+        // same history, different tail) copies that slot's state up to a safe
+        // boundary into a free slot and prefills only the rest, instead of a
+        // cold prefill of the whole prompt. See slot_fork_pick.
+        bool slot_fork = true;
+        // A fork cheaper than this many reused tokens is not worth a copy.
+        size_t slot_fork_min_tokens = 2048;
         // Opt-in warm conversational server (--conversational). When on, a
         // request may carry a conversation_id: the server retains that
         // conversation's KV + token log across turns and appends only the new
@@ -445,6 +454,24 @@ public:
     using CheckpointedPrefillFunc = std::function<CheckpointedPrefill(
         int slot_id, const std::vector<int32_t>& tokens, int start_pos, size_t checkpoint_at)>;
     using RewindSlotFunc = std::function<void(int slot_id, int rows)>;
+    // Slot fork (--chat-prefix-cache, on unless --no-slot-fork).
+    // Which saved state a fork restores into the destination slot.
+    //   KvOnly        the recipe keeps no recurrent state (every Gemma): the KV
+    //                 rows [0, rows) are the whole state, any `rows` will do.
+    //   PromptEnd     the source's prompt-end checkpoint (save in prefill).
+    //   ReuseBoundary the source's reuse-boundary checkpoint: the state before
+    //                 the suffix its current request prefilled (save_boundary).
+    enum class ForkFrom { KvOnly, PromptEnd, ReuseBoundary };
+    // Copy the source slot's first `rows` KV rows (rows = leading BOS + tokens)
+    // into dst_slot, restore the source's `from` checkpoint into dst_slot's
+    // recurrent state(s), and set dst_slot's KV append position to `rows`. The
+    // source may be mid-decode: it is not touched. Throws (named) on a missing
+    // checkpoint.
+    using ForkSlotFunc = std::function<void(int src_slot, int dst_slot, int rows, ForkFrom from)>;
+    // Save slot_id's recurrent state(s) as its reuse-boundary checkpoint,
+    // replacing the previous one. Called just before a warm request prefills its
+    // suffix, so the saved state is the one before that suffix.
+    using SaveBoundaryFunc = std::function<void(int slot_id)>;
     // How far before a prompt's end its checkpoint is taken: the generation
     // prompt can carry a scaffold the re-rendered history never contains —
     // Qwen's empty think block "<think>\n\n</think>\n\n", Gemma 4's
@@ -507,7 +534,8 @@ public:
         : config_(config), slots_(config.max_slots),
           slot_resident_tokens_(config.max_slots),
           slot_keep_score_(config.max_slots, 0),
-          slot_checkpoint_len_(config.max_slots, 0) {
+          slot_checkpoint_len_(config.max_slots, 0),
+          slot_boundary_len_(config.max_slots, 0) {
         slot_conversation_.resize(config.max_slots);
         for (int i = 0; i < config.max_slots; ++i) {
             slots_[i].slot_id = i;
@@ -543,6 +571,14 @@ public:
     void set_prompt_checkpoint(CheckpointedPrefillFunc prefill, RewindSlotFunc rewind) {
         checkpointed_prefill_ = std::move(prefill);
         rewind_slot_ = std::move(rewind);
+    }
+    // Slot fork seam. kv_only = the recipe has no recurrent state (then
+    // save_boundary is never called and a fork may cut at any row). Optional:
+    // unset, or Config::slot_fork off, leaves every request's routing as before.
+    void set_slot_fork(ForkSlotFunc fork, SaveBoundaryFunc save_boundary, bool kv_only) {
+        fork_slot_ = std::move(fork);
+        save_boundary_ = std::move(save_boundary);
+        fork_kv_only_ = kv_only;
     }
     void set_is_stop_token(IsStopTokenFunc fn) { is_stop_token_ = std::move(fn); }
 
@@ -603,6 +639,72 @@ public:
         const int stale = superseded_slot_pick(residents, active, tokens, checkpoints);
         if (stale >= 0) return {stale, 0, false, true};
         return {cold_slot_pick(residents, active, keep_score), 0, false};
+    }
+
+    // ── Slot fork (pure; unit-tested) ────────────────────────────────────────
+    // What a fork can start from. `sources` holds, per slot, the prompt its KV
+    // holds right now and the lengths its checkpoints were taken at; a slot
+    // that cannot be forked (idle, an image request, a conversation) has a null
+    // stream. `dst` is the free slot the request would take (warm_prefix_pick's
+    // cold choice; -1 = no free slot, so no fork). `tokens` is the request.
+    //
+    // The source's KV rows [0, c) never change while it decodes past c, so the
+    // KV can be cloned at any c. Recurrent state (DeltaNet, Qwen4's n-gram
+    // conv) is overwritten every token and exists only at the source's two
+    // checkpoints, so a hybrid recipe forks only at one of them:
+    //   prompt_end      where its prompt's checkpoint was taken (P5);
+    //   reuse_boundary  where its current request started its suffix prefill
+    //                   — the end of the previous turn, which is exactly where
+    //                   a forked conversation diverges (Qwen Code, 2026-12-10:
+    //                   shared 51,299 of 53,251 tokens; prompt end was 51,800).
+    // The fork point `at` is the longest usable boundary that the source and the
+    // request share and that leaves at least one token of suffix to prefill; a
+    // KV-only recipe (kv_only) forks at the whole shared length. Below
+    // min_tokens the copy is not worth it: no fork. The source with the longest
+    // `at` wins (lowest slot on a tie).
+    struct ForkSource {
+        const std::vector<int32_t>* stream = nullptr;  // prompt in its KV; null = not forkable
+        size_t len = 0;              // how many leading tokens of *stream are its prompt
+        size_t prompt_end = 0;       // BOS-free length of its prompt-end checkpoint (0 = none)
+        size_t reuse_boundary = 0;   // ... of its reuse-boundary checkpoint (0 = none)
+    };
+    struct ForkPick {
+        int src = -1;                // -1 = no fork
+        size_t at = 0;               // tokens reused (BOS-free)
+        size_t matched = 0;          // tokens the request shares with src's prompt
+        ForkFrom from = ForkFrom::KvOnly;
+    };
+    static ForkPick slot_fork_pick(const std::vector<ForkSource>& sources, int dst,
+                                   const std::vector<int32_t>& tokens, bool kv_only,
+                                   size_t min_tokens) {
+        ForkPick best;
+        if (dst < 0 || tokens.size() < 2) return best;
+        for (size_t i = 0; i < sources.size(); ++i) {
+            const ForkSource& src = sources[i];
+            if (!src.stream || static_cast<int>(i) == dst) continue;
+            const auto& res = *src.stream;
+            const size_t n = std::min({res.size(), src.len, tokens.size()});
+            size_t m = 0;
+            while (m < n && res[m] == tokens[m]) ++m;
+            const size_t cap = std::min(m, tokens.size() - 1);  // a suffix must remain
+            size_t at = 0;
+            ForkFrom from = ForkFrom::KvOnly;
+            if (kv_only) {
+                at = cap;
+            } else {
+                if (src.reuse_boundary > 0 && src.reuse_boundary <= cap) {
+                    at = src.reuse_boundary;
+                    from = ForkFrom::ReuseBoundary;
+                }
+                if (src.prompt_end > at && src.prompt_end <= cap) {
+                    at = src.prompt_end;
+                    from = ForkFrom::PromptEnd;
+                }
+            }
+            if (at == 0 || at < min_tokens || at <= best.at) continue;
+            best = {static_cast<int>(i), at, m, from};
+        }
+        return best;
     }
 
     // A cold request that is a near-copy of a free slot's stream — the shared
@@ -936,7 +1038,7 @@ public:
                 auto req = request_queue_.pop_or_wait(std::chrono::milliseconds(100));
                 if (req) {
                     if (req->cancelled) finish_cancelled_queued(req);
-                    else assign_to_slot(req);
+                    else assign_counted(req);
                 }
                 continue;
             }
@@ -962,15 +1064,22 @@ private:
                 finish_cancelled_queued(req);
                 continue;
             }
-            // The slot being prefilled counts as active for /health while
-            // the prefill runs (a long cold prefill otherwise reads as
-            // "0 active, N queued" — a busy server that looks hung).
-            // activate_slot recounts once the slot decodes; the line after
-            // the call recounts when the request ended without one.
-            stats_.active_slots = active_slot_ids_.size() + 1;
-            assign_to_slot(req);
-            stats_.active_slots = active_slot_ids_.size();
+            assign_counted(req);
         }
+    }
+
+    // assign_to_slot with the slot being prefilled counted as active for
+    // /health while the prefill runs (a long cold prefill otherwise reads as
+    // "0 active, N queued" — a busy server that looks hung). activate_slot
+    // recounts once the slot decodes; the line after the call recounts when
+    // the request ended without one. Both ways a request reaches a slot go
+    // through here: the idle wait in run_loop took the other path without the
+    // count, so an idle server still read 0 active through its first prefill
+    // (a 1-in-50 flake of ServerStats.ASlotBeingPrefilledCountsAsActive).
+    void assign_counted(std::shared_ptr<InferenceRequest> req) {
+        stats_.active_slots = active_slot_ids_.size() + 1;
+        assign_to_slot(std::move(req));
+        stats_.active_slots = active_slot_ids_.size();
     }
 
     // A request the client gave up on while it was still queued: counted,
@@ -1053,6 +1162,7 @@ private:
         } else if (clear_slot_) {
             clear_slot_(slot_id);
             slot_checkpoint_len_[slot_id] = 0;
+            slot_boundary_len_[slot_id] = 0;
         }
     }
 
@@ -1073,6 +1183,7 @@ private:
             if (clear_slot_) clear_slot_(slot_id);
             slot_resident_tokens_[slot_id].clear();
             slot_checkpoint_len_[slot_id] = 0;
+            slot_boundary_len_[slot_id] = 0;
         }
     }
 
@@ -1126,6 +1237,36 @@ private:
             active_slot_ids_.erase(slot_id);
             stats_.active_slots = active_slot_ids_.size();
         }
+    }
+
+    // The slots a fork may copy from: those decoding a plain warm text request
+    // right now. Their KV holds the prompt (context_tokens[0, prompt_n)) and
+    // their checkpoints refer to that prompt, not to the retained stream of the
+    // PREVIOUS turn that slot_resident_tokens_ still shows while they run.
+    std::vector<ForkSource> fork_sources() const {
+        std::vector<ForkSource> out(slots_.size());
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            const Slot& sl = slots_[i];
+            if (!sl.active || !sl.request || !slot_conversation_[i].empty() ||
+                !is_warm_text_request(*sl.request))
+                continue;
+            out[i].stream = &sl.context_tokens;
+            out[i].len = std::min(sl.prompt_n, sl.context_tokens.size());
+            out[i].prompt_end = slot_checkpoint_len_[i];
+            out[i].reuse_boundary = slot_boundary_len_[i];
+        }
+        return out;
+    }
+
+    // Save the slot's reuse-boundary checkpoint (hybrid recipes) just before a
+    // warm request prefills its suffix, so a fork can later start from here.
+    // A KV-only recipe has no recurrent state to save. Replaces the previous one.
+    void note_reuse_boundary(int slot_id, size_t at) {
+        slot_boundary_len_[slot_id] = 0;
+        if (!config_.slot_fork || !fork_slot_ || fork_kv_only_ || !save_boundary_ || at == 0)
+            return;
+        save_boundary_(slot_id);
+        slot_boundary_len_[slot_id] = at;
     }
 
     // Snapshot the active flag of every slot (for warm_prefix_pick, which is
@@ -1267,6 +1408,7 @@ private:
         }
         slot_resident_tokens_[chosen].clear();
         slot_checkpoint_len_[chosen] = 0;
+        slot_boundary_len_[chosen] = 0;
         return chosen;
     }
 
@@ -1408,6 +1550,7 @@ private:
         bool warm_superseded = false;
         PrefixMatch miss_match{-1, 0};      // closest retained prefix on a MISS
         size_t miss_match_checkpoint = 0;   // that slot's prompt end (0 = none)
+        ForkPick fork;                      // src >= 0: a cold miss served by copying instead
         int slot_id;
         if (warm_text) {
             warm_tokens = (req->skip_template && raw_tokenize_)
@@ -1420,6 +1563,9 @@ private:
             warm_rewind = pick.rewind;
             warm_superseded = pick.superseded;
             if (pick.lcp == 0) {
+                if (config_.slot_fork && fork_slot_ && get_cache_pos_)
+                    fork = slot_fork_pick(fork_sources(), pick.slot_id, warm_tokens,
+                                          fork_kv_only_, config_.slot_fork_min_tokens);
                 // Before the cold slot's stream is cleared: logged on the MISS.
                 miss_match = closest_resident_prefix(slot_resident_tokens_, warm_tokens);
                 if (miss_match.slot_id >= 0)
@@ -1512,7 +1658,44 @@ private:
                     ": prompt too large; expected: <= " + std::to_string(config_.max_context - 1) +
                     " tokens, actual: " + std::to_string(req->prompt_tokens));  // slot not consumed
             }
-            if (warm_lcp > 0) {
+            if (fork.src >= 0) {
+                // ── Slot fork: the closest prefix is in a slot that is still
+                // decoding. Copy its state up to fork.at into this free slot,
+                // prefill the rest. The source is not touched.
+                clear_retained_if_any(slot_id);  // the destination's stale warm state goes
+                const int bos = kv_bos_count_ >= 0 ? kv_bos_count_ : 0;
+                try {
+                    fork_slot_(fork.src, slot_id, bos + static_cast<int>(fork.at), fork.from);
+                    const int pos = get_cache_pos_(slot_id);
+                    const std::vector<int32_t> suffix(
+                        tokens.begin() + static_cast<long>(fork.at), tokens.end());
+                    note_reuse_boundary(slot_id, fork.at);
+                    first_token = warm_prefill(slot_id, suffix, pos, fork.at);
+                    std::cout << "[chat-cache] FORK slot=" << slot_id << " from slot="
+                              << fork.src << " at pos=" << fork.at << ", prefilled "
+                              << suffix.size() << " suffix (matched " << fork.matched
+                              << (fork.from == ForkFrom::PromptEnd ? ", its prompt-end checkpoint"
+                                  : fork.from == ForkFrom::ReuseBoundary ? ", its reuse-boundary checkpoint"
+                                  : ", KV only")
+                              << ")" << std::endl;
+                } catch (const std::exception& e) {
+                    // The destination may hold half a fork: leave the SLOT usable.
+                    if (clear_slot_) clear_slot_(slot_id);
+                    slot_resident_tokens_[slot_id].clear();
+                    slot_checkpoint_len_[slot_id] = 0;
+                    slot_boundary_len_[slot_id] = 0;
+                    return fail_request(req,
+                        "slot " + std::to_string(slot_id) + ": fork from slot " +
+                        std::to_string(fork.src) + " at " + std::to_string(fork.at) +
+                        " failed; expected: a copied prefix, actual: " + e.what());
+                }
+                req->trace.route = "fork";
+                req->trace.reused = fork.at;
+                req->trace.closest_slot = fork.src;
+                req->trace.closest_matched = fork.matched;
+                req->trace.closest_checkpoint =
+                    slot_checkpoint_len_[static_cast<size_t>(fork.src)];
+            } else if (warm_lcp > 0) {
                 if (!get_cache_pos_) {
                     return fail_request(req,
                         "slot " + std::to_string(slot_id) +
@@ -1530,6 +1713,7 @@ private:
                 const int pos = get_cache_pos_(slot_id);
                 const std::vector<int32_t> suffix(
                     tokens.begin() + static_cast<long>(warm_lcp), tokens.end());
+                note_reuse_boundary(slot_id, warm_lcp);
                 first_token = warm_prefill(slot_id, suffix, pos, warm_lcp);
                 req->trace.route = warm_rewind ? "warm-rewind" : "warm-hit";
                 req->trace.reused = warm_lcp;
@@ -2109,6 +2293,13 @@ private:
     // state was checkpointed at (0 = no checkpoint). Always ≤ the resident's
     // length while set; reset wherever the resident is dropped.
     std::vector<size_t> slot_checkpoint_len_;
+    // Per slot: BOS-free length of the stream the slot's REUSE-BOUNDARY
+    // checkpoint was taken at (0 = none) — where its current request began
+    // prefilling its suffix. Hybrid recipes only. Cleared with slot_checkpoint_len_.
+    std::vector<size_t> slot_boundary_len_;
+    ForkSlotFunc fork_slot_;
+    SaveBoundaryFunc save_boundary_;
+    bool fork_kv_only_ = false;
     // Leading-BOS count the prefill prepends at pos 0 (0 for Qwen, 1 for Gemma
     // -it). Model-global, so captured once at the first cold prefill:
     // get_cache_pos - prefilled_token_count. Used to retain EXACTLY the

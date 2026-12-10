@@ -105,6 +105,8 @@ curl http://localhost:8080/health
 
 **Runaway guard.** On by default. A generation whose most recent tokens are one block of up to 512 tokens repeated at least 8 times over at least 2048 tokens (checked every 64 generated tokens, generated tokens only) is ended early instead of running to `max_tokens` or the request timeout. Clients see `finish_reason: "length"`; the log line is `[server-stop] ... reason=repetition` and `--request-trace` records `"finish":"repetition"`. `--no-repetition-guard` turns it off.
 
+**Slot fork.** With `--chat-prefix-cache`, a request that forks a conversation whose slot is still decoding (same history, different tail) copies that slot's state up to a safe boundary into a free slot and prefills only the rest, instead of a cold prefill. On by default; `--no-slot-fork` turns it off. It logs `[chat-cache] FORK slot=D from slot=S at pos=c, prefilled N suffix` and traces `route: "fork"`. Hybrid models (Qwen 3.5/3.6/4) keep a second recurrent-state checkpoint per slot for it (size logged at startup); Gemma needs none.
+
 **Request timeout.** Measured in time the machine was awake (`CLOCK_UPTIME_RAW` on macOS, `CLOCK_MONOTONIC` on Linux), so a laptop that sleeps with requests in flight does not time them out on wake. The `[server-stop]` line prints `elapsed` (wall) and `awake` (what the timeout used).
 
 **Non-Streaming Completion**

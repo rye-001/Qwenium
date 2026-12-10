@@ -24,6 +24,7 @@
 
 #include <cstdio>
 #include <fstream>
+#include <map>
 #include <thread>
 #include <vector>
 
@@ -532,6 +533,34 @@ TEST(ServerStats, ASlotBeingPrefilledCountsAsActive) {
     release = true;
     ASSERT_NE(r->token_queue->pop_blocking(), qinf::TokenQueue::QUEUE_END);  // decoding
     EXPECT_EQ(s.stats().active_slots.load(), 1u);
+    s.stop();
+    loop.join();
+}
+
+// The same, for the path an IDLE server takes: the loop is already waiting in
+// pop_or_wait when the request arrives (the sleep makes that the case). That
+// path did not count the prefilling slot, so the first prefill after idle read
+// "0 active" — the case the fix was written for.
+TEST(ServerStats, ASlotPrefilledOnAnIdleServerCountsAsActive) {
+    InferenceServer::Config c;
+    c.max_slots = 2;
+    InferenceServer s(c);
+    wire_endless_decoder(s);
+    std::atomic<bool> in_prefill{false}, release{false};
+    s.set_prefill([&](int, const std::vector<int32_t>&, int) {
+        in_prefill = true;
+        while (!release) std::this_thread::yield();
+        return 7;
+    });
+    std::thread loop([&s] { s.run(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the loop is idle now
+
+    auto r = endless_request();
+    ASSERT_TRUE(s.submit(r));
+    while (!in_prefill) std::this_thread::yield();
+    EXPECT_EQ(s.stats().active_slots.load(), 1u);
+    release = true;
+    ASSERT_NE(r->token_queue->pop_blocking(), qinf::TokenQueue::QUEUE_END);
     s.stop();
     loop.join();
 }
@@ -1155,4 +1184,344 @@ TEST(AwakeTimeout, TheDefaultClockIsMonotonicAndAdvances) {
     const auto b = qinf::awake_clock_now();
     EXPECT_GT(b, a);
     EXPECT_LT(b - a, std::chrono::seconds(5));
+}
+
+// ── Slot fork: copy a decoding slot's prefix instead of prefilling cold ─────
+// An agent forks its live conversation: same history, a different tail,
+// while the conversation's own slot is still decoding. slot_fork_pick decides
+// (pure, below); the scheduler tests after it drive the whole route with a
+// fake engine that records every callback.
+
+namespace {
+
+using Fork = InferenceServer::ForkSource;
+using ForkFrom = InferenceServer::ForkFrom;
+
+Tokens seq_from(int32_t base, size_t n) {
+    Tokens t(n);
+    for (size_t i = 0; i < n; ++i) t[i] = base + static_cast<int32_t>(i);
+    return t;
+}
+
+Fork fork_source(const Tokens& stream, size_t prompt_end, size_t boundary) {
+    Fork f;
+    f.stream = &stream;
+    f.len = stream.size();
+    f.prompt_end = prompt_end;
+    f.reuse_boundary = boundary;
+    return f;
+}
+
+constexpr size_t kMin = 2048;
+
+}  // namespace
+
+TEST(SlotForkPick, AHybridForksAtTheReuseBoundaryWhenTheRequestDivergesThere) {
+    // The live shape (Qwen4, 2026-12-10): the source's current request began its
+    // suffix at 3000 and its prompt ends at 4000 (checkpoint 3996); the request
+    // shares the history up to 3000 and then differs.
+    const Tokens src = seq_from(10, 4000);
+    const Tokens req = concat(seq_from(10, 3000), seq_from(90000, 600));
+    const auto p = InferenceServer::slot_fork_pick(
+        {fork_source(src, 3996, 3000), Fork{}}, /*dst=*/1, req, /*kv_only=*/false, kMin);
+    EXPECT_EQ(p.src, 0);
+    EXPECT_EQ(p.at, 3000u);
+    EXPECT_EQ(p.matched, 3000u);
+    EXPECT_EQ(p.from, ForkFrom::ReuseBoundary);
+}
+
+TEST(SlotForkPick, AHybridPrefersThePromptEndWhenTheRequestSharesIt) {
+    const Tokens src = seq_from(10, 4000);
+    const Tokens req = concat(seq_from(10, 3996), seq_from(90000, 50));
+    const auto p = InferenceServer::slot_fork_pick(
+        {fork_source(src, 3996, 3000), Fork{}}, 1, req, false, kMin);
+    EXPECT_EQ(p.src, 0);
+    EXPECT_EQ(p.at, 3996u);
+    EXPECT_EQ(p.from, ForkFrom::PromptEnd);
+}
+
+TEST(SlotForkPick, AHybridNeverForksBetweenCheckpoints) {
+    // Shares 3500 tokens, but its checkpoints are at 3000 and 3996: 3500 has
+    // no recurrent state saved, so the fork is at 3000, not 3500.
+    const Tokens src = seq_from(10, 4000);
+    const Tokens req = concat(seq_from(10, 3500), seq_from(90000, 50));
+    const auto p = InferenceServer::slot_fork_pick(
+        {fork_source(src, 3996, 3000)}, 1, req, false, kMin);
+    EXPECT_EQ(p.at, 3000u);
+    EXPECT_EQ(p.matched, 3500u);
+}
+
+TEST(SlotForkPick, AHybridWithoutACheckpointDoesNotFork) {
+    const Tokens src = seq_from(10, 4000);
+    const Tokens req = concat(seq_from(10, 3500), seq_from(90000, 50));
+    EXPECT_EQ(InferenceServer::slot_fork_pick({fork_source(src, 0, 0)}, 1, req, false, kMin).src, -1);
+    // A checkpoint past the shared part is no help either.
+    EXPECT_EQ(InferenceServer::slot_fork_pick({fork_source(src, 3996, 3800)}, 1, req, false, kMin).src, -1);
+}
+
+TEST(SlotForkPick, AKvOnlyRecipeForksAtTheWholeSharedLength) {
+    const Tokens src = seq_from(10, 4000);
+    const Tokens req = concat(seq_from(10, 3500), seq_from(90000, 50));
+    const auto p = InferenceServer::slot_fork_pick(
+        {fork_source(src, 0, 0)}, 1, req, /*kv_only=*/true, kMin);
+    EXPECT_EQ(p.src, 0);
+    EXPECT_EQ(p.at, 3500u);
+    EXPECT_EQ(p.from, ForkFrom::KvOnly);
+}
+
+TEST(SlotForkPick, ASuffixAlwaysRemains) {
+    // The request is a strict prefix of the source: a fork may not take all of
+    // it (the last prompt token is prefilled to sample the first one).
+    const Tokens src = seq_from(10, 4000);
+    const Tokens req = seq_from(10, 3500);
+    const auto p = InferenceServer::slot_fork_pick({fork_source(src, 0, 0)}, 1, req, true, kMin);
+    EXPECT_EQ(p.at, 3499u);
+    // A checkpoint at the request's own length cannot be used either.
+    const auto q = InferenceServer::slot_fork_pick({fork_source(src, 3500, 0)}, 1, req, false, kMin);
+    EXPECT_EQ(q.src, -1);
+}
+
+TEST(SlotForkPick, BelowTheMinimumIsNotWorthACopy) {
+    const Tokens src = seq_from(10, 4000);
+    const Tokens req = concat(seq_from(10, 2047), seq_from(90000, 50));
+    EXPECT_EQ(InferenceServer::slot_fork_pick({fork_source(src, 3996, 2047)}, 1, req, false, kMin).src, -1);
+    EXPECT_EQ(InferenceServer::slot_fork_pick({fork_source(src, 3996, 2047)}, 1, req, true, kMin).src, -1);
+    EXPECT_EQ(InferenceServer::slot_fork_pick({fork_source(src, 3996, 2047)}, 1, req, false, 2047).src, 0);
+}
+
+TEST(SlotForkPick, NoFreeSlotMeansNoFork) {
+    const Tokens src = seq_from(10, 4000);
+    const Tokens req = concat(seq_from(10, 3000), seq_from(90000, 600));
+    EXPECT_EQ(InferenceServer::slot_fork_pick({fork_source(src, 3996, 3000)}, -1, req, false, kMin).src, -1);
+}
+
+TEST(SlotForkPick, TheLongestForkAmongSourcesWins) {
+    const Tokens a = seq_from(10, 4000), b = seq_from(10, 5000), c = seq_from(500000, 5000);
+    const Tokens req = concat(seq_from(10, 4800), seq_from(90000, 50));
+    const auto p = InferenceServer::slot_fork_pick(
+        {fork_source(a, 3996, 3000), fork_source(b, 4996, 4500), fork_source(c, 4996, 4500), Fork{}},
+        3, req, false, kMin);
+    EXPECT_EQ(p.src, 1);
+    EXPECT_EQ(p.at, 4500u);
+}
+
+TEST(SlotForkPick, OnlyThePromptOfTheSourceCounts) {
+    // The source's vector also holds what it generated; those tokens may be in
+    // its KV but its checkpoints do not cover them, and the last one is not in
+    // the KV at all: matching stops at len.
+    Tokens src = seq_from(10, 3000);
+    const size_t prompt = 3000;
+    src.push_back(777);
+    src.push_back(778);
+    Fork f = fork_source(src, 0, 0);
+    f.len = prompt;
+    const Tokens req = concat(seq_from(10, 3000), Tokens{777, 778, 779, 780});
+    EXPECT_EQ(InferenceServer::slot_fork_pick({f}, 1, req, true, kMin).at, 3000u);
+}
+
+namespace {
+
+// A fake engine behind the scheduler seams: KV positions per slot and a record
+// of every call a fork makes or avoids. Used from the inference thread only;
+// read after the loop thread is joined.
+struct ForkEngine {
+    struct Prefill { int slot; size_t n; int start; };
+    struct ForkCall { int src, dst, rows; ForkFrom from; };
+    std::vector<int> pos = std::vector<int>(8, 0);
+    std::vector<Prefill> prefills;
+    std::vector<ForkCall> forks;
+    std::vector<int> boundaries;
+    std::map<std::string, Tokens> prompts;
+    std::atomic<uint64_t> n{0};
+};
+
+void wire_fork_engine(InferenceServer& s, ForkEngine& e, bool kv_only) {
+    s.set_tokenize([&e](const std::string& p) { return e.prompts.at(p); });
+    s.set_detokenize([](int) { return std::string("x"); });
+    s.set_prefill([&e](int slot, const std::vector<int32_t>& t, int start) {
+        e.prefills.push_back({slot, t.size(), start});
+        e.pos[slot] = start + static_cast<int>(t.size());
+        return 7;
+    });
+    s.set_prompt_checkpoint(
+        [&e](int slot, const std::vector<int32_t>& t, int start, size_t at) {
+            e.prefills.push_back({slot, t.size(), start});
+            e.pos[slot] = start + static_cast<int>(t.size());
+            return InferenceServer::CheckpointedPrefill{7, at};
+        },
+        [&e](int slot, int rows) { e.pos[slot] = rows; });
+    s.set_batched_decode([&e](const std::vector<int32_t>& t, const std::vector<int>& slots) {
+        std::vector<int> out(t.size());
+        for (size_t i = 0; i < t.size(); ++i) {
+            e.pos[slots[i]]++;
+            out[i] = aperiodic_token(e.n.fetch_add(1));
+        }
+        return out;
+    });
+    s.set_is_stop_token([](int) { return false; });
+    s.set_get_cache_pos([&e](int slot) { return e.pos[slot]; });
+    s.set_clear_slot([&e](int slot) { e.pos[slot] = 0; });
+    s.set_slot_fork(
+        [&e](int src, int dst, int rows, ForkFrom from) {
+            e.forks.push_back({src, dst, rows, from});
+            e.pos[dst] = rows;
+        },
+        [&e](int slot) { e.boundaries.push_back(slot); },
+        kv_only);
+}
+
+std::shared_ptr<qinf::InferenceRequest> prompt_request(const std::string& key, int max_tokens) {
+    auto r = std::make_shared<qinf::InferenceRequest>();
+    r->prompt = key;
+    r->max_tokens = max_tokens;
+    return r;
+}
+
+void drain(const std::shared_ptr<qinf::InferenceRequest>& r) {
+    while (r->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {}
+}
+
+// X (3000 tokens) is served and retained on slot 0. A1 = X + Y warm-hits slot 0
+// (its reuse boundary is 3000) and keeps decoding. B = X + Z forks from it.
+// Returns B; `out` is what the server printed.
+std::shared_ptr<qinf::InferenceRequest> run_fork_scenario(
+        InferenceServer& s, ForkEngine& e, size_t x_len, std::string* out) {
+    e.prompts["A0"] = seq_from(10000, x_len);
+    e.prompts["A1"] = concat(seq_from(10000, x_len), seq_from(20000, 1000));
+    e.prompts["B"] = concat(seq_from(10000, x_len), seq_from(30000, 600));
+    testing::internal::CaptureStdout();
+    std::thread loop([&s] { s.run(); });
+    auto a0 = prompt_request("A0", 1);  // ends on its first token: KV = X, retained
+    EXPECT_TRUE(s.submit(a0));
+    drain(a0);
+    auto a1 = prompt_request("A1", 1 << 30);
+    EXPECT_TRUE(s.submit(a1));
+    EXPECT_NE(a1->token_queue->pop_blocking(), qinf::TokenQueue::QUEUE_END);  // decoding
+    auto b = prompt_request("B", 2);
+    EXPECT_TRUE(s.submit(b));
+    drain(b);
+    s.stop();
+    loop.join();
+    *out = testing::internal::GetCapturedStdout();
+    return b;
+}
+
+}  // namespace
+
+TEST(SlotFork, ARequestForkingADecodingConversationCopiesInsteadOfPrefillingCold) {
+    const std::string path = ::testing::TempDir() + "qwenium_slot_fork.jsonl";
+    std::remove(path.c_str());
+    InferenceServer::Config c;
+    c.max_slots = 3;
+    c.chat_prefix_cache = true;
+    c.request_trace_path = path;
+    c.request_timeout = std::chrono::seconds(60);
+    InferenceServer s(c);
+    ForkEngine e;
+    wire_fork_engine(s, e, /*kv_only=*/false);
+    std::string out;
+    auto b = run_fork_scenario(s, e, 3000, &out);
+
+    EXPECT_EQ(b->finish_reason, "length");
+    // One fork: slot 0 (decoding A1) -> slot 1, KV rows [0, 3000), from the
+    // reuse-boundary checkpoint (A1 began its suffix at 3000; its prompt ends
+    // later, so the prompt-end checkpoint is past where B diverges).
+    ASSERT_EQ(e.forks.size(), 1u);
+    EXPECT_EQ(e.forks[0].src, 0);
+    EXPECT_EQ(e.forks[0].dst, 1);
+    EXPECT_EQ(e.forks[0].rows, 3000);
+    EXPECT_EQ(e.forks[0].from, ForkFrom::ReuseBoundary);
+    // B prefilled only its 600-token tail, at position 3000, on slot 1.
+    const auto& pf = e.prefills.back();
+    EXPECT_EQ(pf.slot, 1);
+    EXPECT_EQ(pf.start, 3000);
+    EXPECT_EQ(pf.n, 600u);
+    // A1 saved a boundary on slot 0 (a warm hit), B on slot 1 (the fork).
+    EXPECT_EQ(e.boundaries, (std::vector<int>{0, 1}));
+    EXPECT_NE(out.find("[chat-cache] FORK slot=1 from slot=0 at pos=3000, prefilled 600 suffix"),
+              std::string::npos) << out;
+    EXPECT_EQ(out.find("MISS slot=1"), std::string::npos) << out;
+    EXPECT_TRUE(trace_has(path, "\"route\":\"fork\""));
+    EXPECT_TRUE(trace_has(path, "\"reused\":3000,\"closest_slot\":0,\"closest_matched\":3000"));
+    EXPECT_EQ(s.stats().requests_failed.load(), 1u);  // A1, ended by stop()
+    std::remove(path.c_str());
+}
+
+TEST(SlotFork, AKvOnlyRecipeForksWithoutAnyCheckpoint) {
+    InferenceServer::Config c;
+    c.max_slots = 3;
+    c.chat_prefix_cache = true;
+    c.request_timeout = std::chrono::seconds(60);
+    InferenceServer s(c);
+    ForkEngine e;
+    wire_fork_engine(s, e, /*kv_only=*/true);
+    std::string out;
+    run_fork_scenario(s, e, 3000, &out);
+
+    ASSERT_EQ(e.forks.size(), 1u);
+    EXPECT_EQ(e.forks[0].from, ForkFrom::KvOnly);
+    EXPECT_EQ(e.forks[0].rows, 3000);
+    EXPECT_TRUE(e.boundaries.empty());  // nothing recurrent to save
+    EXPECT_NE(out.find("FORK slot=1 from slot=0 at pos=3000"), std::string::npos) << out;
+}
+
+TEST(SlotFork, TheFlagOffPrefillsColdAndSavesNoBoundary) {
+    InferenceServer::Config c;
+    c.max_slots = 3;
+    c.chat_prefix_cache = true;
+    c.slot_fork = false;
+    c.request_timeout = std::chrono::seconds(60);
+    InferenceServer s(c);
+    ForkEngine e;
+    wire_fork_engine(s, e, false);
+    std::string out;
+    run_fork_scenario(s, e, 3000, &out);
+
+    EXPECT_TRUE(e.forks.empty());
+    EXPECT_TRUE(e.boundaries.empty());
+    EXPECT_EQ(e.prefills.back().slot, 1);
+    EXPECT_EQ(e.prefills.back().start, 0);
+    EXPECT_EQ(e.prefills.back().n, 3600u);  // the whole prompt, cold
+    EXPECT_NE(out.find("MISS slot=1"), std::string::npos) << out;
+}
+
+TEST(SlotFork, AShortSharedPrefixIsNotForked) {
+    InferenceServer::Config c;
+    c.max_slots = 3;
+    c.chat_prefix_cache = true;
+    c.request_timeout = std::chrono::seconds(60);
+    InferenceServer s(c);
+    ForkEngine e;
+    wire_fork_engine(s, e, false);
+    std::string out;
+    run_fork_scenario(s, e, 1000, &out);  // X is 1000 tokens: under the 2048 minimum
+
+    EXPECT_TRUE(e.forks.empty());
+    EXPECT_EQ(e.prefills.back().n, 1600u);
+    EXPECT_NE(out.find("MISS slot=1"), std::string::npos) << out;
+}
+
+TEST(SlotFork, AFailedForkEndsTheRequestNamedAndLeavesTheSlotClean) {
+    InferenceServer::Config c;
+    c.max_slots = 3;
+    c.chat_prefix_cache = true;
+    c.request_timeout = std::chrono::seconds(60);
+    InferenceServer s(c);
+    ForkEngine e;
+    wire_fork_engine(s, e, false);
+    s.set_slot_fork(
+        [](int, int, int, ForkFrom) { throw std::runtime_error("boom"); },
+        [](int) {}, false);
+    std::string out;
+    auto b = run_fork_scenario(s, e, 3000, &out);
+
+    EXPECT_EQ(b->finish_reason, "error");
+    EXPECT_NE(b->error_message.find("fork from slot 0 at 3000 failed"), std::string::npos)
+        << b->error_message;
+    EXPECT_NE(b->error_message.find("boom"), std::string::npos) << b->error_message;
+    EXPECT_EQ(e.pos[1], 0);  // the destination was cleared, not left half-forked
+    EXPECT_EQ(s.stats().requests_received.load(),
+              s.stats().requests_completed.load() + s.stats().requests_cancelled.load() +
+                  s.stats().requests_timed_out.load() + s.stats().requests_repetition.load() +
+                  s.stats().requests_failed.load());
 }
