@@ -71,7 +71,7 @@ struct QsaPlanTensors {
     ggml_tensor* pool_members = nullptr;  // I32 [kpool, n_pool]
     ggml_tensor* pool_mask    = nullptr;  // F16 [n_pool, T]
     ggml_tensor* tail_rows    = nullptr;  // I32 [tail_len, T]  own-block rows + masked padding
-    ggml_tensor* tail_mask    = nullptr;  // F16 [tail_len, T]
+    ggml_tensor* tail_mask    = nullptr;  // F32 [tail_len, T]
     uint32_t kpool = 0, n_new = 0, n_pool = 0, n_top = 0, n_tokens = 0;
 };
 

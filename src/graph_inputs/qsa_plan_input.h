@@ -44,7 +44,7 @@ struct QsaStepPlan {
     std::vector<int32_t>  pool_members;   // [kpool · n_pool]
     std::vector<uint16_t> pool_mask;      // F16 [n_pool · T]  0 visible / −inf
     std::vector<int32_t>  tail_rows;      // [tail_len · T]   padding = the token's own row
-    std::vector<uint16_t> tail_mask;      // F16 [tail_len · T]
+    std::vector<float>    tail_mask;      // F32 [tail_len · T], 0 keep / -inf drop (F32: it is concatenated with the F32 pool mask in the graph)
 
     uint32_t n_sel() const { return n_top * kpool + tail_len; }
 };

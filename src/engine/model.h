@@ -156,6 +156,12 @@ struct TransformerBlock {
     struct ggml_tensor* ssm_norm_weight = nullptr;   // RMS norm on SSM output
     struct ggml_tensor* ssm_out_weight = nullptr;    // output projection
 
+    // === Qwen4 (qwen4exp) only: the DeltaNet projections as the merged GGUF
+    // tensors, so the recipe can run one matmul each (see DeltaNetShape). The
+    // split views above stay set; every other recipe leaves these null.
+    struct ggml_tensor* attn_qkv_gate_merged  = nullptr; // [n_embd, qkv + z]
+    struct ggml_tensor* ssm_beta_alpha_merged = nullptr; // [n_embd, beta + alpha]
+
     // === MoE FFN tensors (qwen35moe — all layers) ===
     // Tensor name → GGUF key
     struct ggml_tensor* moe_router_weight     = nullptr; // ffn_gate_inp.weight       [n_embd, n_experts]

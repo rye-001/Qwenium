@@ -73,6 +73,11 @@ struct Qwen35LayerCommon {
     // is for callers that never reach one (decode; Qwen4, whose attention is
     // QSA).
     ggml_tensor*             prefill_mask = nullptr;
+    // Qwen4 only: build the DeltaNet recurrent-state write so the Metal backend
+    // fuses it into GATED_DELTA_NET (DeltaNetShape::state_view_cpy). The merged
+    // projection tensors travel on the TransformerBlock instead. Default false:
+    // every other recipe keeps its graph byte for byte.
+    bool                     dn_state_view_cpy = false;
 };
 
 // ── Typed graph inputs ──────────────────────────────────────────────────────

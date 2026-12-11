@@ -47,32 +47,64 @@ ggml_tensor* build_deltanet_layer(
     int             conv_kernel,
     float           rms_norm_eps,
     int             il,
-    DeltaNetOutGate out_gate)
+    DeltaNetOutGate out_gate,
+    const DeltaNetShape& shape)
 {
     const int64_t n_seq_tokens = static_cast<int64_t>(n_tokens);
     const int64_t n_seqs       = 1;
 
     // ── 1. Input projections ─────────────────────────────────────────────────
 
+    // See DeltaNetShape: one token and merged tensors → one matmul per pair.
+    const bool merged = n_seq_tokens == 1;
+    ggml_tensor* qkv_mixed = nullptr;
+    ggml_tensor* z         = nullptr;
+    if (merged && shape.w_qkvz) {
+        if (shape.w_qkvz->ne[1] != conv_channels + d_inner)
+            throw std::runtime_error(
+                "build_deltanet_layer: slot \"w_qkvz\" expected " + std::to_string(conv_channels + d_inner) +
+                " rows (qkv + z), actual " + std::to_string(shape.w_qkvz->ne[1]) + " (layer " + std::to_string(il) + ")");
+        // Rows [0, conv_channels) are the joint QKV projection, the rest the Z gate.
+        ggml_tensor* both = ggml_mul_mat(ctx, shape.w_qkvz, cur);   // [conv_channels + d_inner, 1]
+        qkv_mixed = ggml_view_2d(ctx, both, conv_channels, 1, both->nb[1], 0);
+        z         = ggml_view_2d(ctx, both, d_inner, 1, both->nb[1],
+                                 static_cast<size_t>(conv_channels) * ggml_element_size(both));
+    } else {
+        qkv_mixed = ggml_mul_mat(ctx, w_qkv, cur);
+        z         = ggml_mul_mat(ctx, w_gate, cur);
+    }
     // QKV mixed: [n_embd, conv_channels] @ [n_embd, n_tokens]^T → [conv_channels, n_tokens]
-    ggml_tensor* qkv_mixed = ggml_mul_mat(ctx, w_qkv, cur);
     qkv_mixed = ggml_reshape_3d(ctx, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
     dn_set_name(gf, qkv_mixed, "dn_qkv", il);
 
     // Z (output gate): [n_embd, d_inner] @ cur → [d_inner, n_tokens]
-    ggml_tensor* z = ggml_mul_mat(ctx, w_gate, cur);
     dn_set_name(gf, z, "dn_z", il);
 
     // ── 2. Beta and decay-gate projections ───────────────────────────────────
 
+    ggml_tensor* beta  = nullptr;
+    ggml_tensor* alpha = nullptr;
+    if (merged && shape.w_ba) {
+        if (shape.w_ba->ne[1] != 2 * num_v_heads)
+            throw std::runtime_error(
+                "build_deltanet_layer: slot \"w_ba\" expected " + std::to_string(2 * num_v_heads) +
+                " rows (beta + alpha), actual " + std::to_string(shape.w_ba->ne[1]) + " (layer " + std::to_string(il) + ")");
+        // Rows [0, nv) are beta, [nv, 2nv) alpha.
+        ggml_tensor* both = ggml_mul_mat(ctx, shape.w_ba, cur);     // [2·nv, 1]
+        beta  = ggml_view_2d(ctx, both, num_v_heads, 1, both->nb[1], 0);
+        alpha = ggml_view_2d(ctx, both, num_v_heads, 1, both->nb[1],
+                             static_cast<size_t>(num_v_heads) * ggml_element_size(both));
+    } else {
+        beta  = ggml_mul_mat(ctx, w_beta, cur);
+        alpha = ggml_mul_mat(ctx, w_a, cur);
+    }
+
     // Beta: sigmoid([n_embd, num_v_heads] @ cur) → [1, num_v_heads, n_tokens, 1]
-    ggml_tensor* beta = ggml_mul_mat(ctx, w_beta, cur);
     beta = ggml_reshape_4d(ctx, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
     beta = ggml_sigmoid(ctx, beta);
     dn_set_name(gf, beta, "dn_beta", il);
 
     // Alpha → decay gate: softplus(alpha @ cur + dt_bias) * A_log
-    ggml_tensor* alpha = ggml_mul_mat(ctx, w_a, cur);
     alpha = ggml_reshape_3d(ctx, alpha, num_v_heads, n_seq_tokens, n_seqs);
     ggml_tensor* alpha_biased = ggml_add(ctx, alpha, w_dt_bias);
     ggml_tensor* alpha_sp     = ggml_softplus(ctx, alpha_biased);
@@ -196,8 +228,14 @@ ggml_tensor* build_deltanet_layer(
 
     ggml_tensor* rec_dst = ggml_view_1d(ctx, rec_all,
         rec_slot_floats, static_cast<size_t>(slot_idx) * rec_all->nb[1]);
-    ggml_build_forward_expand(gf, ggml_cpy(ctx,
-        ggml_reshape_1d(ctx, new_state, rec_slot_floats), rec_dst));
+    if (shape.state_view_cpy) {
+        // The copy's source is the plain view of the gdn result: the backend
+        // then fuses it into GATED_DELTA_NET (see DeltaNetShape).
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, new_state, rec_dst));
+    } else {
+        ggml_build_forward_expand(gf, ggml_cpy(ctx,
+            ggml_reshape_1d(ctx, new_state, rec_slot_floats), rec_dst));
+    }
 
     // ── 7. Gated RMSNorm ─────────────────────────────────────────────────────
 
@@ -243,11 +281,12 @@ DeltaNetLayer::DeltaNetLayer(
     ggml_tensor*   w_norm,
     ggml_tensor*   w_out,
     DeltaNetState* dn_state,
-    const Hparams& hp)
+    const Hparams& hp,
+    const DeltaNetShape& shape)
     : w_qkv_(w_qkv), w_gate_(w_gate), w_beta_(w_beta), w_a_(w_a)
     , w_dt_bias_(w_dt_bias), w_a_log_(w_a_log)
     , w_conv_(w_conv), w_norm_(w_norm), w_out_(w_out)
-    , dn_state_(dn_state), hp_(hp)
+    , shape_(shape), dn_state_(dn_state), hp_(hp)
 {}
 
 ggml_tensor* DeltaNetLayer::build(
@@ -287,7 +326,7 @@ ggml_tensor* DeltaNetLayer::build_prefill(
         n_embd, hp_.d_inner,
         hp_.head_k_dim, hp_.num_k_heads, hp_.num_v_heads, hp_.head_v_dim,
         hp_.conv_channels, hp_.conv_kernel, hp_.rms_norm_eps,
-        static_cast<int>(dn_idx), hp_.out_gate);
+        static_cast<int>(dn_idx), hp_.out_gate, shape_);
 }
 
 ggml_tensor* DeltaNetLayer::build_decode(

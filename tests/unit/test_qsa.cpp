@@ -148,3 +148,50 @@ TEST(Qsa, AllBlocksSelectedIsDenseCausalAttention) {
     ggml_backend_free(be);
     ggml_free(ctx);
 }
+
+// The mask ops of the selection stay at the minimum: the tail mask arrives as
+// an F32 input (no cast in), the visibility of a picked block is one clamp
+// (min(score, 0): a visible score is >= 0, an invisible one -inf, which is what
+// log(clamp(score + 1, 0, 1)) gave), the row list is not copied when the concat
+// already made it contiguous, and one cast to F16 feeds the attention. Each is
+// one kernel dispatch per layer per decode step.
+TEST(Qsa, SelectionMaskUsesTheFewestOps) {
+    std::vector<uint32_t> slot(kT, 0), row(kT);
+    for (int t = 0; t < kT; ++t) row[t] = t;
+    QsaStepPlan plan = make_qsa_plan(slot, row, kCtx, kPool, /*top_blocks=*/512, /*n_pos=*/1);
+    ASSERT_GT(plan.n_pool, 0u);
+
+    ggml_init_params p{ 2048 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context* ctx = ggml_init(p);
+    auto t2 = [&](int a, int b) { return ggml_new_tensor_2d(ctx, GGML_TYPE_F32, a, b); };
+    auto t1 = [&](int a) { return ggml_new_tensor_1d(ctx, GGML_TYPE_F32, a); };
+    ggml_tensor* x = t2(kE, kT);
+    QsaAttnWeights qw{t2(kE, 2 * kH * kD), t1(kD), t2(kE, kHkv * kD), t1(kD), t2(kE, kHkv * kD), t2(kH * kD, kE),
+                      t2(kE, kHi * kDi), t2(kE, kDi), t1(kDi), t1(kDi)};
+    ggml_tensor* kv_k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kHkv * kD, kCtx, 1);
+    ggml_tensor* kv_v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kHkv * kD, kCtx, 1);
+    ggml_tensor* ix_k = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kDi, kCtx, 1);
+    ggml_tensor* ix_v = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kDi, kCtx, 1);
+    ggml_tensor* pos  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kT);
+    ggml_cgraph* gf = ggml_new_graph(ctx);
+    const QsaPlanTensors pt = build_qsa_plan_tensors(ctx, gf, plan);
+    EXPECT_EQ(pt.tail_mask->type, GGML_TYPE_F32);
+    const QsaAttnParams hp{kD, kH, kHkv, kD, kHi, kDi, 10000.0f, kCtx, kEps, MRopeSections{}};
+    ggml_tensor* out = build_qsa_attention(ctx, gf, x, qw, hp, kv_k, kv_v, ix_k, ix_v, pt, pos, 0);
+    ggml_build_forward_expand(gf, out);
+
+    int n_log = 0, n_clamp = 0, n_cpy = 0;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        const ggml_tensor* n = ggml_graph_node(gf, i);
+        n_log   += n->op == GGML_OP_LOG;
+        n_clamp += n->op == GGML_OP_CLAMP;
+        n_cpy   += n->op == GGML_OP_CPY;
+    }
+    EXPECT_EQ(n_log, 0);
+    EXPECT_EQ(n_clamp, 1);
+    EXPECT_EQ(n_cpy, 1);                 // the F32 -> F16 mask for flash attention, nothing else
+    ggml_tensor* rows = ggml_graph_get_tensor(gf, "qsa_rows.0");
+    ASSERT_NE(rows, nullptr);
+    EXPECT_NE(rows->op, GGML_OP_CONT);   // the concat result itself, not a copy of it
+    ggml_free(ctx);
+}

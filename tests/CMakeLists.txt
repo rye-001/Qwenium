@@ -173,6 +173,18 @@ target_link_libraries(logits-dump PRIVATE
     ggml
 )
 
+# Teacher-forced logits of a text at every position (two builds that are not
+# bit-identical are compared on top-1 agreement and KL; see the file header).
+add_executable(tf-logits-dump
+    diff/tf_logits_dump.cpp
+)
+target_link_libraries(tf-logits-dump PRIVATE
+    qinf-orchestration
+    qinf-models
+    qinf-engine
+    ggml
+)
+
 # Define the standalone order management test (Non-GTest)
 add_executable(order-mngmt-test
     integration/test_order_management_generation.cpp

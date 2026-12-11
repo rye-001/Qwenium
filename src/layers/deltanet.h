@@ -41,6 +41,25 @@ struct ggml_cgraph;
 //             baked in.
 enum class DeltaNetOutGate { Silu, Sigmoid };
 
+// Opt-in graph shapes that cut kernel dispatches (Qwen4 only; every other
+// recipe passes the default and keeps its graph byte for byte).
+//   w_qkvz / w_ba — the merged [n_embd, qkv + z] and [n_embd, beta + alpha]
+//     projection tensors. When set AND the pass has one token, qkv and z come
+//     from one matmul and beta and alpha from another, each split by views,
+//     instead of four matmuls. One token only: the views of a multi-token
+//     output are not contiguous and the reshapes downstream need contiguity,
+//     so prefill keeps the four-matmul graph. The per-row result of a matmul
+//     does not depend on how many rows it has, so the numbers are unchanged.
+//   state_view_cpy — write the new recurrent state with a copy whose source is
+//     the plain view of the gated_delta_net result, which is the shape the
+//     Metal backend fuses into GATED_DELTA_NET (the kernel then writes the
+//     cache directly, and the 2 MB scratch copy per layer disappears).
+struct DeltaNetShape {
+    ggml_tensor* w_qkvz = nullptr;
+    ggml_tensor* w_ba   = nullptr;
+    bool         state_view_cpy = false;
+};
+
 // ── Free function (internal / legacy call sites) ──────────────────────────────
 
 // Build the full GatedDeltaNet subgraph for one layer, single-slot prefill.
@@ -74,7 +93,8 @@ ggml_tensor* build_deltanet_layer(
     int             conv_kernel,
     float           rms_norm_eps,
     int             il,           // physical layer index (for tensor naming)
-    DeltaNetOutGate out_gate = DeltaNetOutGate::Silu);
+    DeltaNetOutGate out_gate = DeltaNetOutGate::Silu,
+    const DeltaNetShape& shape = DeltaNetShape{});
 
 // ── DeltaNetLayer class (canonical Phase 3 interface) ────────────────────────
 
@@ -105,7 +125,8 @@ public:
         ggml_tensor*   w_norm,
         ggml_tensor*   w_out,
         DeltaNetState* dn_state,
-        const Hparams& hp);
+        const Hparams& hp,
+        const DeltaNetShape& shape = DeltaNetShape{});
 
     // Args for Phase::Prefill — single slot, multiple tokens.
     struct PrefillArgs {
@@ -138,6 +159,7 @@ private:
     ggml_tensor*   w_conv_;
     ggml_tensor*   w_norm_;
     ggml_tensor*   w_out_;
+    DeltaNetShape  shape_;
     DeltaNetState* dn_state_;
     Hparams        hp_;
 

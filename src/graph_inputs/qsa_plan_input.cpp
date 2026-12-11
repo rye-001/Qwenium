@@ -82,7 +82,7 @@ QsaStepPlan make_qsa_plan(const std::vector<uint32_t>& slot_of,
 
     p.pool_mask.assign(static_cast<size_t>(p.n_pool) * T, drop);
     p.tail_rows.assign(static_cast<size_t>(p.tail_len) * T, 0);
-    p.tail_mask.assign(static_cast<size_t>(p.tail_len) * T, drop);
+    p.tail_mask.assign(static_cast<size_t>(p.tail_len) * T, -INFINITY);
     for (uint32_t t = 0; t < T; ++t) {
         const uint32_t s = slot_of[t], r = row_of[t];
         const uint32_t nv = (r + 1) / kpool;                 // visible complete blocks
@@ -90,7 +90,7 @@ QsaStepPlan make_qsa_plan(const std::vector<uint32_t>& slot_of,
         const uint32_t n_tail = (r + 1) % kpool;             // own partial block, incl. the token
         for (uint32_t k = 0; k < p.tail_len; ++k) {
             const size_t i = static_cast<size_t>(t) * p.tail_len + k;
-            if (k < n_tail) { p.tail_rows[i] = static_cast<int32_t>(abs_row(s, r - k)); p.tail_mask[i] = keep; }
+            if (k < n_tail) { p.tail_rows[i] = static_cast<int32_t>(abs_row(s, r - k)); p.tail_mask[i] = 0.0f; }
             else            { p.tail_rows[i] = static_cast<int32_t>(abs_row(s, r)); }   // a valid row, masked
         }
     }
@@ -110,7 +110,7 @@ void QsaPlanInput::set_input(const StepContext& step)
     const QsaStepPlan& p = plan_;
     put("qsa_step_rows",    GGML_TYPE_I64, p.step_rows.data(),    p.step_rows.size() * 8);
     put("qsa_tail_rows",    GGML_TYPE_I32, p.tail_rows.data(),    p.tail_rows.size() * 4);
-    put("qsa_tail_mask",    GGML_TYPE_F16, p.tail_mask.data(),    p.tail_mask.size() * 2);
+    put("qsa_tail_mask",    GGML_TYPE_F32, p.tail_mask.data(),    p.tail_mask.size() * 4);
     if (p.n_new > 0) {
         put("qsa_new_members", GGML_TYPE_I32, p.new_members.data(), p.new_members.size() * 4);
         put("qsa_new_rep",     GGML_TYPE_I64, p.new_rep.data(),     p.new_rep.size() * 8);
