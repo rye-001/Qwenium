@@ -326,7 +326,7 @@ Every directory in `src/` is concept-named; each module's unit test lives at
 | `src/models/` | Recipes + registry | one file per family (`qwen3`, `qwen35`, `qwen36`, `qwen4`, `gemma1`–`gemma4`, and the encoder `gemma_embedding2`), `i_embedding_output` (the embedding capability: build per-token vectors, report the pooling — §6), `model_registry` (GGUF arch string → factory + tensor-inventory validator), `forward_pass_base` (the recipe interface plus the graph scaffolding recipes share: embed, output head, the Seam B image splice, decode masks and Gemma's per-window prefill masks — each of which builds nodes *and* declares the typed input they consume; per-step arming lives here too. Context and run-time policy were extracted out to `graph_arena` / `decode_policy`), `i_image_embeddable` (Seam B, §7 — implemented by `gemma3`, `gemma4`, `qwen36`, `qwen35`, and the encoder `gemma_embedding2`), `graph_arena` (the per-pass ggml context + metadata buffer, held not inherited), `decode_policy` (the pass's run-time policy as one value; its defaults are the byte-reproducible path), `qwen35_family` (what the two Qwen 3.5-family hybrids share: typed-input declarations and the layer body, with the FFN as a parameter. Since 2026-12-05 (D1) its two blocks are public on their own, without the residual wiring — `build_qwen35_mixer_{prefill,decode}` (DeltaNet or gated attention) and `build_qwen35_ffn` — so a recipe that wires the residual differently, Qwen4's hyper-connections, runs the same blocks; the plain layer calls them in the same node order, gated byte-identical on Qwen 3.5-0.8B, Qwen 3.6 35B-A3B and gemma-3-1b), `i_mtp_draftable` (MTP/NextN draft capability — qwen36 only; see §5; qwen35 binds NextN weights when the GGUF carries a head, e.g. Qwen 3.8, but does not yet draft from it) |
 | `src/graph_inputs/` | Typed graph inputs — named tensors a recipe declares and a setter fills at run time | `tokens`, `positions`, `mrope_positions` (4 components/token, component-major — Qwen 3.5 family), `attn_mask` (causal/sliding/bidi-span), `bidirectional_mask` (an encoder's: open, or a band |q − k| ≤ radius), `sparse_head`, `output_ids`, `image_embeddings`, `gather_indices`, `qsa_plan` (Qwen4: the per-step QSA block tables — absolute rows, blocks to pool, visible-block mask, tail rows; row lists padded to 256), `ngram_rows` (Qwen4: records the step's tokens at their KV rows in a per-slot `NgramHistory`, then hashes each token with its two predecessors into 16 table rows — llama.cpp's rule) |
 | `src/state/` | What persists across tokens | `kv_cache_simple` (append semantics, O(1) truncate, per-slot batch axis, cross-layer KV sharing), `recurrent_state` + `deltanet_state` (overwrite semantics, checkpoint/restore), `token_sequence_section` |
-| `src/sampling/` | Decode-time algorithms | `sampling` (greedy/temperature+top-k/top-p/rep-penalty, sparse variants), `grammar_vocab` (GBNF engine, §8), `token-trie` (candidate narrowing), `speculative` + `draft_source` (draft-source seam: `IDraftSource`) + `prompt_lookup` (PLD) + `suffix_decoding` (SuffixDecoding: session-scoped, adaptive-length lookup, §5), `sampling_snapshot` |
+| `src/sampling/` | Decode-time algorithms | `sampling` (greedy/temperature+top-k/top-p/min-p/rep-penalty, sparse variants), `sampling_defaults` (request > GGUF `general.sampling.*` > built-in fallback, pure; §6), `grammar_vocab` (GBNF engine, §8), `token-trie` (candidate narrowing), `speculative` + `draft_source` (draft-source seam: `IDraftSource`) + `prompt_lookup` (PLD) + `suffix_decoding` (SuffixDecoding: session-scoped, adaptive-length lookup, §5), `sampling_snapshot` |
 | `src/loader/` | GGUF → live model | `gguf_loader` (mmap + metadata; reads **split GGUFs** — a first shard declaring `split.count` N pulls in its `-0000i-of-N` siblings and merges their tensor tables, `TensorMetadata::split_idx` saying which file, 2026-12-05; and the three fail-loud gates: tensor **type** — is every ggml type id one this build knows, checked at parse because `ggml_type_size`'s own bounds check is a plain `assert` that Release removes; **architecture** — is `general.architecture` in the registry allow-list; **inventory** — does the file carry every tensor the recipe needs, correctly shaped), `tokenizer` (a `gemma4` vocabulary merges by **rank** in its merges list, as llama.cpp does — every Gemma 4 score is -1000; until 2026-10-07 it merged by score and mis-split common words, " result" → " re"+"su"+"lt"; a `qwen4` pre-tokenizer is Qwen 3.5 segmentation plus llama.cpp's `ignore_merges` — a pre-token that is already a vocab entry is one id, no BPE), `chat_template` (per-family prompt rendering; Qwen4 has its own, `Qwen4ChatTemplate` — the effort system turn and a generation prompt that opens `<think>`, so `opens_reasoning()` tells the server the reply starts inside its reasoning), `tool_format` (a tool request rendered in the checkpoint's own trained format. There are three dialects: hermes-json for Qwen3, qwen-xml for Qwen3.5/3.6/3.8 and Qwen4, and gemma4. Qwen4 keeps qwen-xml's call body — so its parser and grammar — but not the turn structure, so it is its own renderer, `Qwen4ToolFormat`, 2026-12-06. The format is chosen by the sha256 of the GGUF's chat template; only the 9 measured templates have one, each gated byte for byte against Hugging Face's renderer. It also parses the model's reply back into calls, typing Qwen-XML values by the schema and checking each call against the schema's top level; a failure throws `ToolCallError`. These are P1 and P2 of `docs/plan-tool-calling.md`, and P3 wired both into the chat route, §6. It is the reason `qinf-loader` links nlohmann_json), `channel_filter` (Gemma 4 thought/answer channel split), `multimodal_check`, `gguf_value` (generic GGUF scalar/array KV bag), `platform` (mmap wrapper) |
 | `src/engine/` | The loaded model, and the orchestration of one step over it | `model` (owns weights/backend/scheduler; the load path), `decode_plan`/`decode_step` (batched decode orchestration), `decode_graph_cache` (opt-in persistent decode graph — reuse one built+allocated graph across steps on a dedicated scheduler, §5), `multimodal_prefill`, `readout` (one prefill or decode step with what a client reads back — taps, logits, MoE routing — every override scoped to the call; the client seam, §6), `worst_case_reserve` (size the scheduler once for the deepest decode batch and the largest prefill — one copy for every server), `embed` (one embedding: frame BOS/EOS, run an `IEmbeddingOutput` recipe, pool, L2-normalise; an `EmbedInput` can carry one image span armed through Seam B — §6), `graph_compute` (the one place a compute status is checked — fail-loud on backend failure) |
 | `src/vision/` | Image → soft tokens (§7) | `i_vision_encoder` (Seam A), `siglip_encoder` (Gemma 3, 27-layer ViT), `gemma4uv_encoder` (Gemma 4, blockless), `qwen3vl_encoder` (Qwen 3.5 family, ViT + 2×2 merger, in-ViT M-RoPE), `gemma4v_encoder` (EmbeddingGemma-2's ViT: Gemma blocks, 2-D learned positions + 2-D RoPE, 3×3 pool), `vision_profile` (projector → encoder+recipe dispatch), `image_preprocess` (preprocessing recipes; a `resample` parameter: align-corners bilinear by default, Pillow bicubic for gemma4v), `vision_loader` (4 projectors: `gemma3`, `gemma4uv`, `gemma4v` — vision tensors only, its audio tower is never loaded — and `qwen3vl_merger`), `vision_model`, `bitmap` |
@@ -454,7 +454,9 @@ applies repetition penalty, temperature/top-k/top-p (or argmax), constrained
 by the grammar mask if one is active. **Greedy means argmax**: `GreedySampler`
 applies no repetition penalty unless a caller passes one explicitly, so
 temperature 0 is the model's actual argmax — the precondition for §1's
-byte-reproducible-greedy-decode claim. It defaulted to a 1.2 penalty until
+byte-reproducible-greedy-decode claim (on the server, greedy now needs
+`temperature: 0` on a model whose GGUF recommends sampling — see §6, *Sampling
+defaults*). It defaulted to a 1.2 penalty until
 2026-08, which silently steered every temperature-0 generation and was the
 sole cause of an apparent forward-pass divergence from llama.cpp and HF that
 did not exist
@@ -619,8 +621,35 @@ fail-loud rejection of oversized prompts; on stop (SIGTERM / SIGINT) every
 in-flight and queued request ends with a 503 "server is shutting down", and a
 submit after stop is refused the same way. The port is bound before the model
 loads, without `SO_REUSEPORT`, so a busy port is a fail-loud exit naming it,
-not a second listener. Per-slot sampler state (temperature,
-seed) and per-slot GBNF grammar are honored on the server path.
+not a second listener. Per-slot sampler state (temperature, top_k, top_p,
+min_p, repetition_penalty, seed) and per-slot GBNF grammar are honored on the
+server path.
+
+**Sampling defaults (2026-12-11).** A chat or completions request that leaves a
+sampling field out gets, per field and independently: its own value, then the
+GGUF's recommended value, then the built-in (`sampling/sampling_defaults`, pure
+and unit-tested). The GGUF values are the optional keys
+`general.sampling.temp` / `top_k` / `top_p` / `min_p` (what llama.cpp's
+converter writes and its server adopts), read once at load from `raw_kv`; a key
+of the wrong type fails the load (the loader refuses a FLOAT64/UINT64 value
+rather than skip it into "absent"). Built-ins: temperature 0 (greedy), top_k
+40, top_p 0.95, min_p 0.05 (llama.cpp's), repetition_penalty 1 (off; the old
+hidden 1.1 is gone). An explicit `temperature: 0` is always greedy, and a model
+with no sampling keys still decodes greedily when temperature is absent. Why: Qwen
+advises against greedy decoding (it loops — a 14.6 K-token runaway was seen), and
+Qwen Code leaves `temperature` out of its main-turn requests, so the server's
+default *is* the agent's sampling. **This changed the contract** (greedy-by-
+default → model-recommended on Qwen4, Qwen3.6, Gemma 4, which carry the keys);
+`--no-gguf-sampling` restores greedy-when-absent and drops min_p to 0, keeping
+the repetition-penalty change. The startup line `Sampling defaults: source=gguf
+temp=… top_k=… top_p=… min_p=…` (or `source=builtin`) and the per-request
+`--request-trace` fields (`temperature`, `top_k`, `top_p`, `min_p`) show what
+was really used. Caveats: min_p/top_p run on the temperature-scaled
+distribution (llama.cpp applies temperature last — identical at the recommended
+temperature 1.0); the decode loop passes the sampler no token history, so a
+request `repetition_penalty` acts only on the first generated token; and with
+`--speculative`, drafts are accepted against the argmax, so a sampled slot is
+sampled only at the first token of each speculative step.
 
 **Runaway guard (`--no-repetition-guard` turns it off; 2026-12-10).** Qwen
 Code sends `max_tokens` 32768–64000, so a generation that falls into a loop
@@ -801,7 +830,8 @@ JSON line per finished request, without content: how the prompt was served
 `conversational`, `image`, `system-prefix-cache`), tokens reused, the closest
 cached prefix on a miss, queue / prefill / total milliseconds, finish reason,
 and the prompt as FNV-1a hashes of every 256-token prefix plus the positions
-of stop tokens (message ends). Equal k-th hashes mean two prompts agree on
+of stop tokens (message ends), and the sampling the request really used
+(`temperature`, `top_k`, `top_p`, `min_p`, after the GGUF defaults). Equal k-th hashes mean two prompts agree on
 their first (k+1)·256 tokens, so a week of agent traffic can be replayed
 offline (repeats, where edits land, what more checkpoints or an SSD prefix
 store would save) without storing the client's work. Written from
@@ -1205,8 +1235,8 @@ shape — `input` a string or an array of up to 2048 strings, `encoding_format`
 default), `usage.prompt_tokens` — plus `/health` and `/v1/models` (id = the
 file name). The generation routes are not registered, and every generation-only
 flag (caches, `--conversational`, `--speculative`, `--kv-type`, `--slots`,
-`--token-log`, `--request-trace`, `--no-repetition-guard`, `--no-slot-fork`)
-is refused before the load.
+`--token-log`, `--request-trace`, `--no-repetition-guard`, `--no-gguf-sampling`,
+`--no-slot-fork`) is refused before the load.
 
 **Images (2026-10-16):** `--mmproj` with `--embed` loads the model's
 gemma4v image tower. The tower is refused unless it is gemma4v and the recipe

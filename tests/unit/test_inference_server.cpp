@@ -809,6 +809,11 @@ TEST(RequestTrace, OneLinePerFinishedRequestWithoutContent) {
     auto r = std::make_shared<qinf::InferenceRequest>();
     r->prompt = "secret prompt text";
     r->max_tokens = 16;
+    // What the route resolved (request > GGUF > built-in): the trace records it.
+    r->temperature = 1.0f;
+    r->top_k = 20;
+    r->top_p = 0.95f;
+    r->min_p = 0.05f;
     ASSERT_TRUE(s.submit(r));
     while (r->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {}
     s.stop();
@@ -823,6 +828,8 @@ TEST(RequestTrace, OneLinePerFinishedRequestWithoutContent) {
     EXPECT_NE(line.find("\"prompt\":4,"), std::string::npos) << line;
     EXPECT_NE(line.find("\"generated\":2,"), std::string::npos) << line;
     EXPECT_NE(line.find("\"stop_positions\":[1]"), std::string::npos) << line;
+    EXPECT_NE(line.find("\"temperature\":1,\"top_k\":20,\"top_p\":0.95,\"min_p\":0.05,"),
+              std::string::npos) << line;
     EXPECT_NE(line.find("\"prefix_hashes\":[]"), std::string::npos) << line;  // < 1 block
     EXPECT_EQ(line.find("secret"), std::string::npos);
     EXPECT_EQ(line.find("[11,"), std::string::npos);  // no token ids

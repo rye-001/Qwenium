@@ -19,6 +19,7 @@
 #include <iostream>
 #include <algorithm>
 #include <ctime>
+#include <cstdio>
 
 namespace qinf {
 
@@ -111,12 +112,17 @@ struct InferenceRequest {
     int max_tokens = 256;
     // Sampling controls (per request → built into a per-slot sampler at assign
     // time). temperature 0 => greedy (deterministic argmax, byte-identical to the
-    // pre-sampling server). temperature > 0 => TemperatureSampler with top_k/top_p
-    // nucleus sampling; `seed` >= 0 makes that draw stream reproducible (OpenAI
-    // `seed`), < 0 leaves it random_device-seeded.
+    // pre-sampling server). temperature > 0 => TemperatureSampler with
+    // top_k/top_p/min_p; `seed` >= 0 makes that draw stream reproducible (OpenAI
+    // `seed`), < 0 leaves it random_device-seeded. The routes fill these from the
+    // body through sampling/sampling_defaults.h (request, then the GGUF's
+    // recommended values, then these struct defaults), so what a request really
+    // used is what is stored here and what the request trace records.
     float temperature = 0.0f;  // 0 = greedy
     float top_p = 0.95f;       // nucleus cutoff (temperature path only)
     int   top_k = 40;          // top-k cutoff (temperature path only)
+    float min_p = 0.0f;        // keep p >= min_p * p_max; 0 = off (temperature path only)
+    float repetition_penalty = 1.0f;  // 1 = off
     long long seed = -1;       // >=0 => reproducible; <0 => non-deterministic
     // Optional GBNF grammar for constrained (structured) output. Empty => no
     // constraint. When set (text requests only), the slot's sampler masks logits
@@ -822,10 +828,20 @@ public:
         int max_tokens = 0, generated = 0;
         long long queue_ms = 0, prefill_ms = 0, total_ms = 0;
         bool grammar = false;
+        // The sampling the request really used (after GGUF defaults).
+        float temperature = 0.0f, top_p = 0.95f, min_p = 0.0f;
+        int top_k = 40;
         std::vector<uint64_t> prefix_hashes;
         uint64_t prompt_hash = 0;
         std::vector<size_t> stop_positions;
     };
+
+    // Shortest round-trip-ish decimal for a JSON number ("0.95", not "0.949999988").
+    static std::string trace_float(float v) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%g", static_cast<double>(v));
+        return buf;
+    }
 
     static std::string format_trace_line(const TraceLine& t) {
         auto hex = [](uint64_t v) {
@@ -850,6 +866,10 @@ public:
             ",\"prefill_ms\":" + std::to_string(t.prefill_ms) +
             ",\"total_ms\":" + std::to_string(t.total_ms) +
             ",\"grammar\":" + (t.grammar ? "true" : "false") +
+            ",\"temperature\":" + trace_float(t.temperature) +
+            ",\"top_k\":" + std::to_string(t.top_k) +
+            ",\"top_p\":" + trace_float(t.top_p) +
+            ",\"min_p\":" + trace_float(t.min_p) +
             ",\"block\":" + std::to_string(kTraceBlock) +
             ",\"prompt_hash\":\"" + hex(t.prompt_hash) + "\"" +
             ",\"prefix_hashes\":[";
@@ -1944,6 +1964,10 @@ private:
         const bool prefilled = req->trace.prefilled_at.time_since_epoch().count() != 0;
         t.prefill_ms = (started && prefilled) ? ms(req->trace.prefilled_at - req->started_at) : 0;
         t.grammar = !req->grammar.empty();
+        t.temperature = req->temperature;
+        t.top_k = req->top_k;
+        t.top_p = req->top_p;
+        t.min_p = req->min_p;
         t.prefix_hashes = prefix_block_hashes(context_tokens, pn, kTraceBlock);
         t.prompt_hash = prompt_hash(context_tokens, pn);
         if (is_stop_token_)

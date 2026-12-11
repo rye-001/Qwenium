@@ -133,6 +133,17 @@ target_link_libraries(sampling-tests PRIVATE
 target_compile_features(sampling-tests PRIVATE cxx_std_17)
 gtest_discover_tests(sampling-tests)
 
+# Request > GGUF-recommended > built-in sampling fallback. Pure (no model).
+add_executable(sampling-defaults-tests
+    unit/test_sampling_defaults.cpp
+)
+target_link_libraries(sampling-defaults-tests PRIVATE
+    GTest::gtest_main
+    sampling
+)
+target_compile_features(sampling-defaults-tests PRIVATE cxx_std_17)
+gtest_discover_tests(sampling-defaults-tests)
+
 # Define the integration test executable
 add_executable(integration-tests
     integration/test_e2e_generation.cpp

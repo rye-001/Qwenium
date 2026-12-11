@@ -1,6 +1,7 @@
 # Sampling Library
 add_library(sampling STATIC
     sampling.cpp
+    sampling_defaults.cpp
     grammar_vocab.cpp
     token_trie.cpp
     sampling_snapshot.cpp

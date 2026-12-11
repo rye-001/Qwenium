@@ -28,6 +28,7 @@
 #include "loader/chat_template.h"
 #include "loader/channel_filter.h"
 #include "sampling/sampling.h"
+#include "sampling/sampling_defaults.h"  // request > GGUF > built-in sampling fallback
 #include "sampling/grammar_vocab.h"  // GBNF constrained output (per-slot grammar)
 
 // Vision (image input on /v1/chat/completions). The whole image pipeline lives
@@ -179,7 +180,8 @@ public:
                           const std::string& image_embed_cache_dir = "",
                           const std::string& image_prefix_cache_dir = "",
                           const std::string& prefix_cache_dir = "",
-                          ggml_type kv_type = GGML_TYPE_F32)
+                          ggml_type kv_type = GGML_TYPE_F32,
+                          bool gguf_sampling = true)
         : max_ctx_per_slot_(max_ctx_per_slot),
           max_slots_(max_slots < 1 ? 1 : (max_slots > MAX_SLOTS ? MAX_SLOTS : max_slots)),
           kv_type_(kv_type) {
@@ -194,6 +196,21 @@ public:
         // image-placeholder tokens instead of refusing it as multimodal-only
         // (mirrors the CLI; harmless for a text export, which still loads as text).
         model_.load_metadata(model_path, /*allow_multimodal=*/!mmproj_path.empty());
+
+        // What a request that leaves a sampling field out gets: the GGUF's
+        // recommended values (general.sampling.*), else the built-ins. A key of
+        // the wrong type is a fail-loud load error (GGUFKVBag names key,
+        // expected type and actual type).
+        {
+            const GGUFKVBag& kv = model_.get_metadata().raw_kv;
+            qinf::GgufSampling g;
+            g.temperature = kv.get_float_opt("general.sampling.temp");
+            g.top_k       = kv.get_int32_opt("general.sampling.top_k");
+            g.top_p       = kv.get_float_opt("general.sampling.top_p");
+            g.min_p       = kv.get_float_opt("general.sampling.min_p");
+            sampling_defaults_ = qinf::make_sampling_defaults(g, gguf_sampling);
+            std::cout << "Sampling defaults: " << sampling_defaults_.describe() << std::endl;
+        }
 
         model_.load_tensors();
 
@@ -646,6 +663,7 @@ public:
     }
     
     int max_ctx_per_slot() const { return max_ctx_per_slot_; }
+    const qinf::SamplingDefaults& sampling_defaults() const { return sampling_defaults_; }
     int max_slots() const { return max_slots_; }
     const ChatTemplate* chat_template() const { return chat_template_; }
 
@@ -720,17 +738,20 @@ private:
     // Runs on the inference thread before this slot's prefill (no model_mutex_
     // needed: pure object construction, single-threaded with all sampling).
     void prepare_slot(int slot_id, const qinf::InferenceRequest& req) {
-        // Sampler from temperature/top_p/seed.
+        // Sampler from temperature/top_k/top_p/min_p/seed. The repetition
+        // penalty is the request's own (default 1 = off). NB: the server's
+        // decode loop passes no token history to sample(), so a penalty acts
+        // only on the first generated token (over the last 64 prompt tokens).
         std::unique_ptr<qinf::Sampler> sampler;
         if (req.temperature > 0.0f) {
             auto ts = std::make_unique<qinf::TemperatureSampler>(
-                req.temperature, /*repetition_penalty=*/1.1f,
-                /*repetition_lookback=*/64, req.top_k, req.top_p);
+                req.temperature, req.repetition_penalty,
+                /*repetition_lookback=*/64, req.top_k, req.top_p, req.min_p);
             if (req.seed >= 0)
                 ts->seed(static_cast<uint32_t>(req.seed));
             sampler = std::move(ts);
         } else {
-            sampler = std::make_unique<qinf::GreedySampler>();
+            sampler = std::make_unique<qinf::GreedySampler>(req.repetition_penalty);
         }
 
         // Optional GBNF grammar for constrained output (text requests only).
@@ -1199,6 +1220,7 @@ private:
     const qinf::tools::ToolFormat* tool_format_ = nullptr;  // by the GGUF template's hash; null = no tools
     std::string tool_template_sha16_;
     int max_ctx_per_slot_;
+    qinf::SamplingDefaults sampling_defaults_;  // set once at load; read by the routes
     int max_slots_;
 
     // Vision (image input). Null for a text-only server; non-null after a
@@ -1366,6 +1388,51 @@ static std::optional<bool> extract_enable_thinking(const json& body) {
 // =============================================================================
 // HTTP Routes
 // =============================================================================
+// A body field that is absent or null counts as left out (nullopt); a present
+// field of the wrong type throws std::invalid_argument naming it.
+static std::optional<float> body_opt_float(const json& body, const char* key) {
+    const auto it = body.find(key);
+    if (it == body.end() || it->is_null()) return std::nullopt;
+    if (!it->is_number())
+        throw std::invalid_argument(std::string("parameter '") + key +
+                                    "': expected a number, actual " + it->dump());
+    return it->get<float>();
+}
+static std::optional<int> body_opt_int(const json& body, const char* key) {
+    const auto it = body.find(key);
+    if (it == body.end() || it->is_null()) return std::nullopt;
+    if (!it->is_number())
+        throw std::invalid_argument(std::string("parameter '") + key +
+                                    "': expected a number, actual " + it->dump());
+    return it->get<int>();
+}
+
+// Fill req's sampling fields from the body: request > GGUF > built-in. On a bad
+// value, answers 400 naming the parameter, the expected range and the actual
+// value, and returns false.
+static bool apply_sampling(const json& body, const qinf::SamplingDefaults& defaults,
+                           qinf::InferenceRequest& req, httplib::Response& res) {
+    try {
+        qinf::SamplingOverrides o;
+        o.temperature        = body_opt_float(body, "temperature");
+        o.top_k              = body_opt_int(body, "top_k");
+        o.top_p              = body_opt_float(body, "top_p");
+        o.min_p              = body_opt_float(body, "min_p");
+        o.repetition_penalty = body_opt_float(body, "repetition_penalty");
+        const qinf::SamplingParams p = qinf::resolve_sampling(o, defaults);
+        req.temperature        = p.temperature;
+        req.top_k              = p.top_k;
+        req.top_p              = p.top_p;
+        req.min_p              = p.min_p;
+        req.repetition_penalty = p.repetition_penalty;
+        return true;
+    } catch (const std::invalid_argument& e) {
+        res.status = 400;
+        res.set_content(json({{"error", e.what()}}).dump(), "application/json");
+        return false;
+    }
+}
+
 void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, QweniumServerIntegration& integration) {
 
     // Health check
@@ -1408,12 +1475,12 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
         auto inf_req = std::make_shared<qinf::InferenceRequest>();
         inf_req->prompt = prompt;
         inf_req->max_tokens = body.value("max_tokens", 256);
-        inf_req->temperature = body.value("temperature", 0.0f);
-        // Sampling controls (honored only when temperature > 0). Absent fields
-        // keep the request struct's defaults. `seed` (OpenAI) makes a stochastic
-        // run reproducible; omit for non-deterministic sampling.
-        inf_req->top_p = body.value("top_p", inf_req->top_p);
-        inf_req->top_k = body.value("top_k", inf_req->top_k);
+        // Sampling controls: an absent (or null) field falls back to the GGUF's
+        // recommended value, then the built-in (sampling_defaults.h). An
+        // explicit temperature 0 is greedy. top_k/top_p/min_p are honored only
+        // when temperature > 0. `seed` (OpenAI) makes a stochastic run
+        // reproducible; omit for non-deterministic sampling.
+        if (!apply_sampling(body, integration.sampling_defaults(), *inf_req, res)) return;
         inf_req->seed  = body.value("seed", static_cast<long long>(-1));
         // Optional GBNF grammar for constrained (structured) output.
         inf_req->grammar = body.value("grammar", "");
@@ -1756,12 +1823,12 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
         // absent/empty stays stateless. The engine rejects it fail-loud unless
         // the server enabled the mode.
         inf_req->conversation_id = body.value("conversation_id", "");
-        inf_req->temperature = body.value("temperature", 0.0f);
-        // Sampling controls (honored only when temperature > 0). Absent fields
-        // keep the request struct's defaults. `seed` (OpenAI) makes a stochastic
-        // run reproducible; omit for non-deterministic sampling.
-        inf_req->top_p = body.value("top_p", inf_req->top_p);
-        inf_req->top_k = body.value("top_k", inf_req->top_k);
+        // Sampling controls: an absent (or null) field falls back to the GGUF's
+        // recommended value, then the built-in (sampling_defaults.h). An
+        // explicit temperature 0 is greedy. top_k/top_p/min_p are honored only
+        // when temperature > 0. `seed` (OpenAI) makes a stochastic run
+        // reproducible; omit for non-deterministic sampling.
+        if (!apply_sampling(body, integration.sampling_defaults(), *inf_req, res)) return;
         inf_req->seed  = body.value("seed", static_cast<long long>(-1));
         // Optional GBNF grammar for constrained (structured) output. (A tool
         // request refuses a client grammar; its own was set above.)
@@ -2224,6 +2291,7 @@ int main(int argc, char* argv[]) {
     std::string token_log_path;          // --token-log: append token ids per completed request (off by default)
     std::string request_trace_path;      // --request-trace: append routing/timing per finished request, no content (off by default)
     bool repetition_guard = true;        // --no-repetition-guard clears it: end verbatim-loop generations early
+    bool gguf_sampling = true;           // --no-gguf-sampling clears it: ignore the GGUF's general.sampling.* defaults
     bool flash_attn = false;             // opt-in: flash attention on prefill and decode
     // --kv-type <f32|f16|q8_0|q4_0> (--kv-f16 is the kept alias). Quantized
     // types are flash-only; see state/kv_cache_simple.h.
@@ -2295,6 +2363,8 @@ int main(int argc, char* argv[]) {
             request_trace_path = argv[++i];
         } else if (arg == "--no-repetition-guard") {
             repetition_guard = false;
+        } else if (arg == "--no-gguf-sampling") {
+            gguf_sampling = false;
         } else if (arg == "--conversational") {
             conversational = true;
         } else if (arg == "--flash-attn") {
@@ -2377,6 +2447,11 @@ int main(int argc, char* argv[]) {
                          "(<=512 tokens) repeated >=8 times over >=2048 tokens ends "
                          "early with finish_reason \"length\" (logged and traced as "
                          "\"repetition\") instead of running to max_tokens\n"
+                      << "  --no-gguf-sampling        Ignore the model's recommended "
+                         "sampling (GGUF general.sampling.temp/top_k/top_p/min_p). "
+                         "By default a request that leaves a field out gets the "
+                         "GGUF's value, then the built-in; with this flag an absent "
+                         "temperature is greedy and min_p is off\n"
                       << "  --conversational          Opt-in: warm conversational "
                          "server. A conversation_id ('new' to start) retains KV "
                          "across turns and appends only the new turn (chat.cpp-grade; "
@@ -2447,6 +2522,7 @@ int main(int argc, char* argv[]) {
             {!token_log_path.empty(),         "--token-log"},
             {!request_trace_path.empty(),     "--request-trace"},
             {!repetition_guard,               "--no-repetition-guard"},
+            {!gguf_sampling,                  "--no-gguf-sampling"},
             {!slot_fork,                      "--no-slot-fork"},
             {speculative,                     "--speculative"},
             {kv_type != GGML_TYPE_F32,        "--kv-type / --kv-f16"},
@@ -2523,7 +2599,7 @@ int main(int argc, char* argv[]) {
         // Initialize model integration
         QweniumServerIntegration integration(model_path, max_ctx, max_slots, mmproj_path,
                                           image_embed_cache_dir, image_prefix_cache_dir,
-                                          prefix_cache_dir, kv_type);
+                                          prefix_cache_dir, kv_type, gguf_sampling);
         if (flash_attn && !integration.enable_flash_attn()) return 1;
         if (speculative && !integration.enable_speculative(
                 speculative_mode, pld_ngram_size, pld_max_draft,

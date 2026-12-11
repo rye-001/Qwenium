@@ -213,12 +213,14 @@ int32_t GreedySampler::sample_sparse(std::vector<float>& sparse_logits,
 // ---- TemperatureSampler ----
 
 TemperatureSampler::TemperatureSampler(float temperature, float repetition_penalty,
-                                       int repetition_lookback, int top_k, float top_p)
+                                       int repetition_lookback, int top_k, float top_p,
+                                       float min_p)
     : temperature_(temperature),
       repetition_penalty_(repetition_penalty),
       repetition_lookback_(repetition_lookback),
       top_k_(top_k),
-      top_p_(top_p)
+      top_p_(top_p),
+      min_p_(min_p)
 {
     std::random_device rd;
     gen_ = std::mt19937(rd());
@@ -297,6 +299,16 @@ int TemperatureSampler::sample(std::vector<float>& logits,
         sorted.resize(cutoff);
     }
 
+    if (min_p_ > 0.0f) {
+        // p >= min_p * p_max  <=>  logit >= logit_max + ln(min_p); `sorted` is
+        // descending, so the survivors are a prefix (sorted[0] always stays).
+        const float floor_l = sorted[0].second + logf(min_p_);
+        size_t cutoff = sorted.size();
+        for (size_t i = 1; i < sorted.size(); ++i)
+            if (sorted[i].second < floor_l) { cutoff = i; break; }
+        sorted.resize(cutoff);
+    }
+
     const float max_l = sorted[0].second;
     float sum_exp = 0.0f;
     std::vector<float> probs;
@@ -370,6 +382,16 @@ int32_t TemperatureSampler::sample_sparse(std::vector<float>& sparse_logits,
             cum += expf(sorted[i].second - max_l) / sum_exp;
             if (cum >= top_p_) { cutoff = i + 1; break; }
         }
+        sorted.resize(cutoff);
+    }
+
+    if (min_p_ > 0.0f) {
+        // p >= min_p * p_max  <=>  logit >= logit_max + ln(min_p); `sorted` is
+        // descending, so the survivors are a prefix (sorted[0] always stays).
+        const float floor_l = sorted[0].second + logf(min_p_);
+        size_t cutoff = sorted.size();
+        for (size_t i = 1; i < sorted.size(); ++i)
+            if (sorted[i].second < floor_l) { cutoff = i; break; }
         sorted.resize(cutoff);
     }
 
