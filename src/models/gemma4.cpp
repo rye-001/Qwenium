@@ -166,6 +166,8 @@ void validate_gemma4_inventory(const ModelMetadata& meta)
 
     require("token_embd.weight");
     require("output_norm.weight");
+    // Global layers' proportional-RoPE frequency factors.
+    require("rope_freqs.weight");
     // Tied embeddings — no separate output.weight.
 
     // expert_count absent (or 0) ⇒ dense variant (12B-it): single GeGLU FFN,
@@ -245,6 +247,16 @@ Gemma4ForwardPass::Gemma4ForwardPass(
         kv_cache_global_ = std::make_unique<simple_kv_cache>(
             config_.n_global_layers, context_len, max_batch_size,
             n_embd_k, n_embd_v, kv_type, kv_type, cache_backend);
+    }
+
+    // Global layers' proportional-RoPE frequency factors (one tensor shared
+    // by every global layer; validate_gemma4_inventory requires it).
+    if (config_.n_global_layers > 0) {
+        rope_freqs_ = ggml_get_tensor(model_.get_context(), "rope_freqs.weight");
+        if (!rope_freqs_)
+            throw std::runtime_error(
+                "Gemma4ForwardPass: tensor 'rope_freqs.weight': expected in the model "
+                "context for the global layers' proportional RoPE, got absent");
     }
 
     // Pre-resolve all per-block tensor pointers — string lookups on the
@@ -449,14 +461,16 @@ ggml_tensor* Gemma4ForwardPass::build_block(
     Vcur = ggml_rms_norm(arena_.ctx(), Vcur, config_.rms_norm_eps);
     set_tensor_name(gf, Vcur, "Vcur_normed", static_cast<int>(il));
 
-    // RoPE — full or pruned.  When rope_dim == head_dim (the case in
-    // 26B-A4B), Pruned and Standard produce bit-identical output.  The
-    // op is selected by build_rope_pruned regardless; the kernel's
-    // pass-through tail handles the (rope_dim < head_dim) case cleanly.
+    // RoPE. Global layers are proportional RoPE: the full 512-dim head with
+    // rope_freqs.weight as frequency factors (1 for the first 64 pairs, 1e30 =
+    // unrotated for the rest; llama.cpp gemma4 does the same). Without the
+    // factors every pair rotates and long-range attention breaks past ~2 K
+    // tokens (measured 2026-12-08). Sliding layers rotate their full head plainly.
+    ggml_tensor* freq_factors = is_global ? rope_freqs_ : nullptr;
     Qcur = build_rope_pruned(arena_.ctx(), Qcur, inp_pos, rope_dim,
-                              static_cast<int>(config_.context_len), rope_base);
+                              static_cast<int>(config_.context_len), rope_base, freq_factors);
     Kcur = build_rope_pruned(arena_.ctx(), Kcur, inp_pos, rope_dim,
-                              static_cast<int>(config_.context_len), rope_base);
+                              static_cast<int>(config_.context_len), rope_base, freq_factors);
 
     // const float kq_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
@@ -487,7 +501,8 @@ ggml_tensor* Gemma4ForwardPass::build_block(
                               /*il=*/static_cast<int>(il),
                               head_dim, head_dim, n_kv_heads,
                               /*softcap=*/0.0f,
-                              /*use_flash=*/use_flash_attn_prefill());
+                              /*use_flash=*/use_flash_attn_prefill(),
+                              /*shared_mask=*/(*phase.layer_masks)[il]);
     }
 
     cur = ggml_mul_mat(arena_.ctx(), w.attn_output, cur);
@@ -615,10 +630,13 @@ ggml_cgraph* Gemma4ForwardPass::build_prefill_graph(
     add_routing_replay_input();
     graph_inputs_.add(std::make_unique<TokensInput>());
     graph_inputs_.add(std::make_unique<PositionsInput>());
+    // One mask per distinct window (global + sliding). Both caches advance in
+    // lockstep, so one n_kv serves either layer kind.
+    std::vector<uint32_t> layer_windows(n_layers);
     for (uint32_t il = 0; il < n_layers; ++il)
-        graph_inputs_.add(std::make_unique<AttnMaskInput>(
-            "kq_mask." + std::to_string(il),
-            config_.is_global[il] ? 0u : config_.sliding_window));
+        layer_windows[il] = config_.is_global[il] ? 0u : config_.sliding_window;
+    const std::vector<ggml_tensor*> layer_masks = build_prefill_layer_masks(
+        gf, layer_windows, get_cache_pos(slot_idx) + n_tokens, n_tokens);
 
     // 2b. Image-token embedding substitution (IImageEmbeddable, Seam B — the one
     //     C3 boundary site between this recipe and the vision subsystem). The
@@ -638,7 +656,8 @@ ggml_cgraph* Gemma4ForwardPass::build_prefill_graph(
 
     // 3. Transformer stack (manual composition; build_transformer_layer
     //    can't host this — see the gemma4.h scope comment).
-    const AttnPhase prefill_phase{ /*slot_idx=*/slot_idx };
+    const AttnPhase prefill_phase{
+        /*slot_idx=*/slot_idx, /*slots=*/nullptr, /*positions=*/nullptr, &layer_masks };
     for (uint32_t il = 0; il < n_layers; ++il) {
         inpL = build_block(gf, inpL, inp_pos, il, n_tokens, prefill_phase);
         char dbg[64];

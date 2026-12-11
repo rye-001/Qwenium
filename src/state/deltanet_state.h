@@ -72,6 +72,19 @@ public:
     // Does NOT release the checkpoint; caller must call release() when done.
     void restore(CheckpointId id);
 
+    // Overwrite the live state of dst_slot (any slot, not only the one the
+    // snapshot was taken from) with the snapshot. Same rules as restore(): the
+    // checkpoint stays valid, caller releases it. A slot fork uses this to put
+    // a source slot's earlier state into a fresh slot (docs/architecture.md §6,
+    // slot fork). restore(id) == restore_into(id, the checkpoint's own slot).
+    void restore_into(CheckpointId id, uint32_t dst_slot);
+
+    // Host bytes one checkpoint holds (all layers, recurrent + conv).
+    size_t checkpoint_bytes() const {
+        return static_cast<size_t>(hp_.n_dn_layers) *
+               (rec_slot_floats_ + conv_slot_floats_) * sizeof(float);
+    }
+
     // Free the snapshot. Throws std::runtime_error on double-release or kInvalidCheckpoint.
     void release(CheckpointId id);
 

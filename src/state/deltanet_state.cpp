@@ -255,8 +255,13 @@ CheckpointId DeltaNetState::checkpoint(int seq_id) {
 
 void DeltaNetState::restore(CheckpointId id) {
     validate_checkpoint(id, "restore");
+    restore_into(id, static_cast<uint32_t>(checkpoints_[id].seq_id));
+}
+
+void DeltaNetState::restore_into(CheckpointId id, uint32_t slot) {
+    validate_checkpoint(id, "restore_into");
+    validate_slot(slot, "restore_into dst");
     const Checkpoint& cp = checkpoints_[id];
-    const uint32_t slot = static_cast<uint32_t>(cp.seq_id);
     for (uint32_t il = 0; il < hp_.n_dn_layers; ++il) {
         set_recurrent(il, slot, cp.rec[il].data());
         if (conv_slot_floats_ > 0)

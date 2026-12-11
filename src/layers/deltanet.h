@@ -41,6 +41,22 @@ struct ggml_cgraph;
 //             baked in.
 enum class DeltaNetOutGate { Silu, Sigmoid };
 
+// Merged projection tensors, present when the GGUF stores each pair as one
+// tensor (Qwen4 does; the Qwen 3.5 / 3.6 / 3.8 GGUFs store four separate
+// ones, and merging those would copy weights at load, so they leave both null).
+//   w_qkvz — [n_embd, qkv + z]
+//   w_ba   — [n_embd, beta + alpha]
+// When set AND the pass has one token, qkv and z come from one matmul and beta
+// and alpha from another, each split by views, instead of four matmuls. One
+// token only: the views of a multi-token output are not contiguous and the
+// reshapes downstream need contiguity, so prefill keeps the four-matmul graph.
+// The per-row result of a matmul does not depend on how many rows it has, so
+// the numbers are unchanged.
+struct DeltaNetShape {
+    ggml_tensor* w_qkvz = nullptr;
+    ggml_tensor* w_ba   = nullptr;
+};
+
 // ── Free function (internal / legacy call sites) ──────────────────────────────
 
 // Build the full GatedDeltaNet subgraph for one layer, single-slot prefill.
@@ -74,7 +90,8 @@ ggml_tensor* build_deltanet_layer(
     int             conv_kernel,
     float           rms_norm_eps,
     int             il,           // physical layer index (for tensor naming)
-    DeltaNetOutGate out_gate = DeltaNetOutGate::Silu);
+    DeltaNetOutGate out_gate = DeltaNetOutGate::Silu,
+    const DeltaNetShape& shape = DeltaNetShape{});
 
 // ── DeltaNetLayer class (canonical Phase 3 interface) ────────────────────────
 
@@ -105,7 +122,8 @@ public:
         ggml_tensor*   w_norm,
         ggml_tensor*   w_out,
         DeltaNetState* dn_state,
-        const Hparams& hp);
+        const Hparams& hp,
+        const DeltaNetShape& shape = DeltaNetShape{});
 
     // Args for Phase::Prefill — single slot, multiple tokens.
     struct PrefillArgs {
@@ -138,6 +156,7 @@ private:
     ggml_tensor*   w_conv_;
     ggml_tensor*   w_norm_;
     ggml_tensor*   w_out_;
+    DeltaNetShape  shape_;
     DeltaNetState* dn_state_;
     Hparams        hp_;
 

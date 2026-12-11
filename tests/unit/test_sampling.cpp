@@ -9,6 +9,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <set>
 #include <vector>
 #include <string>
 
@@ -187,4 +189,65 @@ TEST(GrammarGateTest, StartInsideIsUnconstrainedUntilTheCloser) {
     EXPECT_TRUE(s.grammar_active());
     l = favour(1);
     EXPECT_EQ(s.sample(l, {}, kVocab), 0);
+}
+
+// min_p: keep tokens with p >= min_p * p_max, after top_k/top_p, before the draw.
+// Logits {ln 10, ln 5, ln 1, ln 0.2} give probs proportional to {10, 5, 1, 0.2}:
+// the ratio to the top is 1, 0.5, 0.1, 0.02.
+namespace {
+std::vector<float> ratio_logits() {
+    return {std::log(10.0f), std::log(5.0f), std::log(1.0f), std::log(0.2f)};
+}
+std::set<int> drawn(float min_p, bool sparse, int draws = 20000) {
+    qinf::TemperatureSampler t(/*temperature=*/1.0f, /*repetition_penalty=*/1.0f, 64,
+                               /*top_k=*/0, /*top_p=*/1.0f, min_p);
+    t.seed(11);
+    std::set<int> seen;
+    for (int i = 0; i < draws; ++i) {
+        auto l = ratio_logits();
+        seen.insert(sparse ? t.sample_sparse(l, {0, 1, 2, 3}, {}) : t.sample(l, {}, {}));
+    }
+    return seen;
+}
+}  // namespace
+
+TEST(MinPTest, ZeroKeepsEveryToken) {
+    EXPECT_EQ(drawn(0.0f, false), (std::set<int>{0, 1, 2, 3}));
+    EXPECT_EQ(drawn(0.0f, true),  (std::set<int>{0, 1, 2, 3}));
+}
+
+TEST(MinPTest, DropsTokensBelowTheFractionOfTheTop) {
+    // 0.05 drops the 0.02-ratio token only.
+    EXPECT_EQ(drawn(0.05f, false), (std::set<int>{0, 1, 2}));
+    EXPECT_EQ(drawn(0.05f, true),  (std::set<int>{0, 1, 2}));
+    // 0.3 keeps ratio >= 0.3: tokens 0 and 1.
+    EXPECT_EQ(drawn(0.3f, false), (std::set<int>{0, 1}));
+    EXPECT_EQ(drawn(0.3f, true),  (std::set<int>{0, 1}));
+}
+
+TEST(MinPTest, OneKeepsOnlyTheTopToken) {
+    EXPECT_EQ(drawn(1.0f, false), (std::set<int>{0}));
+    EXPECT_EQ(drawn(1.0f, true),  (std::set<int>{0}));
+}
+
+TEST(MinPTest, CutsJustEitherSideOfARatioAndRunsAfterTopK) {
+    // token 1 has ratio 0.5: kept at 0.49, dropped at 0.51 (not tested at exactly
+    // 0.5 -- that is a float rounding coin flip, not a contract).
+    EXPECT_EQ(drawn(0.49f, false), (std::set<int>{0, 1}));
+    EXPECT_EQ(drawn(0.51f, false), (std::set<int>{0}));
+    // top_k=2 leaves tokens 0 and 1; min_p then trims within that set.
+    qinf::TemperatureSampler t(1.0f, 1.0f, 64, /*top_k=*/2, /*top_p=*/1.0f, /*min_p=*/0.6f);
+    t.seed(3);
+    for (int i = 0; i < 200; ++i) {
+        auto l = ratio_logits();
+        ASSERT_EQ(t.sample(l, {}, {}), 0);
+    }
+}
+
+TEST(MinPTest, DefaultConstructedSamplerHasItOff) {
+    qinf::TemperatureSampler t(1.0f, 1.0f, 64, 0, 1.0f);   // the pre-min_p signature
+    t.seed(5);
+    std::set<int> seen;
+    for (int i = 0; i < 20000; ++i) { auto l = ratio_logits(); seen.insert(t.sample(l, {}, {})); }
+    EXPECT_EQ(seen, (std::set<int>{0, 1, 2, 3}));
 }

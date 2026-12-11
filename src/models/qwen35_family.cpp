@@ -74,6 +74,10 @@ int effective_n_rot(const Qwen35LayerCommon& c) {
         : static_cast<int>(c.meta->attention_key_length);
 }
 
+DeltaNetShape deltanet_shape(const TransformerBlock& blk) {
+    return DeltaNetShape{blk.attn_qkv_gate_merged, blk.ssm_beta_alpha_merged};
+}
+
 DeltaNetLayer::Hparams deltanet_hparams(const Qwen35LayerCommon& c) {
     const Qwen35Config&  cfg = *c.cfg;
     const ModelMetadata& m   = *c.meta;
@@ -103,14 +107,6 @@ void register_qwen35_common_inputs(GraphInputSet& inputs, const Qwen35Config& cf
         inputs.add(std::make_unique<MRopePositionsInput>());
     else
         inputs.add(std::make_unique<PositionsInput>());
-}
-
-void register_qwen35_prefill_masks(GraphInputSet& inputs, const Qwen35Config& cfg,
-                                   uint32_t n_layers) {
-    for (uint32_t il = 0; il < n_layers; ++il)
-        if (!cfg.is_ssm_layer(il))
-            inputs.add(std::make_unique<AttnMaskInput>(
-                "kq_mask." + std::to_string(il), 0u));
 }
 
 void register_qwen35_decode_inputs(GraphInputSet& inputs, const Qwen35Config& cfg,
@@ -189,8 +185,15 @@ ggml_tensor* build_qwen35_mixer_prefill(
             static_cast<int>(cfg.ssm_conv_kernel),
             m.rms_norm_eps,
             static_cast<int>(il),
-            c.dn_out_gate);
+            c.dn_out_gate,
+            deltanet_shape(blk));
     } else {
+        // Without it build_gated_attention would make a per-layer mask that no
+        // recipe of this family registers an input for: never filled.
+        if (!c.prefill_mask)
+            throw std::runtime_error(
+                "build_qwen35_mixer_prefill: slot 'prefill_mask': expected non-null on "
+                "attention layer " + std::to_string(il) + ", actual: null");
         cur = build_gated_attention(
             c.ctx, c.gf, c.kv_cache, cur, inp_pos, kv_idx, n_tokens, slot_idx,
             static_cast<int>(il),
@@ -276,7 +279,8 @@ ggml_tensor* build_qwen35_mixer_decode(
             blk.ssm_dt_bias, blk.ssm_a, blk.ssm_conv1d_weight,
             blk.ssm_norm_weight, blk.ssm_out_weight,
             c.dn_state,
-            deltanet_hparams(c));
+            deltanet_hparams(c),
+            deltanet_shape(blk));
         cur = dn_layer.build(c.ctx, c.gf, cur, dn_idx, Phase::Decode,
                              pa_unused, &da);
     } else {

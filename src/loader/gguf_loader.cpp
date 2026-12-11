@@ -620,6 +620,17 @@ void GGUFLoader::parse_and_validate_metadata(size_t& offset)
                     read_array_into_kv(offset, key);
                     break;
                 default:
+                    // The server adopts these four keys as its sampling defaults
+                    // (sampling/sampling_defaults.h). A type the bag cannot hold
+                    // (FLOAT64, UINT64, ...) must not be skipped into "key
+                    // absent" -- that would silently turn a recommended
+                    // temperature into greedy decoding.
+                    if (key == "general.sampling.temp" || key == "general.sampling.top_k" ||
+                        key == "general.sampling.top_p" || key == "general.sampling.min_p")
+                        throw GGUFLoadError("Metadata key " + key + " has unexpected type: expected " +
+                                            (key == "general.sampling.top_k" ? "INT32" : "FLOAT32") +
+                                            ", actual GGUF value type " +
+                                            std::to_string(static_cast<uint32_t>(type)));
                     // Narrower integer types, UINT64, INT64, FLOAT64 — skip.
                     skip_gguf_value_from_mem(offset, type);
                     break;

@@ -56,7 +56,8 @@ struct RopeRun {
 };
 
 RopeRun run_pruned(int n_rot, int pos, float freq_base,
-                   const std::vector<float>& seed_input)
+                   const std::vector<float>& seed_input,
+                   const std::vector<float>& freq_factors = {})
 {
     ggml_backend_t backend = ggml_backend_cpu_init();
     EXPECT_NE(backend, nullptr);
@@ -77,8 +78,13 @@ RopeRun run_pruned(int n_rot, int pos, float freq_base,
     ggml_set_input(inp_pos);
     ggml_set_name(inp_pos, "inp_pos");
 
+    ggml_tensor* ff = nullptr;
+    if (!freq_factors.empty()) {
+        ff = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, static_cast<int64_t>(freq_factors.size()));
+        ggml_set_input(ff);
+    }
     ggml_tensor* y = build_rope_pruned(
-        ctx, x, inp_pos, n_rot, /*context_len=*/RP_N_CTX, freq_base);
+        ctx, x, inp_pos, n_rot, /*context_len=*/RP_N_CTX, freq_base, ff);
     ggml_set_output(y);
     ggml_build_forward_expand(gf, y);
 
@@ -92,6 +98,7 @@ RopeRun run_pruned(int n_rot, int pos, float freq_base,
                             seed_input.size() * sizeof(float));
     int32_t pv[RP_N_TOKENS] = { pos };
     ggml_backend_tensor_set(inp_pos, pv, 0, sizeof(pv));
+    if (ff) ggml_backend_tensor_set(ff, freq_factors.data(), 0, freq_factors.size() * sizeof(float));
 
     ggml_backend_graph_compute(backend, gf);
 
@@ -258,4 +265,33 @@ TEST(RopePrunedTest, NeoxPairOracle) {
         << "oracle mismatch on out[0]";
     EXPECT_NEAR(run.output[2], expect_2, 1e-4f)
         << "oracle mismatch on out[2]";
+}
+
+// 6. Gemma 4 global layers' proportional RoPE: the full head with frequency
+//    factors 1 for the leading pairs and 1e30 for the rest. The leading pairs
+//    rotate at the FULL head's frequencies (base^(-2i/head_dim)); the others
+//    stay put. Without the factors (the 2026-12-08 bug) every pair rotates.
+TEST(RopePruned, FreqFactorsGiveProportionalRope) {
+    const int   pos  = 7;
+    const float base = 10000.0f;
+    const int   half = RP_HEAD_DIM / 2;
+    std::vector<float> in(RP_HEAD_DIM);
+    for (int i = 0; i < RP_HEAD_DIM; ++i) in[i] = 0.25f * (i + 1);
+    const std::vector<float> factors = {1.0f, 1.0f, 1e30f, 1e30f};
+
+    const RopeRun r = run_pruned(RP_HEAD_DIM, pos, base, in, factors);
+    for (int i = 0; i < half; ++i) {
+        const float a = in[i], b = in[i + half];
+        if (factors[i] == 1.0f) {
+            const double th = pos * std::pow(base, -2.0 * i / RP_HEAD_DIM);
+            EXPECT_NEAR(r.output[i],        a * std::cos(th) - b * std::sin(th), 1e-5) << "pair " << i;
+            EXPECT_NEAR(r.output[i + half], a * std::sin(th) + b * std::cos(th), 1e-5) << "pair " << i;
+        } else {
+            EXPECT_NEAR(r.output[i],        a, 1e-6) << "pair " << i << " must not rotate";
+            EXPECT_NEAR(r.output[i + half], b, 1e-6) << "pair " << i << " must not rotate";
+        }
+    }
+    // The bug: the same call without factors rotates pair 2 as well.
+    const RopeRun plain = run_pruned(RP_HEAD_DIM, pos, base, in);
+    EXPECT_GT(std::fabs(plain.output[2] - in[2]), 1e-3);
 }

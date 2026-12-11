@@ -238,6 +238,37 @@ std::vector<ggml_tensor*> ForwardPassBase::build_decode_layer_masks(
     return per_layer;
 }
 
+std::vector<ggml_tensor*> ForwardPassBase::build_prefill_layer_masks(
+    ggml_cgraph* gf,
+    const std::vector<uint32_t>& layer_windows,
+    uint32_t n_kv, uint32_t n_tokens,
+    int32_t bidi_start, uint32_t bidi_len)
+{
+    std::vector<ggml_tensor*>        per_layer(layer_windows.size(), nullptr);
+    std::map<uint32_t, ggml_tensor*> by_window;  // distinct window -> what attention reads
+
+    for (size_t il = 0; il < layer_windows.size(); ++il) {
+        const uint32_t w  = layer_windows[il];
+        auto           it = by_window.find(w);
+        if (it == by_window.end()) {
+            ggml_tensor* m = ggml_new_tensor_2d(arena_.ctx(), GGML_TYPE_F32, n_kv, n_tokens);
+            ggml_set_input(m);
+            const std::string name = "kq_mask.w" + std::to_string(w);
+            ggml_set_name(m, name.c_str());
+            ggml_build_forward_expand(gf, m);
+            graph_inputs_.add(std::make_unique<AttnMaskInput>(name, w, bidi_start, bidi_len));
+            // The F32 tensor stays the graph input; flash reads an F16 cast of it.
+            if (use_flash_attn_prefill()) {
+                m = ggml_cast(arena_.ctx(), m, GGML_TYPE_F16);
+                ggml_set_name(m, (name + ".f16").c_str());
+            }
+            it = by_window.emplace(w, m).first;
+        }
+        per_layer[il] = it->second;
+    }
+    return per_layer;
+}
+
 void ForwardPassBase::set_tensor_name(ggml_cgraph* gf, ggml_tensor* tensor, const char* name, int il) const {
     if (il != -1) {
         char new_name[128];

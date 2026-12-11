@@ -399,12 +399,19 @@ protected:
     }
 
     void setup_test_routes() {
-        // Health endpoint
+        // Health endpoint (mirrors production setup_routes)
         http_server_->Get("/health", [this](const httplib::Request&, httplib::Response& res) {
             json response = {
                 {"status", "ok"},
                 {"active_slots", server_->stats().active_slots.load()},
-                {"queue_depth", server_->stats().queue_depth.load()}
+                {"queue_depth", server_->queue_depth()},
+                {"requests_received", server_->stats().requests_received.load()},
+                {"requests_completed", server_->stats().requests_completed.load()},
+                {"requests_cancelled", server_->stats().requests_cancelled.load()},
+                {"requests_timed_out", server_->stats().requests_timed_out.load()},
+                {"requests_repetition", server_->stats().requests_repetition.load()},
+                {"requests_failed", server_->stats().requests_failed.load()},
+                {"tokens_generated", server_->stats().tokens_generated.load()}
             };
             res.set_content(response.dump(), "application/json");
         });
@@ -824,6 +831,46 @@ TEST_F(HttpServerTest, OversizedPromptFailsLoud) {
     EXPECT_NE(err.find("prompt too large"), std::string::npos);
     EXPECT_NE(err.find("63"), std::string::npos);   // expected ceiling: 64 less a row for the reply
     EXPECT_NE(err.find("200"), std::string::npos);  // actual count
+}
+
+// The accounting invariant holds end-to-end: every request accepted over HTTP
+// ends under exactly one outcome, and /health reports all of them. One served
+// request + one rejected (oversized) request → received 2 == completed 1 +
+// failed 1.
+TEST_F(HttpServerTest, HealthCountersBalanceAfterMixedTraffic) {
+    auto client = get_client();
+
+    json ok = {{"prompt", "Say hello"}, {"max_tokens", 5}, {"stream", false}};
+    auto res_ok = client.Post("/v1/completions", ok.dump(), "application/json");
+    ASSERT_TRUE(res_ok);
+    EXPECT_EQ(res_ok->status, 200);
+
+    json bad = {{"prompt", std::string(200, 'a')}, {"max_tokens", 10}, {"stream", false}};
+    auto res_bad = client.Post("/v1/completions", bad.dump(), "application/json");
+    ASSERT_TRUE(res_bad);
+    EXPECT_EQ(res_bad->status, 413);
+
+    // The outcome counter is bumped right after the request's queue ends; poll
+    // briefly so the check does not race the increment.
+    json body;
+    for (int i = 0; i < 200; ++i) {
+        auto health = client.Get("/health");
+        ASSERT_TRUE(health);
+        body = json::parse(health->body);
+        const auto sum = body["requests_completed"].get<uint64_t>() +
+                         body["requests_cancelled"].get<uint64_t>() +
+                         body["requests_timed_out"].get<uint64_t>() +
+                         body["requests_repetition"].get<uint64_t>() +
+                         body["requests_failed"].get<uint64_t>();
+        if (body["requests_received"].get<uint64_t>() == 2 && sum == 2) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(body["requests_received"].get<uint64_t>(), 2u);
+    EXPECT_EQ(body["requests_completed"].get<uint64_t>(), 1u);
+    EXPECT_EQ(body["requests_failed"].get<uint64_t>(), 1u);
+    EXPECT_EQ(body["requests_cancelled"].get<uint64_t>(), 0u);
+    EXPECT_EQ(body["requests_timed_out"].get<uint64_t>(), 0u);
+    EXPECT_EQ(body["requests_repetition"].get<uint64_t>(), 0u);
 }
 
 // A prompt that fills the context exactly leaves no row for the reply: refused

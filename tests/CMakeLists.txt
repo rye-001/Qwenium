@@ -133,6 +133,17 @@ target_link_libraries(sampling-tests PRIVATE
 target_compile_features(sampling-tests PRIVATE cxx_std_17)
 gtest_discover_tests(sampling-tests)
 
+# Request > GGUF-recommended > built-in sampling fallback. Pure (no model).
+add_executable(sampling-defaults-tests
+    unit/test_sampling_defaults.cpp
+)
+target_link_libraries(sampling-defaults-tests PRIVATE
+    GTest::gtest_main
+    sampling
+)
+target_compile_features(sampling-defaults-tests PRIVATE cxx_std_17)
+gtest_discover_tests(sampling-defaults-tests)
+
 # Define the integration test executable
 add_executable(integration-tests
     integration/test_e2e_generation.cpp
@@ -159,6 +170,18 @@ target_link_libraries(logits-dump PRIVATE
     qinf-models
     qinf-engine
     sampling
+    ggml
+)
+
+# Teacher-forced logits of a text at every position (two builds that are not
+# bit-identical are compared on top-1 agreement and KL; see the file header).
+add_executable(tf-logits-dump
+    diff/tf_logits_dump.cpp
+)
+target_link_libraries(tf-logits-dump PRIVATE
+    qinf-orchestration
+    qinf-models
+    qinf-engine
     ggml
 )
 
@@ -387,6 +410,28 @@ target_link_libraries(inference-server-tests PRIVATE
 )
 target_compile_features(inference-server-tests PRIVATE cxx_std_17)
 gtest_discover_tests(inference-server-tests)
+
+# Per-slot recurrent-checkpoint set (--slot-checkpoints): placement, cap,
+# eviction, deepest-at-or-below, legacy pair. Pure and model-free.
+add_executable(slot-checkpoints-tests
+    unit/test_slot_checkpoints.cpp
+)
+target_link_libraries(slot-checkpoints-tests PRIVATE
+    GTest::gtest_main
+)
+target_compile_features(slot-checkpoints-tests PRIVATE cxx_std_17)
+gtest_discover_tests(slot-checkpoints-tests)
+
+# The engine-call list of one text prefill (interleaved prefill): must equal the
+# monolithic path's calls and chunk offsets. Pure and model-free.
+add_executable(prefill-plan-tests
+    unit/test_prefill_plan.cpp
+)
+target_link_libraries(prefill-plan-tests PRIVATE
+    GTest::gtest_main
+)
+target_compile_features(prefill-plan-tests PRIVATE cxx_std_17)
+gtest_discover_tests(prefill-plan-tests)
 
 # Prefix library (Phase 4 L2 service surface). Model-free — links core (pulls
 # qinf-session for CompatHeader + snapshot_io). Key stability, hit/miss, the

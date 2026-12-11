@@ -179,7 +179,7 @@ public:
     // Consumed (moved out) by the next build_prefill_graph; re-arm to repeat.
     //
     // Unlike Gemma 3, image attention is plain causal here — there is NO
-    // bidirectional image span. The existing per-layer AttnMaskInput is already
+    // bidirectional image span. The window masks (AttnMaskInput) are already
     // correct; this hook touches only the residual stream.
     void set_image_embeddings(std::vector<float> embd,
                               int32_t span_start,
@@ -263,14 +263,18 @@ private:
     std::vector<BlockWeights> block_w_;
 
     // Resolve a per-block tensor by suffix (mirror of Gemma3's helper).
+    // rope_freqs.weight [rope_dim_global / 2]: the global layers' RoPE
+    // frequency factors (proportional RoPE). Null only with no global layer.
+    ggml_tensor* rope_freqs_ = nullptr;
+
     ggml_tensor* require_tensor(uint32_t il, const char* suffix) const;
     ggml_tensor* maybe_tensor  (uint32_t il, const char* suffix) const;
 
     // Phase descriptor selecting the attention path inside build_block. The
     // block body (QKV proj, QK-norm, V-norm, RoPE, dual-FFN/MoE) is identical
     // for prefill and batched decode; ONLY the attention call differs. Prefill
-    // leaves slots == nullptr and uses slot_idx; decode sets slots/positions/
-    // layer_masks/gather_indices (the batched scatter-gather inputs).
+    // leaves slots == nullptr and uses slot_idx + layer_masks; decode also sets
+    // slots/positions/gather_indices (the batched scatter-gather inputs).
     struct AttnPhase {
         uint32_t                          slot_idx      = 0;        // prefill
         const std::vector<uint32_t>*      slots         = nullptr;  // non-null ⇒ decode

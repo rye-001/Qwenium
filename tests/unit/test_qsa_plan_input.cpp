@@ -17,6 +17,7 @@ namespace {
 constexpr uint32_t kCtx = 100, kPool = 4;
 
 bool kept(uint16_t h) { return ggml_fp16_to_fp32(h) == 0.0f; }
+bool kept(float f) { return f == 0.0f; }
 
 QsaStepPlan prefill(uint32_t slot, uint32_t row0, uint32_t n, uint32_t top_blocks = 512) {
     std::vector<uint32_t> s(n, slot), r(n);

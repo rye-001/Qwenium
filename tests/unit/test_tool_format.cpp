@@ -266,6 +266,32 @@ TEST(ToolFormat, Gemma26RefusesAParameterTheTemplateWouldDrop) {
     EXPECT_NE(r.find("type:{type:<|\"|>STRING<|\"|>}"), std::string::npos) << r;
 }
 
+// JSON Schema's nullable spelling ["integer", "null"] (Qwen Code's read_file
+// offset/limit) renders exactly as the OpenAPI spelling the template has a
+// field for: type INTEGER, nullable. A list of two real types is still refused.
+TEST(ToolFormat, Gemma4RendersANullableTypeListAsNullable) {
+    for (const std::string& h : {kGemma12, kGemma26}) {
+        ToolChat as_list = case_named("tools_only");
+        ToolChat as_flag = as_list;
+        ojson& lp = as_list.tools[0]["function"]["parameters"]["properties"];
+        ojson& fp = as_flag.tools[0]["function"]["parameters"]["properties"];
+        lp["limit"] = {{"description", "Max lines."}, {"type", {"integer", "null"}}};
+        fp["limit"] = {{"description", "Max lines."}, {"type", "integer"}, {"nullable", true}};
+        lp["tags"] = {{"type", "array"}, {"items", {{"type", {"null", "string"}}}}};
+        fp["tags"] = {{"type", "array"}, {"items", {{"type", "string"}, {"nullable", true}}}};
+        const std::string r = render(h, as_list);
+        EXPECT_EQ(r, render(h, as_flag)) << h;
+        EXPECT_NE(r.find("limit:{description:<|\"|>Max lines.<|\"|>,nullable:true,type:<|\"|>INTEGER<|\"|>}"),
+                  std::string::npos) << r;
+
+        ToolChat two = case_named("tools_only");
+        two.tools[0]["function"]["parameters"]["properties"]["limit"] = {{"type", {"string", "integer"}}};
+        EXPECT_EQ(refusal(h, two),
+                  "'tools[0].function.parameters.properties.limit.type': expected a string "
+                  "(a type list is not rendered by this template), actual: array") << h;
+    }
+}
+
 TEST(ToolFormat, RefusesAnUnknownReasoningEffortAndEffortWithThinkingOff) {
     ToolChat chat = case_named("tools_only");
     chat.reasoning_effort = "max";

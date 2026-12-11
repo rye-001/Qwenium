@@ -23,6 +23,8 @@ Minimal HTTP server for serving Qwen inference with OpenAI-compatible API.
 ```
 src/server/
 ├── inference_server.h   # Core server: queues, slots, InferenceServer class
+├── slot_checkpoints.h   # Per-slot recurrent-checkpoint set (--slot-checkpoints): placement, cap, eviction
+├── prefill_plan.h      # The engine calls of one text prefill, as data (interleaved prefill)
 └── http_server.cpp      # HTTP routes, main(), model integration
 
 tests/integration/
@@ -98,8 +100,22 @@ target_link_libraries(qwenium-server PRIVATE
 curl http://localhost:8080/health
 ```
 ```json
-{"status": "ok", "active_slots": 2, "queue_depth": 0, "tokens_generated": 1234}
+{"status": "ok", "active_slots": 2, "queue_depth": 0, "requests_received": 157, "requests_completed": 147, "requests_cancelled": 5, "requests_timed_out": 4, "requests_repetition": 2, "requests_failed": 1, "tokens_generated": 1234}
 ```
+
+`requests_received` always equals `requests_completed + requests_cancelled + requests_timed_out + requests_repetition + requests_failed`: every accepted request ends under exactly one outcome. `requests_failed` counts requests that were accepted but ended in a named error (rejected before a slot ran, failed at shutdown, decode compute failure). `requests_repetition` counts generations the runaway guard ended (see below).
+
+**Runaway guard.** On by default. A generation whose most recent tokens are one block of up to 512 tokens repeated at least 8 times over at least 2048 tokens (checked every 64 generated tokens, generated tokens only) is ended early instead of running to `max_tokens` or the request timeout. Clients see `finish_reason: "length"`; the log line is `[server-stop] ... reason=repetition` and `--request-trace` records `"finish":"repetition"`. `--no-repetition-guard` turns it off.
+
+**Slot fork.** With `--chat-prefix-cache`, a request that forks a conversation whose slot is still decoding (same history, different tail) copies that slot's state up to a safe boundary into a free slot and prefills only the rest, instead of a cold prefill. On by default; `--no-slot-fork` turns it off. It logs `[chat-cache] FORK slot=D from slot=S at pos=c, prefilled N suffix` and traces `route: "fork"`. Hybrid models (Qwen 3.5/3.6/4) fork at one of the source slot's saved recurrent checkpoints (next paragraph); Gemma needs none.
+
+**Slot checkpoints (`--slot-checkpoints N`, default 8; 2026-12-11).** With `--chat-prefix-cache`, a hybrid model (Qwen 3.5/3.6/4) can rewind a slot only to a position whose recurrent state was saved, so each slot keeps a set of saved states: the end of the system prompt (just after the first stop token, if that is at least 1024 tokens in), one every 16384 tokens, the end of each prompt (4 tokens before it), and the point a warm request started its suffix (the reuse boundary). A request whose longest common prefix with a slot is L restores the deepest saved state at or below L, cuts the KV back there and prefills the rest; a fork copies from one the same way. This is what keeps a compressed or edited history from prefilling cold: the system prompt and tools survive, and so does any 16384-token boundary the edit did not reach. When a slot holds more than N, the state whose loss costs the fewest tokens goes first (the one closest to its predecessor); the system-end state, the newest prompt end and the newest reuse boundary are never dropped. `--slot-checkpoints 1` (or 2) is the previous behaviour exactly: the last prompt end plus the reuse boundary, nothing else. Each state costs host RAM, about 63 MB per checkpoint on Qwen4 (20 MB on Qwen 3.5-0.8B), so the default is up to 8 per slot: the startup line `Recurrent checkpoint: ... up to N per slot x S slots = M MiB host RAM` gives the total. Gemma (no recurrent state) keeps only the prompt-end position whatever N is. The trace route stays `warm-rewind`; the `[chat-cache] HIT` line names the kind of state restored (`prompt-end`, `system-end`, `periodic`, `reuse-boundary`). A prefill that saves several states runs as several `feed_tokens` calls split at those positions, so the compute graph widths differ from an unsplit prefill: a Metal prefill split at different positions is not bit-identical to an unsplit one (the same caveat the prompt-end split always had).
+
+**Prefill interleaved with decode (`--no-prefill-interleave` turns it off; 2026-12-11).** A text prompt is prefilled in chunks of at most 2048 tokens, with up to K batched decode steps for the decoding slots after each chunk (`--prefill-decode-steps K`, 1-64, default 4; fewer when nothing is decoding; refused with `--embed`). Concurrent prefills run shortest-remaining-first (the one assigned earlier on a tie), so a short request is never stuck behind a long prefill; the trade-off is that a long prefill waits while shorter ones keep arriving, bounded in practice by the slot count. A 60 K cold prompt therefore no longer freezes every other slot's decode for its whole length, and a small request is not stuck behind a big one. The chunks are the ones the monolithic prefill made, so output is identical with the flag on and off. A request cancelled or timed out during its prefill stops at the next chunk boundary and is counted `cancelled` / `timed_out`; `/health` `active_slots` counts a prefilling slot. Image prefill, `--conversational`, `--prefix-cache` and everything under `--speculative` stay in one piece (the startup line says so); a model that does not chunk its prefill (the Gemma recipes) is served correctly but gains nothing. `--no-prefill-interleave` restores the one-piece prefill; it is refused with `--embed`.
+
+**Sampling defaults.** A chat or completions request that leaves a sampling field out gets, per field and in this order: its own value, then the model's recommended value from the GGUF (`general.sampling.temp`, `general.sampling.top_k`, `general.sampling.top_p`, `general.sampling.min_p`, optional keys), then the built-in (temperature 0 = greedy, top_k 40, top_p 0.95, min_p 0.05). An explicit `temperature: 0` is always greedy. A model with none of those keys keeps greedy decoding for a request without `temperature`. `min_p` (keep tokens with p >= min_p x the top token's p; 0 switches it off) and `repetition_penalty` (default 1 = off; acts only on the first generated token, because the decode loop keeps no token history) are accepted request fields. A bad value (e.g. `min_p` 1.5) is a 400 naming the parameter, the expected range and the actual value. The startup log shows the result, e.g. `Sampling defaults: source=gguf temp=1.0 top_k=20 top_p=0.95 min_p=0.05`, and `--request-trace` records the temperature, top_k, top_p and min_p each request really used. `--no-gguf-sampling` ignores the GGUF's keys and drops the built-in min_p to 0: an absent temperature is greedy again, exactly as before this feature. A GGUF key of the wrong type fails the load. With `--speculative`, accepted draft tokens are checked against the model's argmax, so a sampled request is only sampled at the first token of each speculative step.
+
+**Request timeout.** Measured in time the machine was awake (`CLOCK_UPTIME_RAW` on macOS, `CLOCK_MONOTONIC` on Linux), so a laptop that sleeps with requests in flight does not time them out on wake. The `[server-stop]` line prints `elapsed` (wall) and `awake` (what the timeout used).
 
 **Non-Streaming Completion**
 ```bash
@@ -147,7 +163,8 @@ In `http_server.cpp` main():
 qwenium::InferenceServer::Config config;
 config.max_slots = 10;           // Max concurrent generations
 config.max_queue_depth = 100;    // Reject requests if queue exceeds this
-config.request_timeout = 120s;   // Kill requests after this duration
+config.request_timeout = 120s;   // Kill requests after this much awake time
+config.repetition_guard = true;  // End verbatim-loop generations early (--no-repetition-guard)
 config.system_prompt_len = 0;    // If using prefix caching
 ```
 

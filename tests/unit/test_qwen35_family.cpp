@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "engine/model.h"
 #include "../../src/models/qwen35_family.h"
 
 namespace {
@@ -73,17 +74,22 @@ TEST(Qwen35Family, CommonInputsClearsBeforeDeclaring) {
     EXPECT_TRUE(in.has_slot("tokens"));
 }
 
-TEST(Qwen35Family, PrefillMasksOnePerFullAttentionLayer) {
-    const Qwen35Config c = dense_cfg();          // interval 4 ⇒ layers 3,7,11 …
-    GraphInputSet in;
-    register_qwen35_prefill_masks(in, c, /*n_layers=*/12);
-
-    for (uint32_t il = 0; il < 12; ++il) {
-        const std::string slot = "kq_mask." + std::to_string(il);
-        const bool expected = !c.is_ssm_layer(il);
-        EXPECT_EQ(in.has_slot(slot.c_str()), expected)
-            << "layer " << il << (expected ? " is attention — mask required"
-                                           : " is SSM — no mask");
+// The prefill mask is the recipe's (one per graph). A recipe that forgets it
+// must fail here: build_gated_attention would otherwise make a per-layer mask
+// that nothing fills. Throws before touching the ggml context, so model-free.
+TEST(Qwen35Family, PrefillMixerRefusesAttentionLayerWithoutMask) {
+    const Qwen35Config c = moe_cfg();            // interval 4 ⇒ layer 3 attends
+    ASSERT_FALSE(c.is_ssm_layer(3));
+    const ModelMetadata meta{};
+    const TransformerBlock blk{};
+    const Qwen35LayerCommon lc{nullptr, nullptr, &c, &meta, nullptr, nullptr, nullptr};
+    try {
+        build_qwen35_mixer_prefill(lc, nullptr, blk, nullptr, 8, 0, 0, 0, 3);
+        FAIL() << "expected std::runtime_error";
+    } catch (const std::runtime_error& e) {
+        const std::string msg = e.what();
+        EXPECT_NE(msg.find("slot 'prefill_mask'"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("layer 3"), std::string::npos) << msg;
     }
 }
 

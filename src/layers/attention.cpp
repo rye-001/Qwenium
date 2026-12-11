@@ -38,8 +38,9 @@ ggml_tensor* build_softcap(ggml_context* ctx, ggml_tensor* x, float cap)
 }
 
 // ── build_rope_pruned ────────────────────────────────────────────────────────
-// p-RoPE (Gemma 4 global layers): rotate only the first n_rot dimensions of
-// each head; the remaining (head_dim - n_rot) dimensions pass through unchanged.
+// Rotate only the first n_rot dimensions of each head; the remaining
+// (head_dim - n_rot) dimensions pass through unchanged. Gemma 4's p-RoPE is
+// NOT this alone: it is n_rot = head_dim plus freq_factors (see attention.h).
 //
 // ggml_rope_ext with `n_dims = n_rot` already implements this exact behavior:
 // the kernel rotates dims [0, n_rot) and copies dims [n_rot, head_dim) verbatim.
@@ -52,11 +53,16 @@ ggml_tensor* build_rope_pruned(
     ggml_tensor*  inp_pos,
     int           n_rot,
     int           context_len,
-    float         freq_base)
+    float         freq_base,
+    ggml_tensor*  freq_factors)
 {
+    if (freq_factors && (freq_factors->type != GGML_TYPE_F32 || freq_factors->ne[0] != n_rot / 2))
+        throw std::runtime_error(
+            "build_rope_pruned: 'freq_factors': expected F32 [" + std::to_string(n_rot / 2) +
+            "], got: " + ggml_type_name(freq_factors->type) + " [" + std::to_string(freq_factors->ne[0]) + "]");
     // Argument order matches the existing call in transformer_block.cpp:
     //   freq_base, freq_scale=1, ext_factor=0, attn_factor=1, beta_fast=32, beta_slow=1
-    return ggml_rope_ext(ctx, x, inp_pos, /*freq_factors=*/nullptr,
+    return ggml_rope_ext(ctx, x, inp_pos, freq_factors,
                          n_rot, GGML_ROPE_TYPE_NEOX, context_len,
                          freq_base, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
 }
@@ -285,7 +291,8 @@ ggml_tensor* build_attention(
     int              head_dim_v,
     int              n_head_kv,
     float            softcap,
-    bool             use_flash)
+    bool             use_flash,
+    ggml_tensor*     shared_mask)
 {
     const uint32_t pos  = kv_cache->get_pos(slot_idx);
     const uint32_t n_kv = pos + n_tokens;
@@ -326,21 +333,31 @@ ggml_tensor* build_attention(
     set_name(k, "k_view", il);
     set_name(v, "v_view", il);
 
-    // 4. Build the causal mask for the full sequence
-    ggml_tensor* kq_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_kv, n_tokens);
-    set_name(kq_mask, "kq_mask", il);
-    ggml_build_forward_expand(gf, kq_mask);
+    // 4. Build the causal mask for the full sequence, unless the recipe owns it.
+    ggml_tensor* mha_mask = shared_mask;
+    if (shared_mask) {
+        const ggml_type want = use_flash ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        if (shared_mask->ne[0] != n_kv || shared_mask->ne[1] != n_tokens || shared_mask->type != want)
+            throw std::runtime_error(
+                "build_attention: layer " + std::to_string(il) + " slot 'shared_mask': expected " +
+                ggml_type_name(want) + " [" + std::to_string(n_kv) + ", " + std::to_string(n_tokens) +
+                "], got: " + ggml_type_name(shared_mask->type) + " [" +
+                std::to_string(shared_mask->ne[0]) + ", " + std::to_string(shared_mask->ne[1]) + "]");
+    } else {
+        ggml_tensor* kq_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_kv, n_tokens);
+        set_name(kq_mask, "kq_mask", il);
+        ggml_build_forward_expand(gf, kq_mask);
 
-    // Flash attention needs an F16 mask. Unlike the decode path — where the
-    // recipe owns one mask for the whole graph and casts it once — the prefill
-    // mask is built HERE, per layer, at [n_kv x n_tokens]. So the cast is per
-    // layer too. It is O(n^2) bytes, but so is the kq it replaces, and flash
-    // never materializes that: see docs/decode-gap-status.md §18 for the
-    // measurement rather than the argument.
-    ggml_tensor* mha_mask = kq_mask;
-    if (use_flash) {
-        mha_mask = ggml_cast(ctx, kq_mask, GGML_TYPE_F16);
-        set_name(mha_mask, "kq_mask_f16", il);
+        // Flash attention needs an F16 mask. This per-layer mask is O(n^2)
+        // bytes, but so is the kq it replaces, and flash never materializes
+        // that: see docs/decode-gap-status.md §18 for the measurement rather
+        // than the argument. Masks are all live at once, so a deep recipe
+        // passes shared_mask instead.
+        mha_mask = kq_mask;
+        if (use_flash) {
+            mha_mask = ggml_cast(ctx, kq_mask, GGML_TYPE_F16);
+            set_name(mha_mask, "kq_mask_f16", il);
+        }
     }
 
     // 5. Run MHA

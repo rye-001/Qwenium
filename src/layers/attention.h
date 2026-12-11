@@ -49,7 +49,7 @@ ggml_tensor* build_softcap(
     ggml_tensor*  x,
     float         cap);
 
-// Pruned RoPE (p-RoPE — Gemma 4 global layers).
+// Pruned RoPE: rotate the first n_rot dims, optionally with frequency factors.
 //
 // Applies NEOX-style RoPE rotation to only the first n_rot dimensions of each
 // head; the remaining (head_dim - n_rot) dimensions pass through unchanged.
@@ -61,6 +61,14 @@ ggml_tensor* build_softcap(
 // context_len: original training context length (RoPE extension parameter).
 // freq_base:   RoPE frequency base.
 //
+// freq_factors: optional [n_rot / 2] F32 divisor per rotated pair (ggml's
+//              rope freq_factors: theta_i = pos * base^(-2i/n_rot) / f_i).
+//              Gemma 4's global layers carry it as "rope_freqs.weight": 1 for
+//              the first 64 pairs, 1e30 (no rotation) for the rest. That is
+//              proportional RoPE: the rotated pairs keep the frequencies of a
+//              full 512-dim head. It is NOT n_rot = 128, which would pair and
+//              space the dims differently. Null = all factors 1.
+//
 // The implementation delegates to ggml_rope_ext with NEOX type; the trailing
 // (head_dim - n_rot) elements are left untouched by the kernel.
 ggml_tensor* build_rope_pruned(
@@ -69,7 +77,8 @@ ggml_tensor* build_rope_pruned(
     ggml_tensor*  inp_pos,
     int           n_rot,
     int           context_len,
-    float         freq_base);
+    float         freq_base,
+    ggml_tensor*  freq_factors = nullptr);
 
 // Core MHA kernel: Q@K^T → [optional softcap] → softmax(scale, mask) → @V.
 // Handles GQA, head permutation, stream splitting, and contiguous recombination.
@@ -118,7 +127,12 @@ ggml_tensor* build_attention(
     int               head_dim_v,
     int               n_head_kv,
     float             softcap = 0.0f,
-    bool              use_flash = false);
+    bool              use_flash = false,
+    // Optional recipe-owned mask, [pos + n_tokens, n_tokens], F32 — or F16
+    // when use_flash. Null ⇒ this layer builds "kq_mask.{il}". Per-layer masks
+    // are graph leafs, which the allocator keeps all live at once, so a recipe
+    // shares one per distinct mask pattern (same as build_gated_attention).
+    ggml_tensor*      shared_mask = nullptr);
 
 // Encoder attention: one pass over a whole sequence, no KV cache.
 // Q/K/V come straight from this pass's projections. The mask is the CALLER's:

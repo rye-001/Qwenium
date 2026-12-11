@@ -74,6 +74,7 @@ static ModelMetadata make_gemma4_meta(uint32_t n_blocks       = 6,
 
     add("token_embd.weight",  {2816, 256000});
     add("output_norm.weight", {2816});
+    add("rope_freqs.weight",  {256});   // global layers' proportional RoPE
 
     const uint32_t head_dim_swa     = 256;
     const uint32_t head_dim_global  = 512;
@@ -293,5 +294,19 @@ TEST(Gemma4Inventory, RejectsMissingPostAttnNorm) {
         EXPECT_NE(what.find("blk.2.post_attention_norm.weight"),
                   std::string::npos)
             << "error must name the missing tensor: " << what;
+    }
+}
+
+// The global layers' proportional RoPE needs rope_freqs.weight: without it
+// every pair rotates and attention breaks past ~2 K tokens (2026-12-08).
+TEST(Gemma4Inventory, RejectsMissingRopeFreqs) {
+    auto m = make_gemma4_meta();
+    m.tensor_inventory.erase("rope_freqs.weight");
+    try {
+        validate_gemma4_inventory(m);
+        FAIL() << "expected runtime_error";
+    } catch (const std::runtime_error& e) {
+        EXPECT_EQ(std::string(e.what()),
+                  "gemma4: missing tensor 'rope_freqs.weight': expected in model weights, got absent");
     }
 }

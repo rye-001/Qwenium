@@ -229,15 +229,17 @@ ggml_cgraph* Gemma3ForwardPass::build_prefill_graph(
 
     // Typed inputs (replaces set_inputs). Gemma 3 uses a 5:1 local:global
     // pattern; the per-layer sliding window is a parameter on AttnMaskInput
-    // (config_.layer_window[il]; 0 = global). Per-layer RoPE base is a graph
+    // (config_.layer_window[il]; 0 = global), one mask per distinct window.
+    // Per-layer RoPE base is a graph
     // op, not an input — out of scope (plan scope fence).
     graph_inputs_.clear();
     graph_inputs_.add(std::make_unique<TokensInput>());
     graph_inputs_.add(std::make_unique<PositionsInput>());
-    for (uint32_t il = 0; il < static_cast<uint32_t>(n_layers); ++il)
-        graph_inputs_.add(std::make_unique<AttnMaskInput>(
-            "kq_mask." + std::to_string(il), config_.layer_window[il],
-            bidi_start, bidi_len));
+    const std::vector<ggml_tensor*> layer_masks = build_prefill_layer_masks(
+        gf, std::vector<uint32_t>(config_.layer_window.begin(),
+                                  config_.layer_window.begin() + n_layers),
+        kv_cache_->get_pos(slot_idx) + static_cast<uint32_t>(n_tokens),
+        static_cast<uint32_t>(n_tokens), bidi_start, bidi_len);
 
     // 1b. Image-token embedding substitution (Phase 3 — the one C3 boundary
     // site between this recipe and the vision subsystem). The residual-stream
@@ -302,7 +304,8 @@ ggml_cgraph* Gemma3ForwardPass::build_prefill_graph(
                                        w, blk_hp, il, slot_idx,
                                        static_cast<uint32_t>(n_tokens),
                                        /*ple_residual=*/nullptr,
-                                       /*use_flash=*/use_flash_attn_prefill());
+                                       /*use_flash=*/use_flash_attn_prefill(),
+                                       /*shared_mask=*/layer_masks[il]);
 
         char dbg[64];
         std::snprintf(dbg, sizeof(dbg), "layer_out.%u", il);

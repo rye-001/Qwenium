@@ -592,3 +592,66 @@ TEST_F(SplitGGUF, PinnedMappingOutlivesRelease) {
     EXPECT_EQ(first_float(l.get_tensor_data("b.weight")), 10.0f);   // shard 2 pinned
     EXPECT_THROW(l.get_tensor_data("a.weight"), GGUFLoadError);     // shard 1 released
 }
+
+// ── general.sampling.* (the server's recommended-sampling defaults) ───────────
+//
+// A float temp / int32 top_k reach raw_kv with their types; a type the bag
+// cannot hold (FLOAT64) is refused at load rather than skipped into "key
+// absent", which would silently turn a recommended temperature into greedy.
+namespace {
+
+void write_sampling_gguf(const std::string& path, const std::string& kv_bytes, uint64_t kv_count) {
+    std::string b;
+    put_u32(b, 0x46554747);              // "GGUF"
+    put_u32(b, 3);
+    put_u64(b, 1);                       // one tensor
+    put_u64(b, kv_count + 1);
+    put_str(b, "general.architecture"); put_u32(b, 8); put_str(b, "samplingtest");
+    b += kv_bytes;
+    put_str(b, "a.weight");
+    put_u32(b, 1); put_u64(b, 4);
+    put_u32(b, 0);                       // GGML_TYPE_F32
+    put_u64(b, 0);
+    while (b.size() % 32) b += '\0';
+    b.append(32, '\0');
+    std::ofstream(path, std::ios::binary).write(b.data(), static_cast<std::streamsize>(b.size()));
+}
+
+}  // namespace
+
+TEST(SamplingKeys, FloatAndInt32ReachRawKvWithTheirTypes) {
+    const std::string path = ::testing::TempDir() + "qinf_sampling_ok.gguf";
+    std::string kv;
+    put_str(kv, "general.sampling.temp");  put_u32(kv, 6);  { float f = 1.0f;  kv.append(reinterpret_cast<const char*>(&f), 4); }
+    put_str(kv, "general.sampling.top_k"); put_u32(kv, 5);  { int32_t k = 20;  kv.append(reinterpret_cast<const char*>(&k), 4); }
+    put_str(kv, "general.sampling.top_p"); put_u32(kv, 6);  { float f = 0.95f; kv.append(reinterpret_cast<const char*>(&f), 4); }
+    write_sampling_gguf(path, kv, 3);
+    GGUFLoader l;
+    l.load_model(path, /*validate_as_text_model=*/false);
+    ModelMetadata m;
+    l.extract_metadata(m);
+    EXPECT_FLOAT_EQ(*m.raw_kv.get_float_opt("general.sampling.temp"), 1.0f);
+    EXPECT_EQ(*m.raw_kv.get_int32_opt("general.sampling.top_k"), 20);
+    EXPECT_FLOAT_EQ(*m.raw_kv.get_float_opt("general.sampling.top_p"), 0.95f);
+    EXPECT_FALSE(m.raw_kv.get_float_opt("general.sampling.min_p").has_value());
+    std::remove(path.c_str());
+}
+
+TEST(SamplingKeys, AWrongTypedKeyIsRefusedNamingItAndItsType) {
+    const std::string path = ::testing::TempDir() + "qinf_sampling_f64.gguf";
+    std::string kv;
+    put_str(kv, "general.sampling.temp"); put_u32(kv, 12);  // FLOAT64
+    { double d = 1.0; kv.append(reinterpret_cast<const char*>(&d), 8); }
+    write_sampling_gguf(path, kv, 1);
+    GGUFLoader l;
+    try {
+        l.load_model(path, /*validate_as_text_model=*/false);
+        FAIL() << "expected GGUFLoadError";
+    } catch (const GGUFLoadError& e) {
+        const std::string msg(e.what());
+        EXPECT_NE(msg.find("general.sampling.temp"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("FLOAT32"), std::string::npos) << msg;
+        EXPECT_LT(msg.find("expected"), msg.find("actual")) << msg;
+    }
+    std::remove(path.c_str());
+}

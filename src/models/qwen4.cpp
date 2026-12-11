@@ -375,6 +375,10 @@ TransformerBlock Qwen4ForwardPass::block_for(uint32_t il)
         t.attn_gate_weight = ggml_view_2d(ctx, L.qkv_gate, L.qkv_gate->ne[0], n_z, L.qkv_gate->nb[1],
                                           static_cast<size_t>(n_qkv) * L.qkv_gate->nb[1]);
     }
+    // The merged tensors themselves, so DeltaNet can run one matmul for each
+    // pair (DeltaNetShape; one-token passes only).
+    t.attn_qkv_gate_merged  = L.qkv_gate;
+    t.ssm_beta_alpha_merged = L.beta_alpha;
     if (L.beta_alpha) {
         const int64_t nv = cfg_.base.ssm_time_step_rank;
         QINF_ASSERT(L.beta_alpha->ne[1] == 2 * nv,
@@ -398,7 +402,8 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
     const float eps = meta_.rms_norm_eps;
     const Qwen35LayerCommon lc{
         ctx, gf, &cfg_.base, &meta_, kv_cache_.get(), dn_state_.get(),
-        &moe_hp_, /*use_flash=*/false, policy_.routing_source(), DeltaNetOutGate::Sigmoid};
+        &moe_hp_, /*use_flash=*/false, policy_.routing_source(), DeltaNetOutGate::Sigmoid,
+        /*prefill_mask=*/nullptr};
     const NgramShape sh = ngram_shape();
     const int64_t hc_dim = static_cast<int64_t>(cfg_.hc) * meta_.embedding_length;
 

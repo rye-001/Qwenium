@@ -189,9 +189,9 @@ ggml_cgraph* Qwen36ForwardPass::build_prefill_graph(
         nullptr
     };
 
-    // Typed inputs (replaces set_inputs). One uniform causal mask per
-    // attention layer; DeltaNet layers have none. build_output_head appends
-    // SparseHeadInput on the sparse path.
+    // Typed inputs (replaces set_inputs). The causal mask is added with its
+    // tensor below; build_output_head appends SparseHeadInput on the sparse
+    // path.
     //
     // MUST be cleared BEFORE the image splice below: build_image_substitution
     // registers the ImageEmbeddingsInput that uploads the encoder output, so a
@@ -200,9 +200,6 @@ ggml_cgraph* Qwen36ForwardPass::build_prefill_graph(
     // the image. gemma3, gemma4 and qwen35 all order it this way.
     register_qwen35_common_inputs(graph_inputs_, cfg_);
     add_routing_replay_input();
-    // Registered BEFORE the image splice, which is where this recipe has always
-    // put them; qwen35 registers them after. Same set either way.
-    register_qwen35_prefill_masks(graph_inputs_, cfg_, n_layers);
 
     // 1. Token embedding
     ggml_tensor* inpL = embedding(gf, tokens);
@@ -259,13 +256,29 @@ ggml_cgraph* Qwen36ForwardPass::build_prefill_graph(
     // (Typed inputs are set up above, before the image splice — see the note
     //  there on why the ordering is load-bearing.)
 
+    // One causal mask for the whole graph, [rows so far + n_tok, n_tok], cast
+    // once for flash. Every main-stack attention layer reads the same mask, and
+    // a mask per layer is a graph leaf per layer — all live at once, so cold
+    // prefill memory was n_attention_layers x 4 x n² (as qwen35, 2026-12-07).
+    ggml_tensor* kq_mask = ggml_new_tensor_2d(
+        arena_.ctx(), GGML_TYPE_F32,
+        get_cache_pos(slot_idx) + static_cast<int64_t>(n_tok), n_tok);
+    set_tensor_name(gf, kq_mask, "kq_mask");
+    ggml_build_forward_expand(gf, kq_mask);
+    graph_inputs_.add(std::make_unique<AttnMaskInput>("kq_mask", 0u));
+    ggml_tensor* prefill_mask = kq_mask;
+    if (use_flash_attn_prefill()) {
+        prefill_mask = ggml_cast(arena_.ctx(), kq_mask, GGML_TYPE_F16);
+        ggml_set_name(prefill_mask, "kq_mask_f16");
+    }
+
     // 3. Transformer loop (main stack only; NextN head held out — §4)
     // Layer body shared with qwen35 — models/qwen35_family.h. The two hybrids
     // differ only in the FFN, which is the moe_hp parameter (non-null here).
     const Qwen35LayerCommon lc{
         arena_.ctx(), gf, &cfg_, &meta_, kv_cache_.get(), dn_state_.get(),
         &moe_hp_, use_flash_attn_prefill(),
-        policy_.routing_source()};
+        policy_.routing_source(), DeltaNetOutGate::Silu, prefill_mask};
 
     for (uint32_t il = 0; il < n_layers; ++il) {
         const bool ssm = cfg_.is_ssm_layer(il);

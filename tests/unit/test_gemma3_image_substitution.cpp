@@ -214,9 +214,11 @@ TEST(Gemma3ImageSubstitution, PerLayerBidiMaskWiring) {
     const uint32_t n_layers = L.model.get_metadata().block_count;
     ASSERT_GT(n_layers, 0u);
 
+    // One mask per distinct window (local + global), shared by its layers.
+    const Gemma3Config cfg = Gemma3Config::from_metadata(L.model.get_metadata());
     uint32_t layers_seen = 0;
     for (uint32_t il = 0; il < n_layers; ++il) {
-        std::string name = "kq_mask." + std::to_string(il);
+        std::string name = "kq_mask.w" + std::to_string(cfg.layer_window[il]);
         ggml_tensor* m = ggml_graph_get_tensor(gf, name.c_str());
         ASSERT_NE(m, nullptr) << "missing mask tensor " << name;
         ASSERT_EQ(static_cast<uint32_t>(m->ne[0]), n_kv);

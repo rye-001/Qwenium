@@ -42,7 +42,7 @@ QsaPlanTensors build_qsa_plan_tensors(ggml_context* ctx, ggml_cgraph* gf, const 
     const int64_t T = p.n_tokens;
     t.step_rows = input(ctx, gf, GGML_TYPE_I64, T, 0, "qsa_step_rows");
     t.tail_rows = input(ctx, gf, GGML_TYPE_I32, p.tail_len, T, "qsa_tail_rows");
-    t.tail_mask = input(ctx, gf, GGML_TYPE_F16, p.tail_len, T, "qsa_tail_mask");
+    t.tail_mask = input(ctx, gf, GGML_TYPE_F32, p.tail_len, T, "qsa_tail_mask");
     if (p.n_new > 0) {
         t.new_members = input(ctx, gf, GGML_TYPE_I32, static_cast<int64_t>(p.kpool) * p.n_new, 0, "qsa_new_members");
         t.new_rep     = input(ctx, gf, GGML_TYPE_I64, p.n_new, 0, "qsa_new_rep");
@@ -115,7 +115,8 @@ ggml_tensor* build_qsa_attention(ggml_context* ctx, ggml_cgraph* gf, ggml_tensor
 
     // ── 4. Score visible blocks, keep the top ones, add the tail ────────────
     ggml_tensor* sel_rows = plan.tail_rows;                                           // I32 [n_sel, T]
-    ggml_tensor* sel_mask = ggml_cast(ctx, plan.tail_mask, GGML_TYPE_F32);            // F32 [n_sel, T]
+    // The tail mask is an F32 input, so no cast here; the one cast to F16 is below.
+    ggml_tensor* sel_mask = plan.tail_mask;                                           // F32 [n_sel, T]
     if (plan.n_pool > 0) {
         ggml_tensor* pk = ggml_reshape_3d(ctx, ggml_get_rows(ctx, iv_all, plan.pool_rep), di, 1, plan.n_pool);
         ggml_tensor* qi = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w.idx_q, x), di, Hi, T);
@@ -134,7 +135,10 @@ ggml_tensor* build_qsa_attention(ggml_context* ctx, ggml_cgraph* gf, ggml_tensor
         // A picked block is live when visible: its score is finite (≥ 0), an
         // invisible one is −inf. log(clamp(s + 1, 0, 1)) maps that to 0 / −inf.
         ggml_tensor* ts = ggml_get_rows(ctx, ggml_reshape_3d(ctx, score, 1, plan.n_pool, T), top); // [1, n_top, T]
-        ggml_tensor* live = ggml_log(ctx, ggml_clamp(ctx, ggml_scale_bias(ctx, ts, 1.0f, 1.0f), 0.0f, 1.0f));
+        // log(clamp(s + 1, 0, 1)) is 0 for s >= 0 and -inf for s = -inf, and min(s, 0)
+        // is the same two values (a visible score is a rectified sum, never negative):
+        // one node instead of three.
+        ggml_tensor* live = ggml_clamp(ctx, ts, -INFINITY, 0.0f);
         live = ggml_reshape_2d(ctx, ggml_repeat_4d(ctx, live, kp, plan.n_top, T, 1), kp * plan.n_top, T);
 
         sel_rows = ggml_concat(ctx, rows, plan.tail_rows, 0);
@@ -142,7 +146,8 @@ ggml_tensor* build_qsa_attention(ggml_context* ctx, ggml_cgraph* gf, ggml_tensor
     }
     const int64_t n_sel = sel_rows->ne[0];
     ggml_tensor* mask = ggml_reshape_4d(ctx, ggml_cast(ctx, sel_mask, GGML_TYPE_F16), n_sel, 1, 1, T);
-    sel_rows = ggml_cont(ctx, sel_rows);
+    // A concat result is already contiguous; the cont would be a copy kernel for nothing.
+    if (!ggml_is_contiguous(sel_rows)) sel_rows = ggml_cont(ctx, sel_rows);
     name_q(sel_rows, "qsa_rows", il);
 
     // ── 5. Attention over the whole cache, each token its own rows ──────────

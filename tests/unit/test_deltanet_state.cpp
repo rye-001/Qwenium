@@ -280,6 +280,58 @@ TEST_F(DeltaNetStateTest, CheckpointAndRestore) {
     state_->release(id);
 }
 
+// Slot fork: a snapshot taken from slot 0 restores into slot 1, leaving slot
+// 0's live state (which moved on since the snapshot) and the snapshot alone.
+TEST_F(DeltaNetStateTest, RestoreIntoAnotherSlotCarriesRecurrentAndConv) {
+    std::vector<float> rec_then(rec_floats_), conv_then(conv_floats_);
+    std::iota(rec_then.begin(), rec_then.end(), 1.0f);
+    std::iota(conv_then.begin(), conv_then.end(), 1000.0f);
+    for (uint32_t il = 0; il < DN_LAYERS; ++il) {
+        state_->set_recurrent(il, 0, rec_then.data());
+        state_->set_conv(il, 0, conv_then.data());
+    }
+    const CheckpointId id = state_->checkpoint(0);
+
+    // Slot 0 keeps decoding: its live state is no longer the snapshot.
+    std::vector<float> rec_now(rec_floats_, -7.0f), conv_now(conv_floats_, -9.0f);
+    for (uint32_t il = 0; il < DN_LAYERS; ++il) {
+        state_->set_recurrent(il, 0, rec_now.data());
+        state_->set_conv(il, 0, conv_now.data());
+    }
+
+    state_->restore_into(id, 1);
+
+    std::vector<float> r(rec_floats_), c(conv_floats_);
+    for (uint32_t il = 0; il < DN_LAYERS; ++il) {
+        state_->get_recurrent(il, 1, r.data());
+        state_->get_conv(il, 1, c.data());
+        EXPECT_EQ(r, rec_then) << "layer=" << il;
+        EXPECT_EQ(c, conv_then) << "layer=" << il;
+        state_->get_recurrent(il, 0, r.data());  // the source did not move
+        state_->get_conv(il, 0, c.data());
+        EXPECT_EQ(r, rec_now) << "layer=" << il;
+        EXPECT_EQ(c, conv_now) << "layer=" << il;
+    }
+
+    // The snapshot is still valid: restore() puts it back into its own slot.
+    state_->restore(id);
+    state_->get_recurrent(0, 0, r.data());
+    EXPECT_EQ(r, rec_then);
+    state_->release(id);
+}
+
+TEST_F(DeltaNetStateTest, RestoreIntoRefusesABadSlotOrAReleasedCheckpoint) {
+    const CheckpointId id = state_->checkpoint(0);
+    EXPECT_THROW(state_->restore_into(id, N_SLOTS), std::runtime_error);  // slot out of range
+    state_->release(id);
+    EXPECT_THROW(state_->restore_into(id, 1), std::runtime_error);        // already released
+}
+
+TEST_F(DeltaNetStateTest, CheckpointBytesIsAllLayersRecurrentPlusConv) {
+    EXPECT_EQ(state_->checkpoint_bytes(),
+              DN_LAYERS * (rec_floats_ + conv_floats_) * sizeof(float));
+}
+
 TEST_F(DeltaNetStateTest, CheckpointIncludesConvState) {
     std::vector<float> init_conv(conv_floats_);
     std::iota(init_conv.begin(), init_conv.end(), 100.0f);

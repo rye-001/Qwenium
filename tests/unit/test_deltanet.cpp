@@ -9,8 +9,11 @@
 // Run: ./qwen3-deltanet-tests --gtest_filter="DeltaNetLayer*"
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "../../src/layers/deltanet.h"
@@ -420,4 +423,165 @@ TEST_F(DeltaNetLayerTest, PrefillMutatesRecurrentState) {
     EXPECT_TRUE(any_nonzero) << "Recurrent state was not updated after prefill";
 
     ggml_free(w.ctx);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// DeltaNetShape (merged projections) and the state write-back shape
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// merged projections (one token only, when the GGUF stores each pair as one
+// tensor): one matmul for qkv+z and one for beta+alpha, split by views,
+// instead of four; the default shape keeps the four-matmul graph. The tests
+// check the op sequence of both and that the numbers agree. The recurrent
+// state is always written by a copy whose source is the plain view of the
+// gated_delta_net result (the shape the Metal backend fuses into the op).
+
+namespace {
+
+float pat(size_t i, float seed) { return 0.05f * std::sin(seed + 0.37f * static_cast<float>(i)); }
+
+// Weights whose qkv/gate and beta/a are views of merged tensors, as the Qwen4
+// GGUF stores them, with non-uniform values.
+struct MergedWeights {
+    ggml_context* ctx = nullptr;
+    ggml_tensor *qkvz, *ba, *qkv, *gate, *beta, *a, *dt_bias, *a_log, *conv, *norm, *out;
+    MergedWeights() {
+        const size_t sz = 64 * ggml_tensor_overhead() + 400000 * sizeof(float);
+        ggml_init_params p{sz, nullptr, false};
+        ctx = ggml_init(p);
+        qkvz = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N_EMBD, CONV_CHANNELS + D_INNER);
+        ba   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N_EMBD, 2 * NUM_V_HEADS);
+        qkv  = ggml_view_2d(ctx, qkvz, N_EMBD, CONV_CHANNELS, qkvz->nb[1], 0);
+        gate = ggml_view_2d(ctx, qkvz, N_EMBD, D_INNER, qkvz->nb[1], static_cast<size_t>(CONV_CHANNELS) * qkvz->nb[1]);
+        beta = ggml_view_2d(ctx, ba, N_EMBD, NUM_V_HEADS, ba->nb[1], 0);
+        a    = ggml_view_2d(ctx, ba, N_EMBD, NUM_V_HEADS, ba->nb[1], static_cast<size_t>(NUM_V_HEADS) * ba->nb[1]);
+        dt_bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, NUM_V_HEADS);
+        a_log   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, NUM_V_HEADS);
+        conv    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, CONV_KERNEL, CONV_CHANNELS);
+        norm    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, HEAD_V_DIM);
+        out     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D_INNER, N_EMBD);
+        float seed = 0.1f;
+        for (ggml_tensor* t : {qkvz, ba, dt_bias, a_log, conv, norm, out}) {
+            float* d = static_cast<float*>(t->data);
+            for (size_t i = 0; i < static_cast<size_t>(ggml_nelements(t)); ++i) d[i] = pat(i, seed);
+            seed += 0.9f;
+        }
+        fill_f32(norm, 1.0f);
+        fill_f32(a_log, -1.0f);
+    }
+    ~MergedWeights() { ggml_free(ctx); }
+};
+
+struct DnRun {
+    std::vector<ggml_op> ops;
+    int n_mul_mat = 0;
+    std::vector<float> out;
+    std::vector<float> state;
+    const ggml_tensor* state_cpy_src = nullptr;   // the CPY into the recurrent cache: its source (graph is freed after)
+    ggml_op state_cpy_src_op = GGML_OP_NONE;
+    ggml_op state_cpy_view_src_op = GGML_OP_NONE;
+    size_t  state_cpy_view_offs = 0;
+    size_t  gdn_tail_offs = 0;
+};
+
+DnRun run_dn(ggml_backend_t be, const MergedWeights& w, int n_tokens, const DeltaNetShape& shape) {
+    DeltaNetState dn_state = make_dn_state(be);
+    const size_t g_sz = 4096 * ggml_tensor_overhead() + 32 * 1024 * 1024;
+    ggml_init_params gp{g_sz, nullptr, false};
+    ggml_context* g_ctx = ggml_init(gp);
+    ggml_cgraph* gf = ggml_new_graph_custom(g_ctx, 8192, false);
+    ggml_tensor* inp = ggml_new_tensor_2d(g_ctx, GGML_TYPE_F32, N_EMBD, n_tokens);
+    ggml_set_input(inp);
+    for (size_t i = 0; i < static_cast<size_t>(ggml_nelements(inp)); ++i) static_cast<float*>(inp->data)[i] = 0.3f * pat(i, 2.0f) * 20.0f;
+
+    DeltaNetLayer::Hparams hp;
+    hp.n_embd = N_EMBD; hp.d_inner = D_INNER; hp.head_k_dim = HEAD_K_DIM; hp.num_k_heads = NUM_K_HEADS;
+    hp.num_v_heads = NUM_V_HEADS; hp.head_v_dim = HEAD_V_DIM; hp.conv_channels = CONV_CHANNELS;
+    hp.conv_kernel = CONV_KERNEL; hp.rms_norm_eps = 1e-6f; hp.out_gate = DeltaNetOutGate::Sigmoid;
+    DeltaNetLayer layer(w.qkv, w.gate, w.beta, w.a, w.dt_bias, w.a_log, w.conv, w.norm, w.out,
+                        &dn_state, hp, shape);
+    DeltaNetLayer::PrefillArgs pa; pa.n_tokens = static_cast<uint32_t>(n_tokens); pa.slot_idx = 0;
+    ggml_tensor* out = layer.build(g_ctx, gf, inp, 0, Phase::Prefill, pa, nullptr);
+    ggml_build_forward_expand(gf, out);
+
+    DnRun r;
+    ggml_tensor* rec = dn_state.recurrent_tensor(0);
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        ggml_tensor* n = ggml_graph_node(gf, i);
+        r.ops.push_back(n->op);
+        if (n->op == GGML_OP_MUL_MAT) ++r.n_mul_mat;
+        if (n->op == GGML_OP_CPY && n->src[1] && n->src[1]->view_src == rec) {
+            r.state_cpy_src_op = n->src[0]->op;
+            r.state_cpy_view_src_op = n->src[0]->view_src ? n->src[0]->view_src->op : GGML_OP_NONE;
+            r.state_cpy_view_offs = n->src[0]->view_offs;
+        }
+        if (n->op == GGML_OP_GATED_DELTA_NET) {
+            r.gdn_tail_offs = ggml_row_size(GGML_TYPE_F32, n->src[2]->ne[0] * n->src[2]->ne[1] * n->src[2]->ne[2] * n->src[2]->ne[3]);
+        }
+    }
+    ggml_gallocr_t alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
+    ggml_gallocr_alloc_graph(alloc, gf);
+    ggml_backend_graph_compute(be, gf);
+    r.out.resize(ggml_nelements(out));
+    std::memcpy(r.out.data(), out->data, r.out.size() * sizeof(float));   // inline-context tensor, as the tests above read it
+    r.state.resize(static_cast<size_t>(HEAD_V_DIM) * HEAD_K_DIM * NUM_V_HEADS);
+    ggml_backend_tensor_get(rec, r.state.data(), 0, r.state.size() * sizeof(float));
+    ggml_gallocr_free(alloc);
+    ggml_free(g_ctx);
+    return r;
+}
+
+void expect_same(const std::vector<float>& a, const std::vector<float>& b) {
+    ASSERT_EQ(a.size(), b.size());
+    for (size_t i = 0; i < a.size(); ++i) EXPECT_NEAR(a[i], b[i], 1e-6f * (1.0f + std::fabs(a[i]))) << "i=" << i;
+}
+
+}  // namespace
+
+TEST_F(DeltaNetLayerTest, MergedProjectionsRunTwoMatmulsLessForOneToken) {
+    MergedWeights w;
+    const DnRun split  = run_dn(backend_, w, 1, DeltaNetShape{});
+    const DnRun merged = run_dn(backend_, w, 1, DeltaNetShape{w.qkvz, w.ba});
+    EXPECT_EQ(split.n_mul_mat, 5);          // qkv, z, beta, alpha, out
+    EXPECT_EQ(merged.n_mul_mat, 3);         // qkv+z, beta+alpha, out
+    expect_same(split.out, merged.out);
+    expect_same(split.state, merged.state);
+}
+
+TEST_F(DeltaNetLayerTest, MergedProjectionsAreIgnoredForMultiTokenPasses) {
+    // The views of a multi-token merged output are not contiguous; prefill
+    // keeps the original four projection matmuls.
+    MergedWeights w;
+    const DnRun split  = run_dn(backend_, w, 3, DeltaNetShape{});
+    const DnRun merged = run_dn(backend_, w, 3, DeltaNetShape{w.qkvz, w.ba});
+    EXPECT_EQ(merged.n_mul_mat, 5);
+    EXPECT_EQ(split.ops, merged.ops);
+    expect_same(split.out, merged.out);
+}
+
+TEST_F(DeltaNetLayerTest, StateWriteBackCopiesThePlainGdnView) {
+    MergedWeights w;
+    for (const int n_tokens : {1, 3}) {
+        SCOPED_TRACE("n_tokens=" + std::to_string(n_tokens));
+        const DnRun run = run_dn(backend_, w, n_tokens, DeltaNetShape{});
+        // The copy's source is the view of the gdn result itself, not a reshape
+        // of it (the backend fuses only the plain view).
+        EXPECT_EQ(run.state_cpy_src_op, GGML_OP_VIEW);
+        EXPECT_EQ(run.state_cpy_view_src_op, GGML_OP_GATED_DELTA_NET);
+        EXPECT_EQ(run.state_cpy_view_offs, run.gdn_tail_offs);    // the snapshot tail, as the fusion requires
+    }
+}
+
+TEST_F(DeltaNetLayerTest, MergedProjectionWithWrongRowsFailsLoud) {
+    MergedWeights w;
+    ggml_tensor* bad = ggml_new_tensor_2d(w.ctx, GGML_TYPE_F32, N_EMBD, CONV_CHANNELS + D_INNER - 1);
+    try {
+        run_dn(backend_, w, 1, DeltaNetShape{bad, nullptr});
+        FAIL() << "expected a throw";
+    } catch (const std::runtime_error& e) {
+        const std::string m = e.what();
+        EXPECT_NE(m.find("w_qkvz"), std::string::npos) << m;
+        EXPECT_NE(m.find("expected " + std::to_string(CONV_CHANNELS + D_INNER)), std::string::npos) << m;
+        EXPECT_NE(m.find("actual " + std::to_string(CONV_CHANNELS + D_INNER - 1)), std::string::npos) << m;
+    }
 }
