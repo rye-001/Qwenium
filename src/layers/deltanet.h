@@ -41,23 +41,20 @@ struct ggml_cgraph;
 //             baked in.
 enum class DeltaNetOutGate { Silu, Sigmoid };
 
-// Opt-in graph shapes that cut kernel dispatches (Qwen4 only; every other
-// recipe passes the default and keeps its graph byte for byte).
-//   w_qkvz / w_ba — the merged [n_embd, qkv + z] and [n_embd, beta + alpha]
-//     projection tensors. When set AND the pass has one token, qkv and z come
-//     from one matmul and beta and alpha from another, each split by views,
-//     instead of four matmuls. One token only: the views of a multi-token
-//     output are not contiguous and the reshapes downstream need contiguity,
-//     so prefill keeps the four-matmul graph. The per-row result of a matmul
-//     does not depend on how many rows it has, so the numbers are unchanged.
-//   state_view_cpy — write the new recurrent state with a copy whose source is
-//     the plain view of the gated_delta_net result, which is the shape the
-//     Metal backend fuses into GATED_DELTA_NET (the kernel then writes the
-//     cache directly, and the 2 MB scratch copy per layer disappears).
+// Merged projection tensors, present when the GGUF stores each pair as one
+// tensor (Qwen4 does; the Qwen 3.5 / 3.6 / 3.8 GGUFs store four separate
+// ones, and merging those would copy weights at load, so they leave both null).
+//   w_qkvz — [n_embd, qkv + z]
+//   w_ba   — [n_embd, beta + alpha]
+// When set AND the pass has one token, qkv and z come from one matmul and beta
+// and alpha from another, each split by views, instead of four matmuls. One
+// token only: the views of a multi-token output are not contiguous and the
+// reshapes downstream need contiguity, so prefill keeps the four-matmul graph.
+// The per-row result of a matmul does not depend on how many rows it has, so
+// the numbers are unchanged.
 struct DeltaNetShape {
     ggml_tensor* w_qkvz = nullptr;
     ggml_tensor* w_ba   = nullptr;
-    bool         state_view_cpy = false;
 };
 
 // ── Free function (internal / legacy call sites) ──────────────────────────────

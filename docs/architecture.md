@@ -142,8 +142,9 @@ the top 512 blocks (2048 tokens) plus its own partial block, and
 The indexer cache is a second `simple_kv_cache` (raw key per row, pooled key at
 each block's last row); per-step block tables come from `graph_inputs/qsa_plan_input`.
 Context up to **128 K per slot**. Its decode step is cut to fewer kernel
-dispatches (2026-12-11, §10): the recipe passes `DeltaNetShape` (merged
-projections, fusable state write), and `qsa` builds its selection mask with the
+dispatches (2026-12-11, §10): the DeltaNet layer writes its state as a fusable
+view (every DeltaNet recipe), the recipe passes the merged projection tensors
+its GGUF stores (`DeltaNetShape`), and `qsa` builds its selection mask with the
 fewest ops. Verified on UD-Q2_K_XL (M5 Pro) against
 llama.cpp b13015: greedy text identical at 1.8 K, 7.5 K and 15 K tokens; at
 3.6 K, 33 K, 64 K and 124 K the answers agree and the texts split only at
@@ -325,7 +326,7 @@ Every directory in `src/` is concept-named; each module's unit test lives at
 
 | Directory | Concept | Key files |
 |---|---|---|
-| `src/layers/` | Layer modules — graph-building ML primitives | `attention` (GQA, QK-norm, RoPE/p-RoPE — p-RoPE takes optional frequency factors, softcap, sliding-window mask), `ffn` (SwiGLU/GEGLU), `moe` (top-k routing, 3× `mul_mat_id`, shared expert), `deltanet` (gated delta rule; opt-in `DeltaNetShape`, Qwen4 only: one matmul for the merged qkv+z and beta+alpha tensors on one-token passes, and the state write-back as the plain view the backend fuses into `GATED_DELTA_NET`), `norm` (RMSNorm + Gemma `(1+w)` variant), `ple` (per-layer embeddings: the once-per-pass per-layer inputs and the post-FFN gated injection — the real Gemma 4-family flow, first hosted by `gemma_embedding2`; rewritten 2026-10-07, the earlier block-entry `build_ple` matched no real model), `transformer_block` (standard block assembly), `hyper_connection` (Qwen4's 4-stream residual: the gated low-rank mixer before a block and the 2·sigmoid scatter after it, on ggml's fused `dsv4_hc_pre_gated`/`dsv4_hc_post`), `qsa` (Qwen4's sparse attention: gated-attention prologue, KV + indexer-cache writes by absolute row, block pooling, lightning-indexer top-k selection, `flash_attn_ext_rows` in 128-query chunks), `ngram_embedding` (Qwen4's n-gram table gather + key/query gate + dilated depthwise conv into the residual — not Gemma's `ple`; the conv history is passed in and returned); `deltanet` takes a `DeltaNetOutGate` (Silu fused / Sigmoid for Qwen4) |
+| `src/layers/` | Layer modules — graph-building ML primitives | `attention` (GQA, QK-norm, RoPE/p-RoPE — p-RoPE takes optional frequency factors, softcap, sliding-window mask), `ffn` (SwiGLU/GEGLU), `moe` (top-k routing, 3× `mul_mat_id`, shared expert), `deltanet` (gated delta rule; the state write-back is the plain view the backend fuses into `GATED_DELTA_NET`, for every recipe; `DeltaNetShape` carries the merged qkv+z and beta+alpha tensors when the GGUF stores them merged — Qwen4 only — for one matmul each on one-token passes), `norm` (RMSNorm + Gemma `(1+w)` variant), `ple` (per-layer embeddings: the once-per-pass per-layer inputs and the post-FFN gated injection — the real Gemma 4-family flow, first hosted by `gemma_embedding2`; rewritten 2026-10-07, the earlier block-entry `build_ple` matched no real model), `transformer_block` (standard block assembly), `hyper_connection` (Qwen4's 4-stream residual: the gated low-rank mixer before a block and the 2·sigmoid scatter after it, on ggml's fused `dsv4_hc_pre_gated`/`dsv4_hc_post`), `qsa` (Qwen4's sparse attention: gated-attention prologue, KV + indexer-cache writes by absolute row, block pooling, lightning-indexer top-k selection, `flash_attn_ext_rows` in 128-query chunks), `ngram_embedding` (Qwen4's n-gram table gather + key/query gate + dilated depthwise conv into the residual — not Gemma's `ple`; the conv history is passed in and returned); `deltanet` takes a `DeltaNetOutGate` (Silu fused / Sigmoid for Qwen4) |
 | `src/models/` | Recipes + registry | one file per family (`qwen3`, `qwen35`, `qwen36`, `qwen4`, `gemma1`–`gemma4`, and the encoder `gemma_embedding2`), `i_embedding_output` (the embedding capability: build per-token vectors, report the pooling — §6), `model_registry` (GGUF arch string → factory + tensor-inventory validator), `forward_pass_base` (the recipe interface plus the graph scaffolding recipes share: embed, output head, the Seam B image splice, decode masks and Gemma's per-window prefill masks — each of which builds nodes *and* declares the typed input they consume; per-step arming lives here too. Context and run-time policy were extracted out to `graph_arena` / `decode_policy`), `i_image_embeddable` (Seam B, §7 — implemented by `gemma3`, `gemma4`, `qwen36`, `qwen35`, and the encoder `gemma_embedding2`), `graph_arena` (the per-pass ggml context + metadata buffer, held not inherited), `decode_policy` (the pass's run-time policy as one value; its defaults are the byte-reproducible path), `qwen35_family` (what the two Qwen 3.5-family hybrids share: typed-input declarations and the layer body, with the FFN as a parameter. Since 2026-12-05 (D1) its two blocks are public on their own, without the residual wiring — `build_qwen35_mixer_{prefill,decode}` (DeltaNet or gated attention) and `build_qwen35_ffn` — so a recipe that wires the residual differently, Qwen4's hyper-connections, runs the same blocks; the plain layer calls them in the same node order, gated byte-identical on Qwen 3.5-0.8B, Qwen 3.6 35B-A3B and gemma-3-1b), `i_mtp_draftable` (MTP/NextN draft capability — qwen36 only; see §5; qwen35 binds NextN weights when the GGUF carries a head, e.g. Qwen 3.8, but does not yet draft from it) |
 | `src/graph_inputs/` | Typed graph inputs — named tensors a recipe declares and a setter fills at run time | `tokens`, `positions`, `mrope_positions` (4 components/token, component-major — Qwen 3.5 family), `attn_mask` (causal/sliding/bidi-span), `bidirectional_mask` (an encoder's: open, or a band |q − k| ≤ radius), `sparse_head`, `output_ids`, `image_embeddings`, `gather_indices`, `qsa_plan` (Qwen4: the per-step QSA block tables — absolute rows, blocks to pool, visible-block mask, tail rows; row lists padded to 256; the tail mask is F32), `ngram_rows` (Qwen4: records the step's tokens at their KV rows in a per-slot `NgramHistory`, then hashes each token with its two predecessors into 16 table rows — llama.cpp's rule) |
 | `src/state/` | What persists across tokens | `kv_cache_simple` (append semantics, O(1) truncate, per-slot batch axis, cross-layer KV sharing), `recurrent_state` + `deltanet_state` (overwrite semantics, checkpoint/restore), `token_sequence_section` |
@@ -1688,14 +1689,17 @@ doctrine, each rule earned by a measurement:
   `GGML_METAL_GRAPH_DEBUG=2` the Metal backend prints one line for the first
   node of a fused group, so **the printed ops are the dispatches** (the
   members absorbed into a fusion are not printed). Per decode step on Qwen4:
-  2456 before, 2178 for llama.cpp. Four graph cuts, each a parameter only the
-  Qwen4 recipe sets, every other recipe byte-identical (`logits-dump`: Qwen
-  3.5-0.8B, gemma-3-1b, Qwen 3.6-35B-A3B, Gemma 4 26B-A4B):
+  2456 before, 2178 for llama.cpp. Three graph cuts (a fourth was measured and dropped), bit-identical on every
+  recipe (`logits-dump`: Qwen 3.5-0.8B, gemma-3-1b, Qwen 3.6-35B-A3B, Gemma 4
+  26B-A4B, Qwen4). Cut 3 applies to every DeltaNet recipe, with no parameter;
+  cut 1 needs merged tensors in the GGUF, which only Qwen4's has (the Qwen 3.5 /
+  3.6 / 3.8 GGUFs store four separate tensors, and merging them would copy
+  weights at load), so those recipes pass none and keep the four matmuls:
   (1) `DeltaNetShape::w_qkvz`/`w_ba`: the GGUF stores `attn_qkv_gate` and
   `ssm_beta_alpha` merged and the recipe had split them into views for four
   matmuls; one-token passes run two (**-60**); (2) one GLU node
   per SwiGLU (`ggml_swiglu_split`, -80) was measured and **not kept**: no speed
-  (+0.8 % at 1 K) and the only cut that changes the numbers; (3) `DeltaNetShape::state_view_cpy`: the state write is the
+  (+0.8 % at 1 K) and the only cut that changes the numbers; (3) the DeltaNet state write is the
   plain view of the `gated_delta_net` result, so the backend fuses it into the
   op and the 2 MB scratch copy per layer disappears (**-30 ops**, and the one
   cut that is worth speed on its own: 51.3 → 53.8 tok/s alone); (4) `qsa` mask
@@ -1705,7 +1709,18 @@ doctrine, each rule earned by a measurement:
   256-token greedy answer is identical. **Result (M5 Pro 48 GB, UD-Q2_K_XL,
   1 slot):** decode 51.6 → 55.6 tok/s at 1 K (five runs each, spread 0.5),
   49.2 → 52.5 at 32 K (four runs; the first run after a start is slower in both)
-  and 47.6 → 50.1 at 64 K (one run), +5 to +8 %. Not done: the MoE routing and
+  and 47.6 → 50.1 at 64 K (one run), +5 to +8 %. **Cut 3 on the
+  older DeltaNet recipes** (state write as a fusable view, no parameter any
+  more; `logits-dump` byte-identical to the previous build on Qwen 3.5-0.8B,
+  3.5-4B-Q8_0, 3.6-35B-A3B and, with the Gemma recipes, gemma-3-1b and Gemma 4
+  26B-A4B; Qwen4 2048 teacher-forced positions byte-identical): Qwen 3.6-35B-A3B
+  UD-Q3_K_XL decode at 1 K 56.4 → 59.9 tok/s (+6 %, six runs each over two server
+  starts, spread 0.4); at 32 K 18.6 → 18.2, inside the noise of the attention-bound
+  case (after-runs 17.4 – 19.1, before-runs 18.6 – 18.7). Qwen 3.5-9B-Q4_K_M
+  (AC power; the machine drifts about 7 % slower over the half hour, so the
+  pairs are read adjacent): 1 K 42.0 → 43.6 and 41.4 vs 38.9 (+4 % and +6 %);
+  32 K 13.8 vs 13.7 and 12.8 vs 12.7 (no change). The merged projections stay
+  Qwen4-only because the other GGUFs store the pairs as four separate tensors. Not done: the MoE routing and
   reduce fusions (`TOPK_MOE`, `MOE_REDUCE`, ~-120 dispatches, measured at ~0 on
   their own in 2026-12-11's first attempt) and llama.cpp's `TOP_K_MASK` selection
   (a full-length mask attention, a different design from our row-list one).

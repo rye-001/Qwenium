@@ -228,14 +228,11 @@ ggml_tensor* build_deltanet_layer(
 
     ggml_tensor* rec_dst = ggml_view_1d(ctx, rec_all,
         rec_slot_floats, static_cast<size_t>(slot_idx) * rec_all->nb[1]);
-    if (shape.state_view_cpy) {
-        // The copy's source is the plain view of the gdn result: the backend
-        // then fuses it into GATED_DELTA_NET (see DeltaNetShape).
-        ggml_build_forward_expand(gf, ggml_cpy(ctx, new_state, rec_dst));
-    } else {
-        ggml_build_forward_expand(gf, ggml_cpy(ctx,
-            ggml_reshape_1d(ctx, new_state, rec_slot_floats), rec_dst));
-    }
+    // The copy's source is the plain view of the gdn result (not a reshape of
+    // it): that is the shape the Metal backend fuses into GATED_DELTA_NET, so
+    // the kernel writes the cache directly and the scratch copy per layer is
+    // gone. On other backends it is the same copy of the same floats.
+    ggml_build_forward_expand(gf, ggml_cpy(ctx, new_state, rec_dst));
 
     // ── 7. Gated RMSNorm ─────────────────────────────────────────────────────
 

@@ -426,15 +426,15 @@ TEST_F(DeltaNetLayerTest, PrefillMutatesRecurrentState) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// DeltaNetShape — the Qwen4 opt-in graph shapes that cut kernel dispatches
+// DeltaNetShape (merged projections) and the state write-back shape
 // ═══════════════════════════════════════════════════════════════════════════
 //
-// merged projections (one token only): one matmul for qkv+z and one for
-// beta+alpha, split by views, instead of four. state_view_cpy: the recurrent
-// state is written by a copy whose source is the plain view of the
+// merged projections (one token only, when the GGUF stores each pair as one
+// tensor): one matmul for qkv+z and one for beta+alpha, split by views,
+// instead of four; the default shape keeps the four-matmul graph. The tests
+// check the op sequence of both and that the numbers agree. The recurrent
+// state is always written by a copy whose source is the plain view of the
 // gated_delta_net result (the shape the Metal backend fuses into the op).
-// The default shape is the original graph; the tests check the op sequence of
-// both and that the numbers agree.
 
 namespace {
 
@@ -541,7 +541,7 @@ void expect_same(const std::vector<float>& a, const std::vector<float>& b) {
 TEST_F(DeltaNetLayerTest, MergedProjectionsRunTwoMatmulsLessForOneToken) {
     MergedWeights w;
     const DnRun split  = run_dn(backend_, w, 1, DeltaNetShape{});
-    const DnRun merged = run_dn(backend_, w, 1, DeltaNetShape{w.qkvz, w.ba, false});
+    const DnRun merged = run_dn(backend_, w, 1, DeltaNetShape{w.qkvz, w.ba});
     EXPECT_EQ(split.n_mul_mat, 5);          // qkv, z, beta, alpha, out
     EXPECT_EQ(merged.n_mul_mat, 3);         // qkv+z, beta+alpha, out
     expect_same(split.out, merged.out);
@@ -553,29 +553,22 @@ TEST_F(DeltaNetLayerTest, MergedProjectionsAreIgnoredForMultiTokenPasses) {
     // keeps the original four projection matmuls.
     MergedWeights w;
     const DnRun split  = run_dn(backend_, w, 3, DeltaNetShape{});
-    const DnRun merged = run_dn(backend_, w, 3, DeltaNetShape{w.qkvz, w.ba, false});
+    const DnRun merged = run_dn(backend_, w, 3, DeltaNetShape{w.qkvz, w.ba});
     EXPECT_EQ(merged.n_mul_mat, 5);
     EXPECT_EQ(split.ops, merged.ops);
     expect_same(split.out, merged.out);
 }
 
-TEST_F(DeltaNetLayerTest, StateViewCpyMakesTheCopySourceThePlainGdnView) {
+TEST_F(DeltaNetLayerTest, StateWriteBackCopiesThePlainGdnView) {
     MergedWeights w;
     for (const int n_tokens : {1, 3}) {
         SCOPED_TRACE("n_tokens=" + std::to_string(n_tokens));
-        const DnRun orig = run_dn(backend_, w, n_tokens, DeltaNetShape{});
-        const DnRun view = run_dn(backend_, w, n_tokens, DeltaNetShape{nullptr, nullptr, true});
-        // Original: a reshape of the view (the backend cannot fuse it). Opt-in: the view itself.
-        EXPECT_EQ(orig.state_cpy_src_op, GGML_OP_RESHAPE);
-        EXPECT_EQ(view.state_cpy_src_op, GGML_OP_VIEW);
-        EXPECT_EQ(view.state_cpy_view_src_op, GGML_OP_GATED_DELTA_NET);
-        EXPECT_EQ(view.state_cpy_view_offs, view.gdn_tail_offs);    // the snapshot tail, as the fusion requires
-        // Same graph except the reshape between the view and the copy (a no-op node).
-        EXPECT_EQ(orig.ops.size(), view.ops.size() + 1);
-        EXPECT_EQ(std::count(orig.ops.begin(), orig.ops.end(), GGML_OP_RESHAPE),
-                  std::count(view.ops.begin(), view.ops.end(), GGML_OP_RESHAPE) + 1);
-        expect_same(orig.out, view.out);
-        expect_same(orig.state, view.state);
+        const DnRun run = run_dn(backend_, w, n_tokens, DeltaNetShape{});
+        // The copy's source is the view of the gdn result itself, not a reshape
+        // of it (the backend fuses only the plain view).
+        EXPECT_EQ(run.state_cpy_src_op, GGML_OP_VIEW);
+        EXPECT_EQ(run.state_cpy_view_src_op, GGML_OP_GATED_DELTA_NET);
+        EXPECT_EQ(run.state_cpy_view_offs, run.gdn_tail_offs);    // the snapshot tail, as the fusion requires
     }
 }
 
@@ -583,7 +576,7 @@ TEST_F(DeltaNetLayerTest, MergedProjectionWithWrongRowsFailsLoud) {
     MergedWeights w;
     ggml_tensor* bad = ggml_new_tensor_2d(w.ctx, GGML_TYPE_F32, N_EMBD, CONV_CHANNELS + D_INNER - 1);
     try {
-        run_dn(backend_, w, 1, DeltaNetShape{bad, nullptr, false});
+        run_dn(backend_, w, 1, DeltaNetShape{bad, nullptr});
         FAIL() << "expected a throw";
     } catch (const std::runtime_error& e) {
         const std::string m = e.what();

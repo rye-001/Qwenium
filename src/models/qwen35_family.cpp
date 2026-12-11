@@ -74,8 +74,8 @@ int effective_n_rot(const Qwen35LayerCommon& c) {
         : static_cast<int>(c.meta->attention_key_length);
 }
 
-DeltaNetShape deltanet_shape(const Qwen35LayerCommon& c, const TransformerBlock& blk) {
-    return DeltaNetShape{blk.attn_qkv_gate_merged, blk.ssm_beta_alpha_merged, c.dn_state_view_cpy};
+DeltaNetShape deltanet_shape(const TransformerBlock& blk) {
+    return DeltaNetShape{blk.attn_qkv_gate_merged, blk.ssm_beta_alpha_merged};
 }
 
 DeltaNetLayer::Hparams deltanet_hparams(const Qwen35LayerCommon& c) {
@@ -186,7 +186,7 @@ ggml_tensor* build_qwen35_mixer_prefill(
             m.rms_norm_eps,
             static_cast<int>(il),
             c.dn_out_gate,
-            deltanet_shape(c, blk));
+            deltanet_shape(blk));
     } else {
         // Without it build_gated_attention would make a per-layer mask that no
         // recipe of this family registers an input for: never filled.
@@ -280,7 +280,7 @@ ggml_tensor* build_qwen35_mixer_decode(
             blk.ssm_norm_weight, blk.ssm_out_weight,
             c.dn_state,
             deltanet_hparams(c),
-            deltanet_shape(c, blk));
+            deltanet_shape(blk));
         cur = dn_layer.build(c.ctx, c.gf, cur, dn_idx, Phase::Decode,
                              pa_unused, &da);
     } else {
