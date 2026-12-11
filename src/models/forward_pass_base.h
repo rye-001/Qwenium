@@ -278,6 +278,19 @@ public:
     static constexpr size_t kPrefillChunk = 2048;
     virtual bool supports_chunked_prefill() const { return false; }
 
+    // The chunk width feed_tokens / run_prefill would use for a long span right
+    // now (0 = they run one graph). The server's interleaved prefill runs those
+    // chunks one per scheduler turn, so it must split exactly where the engine
+    // would (server/prefill_plan.h): same conditions as the two chunk branches.
+    size_t feed_chunk_size() const {
+        return supports_chunked_prefill() && kPrefillChunk > 0 && routing_capture_ == nullptr
+            ? kPrefillChunk : 0;
+    }
+    size_t head_chunk_size() const {
+        return feed_chunk_size() > 0 && policy_.slice_prefill_head && policy_.attention_taps.empty()
+            ? kPrefillChunk : 0;
+    }
+
     // True only for recipes whose build_prefill_graph honors want_logits=false
     // with exactly one head-guard site. Phased per docs/plan-feed-tokens.md
     // (qwen36 first). Default false so feed_tokens fails loud for recipes

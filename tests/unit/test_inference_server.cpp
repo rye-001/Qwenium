@@ -1903,3 +1903,413 @@ TEST(SlotCheckpoints, ABadCapIsRefusedNamingTheParameter) {
     c.slot_checkpoints = 65;
     EXPECT_THROW(InferenceServer s2(c), std::invalid_argument);
 }
+
+// ── Prefill interleaved with decode (Config::prefill_interleave) ─────────────
+
+namespace {
+
+struct Timeline {
+    std::mutex m;
+    std::vector<std::string> ev;
+    void add(const std::string& e) { std::lock_guard<std::mutex> l(m); ev.push_back(e); }
+    std::vector<std::string> snapshot() { std::lock_guard<std::mutex> l(m); return ev; }
+};
+
+// A prefill of ceil(n / 2048) chunks; `hook` runs inside each step (chunk k, 1-based).
+struct FakeJob final : qinf::PrefillJob {
+    FakeJob(Timeline* t, int slot, size_t tokens, std::function<void(size_t)> hook,
+            std::vector<size_t> cuts = {})
+        : tl_(t), slot_(slot), tokens_(tokens), chunks_((tokens + 2047) / 2048),
+          hook_(std::move(hook)), cuts_(std::move(cuts)) {}
+    bool step() override {
+        ++k_;
+        tl_->add("P" + std::to_string(slot_) + ":" + std::to_string(k_));
+        if (hook_) hook_(k_);
+        return k_ >= chunks_;
+    }
+    int first_token() const override { return 7; }
+    std::vector<size_t> saved_at() const override { return cuts_; }
+    size_t remaining_tokens() const override { return tokens_ - std::min(tokens_, k_ * 2048); }
+    Timeline* tl_;
+    int slot_;
+    size_t tokens_, chunks_, k_ = 0;
+    std::function<void(size_t)> hook_;
+    std::vector<size_t> cuts_;
+};
+
+struct InterleaveEngine {
+    Timeline tl;
+    std::map<std::string, Tokens> prompts;
+    std::map<int, std::function<void(size_t)>> hooks;   // per slot, a step hook
+    std::vector<int> pos = std::vector<int>(8, 0);
+    std::vector<std::vector<size_t>> begin_cuts;
+    std::atomic<uint64_t> n{0};
+    std::atomic<int> monolithic_prefills{0};
+    std::atomic<size_t> max_active_seen{0};
+    InferenceServer* server = nullptr;
+};
+
+void wire_interleave_engine(InferenceServer& s, InterleaveEngine& e, bool with_jobs = true) {
+    e.server = &s;
+    s.set_tokenize([&e](const std::string& p) { return e.prompts.at(p); });
+    s.set_detokenize([](int) { return std::string("x"); });
+    s.set_prefill([&e](int slot, const std::vector<int32_t>& t, int start) {
+        e.tl.add("M" + std::to_string(slot) + ":" + std::to_string(t.size()));
+        ++e.monolithic_prefills;
+        e.pos[slot] = start + static_cast<int>(t.size());
+        return 7;
+    });
+    if (with_jobs)
+        s.set_prefill_interleave(
+            [&e](int slot, const std::vector<int32_t>& t, int start, size_t, const std::vector<size_t>& cuts) {
+                e.begin_cuts.push_back(cuts);
+                e.pos[slot] = start + static_cast<int>(t.size());
+                auto it = e.hooks.find(slot);
+                return std::unique_ptr<qinf::PrefillJob>(new FakeJob(
+                    &e.tl, slot, t.size(),
+                    [&e, it, slot](size_t k) {
+                        e.max_active_seen = std::max<size_t>(e.max_active_seen, e.server->stats().active_slots.load());
+                        auto h = e.hooks.find(slot);
+                        if (h != e.hooks.end()) h->second(k);
+                    },
+                    cuts));
+            });
+    s.set_batched_decode([&e](const std::vector<int32_t>& t, const std::vector<int>& slots) {
+        std::string d = "D";
+        for (int sl : slots) d += std::to_string(sl);
+        e.tl.add(d);
+        std::vector<int> out(t.size());
+        for (size_t i = 0; i < t.size(); ++i) out[i] = aperiodic_token(e.n.fetch_add(1));
+        return out;
+    });
+    s.set_is_stop_token([](int) { return false; });
+    s.set_clear_slot([&e](int slot) { e.tl.add("C" + std::to_string(slot)); e.pos[slot] = 0; });
+}
+
+InferenceServer::Config interleave_config() {
+    InferenceServer::Config c;
+    c.max_slots = 3;
+    c.request_timeout = std::chrono::seconds(60);
+    return c;
+}
+
+size_t count_of(const std::vector<std::string>& v, const std::string& prefix, size_t from = 0,
+                size_t to = std::string::npos) {
+    size_t n = 0;
+    for (size_t i = from; i < v.size() && i < to; ++i)
+        if (v[i].compare(0, prefix.size(), prefix) == 0) ++n;
+    return n;
+}
+
+size_t index_of(const std::vector<std::string>& v, const std::string& e) {
+    for (size_t i = 0; i < v.size(); ++i) if (v[i] == e) return i;
+    return std::string::npos;
+}
+
+}  // namespace
+
+TEST(PrefillInterleave, ADecodingSlotKeepsGettingTokensWhileALongPromptPrefills) {
+    InferenceServer s(interleave_config());
+    InterleaveEngine e;
+    wire_interleave_engine(s, e);
+    e.prompts["D"] = seq_from(10, 100);       // 1 chunk, then decodes
+    e.prompts["L"] = seq_from(1000, 10000);   // 5 chunks
+    e.prompts["S"] = seq_from(50000, 300);    // 1 chunk
+    auto d = prompt_request("D", 1 << 30);
+    auto l = prompt_request("L", 1);
+    auto sm = prompt_request("S", 1);
+    ASSERT_TRUE(s.submit(d));
+    ASSERT_TRUE(s.submit(l));
+    ASSERT_TRUE(s.submit(sm));
+    std::thread loop([&s] { s.run(); });
+    drain(sm);
+    drain(l);
+    s.stop();
+    loop.join();
+    const auto ev = e.tl.snapshot();
+
+    EXPECT_EQ(e.monolithic_prefills.load(), 0);
+    // The decoding slot (0) decodes between the long prompt's chunks: at least one
+    // decode step between each pair of its five chunks.
+    const size_t l1 = index_of(ev, "P1:1"), l5 = index_of(ev, "P1:5");
+    ASSERT_NE(l1, std::string::npos);
+    ASSERT_NE(l5, std::string::npos);
+    for (size_t k = 1; k < 5; ++k) {
+        const size_t a = index_of(ev, "P1:" + std::to_string(k));
+        const size_t b = index_of(ev, "P1:" + std::to_string(k + 1));
+        EXPECT_GE(count_of(ev, "D0", a, b), 1u) << "no decode between chunk " << k << " and " << k + 1;
+    }
+    // The short request (slot 2) is served while the long one is still prefilling.
+    const size_t sidx = index_of(ev, "P2:1");
+    ASSERT_NE(sidx, std::string::npos);
+    EXPECT_LT(sidx, l5);
+    EXPECT_EQ(l->finish_reason, "length");
+    EXPECT_EQ(sm->finish_reason, "length");
+}
+
+namespace {
+
+// Chunk events ("P<slot>:<k>") of a timeline, in order.
+std::vector<std::string> prefill_events(const std::vector<std::string>& ev) {
+    std::vector<std::string> out;
+    for (const auto& x : ev) if (x[0] == 'P') out.push_back(x);
+    return out;
+}
+
+}  // namespace
+
+TEST(PrefillInterleave, EqualLengthPrefillsRunOldestFirst) {
+    InferenceServer s(interleave_config());
+    InterleaveEngine e;
+    wire_interleave_engine(s, e);
+    e.prompts["A"] = seq_from(10, 8192);    // 4 chunks each
+    e.prompts["B"] = seq_from(20000, 8192);
+    auto a = prompt_request("A", 1);
+    auto b = prompt_request("B", 1);
+    ASSERT_TRUE(s.submit(a));
+    ASSERT_TRUE(s.submit(b));
+    std::thread loop([&s] { s.run(); });
+    drain(a);
+    drain(b);
+    s.stop();
+    loop.join();
+    // Once A has run a chunk it has the fewer tokens left, so it runs to its end first.
+    EXPECT_EQ(prefill_events(e.tl.snapshot()),
+              (std::vector<std::string>{"P0:1", "P0:2", "P0:3", "P0:4", "P1:1", "P1:2", "P1:3", "P1:4"}));
+}
+
+TEST(PrefillInterleave, TheShorterPrefillIsServedFirstWhateverTheArrivalOrder) {
+    InferenceServer s(interleave_config());
+    InterleaveEngine e;
+    wire_interleave_engine(s, e);
+    e.prompts["LONG"] = seq_from(10, 8192);     // 4 chunks, assigned first (slot 0)
+    e.prompts["SHORT"] = seq_from(20000, 4096); // 2 chunks (slot 1)
+    auto l = prompt_request("LONG", 1);
+    auto sh = prompt_request("SHORT", 1);
+    ASSERT_TRUE(s.submit(l));
+    ASSERT_TRUE(s.submit(sh));
+    std::thread loop([&s] { s.run(); });
+    drain(sh);
+    drain(l);
+    s.stop();
+    loop.join();
+    EXPECT_EQ(prefill_events(e.tl.snapshot()),
+              (std::vector<std::string>{"P1:1", "P1:2", "P0:1", "P0:2", "P0:3", "P0:4"}));
+}
+
+TEST(PrefillPick, FewestTokensLeftWinsAndTheOlderJobWinsATie) {
+    using C = InferenceServer::PrefillCandidate;
+    EXPECT_EQ(InferenceServer::prefill_pick({}), -1);
+    EXPECT_EQ(InferenceServer::prefill_pick({C{2, 9000, 0}}), 2);
+    EXPECT_EQ(InferenceServer::prefill_pick({C{0, 9000, 0}, C{1, 300, 1}, C{2, 5000, 2}}), 1);
+    // equal remaining: the one assigned earlier (lower order), whatever its slot
+    EXPECT_EQ(InferenceServer::prefill_pick({C{0, 4096, 7}, C{1, 4096, 3}, C{2, 4096, 5}}), 1);
+    // a long job that has waited loses to a shorter newcomer (the starvation trade-off)
+    EXPECT_EQ(InferenceServer::prefill_pick({C{0, 40000, 0}, C{1, 100, 99}}), 1);
+}
+
+TEST(PrefillInterleave, KDecodeStepsRunBetweenChunks) {
+    for (size_t k : {size_t(1), size_t(3), size_t(4)}) {
+        auto c = interleave_config();
+        c.prefill_decode_steps = k;
+        InferenceServer s(c);
+        InterleaveEngine e;
+        wire_interleave_engine(s, e);
+        e.prompts["D"] = seq_from(10, 100);
+        e.prompts["L"] = seq_from(1000, 12288);   // 6 chunks
+        auto d = prompt_request("D", 1 << 30);
+        auto l = prompt_request("L", 1);
+        ASSERT_TRUE(s.submit(d));
+        ASSERT_TRUE(s.submit(l));
+        std::thread loop([&s] { s.run(); });
+        drain(l);
+        s.stop();
+        loop.join();
+        const auto ev = e.tl.snapshot();
+        for (size_t i = 1; i < 6; ++i) {
+            const size_t a = index_of(ev, "P1:" + std::to_string(i));
+            const size_t b = index_of(ev, "P1:" + std::to_string(i + 1));
+            EXPECT_EQ(count_of(ev, "D", a, b), k) << "K=" << k << " between chunks " << i << " and " << i + 1;
+        }
+    }
+}
+
+TEST(PrefillInterleave, NoDecodeStepRunsWhenNoSlotIsDecoding) {
+    auto c = interleave_config();
+    c.prefill_decode_steps = 8;
+    InferenceServer s(c);
+    InterleaveEngine e;
+    wire_interleave_engine(s, e);
+    e.prompts["L"] = seq_from(1000, 12288);
+    auto l = prompt_request("L", 1);
+    ASSERT_TRUE(s.submit(l));
+    std::thread loop([&s] { s.run(); });
+    drain(l);
+    s.stop();
+    loop.join();
+    EXPECT_EQ(count_of(e.tl.snapshot(), "D"), 0u);
+}
+
+TEST(PrefillInterleave, ABadDecodeStepCountIsRefusedNamingTheParameter) {
+    for (size_t bad : {size_t(0), size_t(65)}) {
+        InferenceServer::Config c;
+        c.prefill_decode_steps = bad;
+        try {
+            InferenceServer s(c);
+            FAIL() << "expected a throw for " << bad;
+        } catch (const std::invalid_argument& ex) {
+            const std::string m = ex.what();
+            EXPECT_NE(m.find("prefill_decode_steps"), std::string::npos) << m;
+            EXPECT_NE(m.find("[1, 64]"), std::string::npos) << m;
+            EXPECT_NE(m.find("actual " + std::to_string(bad)), std::string::npos) << m;
+        }
+    }
+}
+
+TEST(PrefillInterleave, ThePrefillingSlotCountsAsActiveInHealth) {
+    InferenceServer s(interleave_config());
+    InterleaveEngine e;
+    wire_interleave_engine(s, e);
+    e.prompts["L"] = seq_from(10, 6000);
+    auto l = prompt_request("L", 1);
+    ASSERT_TRUE(s.submit(l));
+    std::thread loop([&s] { s.run(); });
+    drain(l);
+    s.stop();
+    loop.join();
+    EXPECT_GE(e.max_active_seen.load(), 1u);
+    EXPECT_EQ(s.stats().active_slots.load(), 0u);
+}
+
+TEST(PrefillInterleave, ACancelledPrefillStopsAtTheNextChunkAndIsCountedCancelled) {
+    InferenceServer s(interleave_config());
+    InterleaveEngine e;
+    wire_interleave_engine(s, e);
+    e.prompts["L"] = seq_from(10, 40000);   // 20 chunks
+    auto l = prompt_request("L", 8);
+    e.hooks[0] = [&l](size_t k) { if (k == 3) l->cancelled = true; };   // the client hangs up
+    ASSERT_TRUE(s.submit(l));
+    std::thread loop([&s] { s.run(); });
+    drain(l);
+    s.stop();
+    loop.join();
+    EXPECT_EQ(l->finish_reason, "cancelled");
+    EXPECT_EQ(count_of(e.tl.snapshot(), "P0:"), 3u);          // no chunk after the third
+    EXPECT_EQ(index_of(e.tl.snapshot(), "C0") != std::string::npos, true);  // slot cleared
+    EXPECT_EQ(s.stats().requests_cancelled.load(), 1u);
+    EXPECT_EQ(s.stats().requests_failed.load(), 0u);
+    EXPECT_EQ(s.stats().active_slots.load(), 0u);
+    EXPECT_EQ(s.stats().requests_received.load(),
+              s.stats().requests_completed.load() + s.stats().requests_cancelled.load() +
+                  s.stats().requests_timed_out.load() + s.stats().requests_repetition.load() +
+                  s.stats().requests_failed.load());
+}
+
+TEST(PrefillInterleave, ATimedOutPrefillStopsBetweenChunksAndIsCountedTimedOut) {
+    std::atomic<long long> awake_ns{0};
+    auto c = interleave_config();
+    c.request_timeout = std::chrono::seconds(5);
+    c.awake_clock = [&awake_ns] { return std::chrono::nanoseconds(awake_ns.load()); };
+    InferenceServer s(c);
+    InterleaveEngine e;
+    wire_interleave_engine(s, e);
+    e.prompts["L"] = seq_from(10, 40000);
+    e.hooks[0] = [&awake_ns](size_t) { awake_ns += 2'000'000'000LL; };   // 2 s per chunk
+    auto l = prompt_request("L", 8);
+    ASSERT_TRUE(s.submit(l));
+    std::thread loop([&s] { s.run(); });
+    drain(l);
+    s.stop();
+    loop.join();
+    EXPECT_EQ(l->finish_reason, "timeout");
+    EXPECT_EQ(count_of(e.tl.snapshot(), "P0:"), 3u);   // 6 s after the third chunk > 5 s
+    EXPECT_EQ(s.stats().requests_timed_out.load(), 1u);
+    EXPECT_EQ(s.stats().active_slots.load(), 0u);
+}
+
+TEST(PrefillInterleave, AnEngineFailureInAChunkEndsTheRequestNamedAndClearsTheSlot) {
+    InferenceServer s(interleave_config());
+    InterleaveEngine e;
+    wire_interleave_engine(s, e);
+    e.prompts["L"] = seq_from(10, 10000);
+    e.hooks[0] = [](size_t k) { if (k == 2) throw std::runtime_error("slot 0: compute failed"); };
+    auto l = prompt_request("L", 8);
+    ASSERT_TRUE(s.submit(l));
+    std::thread loop([&s] { s.run(); });
+    drain(l);
+    s.stop();
+    loop.join();
+    EXPECT_EQ(l->finish_reason, "error");
+    EXPECT_NE(l->error_message.find("compute failed"), std::string::npos) << l->error_message;
+    EXPECT_NE(index_of(e.tl.snapshot(), "C0"), std::string::npos);
+    EXPECT_EQ(s.stats().requests_failed.load(), 1u);
+}
+
+TEST(PrefillInterleave, TheFlagOffRunsTheWholePromptInOnePiece) {
+    auto c = interleave_config();
+    c.prefill_interleave = false;
+    InferenceServer s(c);
+    InterleaveEngine e;
+    wire_interleave_engine(s, e);
+    e.prompts["L"] = seq_from(10, 10000);
+    auto l = prompt_request("L", 1);
+    ASSERT_TRUE(s.submit(l));
+    std::thread loop([&s] { s.run(); });
+    drain(l);
+    s.stop();
+    loop.join();
+    EXPECT_EQ(e.monolithic_prefills.load(), 1);
+    EXPECT_EQ(count_of(e.tl.snapshot(), "P"), 0u);
+}
+
+TEST(PrefillInterleave, SpeculativeDecodingKeepsThePrefillInOnePiece) {
+    InferenceServer s(interleave_config());
+    InterleaveEngine e;
+    wire_interleave_engine(s, e);
+    s.set_speculative_decode([](int, int32_t, const std::vector<int32_t>&, const std::vector<int32_t>&) {
+        return InferenceServer::SpeculativeStepResult{};
+    });
+    e.prompts["L"] = seq_from(10, 10000);
+    auto l = prompt_request("L", 1);
+    ASSERT_TRUE(s.submit(l));
+    std::thread loop([&s] { s.run(); });
+    drain(l);
+    s.stop();
+    loop.join();
+    EXPECT_EQ(e.monolithic_prefills.load(), 1);
+    EXPECT_EQ(count_of(e.tl.snapshot(), "P"), 0u);
+}
+
+TEST(PrefillInterleave, TheCheckpointSetIsCommittedWhenTheJobEnds) {
+    // The same scenario as SlotCheckpoints.ARequestThatDivergesMidPrompt..., with
+    // the prefills run as jobs: B rewinds to the 16384 state A's job saved.
+    InferenceServer::Config c = ckpt_config(8);
+    InferenceServer s(c);
+    CkptEngine e;
+    wire_ckpt_engine(s, e, false);
+    Timeline tl;
+    s.set_prefill_interleave(
+        [&e, &tl](int slot, const std::vector<int32_t>& t, int start, size_t, const std::vector<size_t>& cuts) {
+            e.prefills.push_back({slot, t.size(), start, 0, cuts});
+            e.pos[slot] = start + static_cast<int>(t.size());
+            return std::unique_ptr<qinf::PrefillJob>(new FakeJob(&tl, slot, t.size(), nullptr, cuts));
+        });
+    e.prompts["A"] = long_prompt(10);
+    e.prompts["B"] = concat(long_prompt(10, 20000), seq_from(900000, 1000));
+    testing::internal::CaptureStdout();
+    std::thread loop([&s] { s.run(); });
+    serve_one(s, "A");
+    serve_one(s, "B");
+    s.stop();
+    loop.join();
+    const std::string out = testing::internal::GetCapturedStdout();
+    ASSERT_EQ(e.prefills.size(), 2u);
+    EXPECT_EQ(e.prefills[0].cuts, (std::vector<size_t>{3000, 16384, 32768, 39996}));
+    ASSERT_EQ(e.rewinds.size(), 1u);
+    EXPECT_EQ(e.rewinds[0].pos, 16384u);
+    EXPECT_EQ(e.prefills[1].start, 16384);
+    EXPECT_EQ(e.prefills[1].cuts, (std::vector<size_t>{20996}));
+    EXPECT_EQ(e.drops, (std::vector<std::pair<int, size_t>>{{0, 32768}, {0, 39996}}));
+    EXPECT_NE(out.find("HIT slot=0: reused 16384 tokens (rewound to its periodic checkpoint)"),
+              std::string::npos) << out;
+}

@@ -410,6 +410,17 @@ target_link_libraries(slot-checkpoints-tests PRIVATE
 target_compile_features(slot-checkpoints-tests PRIVATE cxx_std_17)
 gtest_discover_tests(slot-checkpoints-tests)
 
+# The engine-call list of one text prefill (interleaved prefill): must equal the
+# monolithic path's calls and chunk offsets. Pure and model-free.
+add_executable(prefill-plan-tests
+    unit/test_prefill_plan.cpp
+)
+target_link_libraries(prefill-plan-tests PRIVATE
+    GTest::gtest_main
+)
+target_compile_features(prefill-plan-tests PRIVATE cxx_std_17)
+gtest_discover_tests(prefill-plan-tests)
+
 # Prefix library (Phase 4 L2 service surface). Model-free — links core (pulls
 # qinf-session for CompatHeader + snapshot_io). Key stability, hit/miss, the
 # fail-loud header refusal (the Phase 4 non-negotiable), eviction, atomic store.

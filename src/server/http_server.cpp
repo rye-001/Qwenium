@@ -13,6 +13,7 @@
 // nothing — `qwenium-server` says whose server it is (src/server/CMakeLists.txt).
 
 #include "inference_server.h"
+#include "prefill_plan.h"
 
 // You'll need these headers - they're header-only libraries
 // Place them in your include path or vendor them
@@ -620,6 +621,15 @@ public:
                 release_checkpoint(slot_id, pos);
             });
 
+        // Prefill interleaved with decode (2026-12-11): a text prefill as a job
+        // the scheduler steps one chunk at a time. Wired unconditionally;
+        // consulted only with Config::prefill_interleave on and no --speculative.
+        server.set_prefill_interleave(
+            [this](int slot_id, const std::vector<int32_t>& tokens, int start_pos, size_t base,
+                   const std::vector<size_t>& cuts) {
+                return begin_prefill_job(slot_id, tokens, start_pos, base, cuts);
+            });
+
         // Engine KV append position for a slot (= bos_count + materialized
         // tokens). The warm chat-prefix path (--chat-prefix-cache) appends a
         // turn's suffix here, so the leading BOS this integration prepends at
@@ -773,17 +783,8 @@ private:
         slot_grammars_[slot_id] = std::move(grammar);  // null clears any prior grammar
     }
 
-    // cuts != nullptr (the --chat-prefix-cache checkpoints, P5 and the set):
-    // `cuts` are ascending BOS-free positions, `base` the position of tokens[0].
-    // For each: feed the tokens up to it head-less, save every recurrent state of
-    // the slot as the checkpoint at that position; then prefill the rest with the
-    // head. *saved lists the positions saved. A recipe without feed_tokens saves
-    // once, at the end (*saved = {base + tokens.size()}).
-    int run_prefill(int slot_id, const std::vector<int32_t>& tokens, int start_pos,
-                    const std::vector<size_t>* cuts = nullptr, size_t base = 0,
-                    std::vector<size_t>* saved = nullptr) {
-        std::lock_guard<std::mutex> lock(model_mutex_);
-
+    // Caller holds model_mutex_.
+    void check_fresh_slot(int slot_id, int start_pos) {
         // ── Slot-hygiene invariant (fail-loud) ───────────────────────────────
         // start_pos == 0 means "this slot begins a fresh sequence", so its KV
         // must already be empty. Nothing here clears it: in the default
@@ -814,6 +815,136 @@ private:
                     "lifecycle; advance_cache() adds rather than sets, so this "
                     "decode would silently attend over the previous occupant's KV");
         }
+    }
+
+    // The first token from a prefill's logits, through the slot's sampler (and
+    // grammar). `seq` is the prompt as the engine saw it, BOS included.
+    // Caller holds model_mutex_.
+    int sample_first_token(int slot_id, const std::vector<float>& logits,
+                           const std::vector<int32_t>& seq) {
+        const auto& md = model_.get_metadata();
+        size_t vocab_size = md.vocab_size;
+        std::vector<float> last_token_logits(logits.end() - vocab_size, logits.end());
+
+        std::vector<int32_t> context(seq);
+        // Pass the vocab so a slot grammar can mask logits (no-op for non-grammar
+        // slots — sample() requires grammar_ AND non-empty token_strs, so this
+        // stays byte-identical to greedy). accept_token advances the grammar
+        // cursor (no-op when no grammar) so the next step and the accepting-state
+        // stop check see this token.
+        const int tok = slot_samplers_[slot_id]->sample(last_token_logits, context, vocab_);
+        slot_samplers_[slot_id]->accept_token(tok);
+        return tok;
+    }
+
+    // ── Interleaved prefill (Config::prefill_interleave) ──────────────────────
+    // One text prefill as a resumable job: prefill_plan.h lists the engine calls
+    // the monolithic run_prefill makes (head-less feed_tokens spans split at the
+    // checkpoint cuts, checkpoint saves, the last span with the head); step()
+    // makes the next one under the model lock and releases it, so the scheduler
+    // can decode other slots, or run another request's chunk, in between.
+    class ChunkedPrefill final : public qinf::PrefillJob {
+    public:
+        ChunkedPrefill(QweniumServerIntegration* owner, int slot_id, std::vector<int32_t> seq,
+                       int start_pos, std::vector<qinf::prefill_plan::Action> plan)
+            : owner_(owner), slot_(slot_id), seq_(std::move(seq)), start_pos_(start_pos),
+              plan_(std::move(plan)) {}
+
+        bool step() override {
+            namespace pp = qinf::prefill_plan;
+            if (next_ >= plan_.size())
+                throw std::runtime_error("slot " + std::to_string(slot_) +
+                    ": prefill step expected a pending action, actual: the job already finished");
+            std::lock_guard<std::mutex> lock(owner_->model_mutex_);
+            run_saves();
+            const pp::Action a = plan_[next_++];
+            ForwardPassBase& fp = *owner_->forward_pass_;
+            if (a.kind == pp::Kind::Feed) {
+                fp.feed_tokens(std::vector<int32_t>(seq_.begin() + static_cast<long>(a.begin),
+                                                    seq_.begin() + static_cast<long>(a.end)),
+                               slot_, owner_->scheduler_, start_pos_ + static_cast<int>(a.begin));
+            } else if (a.kind == pp::Kind::Final) {
+                const std::vector<float> logits = fp.run_prefill(
+                    std::vector<int32_t>(seq_.begin() + static_cast<long>(a.begin),
+                                         seq_.begin() + static_cast<long>(a.end)),
+                    start_pos_ + static_cast<int>(a.begin), slot_, owner_->scheduler_);
+                first_ = owner_->sample_first_token(slot_, logits, seq_);
+                run_saves();   // a recipe that cannot split saves once, after the head
+            }
+            return next_ >= plan_.size();
+        }
+        int first_token() const override { return first_; }
+        std::vector<size_t> saved_at() const override { return saved_; }
+        size_t remaining_tokens() const override {
+            size_t n = 0;
+            for (size_t i = next_; i < plan_.size(); ++i)
+                if (plan_[i].kind != qinf::prefill_plan::Kind::Save) n += plan_[i].end - plan_[i].begin;
+            return n;
+        }
+
+    private:
+        void run_saves() {
+            while (next_ < plan_.size() && plan_[next_].kind == qinf::prefill_plan::Kind::Save) {
+                owner_->save_checkpoint(slot_, plan_[next_].pos);
+                saved_.push_back(plan_[next_].pos);
+                ++next_;
+            }
+        }
+        QweniumServerIntegration* owner_;
+        int slot_;
+        std::vector<int32_t> seq_;
+        int start_pos_;
+        std::vector<qinf::prefill_plan::Action> plan_;
+        size_t next_ = 0;
+        int first_ = -1;
+        std::vector<size_t> saved_;
+    };
+
+    // Start a prefill as a job; the same arguments as run_prefill with cuts.
+    std::unique_ptr<qinf::PrefillJob> begin_prefill_job(
+            int slot_id, const std::vector<int32_t>& tokens, int start_pos, size_t base,
+            const std::vector<size_t>& cuts) {
+        std::lock_guard<std::mutex> lock(model_mutex_);
+        check_fresh_slot(slot_id, start_pos);
+        const auto& md = model_.get_metadata();
+        const bool prepend_bos = start_pos == 0 && md.add_bos_token && md.bos_token_id >= 0;
+        std::vector<int32_t> seq;
+        seq.reserve(tokens.size() + 1);
+        if (prepend_bos) seq.push_back(md.bos_token_id);
+        seq.insert(seq.end(), tokens.begin(), tokens.end());
+        size_t prev = base;
+        for (size_t pos : cuts) {
+            if (pos < prev || pos - base >= tokens.size())
+                throw std::runtime_error(
+                    "slot " + std::to_string(slot_id) + ": checkpoint cut expected an ascending position in [" +
+                    std::to_string(base) + ", " + std::to_string(base + tokens.size()) +
+                    "), actual " + std::to_string(pos));
+            prev = pos;
+        }
+        qinf::prefill_plan::Inputs in;
+        in.n = seq.size();
+        in.base = base;
+        in.shift = prepend_bos ? 1 : 0;
+        in.cuts = cuts;
+        in.feed_chunk = forward_pass_->feed_chunk_size();
+        in.head_chunk = forward_pass_->head_chunk_size();
+        in.feed_supported = forward_pass_->feed_tokens_supported();
+        return std::make_unique<ChunkedPrefill>(this, slot_id, std::move(seq), start_pos,
+                                                qinf::prefill_plan::make_plan(in));
+    }
+
+    // cuts != nullptr (the --chat-prefix-cache checkpoints, P5 and the set):
+    // `cuts` are ascending BOS-free positions, `base` the position of tokens[0].
+    // For each: feed the tokens up to it head-less, save every recurrent state of
+    // the slot as the checkpoint at that position; then prefill the rest with the
+    // head. *saved lists the positions saved. A recipe without feed_tokens saves
+    // once, at the end (*saved = {base + tokens.size()}).
+    int run_prefill(int slot_id, const std::vector<int32_t>& tokens, int start_pos,
+                    const std::vector<size_t>* cuts = nullptr, size_t base = 0,
+                    std::vector<size_t>* saved = nullptr) {
+        std::lock_guard<std::mutex> lock(model_mutex_);
+
+        check_fresh_slot(slot_id, start_pos);
 
         // Gemma-family -it models go DEGENERATE (greedy repeats one token) when
         // the sequence does not start with BOS — and encode() does not prepend
@@ -877,19 +1008,7 @@ private:
                 start_pos + static_cast<int>(fed), slot_id, scheduler_);
         }
 
-        // Sample first token
-        size_t vocab_size = md.vocab_size;
-        std::vector<float> last_token_logits(logits.end() - vocab_size, logits.end());
-
-        std::vector<int32_t> context(seq);
-        // Pass the vocab so a slot grammar can mask logits (no-op for non-grammar
-        // slots — sample() requires grammar_ AND non-empty token_strs, so this
-        // stays byte-identical to greedy). accept_token advances the grammar
-        // cursor (no-op when no grammar) so the next step and the accepting-state
-        // stop check see this token.
-        const int tok = slot_samplers_[slot_id]->sample(last_token_logits, context, vocab_);
-        slot_samplers_[slot_id]->accept_token(tok);
-        return tok;
+        return sample_first_token(slot_id, logits, seq);
     }
 
     // Text prefix-cache prefill (the CachedTextPrefillFunc body). Splits the
@@ -2291,6 +2410,9 @@ int main(int argc, char* argv[]) {
     bool slot_fork = true;               // --no-slot-fork clears it: no copy of a decoding slot's prefix
     size_t slot_checkpoints = 8;         // --slot-checkpoints N: recurrent checkpoints kept per slot (1-2 = the legacy pair)
     bool slot_checkpoints_set = false;
+    bool prefill_interleave = true;      // --no-prefill-interleave clears it: monolithic text prefill
+    size_t prefill_decode_steps = 4;     // --prefill-decode-steps K: decode steps after each prefill chunk
+    bool prefill_decode_steps_set = false;
     bool conversational = false;         // text: opt-in warm conversational server (explicit handle)
     std::string token_log_path;          // --token-log: append token ids per completed request (off by default)
     std::string request_trace_path;      // --request-trace: append routing/timing per finished request, no content (off by default)
@@ -2359,6 +2481,23 @@ int main(int argc, char* argv[]) {
             chat_prefix_cache = true;
         } else if (arg == "--no-slot-fork") {
             slot_fork = false;
+        } else if (arg == "--prefill-decode-steps") {
+            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
+            const std::string v = argv[++i];
+            char* end = nullptr;
+            errno = 0;
+            const long n = std::strtol(v.c_str(), &end, 10);
+            if (v.empty() || *end != '\0' || errno != 0 || n < 1 ||
+                n > static_cast<long>(qinf::InferenceServer::kMaxPrefillDecodeSteps)) {
+                std::cerr << "--prefill-decode-steps: expected an integer in [1, "
+                          << qinf::InferenceServer::kMaxPrefillDecodeSteps << "], actual '" << v << "'"
+                          << std::endl;
+                return 1;
+            }
+            prefill_decode_steps = static_cast<size_t>(n);
+            prefill_decode_steps_set = true;
+        } else if (arg == "--no-prefill-interleave") {
+            prefill_interleave = false;
         } else if (arg == "--slot-checkpoints") {
             if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
             const std::string v = argv[++i];
@@ -2458,6 +2597,15 @@ int main(int argc, char* argv[]) {
                          "copy a still-decoding slot's prefix into a free slot for "
                          "a request that forks its conversation (it is then "
                          "prefilled cold). Default: copy\n"
+                      << "  --no-prefill-interleave   Prefill a text prompt in one piece, holding every "
+                         "other slot's decode for its whole length. Default: prefill in chunks of "
+                         "<= 2048 tokens, one batched decode step for the other slots between "
+                         "chunks, concurrent prefills taking turns (same numerics; image prefill, "
+                         "conversations and --speculative stay in one piece)\n"
+                      << "  --prefill-decode-steps K  While a prefill is in flight: up to K "
+                         "batched decode steps after each prefill chunk (1-64, default 4; "
+                         "fewer when nothing decodes). 1 = one step per chunk. Larger K "
+                         "keeps short answers moving at a small cost to the long prefill\n"
                       << "  --slot-checkpoints N      With --chat-prefix-cache: recurrent-"
                          "state checkpoints kept per slot on a hybrid model "
                          "(Qwen 3.5/3.6/4), 1-64. Default 8: the end of the system "
@@ -2551,6 +2699,8 @@ int main(int argc, char* argv[]) {
             {!gguf_sampling,                  "--no-gguf-sampling"},
             {!slot_fork,                      "--no-slot-fork"},
             {slot_checkpoints_set,            "--slot-checkpoints"},
+            {!prefill_interleave,             "--no-prefill-interleave"},
+            {prefill_decode_steps_set,        "--prefill-decode-steps"},
             {speculative,                     "--speculative"},
             {kv_type != GGML_TYPE_F32,        "--kv-type / --kv-f16"},
             {slots_set,                       "--slots"},
@@ -2643,6 +2793,21 @@ int main(int argc, char* argv[]) {
         config.chat_prefix_cache = chat_prefix_cache;  // opt-in warm per-slot KV reuse
         config.slot_fork = slot_fork;                  // on unless --no-slot-fork
         config.slot_checkpoints = slot_checkpoints;    // --slot-checkpoints (default 8)
+        config.prefill_interleave = prefill_interleave;  // on unless --no-prefill-interleave
+        config.prefill_decode_steps = prefill_decode_steps;  // --prefill-decode-steps (default 4)
+        if (!prefill_interleave)
+            std::cout << "Prefill interleave OFF (--no-prefill-interleave): a text prefill "
+                         "holds every other slot's decode until it ends." << std::endl;
+        else if (speculative)
+            std::cout << "Prefill interleave OFF: --speculative drives its own engine calls; "
+                         "text prefill stays in one piece (image prefill, --conversational and "
+                         "the system-prefix disk cache always do)." << std::endl;
+        else
+            std::cout << "Prefill interleave ON: chunks of <= " << ForwardPassBase::kPrefillChunk
+                      << " tokens, shortest remaining prompt first, up to " << prefill_decode_steps
+                      << " decode step(s) after each chunk (--prefill-decode-steps; image prefill, "
+                         "--conversational and the system-prefix disk cache stay in one piece)."
+                      << std::endl;
         config.token_log_path = token_log_path;        // opt-in token-id request log
         config.request_trace_path = request_trace_path; // opt-in routing/timing trace
         config.repetition_guard = repetition_guard;     // on by default; --no-repetition-guard
