@@ -74,6 +74,7 @@
 #include <optional>
 #include <algorithm>
 #include <cstdlib>
+#include <map>
 
 using json = nlohmann::json;
 
@@ -289,20 +290,7 @@ public:
                   << std::endl;
         forward_pass_ = create_forward_pass(
             model_, &srv_meta, max_ctx_per_slot_, max_slots_, kv_type_);
-        prompt_checkpoints_.assign(max_slots_, {});
-        has_prompt_checkpoint_.assign(max_slots_, 0);
-        boundary_checkpoints_.assign(max_slots_, {});
-        has_boundary_checkpoint_.assign(max_slots_, 0);
-        {
-            // What one recurrent checkpoint costs in host RAM: every slot can
-            // hold a prompt-end and a reuse-boundary one (--chat-prefix-cache).
-            size_t cp_bytes = 0;
-            for (DeltaNetState* st : forward_pass_->recurrent_states())
-                cp_bytes += st->checkpoint_bytes();
-            std::cout << "Recurrent checkpoint: " << cp_bytes << " bytes ("
-                      << (cp_bytes / (1024.0 * 1024.0)) << " MiB) per checkpoint; "
-                      << "up to 2 per slot with --chat-prefix-cache" << std::endl;
-        }
+        slot_checkpoint_ids_.assign(max_slots_, {});
         
         scheduler_ = model_.get_scheduler();
 
@@ -566,8 +554,7 @@ public:
         }
 
         server.set_clear_slot([this](int slot_id) {
-            release_prompt_checkpoint(slot_id);
-            release_boundary_checkpoint(slot_id);
+            release_all_checkpoints(slot_id);
             forward_pass_->clear_slot(slot_id);
         });
 
@@ -576,7 +563,7 @@ public:
         // decides when and where; this only moves state. Wired unconditionally;
         // consulted only with the cache on and --no-slot-fork absent.
         server.set_slot_fork(
-            [this](int src, int dst, int rows, qinf::InferenceServer::ForkFrom from) {
+            [this](int src, int dst, int rows, qinf::InferenceServer::ForkFrom from, size_t pos) {
                 std::lock_guard<std::mutex> lock(model_mutex_);
                 // KV rows [0, rows) of every cache (and, on a hybrid, the source's
                 // CURRENT recurrent state, which is mid-decode and wrong: it is
@@ -585,30 +572,22 @@ public:
                                           static_cast<uint32_t>(dst),
                                           static_cast<uint32_t>(rows));
                 if (from != qinf::InferenceServer::ForkFrom::KvOnly) {
-                    const bool boundary = from == qinf::InferenceServer::ForkFrom::ReuseBoundary;
-                    const char* name = boundary ? "reuse-boundary" : "prompt-end";
-                    const auto& has = boundary ? has_boundary_checkpoint_ : has_prompt_checkpoint_;
-                    const auto& all = boundary ? boundary_checkpoints_ : prompt_checkpoints_;
-                    if (!has.at(src))
-                        throw std::runtime_error(
-                            "slot " + std::to_string(src) + ": fork expected a " + name +
-                            " checkpoint, actual: none (server bookkeeping error)");
                     const std::vector<DeltaNetState*> states = forward_pass_->recurrent_states();
-                    const auto& ids = all.at(src);
+                    const std::vector<CheckpointId>& ids = checkpoint_ids(src, pos, "fork");
                     if (ids.size() != states.size())
                         throw std::runtime_error(
                             "slot " + std::to_string(src) + ": fork expected " +
-                            std::to_string(states.size()) + " " + name +
-                            " recurrent checkpoints, actual " + std::to_string(ids.size()));
+                            std::to_string(states.size()) + " recurrent checkpoints at position " +
+                            std::to_string(pos) + ", actual " + std::to_string(ids.size()));
                     for (size_t i = 0; i < states.size(); ++i)
                         states[i]->restore_into(ids[i], static_cast<uint32_t>(dst));
                 }
                 forward_pass_->set_cache_pos(static_cast<uint32_t>(rows), static_cast<uint32_t>(dst));
                 forward_pass_->reset_rope_pos(static_cast<uint32_t>(dst));
             },
-            [this](int slot_id) {
+            [this](int slot_id, size_t pos) {
                 std::lock_guard<std::mutex> lock(model_mutex_);
-                save_boundary_checkpoint(slot_id);
+                save_checkpoint(slot_id, pos);
             },
             /*kv_only=*/forward_pass_->recurrent_states().empty());
 
@@ -618,28 +597,27 @@ public:
         // Wired unconditionally; the server consults it only with the cache on.
         server.set_prompt_checkpoint(
             [this](int slot_id, const std::vector<int32_t>& tokens, int start_pos,
-                   size_t checkpoint_at) {
+                   size_t base, const std::vector<size_t>& cuts) {
                 qinf::InferenceServer::CheckpointedPrefill r{};
-                r.first_token = run_prefill(slot_id, tokens, start_pos,
-                                            static_cast<long>(checkpoint_at), &r.checkpoint_at);
+                r.first_token = run_prefill(slot_id, tokens, start_pos, &cuts, base, &r.saved_at);
                 return r;
             },
-            [this](int slot_id, int rows) {
+            [this](int slot_id, int rows, size_t pos) {
                 std::lock_guard<std::mutex> lock(model_mutex_);
-                if (!has_prompt_checkpoint_.at(slot_id))
-                    throw std::runtime_error(
-                        "slot " + std::to_string(slot_id) +
-                        ": prompt-end rewind expected a checkpoint, actual: none "
-                        "(server bookkeeping error)");
                 const std::vector<DeltaNetState*> states = forward_pass_->recurrent_states();
-                const auto& ids = prompt_checkpoints_.at(slot_id);
+                const std::vector<CheckpointId>& ids = checkpoint_ids(slot_id, pos, "rewind");
                 if (ids.size() != states.size())
                     throw std::runtime_error(
                         "slot " + std::to_string(slot_id) +
-                        ": prompt-end rewind expected " + std::to_string(states.size()) +
-                        " recurrent checkpoints, actual " + std::to_string(ids.size()));
+                        ": rewind expected " + std::to_string(states.size()) +
+                        " recurrent checkpoints at position " + std::to_string(pos) +
+                        ", actual " + std::to_string(ids.size()));
                 for (size_t i = 0; i < states.size(); ++i) states[i]->restore(ids[i]);
                 forward_pass_->set_cache_pos(static_cast<uint32_t>(rows), slot_id);
+            },
+            [this](int slot_id, size_t pos) {
+                std::lock_guard<std::mutex> lock(model_mutex_);
+                release_checkpoint(slot_id, pos);
             });
 
         // Engine KV append position for a slot (= bos_count + materialized
@@ -665,6 +643,15 @@ public:
     int max_ctx_per_slot() const { return max_ctx_per_slot_; }
     const qinf::SamplingDefaults& sampling_defaults() const { return sampling_defaults_; }
     int max_slots() const { return max_slots_; }
+    // What one recurrent checkpoint costs in host RAM (all recurrent states of
+    // one slot); 0 for a KV-only recipe, which saves positions but no state.
+    size_t recurrent_checkpoint_bytes() const {
+        size_t cp_bytes = 0;
+        for (DeltaNetState* st : forward_pass_->recurrent_states())
+            cp_bytes += st->checkpoint_bytes();
+        return cp_bytes;
+    }
+    bool kv_only_recipe() const { return forward_pass_->recurrent_states().empty(); }
     const ChatTemplate* chat_template() const { return chat_template_; }
 
     // Tool calling: null when the model's chat template was never measured.
@@ -786,12 +773,15 @@ private:
         slot_grammars_[slot_id] = std::move(grammar);  // null clears any prior grammar
     }
 
-    // checkpoint_at >= 0 (the --chat-prefix-cache prompt-end checkpoint, P5):
-    // feed tokens[0, checkpoint_at) head-less, save every recurrent state of the
-    // slot, then prefill the rest with the head; *got = where it was saved. A
-    // recipe without feed_tokens saves at the end instead (*got = size).
+    // cuts != nullptr (the --chat-prefix-cache checkpoints, P5 and the set):
+    // `cuts` are ascending BOS-free positions, `base` the position of tokens[0].
+    // For each: feed the tokens up to it head-less, save every recurrent state of
+    // the slot as the checkpoint at that position; then prefill the rest with the
+    // head. *saved lists the positions saved. A recipe without feed_tokens saves
+    // once, at the end (*saved = {base + tokens.size()}).
     int run_prefill(int slot_id, const std::vector<int32_t>& tokens, int start_pos,
-                    long checkpoint_at = -1, size_t* got = nullptr) {
+                    const std::vector<size_t>* cuts = nullptr, size_t base = 0,
+                    std::vector<size_t>* saved = nullptr) {
         std::lock_guard<std::mutex> lock(model_mutex_);
 
         // ── Slot-hygiene invariant (fail-loud) ───────────────────────────────
@@ -850,26 +840,41 @@ private:
         // opt in (E2) — without it a 60 K Qwen4 prompt built one graph and
         // aborted on GGML_ASSERT(n_nodes < size) (2026-12-06).
         std::vector<float> logits;
-        if (checkpoint_at < 0) {
+        if (!cuts) {
             logits = forward_pass_->run_prefill(seq, start_pos, slot_id, scheduler_);
+        } else if (!forward_pass_->feed_tokens_supported()) {
+            // Cannot split the prefill: one checkpoint, at the end.
+            logits = forward_pass_->run_prefill(seq, start_pos, slot_id, scheduler_);
+            save_checkpoint(slot_id, base + tokens.size());
+            if (saved) saved->push_back(base + tokens.size());
         } else {
-            // seq carries the BOS tokens does not, so the cut shifts with it.
-            size_t cut = static_cast<size_t>(checkpoint_at) + (prepend_bos ? 1 : 0);
-            if (!forward_pass_->feed_tokens_supported() || cut >= seq.size()) cut = seq.size();
-            if (cut == seq.size()) {
-                logits = forward_pass_->run_prefill(seq, start_pos, slot_id, scheduler_);
-                save_prompt_checkpoint(slot_id);
-            } else {
-                if (cut > 0)
+            // seq carries the BOS tokens does not, so each cut shifts with it.
+            const size_t shift = prepend_bos ? 1 : 0;
+            size_t fed = 0;  // seq[0, fed) is in the slot's KV
+            for (size_t pos : *cuts) {
+                if (pos < base || pos - base >= tokens.size())
+                    throw std::runtime_error(
+                        "slot " + std::to_string(slot_id) + ": checkpoint cut expected a position in [" +
+                        std::to_string(base) + ", " + std::to_string(base + tokens.size()) +
+                        "), actual " + std::to_string(pos));
+                const size_t cut = pos - base + shift;
+                if (cut < fed)
+                    throw std::runtime_error(
+                        "slot " + std::to_string(slot_id) + ": checkpoint cuts expected ascending "
+                        "positions, actual " + std::to_string(pos) + " after one at " +
+                        std::to_string(base + fed - shift));
+                if (cut > fed)
                     forward_pass_->feed_tokens(
-                        std::vector<int32_t>(seq.begin(), seq.begin() + static_cast<long>(cut)),
-                        slot_id, scheduler_, start_pos);
-                save_prompt_checkpoint(slot_id);
-                logits = forward_pass_->run_prefill(
-                    std::vector<int32_t>(seq.begin() + static_cast<long>(cut), seq.end()),
-                    start_pos + static_cast<int>(cut), slot_id, scheduler_);
+                        std::vector<int32_t>(seq.begin() + static_cast<long>(fed),
+                                             seq.begin() + static_cast<long>(cut)),
+                        slot_id, scheduler_, start_pos + static_cast<int>(fed));
+                fed = cut;
+                save_checkpoint(slot_id, pos);
+                if (saved) saved->push_back(pos);
             }
-            if (got) *got = cut - (prepend_bos && cut > 0 ? 1 : 0);
+            logits = forward_pass_->run_prefill(
+                std::vector<int32_t>(seq.begin() + static_cast<long>(fed), seq.end()),
+                start_pos + static_cast<int>(fed), slot_id, scheduler_);
         }
 
         // Sample first token
@@ -1166,55 +1171,52 @@ private:
     ggml_backend_sched_t scheduler_;
     std::mutex model_mutex_;  // Protects all model operations
 
-    // Per slot: the prompt-end checkpoint ids, one per recurrent_states() entry
-    // in order (empty for a KV-only recipe, which still has a checkpoint: its
-    // rewind is set_cache_pos alone — hence the separate flag).
-    std::vector<std::vector<CheckpointId>> prompt_checkpoints_;
-    std::vector<char> has_prompt_checkpoint_;
+    // Per slot: the saved recurrent checkpoints, by BOS-free position (the
+    // server's slot_checkpoints.h set names the same positions). Each holds one
+    // id per recurrent_states() entry in order; a KV-only recipe has no ids but
+    // still has the position (its rewind is set_cache_pos alone). Host RAM:
+    // checkpoint_bytes() per checkpoint. Caller holds model_mutex_ (the clear-slot
+    // callback does not: it runs on the inference thread, the only writer).
+    std::vector<std::map<size_t, std::vector<CheckpointId>>> slot_checkpoint_ids_;
 
-    // Caller holds model_mutex_.
-    void save_prompt_checkpoint(int slot_id) {
-        release_prompt_checkpoint(slot_id);
-        auto& ids = prompt_checkpoints_.at(slot_id);
+    // Save every recurrent state of the slot as its checkpoint at `pos`,
+    // replacing one already there.
+    void save_checkpoint(int slot_id, size_t pos) {
+        release_checkpoint(slot_id, pos);
+        std::vector<CheckpointId> ids;
         for (DeltaNetState* st : forward_pass_->recurrent_states())
             ids.push_back(st->checkpoint(slot_id));
-        has_prompt_checkpoint_.at(slot_id) = 1;
+        slot_checkpoint_ids_.at(slot_id)[pos] = std::move(ids);
     }
 
-    // The reuse-boundary checkpoints: the state before the suffix a warm request
-    // prefilled, per slot, same layout as prompt_checkpoints_. Taken only on a
-    // hybrid recipe (a KV-only fork needs none). Caller holds model_mutex_.
-    std::vector<std::vector<CheckpointId>> boundary_checkpoints_;
-    std::vector<char> has_boundary_checkpoint_;
-
-    void save_boundary_checkpoint(int slot_id) {
-        release_boundary_checkpoint(slot_id);
-        auto& ids = boundary_checkpoints_.at(slot_id);
-        for (DeltaNetState* st : forward_pass_->recurrent_states())
-            ids.push_back(st->checkpoint(slot_id));
-        has_boundary_checkpoint_.at(slot_id) = 1;
+    // Free the slot's checkpoint at `pos`; none there is a no-op.
+    void release_checkpoint(int slot_id, size_t pos) {
+        if (slot_id < 0 || static_cast<size_t>(slot_id) >= slot_checkpoint_ids_.size()) return;
+        auto& by_pos = slot_checkpoint_ids_[slot_id];
+        auto it = by_pos.find(pos);
+        if (it == by_pos.end()) return;
+        const std::vector<DeltaNetState*> states = forward_pass_->recurrent_states();
+        for (size_t i = 0; i < it->second.size() && i < states.size(); ++i)
+            states[i]->release(it->second[i]);
+        by_pos.erase(it);
     }
 
-    void release_boundary_checkpoint(int slot_id) {
-        if (slot_id < 0 || static_cast<size_t>(slot_id) >= boundary_checkpoints_.size()) return;
-        auto& ids = boundary_checkpoints_[slot_id];
-        if (!ids.empty()) {
-            const std::vector<DeltaNetState*> states = forward_pass_->recurrent_states();
-            for (size_t i = 0; i < ids.size() && i < states.size(); ++i) states[i]->release(ids[i]);
-            ids.clear();
-        }
-        has_boundary_checkpoint_[slot_id] = 0;
+    void release_all_checkpoints(int slot_id) {
+        if (slot_id < 0 || static_cast<size_t>(slot_id) >= slot_checkpoint_ids_.size()) return;
+        std::vector<size_t> positions;
+        for (const auto& kv : slot_checkpoint_ids_[slot_id]) positions.push_back(kv.first);
+        for (size_t pos : positions) release_checkpoint(slot_id, pos);
     }
 
-    void release_prompt_checkpoint(int slot_id) {
-        if (slot_id < 0 || static_cast<size_t>(slot_id) >= prompt_checkpoints_.size()) return;
-        auto& ids = prompt_checkpoints_[slot_id];
-        if (!ids.empty()) {
-            const std::vector<DeltaNetState*> states = forward_pass_->recurrent_states();
-            for (size_t i = 0; i < ids.size() && i < states.size(); ++i) states[i]->release(ids[i]);
-            ids.clear();
-        }
-        has_prompt_checkpoint_[slot_id] = 0;
+    const std::vector<CheckpointId>& checkpoint_ids(int slot_id, size_t pos, const char* what) {
+        auto& by_pos = slot_checkpoint_ids_.at(slot_id);
+        auto it = by_pos.find(pos);
+        if (it == by_pos.end())
+            throw std::runtime_error(
+                "slot " + std::to_string(slot_id) + ": " + what +
+                " expected a checkpoint at position " + std::to_string(pos) +
+                ", actual: none (server bookkeeping error)");
+        return it->second;
     }
     const ChatTemplate* chat_template_ = nullptr;  // F6: arch-registered renderer
     const qinf::tools::ToolFormat* tool_format_ = nullptr;  // by the GGUF template's hash; null = no tools
@@ -2287,6 +2289,8 @@ int main(int argc, char* argv[]) {
     std::string prefix_cache_dir;        // text: opt-in disk system-prefix KV cache
     bool chat_prefix_cache = false;      // text: opt-in warm per-slot KV reuse (chat)
     bool slot_fork = true;               // --no-slot-fork clears it: no copy of a decoding slot's prefix
+    size_t slot_checkpoints = 8;         // --slot-checkpoints N: recurrent checkpoints kept per slot (1-2 = the legacy pair)
+    bool slot_checkpoints_set = false;
     bool conversational = false;         // text: opt-in warm conversational server (explicit handle)
     std::string token_log_path;          // --token-log: append token ids per completed request (off by default)
     std::string request_trace_path;      // --request-trace: append routing/timing per finished request, no content (off by default)
@@ -2355,6 +2359,21 @@ int main(int argc, char* argv[]) {
             chat_prefix_cache = true;
         } else if (arg == "--no-slot-fork") {
             slot_fork = false;
+        } else if (arg == "--slot-checkpoints") {
+            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
+            const std::string v = argv[++i];
+            char* end = nullptr;
+            errno = 0;
+            const long n = std::strtol(v.c_str(), &end, 10);
+            if (v.empty() || *end != '\0' || errno != 0 || n < 1 ||
+                n > static_cast<long>(qinf::slot_ckpt::Policy::kMaxCap)) {
+                std::cerr << "--slot-checkpoints: expected an integer in [1, "
+                          << qinf::slot_ckpt::Policy::kMaxCap << "], actual '" << v << "'"
+                          << std::endl;
+                return 1;
+            }
+            slot_checkpoints = static_cast<size_t>(n);
+            slot_checkpoints_set = true;
         } else if (arg == "--token-log") {
             if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
             token_log_path = argv[++i];
@@ -2439,6 +2458,13 @@ int main(int argc, char* argv[]) {
                          "copy a still-decoding slot's prefix into a free slot for "
                          "a request that forks its conversation (it is then "
                          "prefilled cold). Default: copy\n"
+                      << "  --slot-checkpoints N      With --chat-prefix-cache: recurrent-"
+                         "state checkpoints kept per slot on a hybrid model "
+                         "(Qwen 3.5/3.6/4), 1-64. Default 8: the end of the system "
+                         "prompt, one every 16384 tokens, the prompt ends and reuse "
+                         "boundaries. 1 or 2 = the previous behaviour (the last "
+                         "prompt end and the reuse boundary). Each costs one "
+                         "recurrent state of host RAM (~63 MB on Qwen4)\n"
                       << "  --request-trace PATH      Opt-in: append one JSON line per "
                          "finished request -- how its prompt was served, queue/prefill/"
                          "total time, prefix hashes. No text, no token ids\n"
@@ -2524,6 +2550,7 @@ int main(int argc, char* argv[]) {
             {!repetition_guard,               "--no-repetition-guard"},
             {!gguf_sampling,                  "--no-gguf-sampling"},
             {!slot_fork,                      "--no-slot-fork"},
+            {slot_checkpoints_set,            "--slot-checkpoints"},
             {speculative,                     "--speculative"},
             {kv_type != GGML_TYPE_F32,        "--kv-type / --kv-f16"},
             {slots_set,                       "--slots"},
@@ -2615,6 +2642,7 @@ int main(int argc, char* argv[]) {
         config.request_timeout = std::chrono::seconds(300);
         config.chat_prefix_cache = chat_prefix_cache;  // opt-in warm per-slot KV reuse
         config.slot_fork = slot_fork;                  // on unless --no-slot-fork
+        config.slot_checkpoints = slot_checkpoints;    // --slot-checkpoints (default 8)
         config.token_log_path = token_log_path;        // opt-in token-id request log
         config.request_trace_path = request_trace_path; // opt-in routing/timing trace
         config.repetition_guard = repetition_guard;     // on by default; --no-repetition-guard
@@ -2627,11 +2655,30 @@ int main(int argc, char* argv[]) {
                       << "): one JSON object per completed request. Token IDS are "
                          "reversible to prompt text -- treat this file as sensitive."
                       << std::endl;
-        if (chat_prefix_cache)
+        if (chat_prefix_cache) {
             std::cout << "Text: chat prefix cache ON (--chat-prefix-cache): warm "
                          "per-slot KV reuse for growing conversations"
                       << (slot_fork ? "; slot fork ON" : "; slot fork OFF (--no-slot-fork)")
                       << std::endl;
+            // The host-RAM budget of the checkpoint set: every slot can hold up
+            // to N states of one checkpoint's size (a KV-only recipe holds none).
+            const size_t cp_bytes = integration.recurrent_checkpoint_bytes();
+            const bool legacy = slot_checkpoints < qinf::slot_ckpt::Policy::kMinSetCap;
+            const size_t per_slot = integration.kv_only_recipe() ? 0 : slot_checkpoints;
+            std::cout << "Recurrent checkpoint: " << cp_bytes << " bytes ("
+                      << (cp_bytes / (1024.0 * 1024.0)) << " MiB) per checkpoint; "
+                      << "--slot-checkpoints " << slot_checkpoints
+                      << (legacy ? " (the last prompt end + the reuse boundary)"
+                                 : " (system end, every 16384 tokens, prompt ends, reuse boundaries)")
+                      << ": up to " << per_slot << " per slot x " << integration.max_slots()
+                      << " slots = "
+                      << (static_cast<double>(cp_bytes) * static_cast<double>(per_slot) *
+                          integration.max_slots() / (1024.0 * 1024.0))
+                      << " MiB host RAM" << std::endl;
+        } else if (slot_checkpoints_set) {
+            std::cerr << "Note: --slot-checkpoints has no effect without --chat-prefix-cache"
+                      << std::endl;
+        }
         // Warm conversational server (--conversational). Excludes
         // --chat-prefix-cache: both manage warm prefix KV and would race over the
         // same slots — pick one (the doc's consolidation-watch).

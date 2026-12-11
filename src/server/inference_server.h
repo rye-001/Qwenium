@@ -21,6 +21,8 @@
 #include <ctime>
 #include <cstdio>
 
+#include "slot_checkpoints.h"
+
 namespace qinf {
 
 // Time the machine was awake, as a monotonic count. The request timeout reads
@@ -365,6 +367,14 @@ public:
         bool slot_fork = true;
         // A fork cheaper than this many reused tokens is not worth a copy.
         size_t slot_fork_min_tokens = 2048;
+        // Recurrent-state checkpoints kept per slot on a hybrid recipe
+        // (--slot-checkpoints N; only meaningful with chat_prefix_cache). 1 or 2
+        // is the legacy pair — the newest prompt end plus the reuse boundary —
+        // exactly the behaviour before 2026-12-11. 3 or more keeps a set: one at
+        // the end of the system prompt, one every 16384 tokens, the prompt ends
+        // and the reuse boundaries, evicting by the rule in slot_checkpoints.h.
+        // A KV-only recipe keeps only the prompt end whatever this says.
+        size_t slot_checkpoints = 8;
         // Opt-in warm conversational server (--conversational). When on, a
         // request may carry a conversation_id: the server retains that
         // conversation's KV + token log across turns and appends only the new
@@ -456,10 +466,21 @@ public:
     // split the prefill takes it at the end, tokens.size()).
     // rewind: restore that checkpoint and set the slot's KV append position to
     // `rows`. Both optional and set together; unset ⇒ append-only reuse.
-    struct CheckpointedPrefill { int first_token; size_t checkpoint_at; };
+    //
+    // Since 2026-12-11 a slot keeps a SET of checkpoints (slot_checkpoints.h),
+    // each named by its BOS-free position. The prefill takes `cuts` — ascending
+    // positions in [base, base + tokens.size()), `base` being the BOS-free index
+    // of tokens[0] — and returns where it saved (the same positions; a recipe
+    // that cannot split the prefill saves once, at the very end).
+    // rewind restores the checkpoint saved at `pos` and sets the KV append
+    // position to `rows` (= leading BOS + pos). drop frees the checkpoint at
+    // `pos`; optional (a fake engine holds no state), a missing position is a no-op.
+    struct CheckpointedPrefill { int first_token; std::vector<size_t> saved_at; };
     using CheckpointedPrefillFunc = std::function<CheckpointedPrefill(
-        int slot_id, const std::vector<int32_t>& tokens, int start_pos, size_t checkpoint_at)>;
-    using RewindSlotFunc = std::function<void(int slot_id, int rows)>;
+        int slot_id, const std::vector<int32_t>& tokens, int start_pos, size_t base,
+        const std::vector<size_t>& cuts)>;
+    using RewindSlotFunc = std::function<void(int slot_id, int rows, size_t pos)>;
+    using DropCheckpointFunc = std::function<void(int slot_id, size_t pos)>;
     // Slot fork (--chat-prefix-cache, on unless --no-slot-fork).
     // Which saved state a fork restores into the destination slot.
     //   KvOnly        the recipe keeps no recurrent state (every Gemma): the KV
@@ -467,17 +488,20 @@ public:
     //   PromptEnd     the source's prompt-end checkpoint (save in prefill).
     //   ReuseBoundary the source's reuse-boundary checkpoint: the state before
     //                 the suffix its current request prefilled (save_boundary).
-    enum class ForkFrom { KvOnly, PromptEnd, ReuseBoundary };
+    //   Checkpoint    any other entry of the source's set (system end, periodic,
+    //                 an older prompt end or boundary).
+    enum class ForkFrom { KvOnly, PromptEnd, ReuseBoundary, Checkpoint };
     // Copy the source slot's first `rows` KV rows (rows = leading BOS + tokens)
-    // into dst_slot, restore the source's `from` checkpoint into dst_slot's
-    // recurrent state(s), and set dst_slot's KV append position to `rows`. The
-    // source may be mid-decode: it is not touched. Throws (named) on a missing
-    // checkpoint.
-    using ForkSlotFunc = std::function<void(int src_slot, int dst_slot, int rows, ForkFrom from)>;
-    // Save slot_id's recurrent state(s) as its reuse-boundary checkpoint,
-    // replacing the previous one. Called just before a warm request prefills its
-    // suffix, so the saved state is the one before that suffix.
-    using SaveBoundaryFunc = std::function<void(int slot_id)>;
+    // into dst_slot, restore the source's checkpoint saved at BOS-free `pos`
+    // (`from` names which kind it is) into dst_slot's recurrent state(s), and
+    // set dst_slot's KV append position to `rows`. The source may be mid-decode:
+    // it is not touched. Throws (named) on a missing checkpoint.
+    using ForkSlotFunc = std::function<void(int src_slot, int dst_slot, int rows,
+                                            ForkFrom from, size_t pos)>;
+    // Save slot_id's recurrent state(s) as a checkpoint at BOS-free `pos` (its
+    // reuse boundary), replacing one already there. Called just before a warm
+    // request prefills its suffix, so the saved state is the one before that suffix.
+    using SaveBoundaryFunc = std::function<void(int slot_id, size_t pos)>;
     // How far before a prompt's end its checkpoint is taken: the generation
     // prompt can carry a scaffold the re-rendered history never contains —
     // Qwen's empty think block "<think>\n\n</think>\n\n", Gemma 4's
@@ -540,8 +564,13 @@ public:
         : config_(config), slots_(config.max_slots),
           slot_resident_tokens_(config.max_slots),
           slot_keep_score_(config.max_slots, 0),
-          slot_checkpoint_len_(config.max_slots, 0),
-          slot_boundary_len_(config.max_slots, 0) {
+          slot_ckpts_(config.max_slots) {
+        if (config.slot_checkpoints < 1 ||
+            config.slot_checkpoints > slot_ckpt::Policy::kMaxCap)
+            throw std::invalid_argument(
+                "parameter 'slot_checkpoints': expected an integer in [1, " +
+                std::to_string(slot_ckpt::Policy::kMaxCap) + "], actual " +
+                std::to_string(config.slot_checkpoints));
         slot_conversation_.resize(config.max_slots);
         for (int i = 0; i < config.max_slots; ++i) {
             slots_[i].slot_id = i;
@@ -574,9 +603,11 @@ public:
     void set_clear_slot(ClearSlotFunc fn) { clear_slot_ = std::move(fn); }
     // Required when Config::chat_prefix_cache is on; harmless otherwise.
     void set_get_cache_pos(GetCachePosFunc fn) { get_cache_pos_ = std::move(fn); }
-    void set_prompt_checkpoint(CheckpointedPrefillFunc prefill, RewindSlotFunc rewind) {
+    void set_prompt_checkpoint(CheckpointedPrefillFunc prefill, RewindSlotFunc rewind,
+                               DropCheckpointFunc drop = nullptr) {
         checkpointed_prefill_ = std::move(prefill);
         rewind_slot_ = std::move(rewind);
+        drop_checkpoint_ = std::move(drop);
     }
     // Slot fork seam. kv_only = the recipe has no recurrent state (then
     // save_boundary is never called and a fork may cut at any row). Optional:
@@ -619,30 +650,54 @@ public:
             const std::vector<int32_t>& tokens,
             const std::vector<size_t>& checkpoints = {},
             const std::vector<uint64_t>& keep_score = {}) {
+        std::vector<std::vector<size_t>> sets(checkpoints.size());
+        for (size_t i = 0; i < checkpoints.size(); ++i)
+            if (checkpoints[i] > 0) sets[i].push_back(checkpoints[i]);
+        return warm_prefix_pick_set(residents, active, tokens, sets, checkpoints, keep_score);
+    }
+
+    // The same pick over a SET of checkpoints per slot (--slot-checkpoints):
+    // `sets[i]` holds every BOS-free position slot i can restore (empty = none),
+    // `prompt_ends[i]` where its last prompt ended (the near-copy test of
+    // superseded_slot_pick). A request whose longest common prefix with slot i's
+    // retained stream is L restores the DEEPEST checkpoint at or below L (and
+    // below the request's own length: a suffix must remain); a whole-stream
+    // hit still wins when the whole stream is the prefix. The first slot wins a tie.
+    static WarmPick warm_prefix_pick_set(
+            const std::vector<std::vector<int32_t>>& residents,
+            const std::vector<char>& active,
+            const std::vector<int32_t>& tokens,
+            const std::vector<std::vector<size_t>>& sets,
+            const std::vector<size_t>& prompt_ends = {},
+            const std::vector<uint64_t>& keep_score = {}) {
         int best = -1;
         size_t best_lcp = 0;
         bool best_rewind = false;
-        auto is_prefix = [&](const std::vector<int32_t>& res, size_t n) {
-            return n > 0 && n <= res.size() && n < tokens.size() &&
-                   std::equal(res.begin(), res.begin() + static_cast<long>(n), tokens.begin());
-        };
         for (size_t i = 0; i < residents.size(); ++i) {
             if (active[i]) continue;
             const auto& res = residents[i];
-            if (is_prefix(res, res.size()) && res.size() > best_lcp) {
+            if (res.empty() || tokens.empty()) continue;
+            const size_t n = std::min(res.size(), tokens.size());
+            size_t l = 0;
+            while (l < n && res[l] == tokens[l]) ++l;
+            if (l == res.size() && res.size() < tokens.size() && res.size() > best_lcp) {
                 best = static_cast<int>(i);
                 best_lcp = res.size();
                 best_rewind = false;
             }
-            const size_t c = i < checkpoints.size() ? checkpoints[i] : 0;
-            if (c < res.size() && is_prefix(res, c) && c > best_lcp) {
-                best = static_cast<int>(i);
-                best_lcp = c;
-                best_rewind = true;
+            if (i < sets.size() && !sets[i].empty()) {
+                // at most l, below the request's length and below the stream's own
+                const size_t limit = std::min({l, tokens.size() - 1, res.size() - 1});
+                const size_t c = slot_ckpt::deepest_at_or_below(sets[i], limit);
+                if (c > best_lcp) {
+                    best = static_cast<int>(i);
+                    best_lcp = c;
+                    best_rewind = true;
+                }
             }
         }
         if (best >= 0) return {best, best_lcp, best_rewind};
-        const int stale = superseded_slot_pick(residents, active, tokens, checkpoints);
+        const int stale = superseded_slot_pick(residents, active, tokens, prompt_ends);
         if (stale >= 0) return {stale, 0, false, true};
         return {cold_slot_pick(residents, active, keep_score), 0, false};
     }
@@ -656,8 +711,9 @@ public:
     //
     // The source's KV rows [0, c) never change while it decodes past c, so the
     // KV can be cloned at any c. Recurrent state (DeltaNet, Qwen4's n-gram
-    // conv) is overwritten every token and exists only at the source's two
-    // checkpoints, so a hybrid recipe forks only at one of them:
+    // conv) is overwritten every token and exists only at the source's saved
+    // checkpoints, so a hybrid recipe forks only at one of them (the two named
+    // here, or any other entry of its set — ForkSource::checkpoints):
     //   prompt_end      where its prompt's checkpoint was taken (P5);
     //   reuse_boundary  where its current request started its suffix prefill
     //                   — the end of the previous turn, which is exactly where
@@ -673,6 +729,7 @@ public:
         size_t len = 0;              // how many leading tokens of *stream are its prompt
         size_t prompt_end = 0;       // BOS-free length of its prompt-end checkpoint (0 = none)
         size_t reuse_boundary = 0;   // ... of its reuse-boundary checkpoint (0 = none)
+        std::vector<size_t> checkpoints;  // every other position it can fork at (--slot-checkpoints)
     };
     struct ForkPick {
         int src = -1;                // -1 = no fork
@@ -705,6 +762,12 @@ public:
                 if (src.prompt_end > at && src.prompt_end <= cap) {
                     at = src.prompt_end;
                     from = ForkFrom::PromptEnd;
+                }
+                for (size_t c : src.checkpoints) {
+                    if (c > at && c <= cap) {
+                        at = c;
+                        from = ForkFrom::Checkpoint;
+                    }
                 }
             }
             if (at == 0 || at < min_tokens || at <= best.at) continue;
@@ -1181,8 +1244,7 @@ private:
                 slot.context_tokens.begin(), slot.context_tokens.begin() + keep);
         } else if (clear_slot_) {
             clear_slot_(slot_id);
-            slot_checkpoint_len_[slot_id] = 0;
-            slot_boundary_len_[slot_id] = 0;
+            forget_checkpoints(slot_id);
         }
     }
 
@@ -1202,27 +1264,102 @@ private:
         if (bound || !slot_resident_tokens_[slot_id].empty()) {
             if (clear_slot_) clear_slot_(slot_id);
             slot_resident_tokens_[slot_id].clear();
-            slot_checkpoint_len_[slot_id] = 0;
-            slot_boundary_len_[slot_id] = 0;
+            forget_checkpoints(slot_id);
         }
     }
 
+    // The checkpoint policy in force: the flag's cap, or the legacy pair for a
+    // KV-only recipe (its rewind is a KV cut, so saved positions add nothing).
+    slot_ckpt::Policy checkpoint_policy() const {
+        slot_ckpt::Policy p;
+        p.cap = fork_kv_only_ ? 1 : config_.slot_checkpoints;
+        p.tail = kCheckpointTail;
+        return p;
+    }
+
+    // Free the integration's checkpoint at `pos` of the slot (a no-op when no
+    // drop callback is wired).
+    void drop_checkpoint_at(int slot_id, size_t pos) {
+        if (drop_checkpoint_) drop_checkpoint_(slot_id, pos);
+    }
+
+    // The slot's saved states go with its resident stream.
+    void forget_checkpoints(int slot_id) {
+        for (const slot_ckpt::Entry& e : slot_ckpts_[slot_id]) drop_checkpoint_at(slot_id, e.pos);
+        slot_ckpts_[slot_id].clear();
+    }
+
+    // Where the slot's last prompt ended (0 = none): the near-copy test and the
+    // trace's closest_checkpoint read this, as they read the single value before.
+    size_t prompt_end_len(size_t slot_id) const {
+        return slot_id < slot_ckpts_.size()
+            ? slot_ckpt::newest_with_role(slot_ckpts_[slot_id], slot_ckpt::kPromptEnd) : 0;
+    }
+
+    // The end of the system prompt in `tokens` (just past the first stop token at
+    // least system_min tokens in), or 0: none, or the set is off.
+    size_t prompt_system_end(const std::vector<int32_t>& tokens) const {
+        const slot_ckpt::Policy pol = checkpoint_policy();
+        if (pol.legacy() || !is_stop_token_) return 0;
+        for (size_t i = 0; i < tokens.size(); ++i)
+            if (is_stop_token_(tokens[i]) && i + 1 >= pol.system_min) return i + 1;
+        return 0;
+    }
+
     // A warm-text prefill of `part` (= the prompt's tokens[done, n)) at
-    // start_pos, recording a prompt-end checkpoint when rewind is wired: the
-    // next turn of the conversation re-sends the reply as text, which rarely
-    // re-tokenizes to the generated ids, but this prompt — up to its last
-    // kCheckpointTail tokens — stays its prefix, so the slot can rewind here.
-    // The checkpoint is never placed before `done` (the part already in KV).
-    int warm_prefill(int slot_id, const std::vector<int32_t>& part, int start_pos, size_t done) {
-        slot_checkpoint_len_[slot_id] = 0;
+    // start_pos, saving checkpoints when rewind is wired: the next turn of the
+    // conversation re-sends the reply as text, which rarely re-tokenizes to the
+    // generated ids, but this prompt — up to its last kCheckpointTail tokens —
+    // stays its prefix, so the slot can rewind here. With --slot-checkpoints >= 3
+    // the prefill also saves the end of the system prompt (`system_end`, 0 =
+    // none) and every 16384th token. slot_ckpt::plan_prefill decides which;
+    // nothing is placed before `done` (the part already in KV).
+    int warm_prefill(int slot_id, const std::vector<int32_t>& part, int start_pos,
+                     size_t done, size_t system_end = 0) {
+        const slot_ckpt::Policy pol = checkpoint_policy();
+        auto& ents = slot_ckpts_[slot_id];
         const size_t n = done + part.size();
-        const size_t want = n > kCheckpointTail ? n - kCheckpointTail : 0;
-        if (!checkpointed_prefill_ || !rewind_slot_ || want == 0)
+        if (!checkpointed_prefill_ || !rewind_slot_ || n <= kCheckpointTail) {
+            // No checkpoint is taken: the legacy pair forgets its old prompt end
+            // (it described the previous prompt).
+            if (pol.legacy()) strip_role(slot_id, slot_ckpt::kPromptEnd);
             return prefill_(slot_id, part, start_pos);
-        const size_t at = want > done ? want - done : 0;
-        const CheckpointedPrefill r = checkpointed_prefill_(slot_id, part, start_pos, at);
-        slot_checkpoint_len_[slot_id] = done + r.checkpoint_at;
+        }
+        slot_ckpt::Plan plan = slot_ckpt::plan_prefill(ents, done, n, system_end, pol);
+        for (size_t pos : plan.drop) drop_checkpoint_at(slot_id, pos);
+        CheckpointedPrefill r;
+        try {
+            r = checkpointed_prefill_(slot_id, part, start_pos, done, plan.save);
+        } catch (...) {
+            forget_checkpoints(slot_id);   // the set no longer matches what was saved
+            throw;
+        }
+        // The set after the prefill is the plan, minus any position the
+        // integration did not save, plus the one it saved instead (a recipe that
+        // cannot split the prefill saves once, at the end: the prompt end).
+        for (size_t pos : plan.save) {
+            if (std::find(r.saved_at.begin(), r.saved_at.end(), pos) != r.saved_at.end()) continue;
+            plan.entries.erase(std::remove_if(plan.entries.begin(), plan.entries.end(),
+                [&](const slot_ckpt::Entry& e) { return e.pos == pos; }), plan.entries.end());
+        }
+        for (size_t pos : r.saved_at)
+            if (std::find(plan.save.begin(), plan.save.end(), pos) == plan.save.end())
+                slot_ckpt::add_role(plan.entries, pos, slot_ckpt::kPromptEnd);
+        ents = plan.entries;
+        if (!pol.legacy())
+            for (size_t pos : slot_ckpt::evict(ents, pol.cap)) drop_checkpoint_at(slot_id, pos);
         return r.first_token;
+    }
+
+    // Remove `role` from every entry of the slot; an entry left with no role is
+    // dropped (legacy pair bookkeeping).
+    void strip_role(int slot_id, unsigned role) {
+        auto& ents = slot_ckpts_[slot_id];
+        for (slot_ckpt::Entry& e : ents) e.roles &= ~role;
+        for (const slot_ckpt::Entry& e : ents)
+            if (e.roles == 0) drop_checkpoint_at(slot_id, e.pos);
+        ents.erase(std::remove_if(ents.begin(), ents.end(),
+            [](const slot_ckpt::Entry& e) { return e.roles == 0; }), ents.end());
     }
 
     // Install a freshly-prefilled request into its slot and deliver the first
@@ -1272,8 +1409,10 @@ private:
                 continue;
             out[i].stream = &sl.context_tokens;
             out[i].len = std::min(sl.prompt_n, sl.context_tokens.size());
-            out[i].prompt_end = slot_checkpoint_len_[i];
-            out[i].reuse_boundary = slot_boundary_len_[i];
+            out[i].prompt_end = slot_ckpt::newest_with_role(slot_ckpts_[i], slot_ckpt::kPromptEnd);
+            out[i].reuse_boundary = slot_ckpt::newest_with_role(slot_ckpts_[i], slot_ckpt::kBoundary);
+            if (!checkpoint_policy().legacy())
+                out[i].checkpoints = slot_ckpt::positions_of(slot_ckpts_[i]);
         }
         return out;
     }
@@ -1282,11 +1421,15 @@ private:
     // warm request prefills its suffix, so a fork can later start from here.
     // A KV-only recipe has no recurrent state to save. Replaces the previous one.
     void note_reuse_boundary(int slot_id, size_t at) {
-        slot_boundary_len_[slot_id] = 0;
-        if (!config_.slot_fork || !fork_slot_ || fork_kv_only_ || !save_boundary_ || at == 0)
+        const slot_ckpt::Policy pol = checkpoint_policy();
+        if (!config_.slot_fork || !fork_slot_ || fork_kv_only_ || !save_boundary_ || at == 0) {
+            if (pol.legacy()) strip_role(slot_id, slot_ckpt::kBoundary);  // the old one is replaced
             return;
-        save_boundary_(slot_id);
-        slot_boundary_len_[slot_id] = at;
+        }
+        std::vector<size_t> drop;
+        const bool save = slot_ckpt::plan_boundary(slot_ckpts_[slot_id], at, pol, drop);
+        for (size_t pos : drop) drop_checkpoint_at(slot_id, pos);
+        if (save) save_boundary_(slot_id, at);
     }
 
     // Snapshot the active flag of every slot (for warm_prefix_pick, which is
@@ -1427,8 +1570,7 @@ private:
             slot_conversation_[chosen].clear();
         }
         slot_resident_tokens_[chosen].clear();
-        slot_checkpoint_len_[chosen] = 0;
-        slot_boundary_len_[chosen] = 0;
+        forget_checkpoints(chosen);
         return chosen;
     }
 
@@ -1575,9 +1717,16 @@ private:
         if (warm_text) {
             warm_tokens = (req->skip_template && raw_tokenize_)
                 ? raw_tokenize_(req->prompt) : tokenize_(req->prompt);
-            const WarmPick pick = warm_prefix_pick(
+            std::vector<std::vector<size_t>> ckpt_sets(slots_.size());
+            std::vector<size_t> prompt_ends(slots_.size(), 0);
+            const slot_ckpt::Policy ckpt_policy = checkpoint_policy();
+            for (size_t i = 0; i < slots_.size(); ++i) {
+                ckpt_sets[i] = slot_ckpt::restorable_positions(slot_ckpts_[i], ckpt_policy);
+                prompt_ends[i] = prompt_end_len(i);
+            }
+            const WarmPick pick = warm_prefix_pick_set(
                 slot_resident_tokens_, slot_active_flags(), warm_tokens,
-                slot_checkpoint_len_, slot_keep_score_);
+                ckpt_sets, prompt_ends, slot_keep_score_);
             slot_id = pick.slot_id;
             warm_lcp = pick.lcp;
             warm_rewind = pick.rewind;
@@ -1589,9 +1738,7 @@ private:
                 // Before the cold slot's stream is cleared: logged on the MISS.
                 miss_match = closest_resident_prefix(slot_resident_tokens_, warm_tokens);
                 if (miss_match.slot_id >= 0)
-                    miss_match_checkpoint = slot_checkpoint_len_.size() >
-                        static_cast<size_t>(miss_match.slot_id)
-                        ? slot_checkpoint_len_[static_cast<size_t>(miss_match.slot_id)] : 0;
+                    miss_match_checkpoint = prompt_end_len(static_cast<size_t>(miss_match.slot_id));
             }
         } else {
             slot_id = find_free_slot();
@@ -1685,25 +1832,26 @@ private:
                 clear_retained_if_any(slot_id);  // the destination's stale warm state goes
                 const int bos = kv_bos_count_ >= 0 ? kv_bos_count_ : 0;
                 try {
-                    fork_slot_(fork.src, slot_id, bos + static_cast<int>(fork.at), fork.from);
+                    fork_slot_(fork.src, slot_id, bos + static_cast<int>(fork.at), fork.from, fork.at);
                     const int pos = get_cache_pos_(slot_id);
                     const std::vector<int32_t> suffix(
                         tokens.begin() + static_cast<long>(fork.at), tokens.end());
                     note_reuse_boundary(slot_id, fork.at);
-                    first_token = warm_prefill(slot_id, suffix, pos, fork.at);
+                    first_token = warm_prefill(slot_id, suffix, pos, fork.at,
+                                               prompt_system_end(tokens));
                     std::cout << "[chat-cache] FORK slot=" << slot_id << " from slot="
                               << fork.src << " at pos=" << fork.at << ", prefilled "
                               << suffix.size() << " suffix (matched " << fork.matched
                               << (fork.from == ForkFrom::PromptEnd ? ", its prompt-end checkpoint"
                                   : fork.from == ForkFrom::ReuseBoundary ? ", its reuse-boundary checkpoint"
+                                  : fork.from == ForkFrom::Checkpoint ? ", one of its checkpoints"
                                   : ", KV only")
                               << ")" << std::endl;
                 } catch (const std::exception& e) {
                     // The destination may hold half a fork: leave the SLOT usable.
                     if (clear_slot_) clear_slot_(slot_id);
                     slot_resident_tokens_[slot_id].clear();
-                    slot_checkpoint_len_[slot_id] = 0;
-                    slot_boundary_len_[slot_id] = 0;
+                    forget_checkpoints(slot_id);
                     return fail_request(req,
                         "slot " + std::to_string(slot_id) + ": fork from slot " +
                         std::to_string(fork.src) + " at " + std::to_string(fork.at) +
@@ -1713,8 +1861,7 @@ private:
                 req->trace.reused = fork.at;
                 req->trace.closest_slot = fork.src;
                 req->trace.closest_matched = fork.matched;
-                req->trace.closest_checkpoint =
-                    slot_checkpoint_len_[static_cast<size_t>(fork.src)];
+                req->trace.closest_checkpoint = prompt_end_len(static_cast<size_t>(fork.src));
             } else if (warm_lcp > 0) {
                 if (!get_cache_pos_) {
                     return fail_request(req,
@@ -1725,26 +1872,35 @@ private:
                 // A checkpoint hit first cuts the slot back to its last prompt
                 // end: recurrent state restored, KV position = bos + lcp (the
                 // rows past it are rewritten by the suffix).
+                const char* rewind_to = "prompt-end";
                 if (warm_rewind) {
                     const int bos = kv_bos_count_ >= 0 ? kv_bos_count_ : 0;
-                    rewind_slot_(slot_id, bos + static_cast<int>(warm_lcp));
+                    for (const slot_ckpt::Entry& e : slot_ckpts_[slot_id])
+                        if (e.pos == warm_lcp) rewind_to = slot_ckpt::role_name(e.roles);
+                    rewind_slot_(slot_id, bos + static_cast<int>(warm_lcp), warm_lcp);
                     slot_resident_tokens_[slot_id].resize(warm_lcp);
+                    // States saved past the cut describe a stream that is gone.
+                    for (size_t pos : slot_ckpt::trim_above(slot_ckpts_[slot_id], warm_lcp))
+                        drop_checkpoint_at(slot_id, pos);
                 }
                 const int pos = get_cache_pos_(slot_id);
                 const std::vector<int32_t> suffix(
                     tokens.begin() + static_cast<long>(warm_lcp), tokens.end());
                 note_reuse_boundary(slot_id, warm_lcp);
-                first_token = warm_prefill(slot_id, suffix, pos, warm_lcp);
+                first_token = warm_prefill(slot_id, suffix, pos, warm_lcp,
+                                           prompt_system_end(tokens));
                 req->trace.route = warm_rewind ? "warm-rewind" : "warm-hit";
                 req->trace.reused = warm_lcp;
                 std::cout << "[chat-cache] HIT slot=" << slot_id << ": reused "
                           << warm_lcp << " tokens"
-                          << (warm_rewind ? " (rewound to its prompt-end checkpoint)" : "")
+                          << (warm_rewind ? std::string(" (rewound to its ") + rewind_to + " checkpoint)"
+                                          : std::string())
                           << ", prefilled " << suffix.size()
                           << " suffix at pos " << pos << std::endl;
             } else {
                 clear_retained_if_any(slot_id);  // drop stale KV; prefill at 0
-                first_token = warm_prefill(slot_id, tokens, /*start_pos=*/0, 0);
+                first_token = warm_prefill(slot_id, tokens, /*start_pos=*/0, 0,
+                                           prompt_system_end(tokens));
                 // Observe the model's leading-BOS count once: after a pos-0
                 // prefill of N tokens the KV is at bos + N (the callback prepends
                 // BOS for Gemma -it). Needed to retain exactly the materialized KV.
@@ -2293,6 +2449,7 @@ private:
     GetCachePosFunc get_cache_pos_;   // engine KV append position (chat prefix cache)
     CheckpointedPrefillFunc checkpointed_prefill_;  // prompt-end rewind (chat prefix cache, P5)
     RewindSlotFunc rewind_slot_;
+    DropCheckpointFunc drop_checkpoint_;  // optional: frees one saved checkpoint
     IsStopTokenFunc is_stop_token_;
     SpeculativeDecodeFunc speculative_decode_;      // optional; --speculative
     SpeculativeEligibleFunc speculative_eligible_;  // optional; false => grammar active
@@ -2313,14 +2470,11 @@ private:
     // the lowest (cold_slot_pick). The clock rises to each evicted score.
     std::vector<uint64_t> slot_keep_score_;
     uint64_t eviction_clock_ = 0;
-    // Per slot: BOS-free length of the prompt whose end the slot's recurrent
-    // state was checkpointed at (0 = no checkpoint). Always ≤ the resident's
-    // length while set; reset wherever the resident is dropped.
-    std::vector<size_t> slot_checkpoint_len_;
-    // Per slot: BOS-free length of the stream the slot's REUSE-BOUNDARY
-    // checkpoint was taken at (0 = none) — where its current request began
-    // prefilling its suffix. Hybrid recipes only. Cleared with slot_checkpoint_len_.
-    std::vector<size_t> slot_boundary_len_;
+    // Per slot: the recurrent-state checkpoints saved for it (positions and
+    // roles; the states live in the integration, keyed by the same positions).
+    // Every position is ≤ the resident's length; reset wherever the resident is
+    // dropped (forget_checkpoints). See slot_checkpoints.h.
+    std::vector<std::vector<slot_ckpt::Entry>> slot_ckpts_;
     ForkSlotFunc fork_slot_;
     SaveBoundaryFunc save_boundary_;
     bool fork_kv_only_ = false;

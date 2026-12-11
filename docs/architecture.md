@@ -331,7 +331,7 @@ Every directory in `src/` is concept-named; each module's unit test lives at
 | `src/engine/` | The loaded model, and the orchestration of one step over it | `model` (owns weights/backend/scheduler; the load path), `decode_plan`/`decode_step` (batched decode orchestration), `decode_graph_cache` (opt-in persistent decode graph — reuse one built+allocated graph across steps on a dedicated scheduler, §5), `multimodal_prefill`, `readout` (one prefill or decode step with what a client reads back — taps, logits, MoE routing — every override scoped to the call; the client seam, §6), `worst_case_reserve` (size the scheduler once for the deepest decode batch and the largest prefill — one copy for every server), `embed` (one embedding: frame BOS/EOS, run an `IEmbeddingOutput` recipe, pool, L2-normalise; an `EmbedInput` can carry one image span armed through Seam B — §6), `graph_compute` (the one place a compute status is checked — fail-loud on backend failure) |
 | `src/vision/` | Image → soft tokens (§7) | `i_vision_encoder` (Seam A), `siglip_encoder` (Gemma 3, 27-layer ViT), `gemma4uv_encoder` (Gemma 4, blockless), `qwen3vl_encoder` (Qwen 3.5 family, ViT + 2×2 merger, in-ViT M-RoPE), `gemma4v_encoder` (EmbeddingGemma-2's ViT: Gemma blocks, 2-D learned positions + 2-D RoPE, 3×3 pool), `vision_profile` (projector → encoder+recipe dispatch), `image_preprocess` (preprocessing recipes; a `resample` parameter: align-corners bilinear by default, Pillow bicubic for gemma4v), `vision_loader` (4 projectors: `gemma3`, `gemma4uv`, `gemma4v` — vision tensors only, its audio tower is never loaded — and `qwen3vl_merger`), `vision_model`, `bitmap` |
 | `src/session/` | Persisting and reusing session state | The **format**: `snapshot_io`, `session_manifest`, `compat_header`, `section_ids` — versioned, sectioned, fail-loud on mismatch (built as `qinf-session`, deliberately dependency-free so it unit-tests in isolation). The **services** on top of it: `slot_snapshot` (extract/restore a slot), `prefix_library` (disk warm-KV blobs, hash-keyed, version-gated), `image_embedding_cache` + `persistent_image_embedding_store`. The services that need `models/`/`graph_inputs/` build into `qinf-engine` or `qinf-snapshot` rather than into `qinf-session` — directory is the concept, target is the layering (see `session/CMakeLists.txt`). As of 2026-08-30 every one of them has exactly one home: `image_embedding_cache` is pure std so it joined `qinf-session`; `slot_snapshot` needs the model, so it is `qinf-snapshot`. |
-| `src/server/` | HTTP serving (§6) | `inference_server.h` (slots, queues, batching, warm paths — the engine-agnostic core), `http_server.cpp` (endpoints, SSE, OpenAI mapping), `server_vision` (image input on chat; its accessors also serve the lens server's image verdict), `embedding_service` (`/v1/embeddings` under `--embed`, §6), `image_data_uri` and `tool_request` (both in `qinf-server`. `image_data_uri` was the library's only source after the lens and the image verdict moved to qemmi-lens-server on 2026-10-03. `tool_request` holds the chat request's tool contract: tool requests parsed into a `ToolChat`, every unserved field refused by name, the reply message and the tool_choice check, §6; `tool_stream` (2026-12-06) streams a tool reply: reasoning and content live, calls whole after the parse, §6) |
+| `src/server/` | HTTP serving (§6) | `inference_server.h` (slots, queues, batching, warm paths — the engine-agnostic core), `slot_checkpoints.h` (the per-slot recurrent-checkpoint set: placement, cap, eviction — pure, 2026-12-11), `http_server.cpp` (endpoints, SSE, OpenAI mapping), `server_vision` (image input on chat; its accessors also serve the lens server's image verdict), `embedding_service` (`/v1/embeddings` under `--embed`, §6), `image_data_uri` and `tool_request` (both in `qinf-server`. `image_data_uri` was the library's only source after the lens and the image verdict moved to qemmi-lens-server on 2026-10-03. `tool_request` holds the chat request's tool contract: tool requests parsed into a `ToolChat`, every unserved field refused by name, the reply message and the tool_choice check, §6; `tool_stream` (2026-12-06) streams a tool reply: reasoning and content live, calls whole after the parse, §6) |
 | `src/image/` | Host-side image pipeline (IO, not encoding) | `image_loader` (decode/resample/normalize → `Bitmap`; the encoder is content-blind, and the preprocessing *recipe* it applies lives in `vision/image_preprocess`), `image_prompt` (token-level marker expansion → the soft-token span). Both front ends consume these, which is why they are not in `cli/`. |
 | `src/cli/` | Terminal front end | `main` (flag parsing, wiring), `chat`/`complete`, `session_mode`, `speculative-bridge` |
 | `src/qinf_error.h` | The fail-loud error contract: errors name the slot/parameter, expected, then actual | `QINF_ASSERT`. The format is the rule, not the macro — most errors are written by hand, e.g. `assign_tensor_pointers`' `require()` |
@@ -685,7 +685,7 @@ on purpose (revisit before adding a fourth):
 | Flag | What it reuses | Contract |
 |---|---|---|
 | `--prefix-cache <dir>` | A fixed system-prompt block, from disk (`prefix_library`), across restarts | transparent **on dense models only** (see below); hash- and version-gated |
-| `--chat-prefix-cache` | The longest strict-prefix of a slot's retained KV, in RAM, across requests — or, failing that, the slot's last prompt up to its **prompt-end checkpoint** | transparent **on dense models only** (see below); hybrid-safe (a rewind goes only to a checkpoint whose recurrent state was saved); hits on thinking models since 2026-12-06 (P5, below); a request that forks a still-decoding conversation copies its prefix instead of prefilling cold (slot fork, below; `--no-slot-fork` turns it off) |
+| `--chat-prefix-cache` | The longest strict-prefix of a slot's retained KV, in RAM, across requests — or, failing that, the slot's retained stream up to the deepest saved **checkpoint** below the new request's common prefix (prompt end, end of the system prompt, every 16384 tokens, reuse boundary: `--slot-checkpoints`, below) | transparent **on dense models only** (see below); hybrid-safe (a rewind goes only to a checkpoint whose recurrent state was saved); hits on thinking models since 2026-12-06 (P5, below); a request that forks a still-decoding conversation copies its prefix instead of prefilling cold (slot fork, below; `--no-slot-fork` turns it off) |
 | `--conversational` | The whole conversation's KV via an explicit `conversation_id` handle | **a semantics change, not a cache**: retains the reasoning scaffold like `chat.cpp`, so warm ≠ cold by construction; create/continue-delta/recover protocol; `DELETE /v1/conversations[/{id}]` to clear |
 
 **"Transparent" is a DENSE result, and the qualifier is measured, not
@@ -726,7 +726,7 @@ cache, not `--conversational`'s semantics change. Seam:
 `ForwardPassBase::recurrent_states()` lists every recurrent state a recipe
 keeps (Qwen4: DeltaNet + the n-gram conv; Qwen 3.5/3.6: one; Gemma: none, so
 its rewind is `set_cache_pos` alone); the server integration owns the
-checkpoint ids (`InferenceServer::set_prompt_checkpoint`). Cost: one
+checkpoint ids, keyed by BOS-free position (`InferenceServer::set_prompt_checkpoint`). Cost: one
 recurrent-state copy per slot in host RAM (~66 MB on Qwen4), and the prompt's
 last 4 tokens run as their own small graph. Measured (M5 Pro): a 4-turn chat
 over a 65 K document on Qwen4 — turns 2–4 in 2.4–3.8 s instead of 71–83 s;
@@ -763,23 +763,24 @@ the rest. The decision is the pure `InferenceServer::slot_fork_pick`:
   retained stream that `slot_resident_tokens_` still shows while it runs).
 - *Boundary.* KV rows `[0, c)` never change while a slot decodes past `c`, so
   KV can be cloned at any `c`. Recurrent state overwrites itself every token
-  and exists only at checkpoints, so a hybrid forks at the longest of two:
-  the source's **prompt-end** checkpoint (P5), and a new **reuse-boundary**
-  checkpoint — the state before the suffix its current request prefilled,
-  saved just before that prefill. The reuse boundary is where a fork usually
+  and exists only at checkpoints, so a hybrid forks at the longest usable one:
+  the source's **prompt-end** checkpoint (P5), its **reuse-boundary**
+  checkpoint (the state before the suffix its current request prefilled, saved
+  just before that prefill), or any other entry of its checkpoint set (below).
+  The reuse boundary is where a fork usually
   diverges (the end of the previous turn: 51,299; the prompt ended at 51,800).
   A KV-only recipe (every Gemma) forks at any `c`: the whole shared length.
   Always ≥ 1 suffix token left; below 2048 tokens (`slot_fork_min_tokens`) no
   fork. Only when no free slot holds a better warm hit (lcp 0); the
   destination is the cold/superseded pick, so it is the cheapest slot to lose.
 - *Seam.* `InferenceServer::set_slot_fork(ForkSlotFunc, SaveBoundaryFunc,
-  kv_only)`. `ForkSlotFunc(src, dst, rows, ForkFrom)`: `rows` = leading BOS +
-  tokens. The integration (`http_server.cpp`) clones the KV rows of every
+  kv_only)`. `ForkSlotFunc(src, dst, rows, ForkFrom, pos)`: `rows` = leading BOS +
+  tokens, `pos` = the BOS-free position of the checkpoint to restore. The integration (`http_server.cpp`) clones the KV rows of every
   cache with `ForwardPassBase::clone_slot` (which also copies the source's
   *current* recurrent state, mid-decode and wrong), then overwrites each
   recurrent state with the source's chosen checkpoint through
   `DeltaNetState::restore_into(id, dst)` (the additive state API: restore into
-  any slot), and sets the destination's KV position. The scheduler then
+  any slot; the id is looked up by `pos` in the source's checkpoints), and sets the destination's KV position. The scheduler then
   prefills the suffix through the warm path and saves the destination's own
   checkpoints as usual. Gemma 4's two caches (sliding, global) are both full
   length and cloned together; Qwen4's indexer cache and n-gram history are
@@ -787,9 +788,8 @@ the rest. The decision is the pure `InferenceServer::slot_fork_pick`:
   request with a named error and clears the destination.
 - *Trace and log.* `route: "fork"`, `reused` = the boundary, `closest_slot` =
   the source; `[chat-cache] FORK slot=D from slot=S at pos=c, prefilled N suffix`.
-- *Cost.* A second recurrent checkpoint per slot in host RAM (logged at
-  startup as "Recurrent checkpoint: … per checkpoint"), taken before every
-  warm hit's suffix prefill; none on a KV-only recipe. Measured: Qwen 3.6-35B-A3B
+- *Cost.* The reuse-boundary checkpoint, one of the slot's set (below), taken
+  before every warm hit's suffix prefill; none on a KV-only recipe. Measured: Qwen 3.6-35B-A3B
   65,863,680 bytes (62.8 MiB), Qwen4-35B-A3B 66,158,596 bytes (63.1 MiB, DeltaNet +
   n-gram conv), Qwen 3.5-0.8B 20.2 MB, Gemma 0. `--no-slot-fork` takes neither the
   copy nor the checkpoint.
@@ -803,6 +803,92 @@ the rest. The decision is the pure `InferenceServer::slot_fork_pick`:
   goes cold unless the prompt-end checkpoint matches; and the copy is a
   prefill-boundary perturbation like any warm hit (§ transparent, above):
   dense and KV-only stacks agree with `--no-slot-fork`, MoE may not.
+
+**Checkpoint set (`--slot-checkpoints N`, default 8; 2026-12-11).** A hybrid
+slot can rewind only to a position whose recurrent state was saved. With two
+saved states (prompt end, reuse boundary) a request that diverged anywhere else
+prefilled cold: on 2026-12-09 a 53 K retry matched 53,245 tokens of a slot
+whose prompt-end checkpoint sat at 53,247 and paid 58 s; after Qwen Code
+compressed a 96 K history, llama.cpp (32 checkpoints per slot) still reused the
+8.9 K-token system prompt and tools, Qwenium would not have. Now each slot keeps
+a *set* (`src/server/slot_checkpoints.h`, pure and model-free; test
+`tests/unit/test_slot_checkpoints.cpp`), every entry a BOS-free position plus
+the roles it plays:
+- *Placement, during a prefill of `[start, n)`.* **System end**: just after the
+  first stop token (`<|im_end|>`, a message end) that is ≥ 1024 tokens in. (Not
+  the very first stop token: Qwen4's template puts an 11-token message first on a
+  request without tools, so that rule found nothing on the real model; skipping a
+  short leading message costs nothing on the traces: −8.8 % vs −8.7 %.) **Periodic**: every 16384 tokens. **Prompt end**: 4 tokens
+  before the prompt's end (P5, unchanged). **Reuse boundary**: where a warm
+  request started its suffix (the fork seam, unchanged). Nothing is placed
+  at or before `start`; two roles at one position are one saved state.
+- *Cap and eviction.* At most `N` per slot (default 8, 1–64). The system-end
+  entry, the newest prompt-end and the newest reuse-boundary are never evicted;
+  otherwise the victim is the entry whose loss costs the fewest tokens — a
+  request landing between entries `i` and `i+1` falls back to `i−1`, so
+  dropping `i` re-prefills `pos[i] − pos[i−1]` more tokens — the lowest
+  position on a tie. A position planned and then evicted in the same prefill is
+  never saved. An old prompt end or boundary is an ordinary entry once a newer one exists.
+- *Matching.* A request whose longest common prefix with a free slot's retained
+  stream is `L` restores the deepest entry at or below `L` (and below its own
+  length: a suffix must remain), unless the whole retained stream is the
+  prefix, which wins as before (`warm_prefix_pick_set`, the pure pick; the
+  old `warm_prefix_pick` is the one-entry case). The KV is cut back there
+  (`set_cache_pos`), entries past the cut are freed, and the rest is prefilled.
+  `slot_fork_pick` takes any entry of the source's set (`ForkSource::checkpoints`,
+  `ForkFrom::Checkpoint`), still copying exactly one state through
+  `clone_slot` + `restore_into`.
+- *Seam.* `set_prompt_checkpoint(CheckpointedPrefillFunc, RewindSlotFunc,
+  DropCheckpointFunc)`: the prefill takes the ascending BOS-free `cuts` (and
+  `base`, the position of its first token) instead of one position, and returns
+  where it saved; rewind, drop, fork and `save_boundary` name the checkpoint by
+  position. The integration keeps `slot_checkpoint_ids_[slot]`: position →
+  one id per `recurrent_states()` entry. A prefill that saves checkpoints is a
+  chain of head-less `feed_tokens` calls split at the cuts, then the last
+  chunk with the head, the shape P5 already used for its one cut.
+- *Legacy mode.* `--slot-checkpoints 1` (or 2) is the previous behaviour
+  exactly — the last prompt end plus the reuse boundary, restorable only at the
+  prompt end — checked by unit test and on the real models below. A KV-only
+  recipe (every Gemma) keeps only the prompt-end position whatever `N` says:
+  its rewind needs no state, and the replay shows nothing to gain (below).
+- *Cost.* One recurrent state per entry in host RAM: 63.09 MiB on Qwen4
+  (66,158,596 bytes), 20.2 MB on Qwen 3.5-0.8B; the default budget on Qwen4
+  with 3 slots is 3 × 8 × 63 MiB ≈ 1.5 GiB (the startup line
+  `Recurrent checkpoint: … up to N per slot x S slots = M MiB host RAM`).
+  Saving one is a ~63 MB copy, and the prefill is split at every cut, so a long
+  cold prompt pays a few extra graph builds.
+- *Log.* `[chat-cache] HIT … (rewound to its <system-end|periodic|prompt-end|reuse-boundary> checkpoint)`;
+  the trace route stays `warm-rewind` (no new route).
+- *Replay (2026-12-11, `~/qwenium-traces/tools/checkpoint_replay.py`, the
+  Dec 9–10 Qwen Code traces).* Qwen4, 708 requests, 36.6 M prompt tokens: the
+  real run prefilled 2.94 M tokens; the simulated old rule 2.97 M (calibration
+  within 1.2 %); the set 2.71 M (−261 K tokens, −8.8 %, ≈ 304 s at 860 tok/s);
+  unlimited KV rewind (the bound) 2.55 M. By role: the system end alone −207 K,
+  periodic alone −110 K, cap 4 −249 K, cap 16 −261 K. Qwen 3.6 (54 requests):
+  −4.1 %. Gemma 4 (KV-only): 0 — the bound is 85 tokens away. Limits: 256-token
+  hash resolution (common prefixes taken as lower bounds), approximate slot
+  assignment (busy windows from the real run), generated tokens not in the trace.
+- *Gate (M5 Pro, `--chat-prefix-cache`, 2 slots, explicit `temperature: 0`,
+  96 greedy tokens; A then B, B sharing A's prefix up to a chosen point).*
+  Qwen 3.5-0.8B (hybrid): B rewinds to the system end (`reused` 1,678 of 2,720)
+  and to the 16384 periodic entry (16,384 of 22,089); its output equals the
+  same B prefilled cold with the same cuts, the legacy pair, and an unsplit
+  prefill, token for token (300 tokens). Gemma 3 1B (KV-only): routes and output identical
+  with `--slot-checkpoints 8` and `1`. Qwen4-35B-A3B (2 slots, 300
+  greedy tokens): B rewinds to the system end (`reused` 1,691 of 2,734) and to
+  the 16384 entry (16,384 of 22,103), and **its output equals the same B
+  prefilled cold with the same cuts, token for token**. It does *not* equal an
+  unsplit prefill or the legacy pair's (`--slot-checkpoints 1`): they differ
+  from the set's at char 232 of ~1,270 (system-end case) and char 211 of ~600
+  (16384 case), roughly token 50. That is the known Metal split effect (MoE
+  routing flips at a prefill boundary, §6 "transparent"), now with up to
+  `N` boundaries per prompt instead of one. Qwen 3.5-0.8B and Gemma 3 1B
+  agree with unsplit and legacy over 300 tokens in every case.
+- *Not covered.* A fork's destination gets the one state it was copied from,
+  not the source's system-end entry. KV-only recipes could rewind to any common
+  prefix without saved state (the bound above); the traces say it is not worth
+  it. The system end of a prompt whose first long message is the user's (no
+  system role) is that message's end, a stable prefix only if the client resends it.
 
 **Future: pinned shared prefix.** If a workload appears where many requests
 share one long prompt, it is not a new server or scheduler. It is a new prefix

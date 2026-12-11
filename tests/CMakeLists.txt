@@ -399,6 +399,17 @@ target_link_libraries(inference-server-tests PRIVATE
 target_compile_features(inference-server-tests PRIVATE cxx_std_17)
 gtest_discover_tests(inference-server-tests)
 
+# Per-slot recurrent-checkpoint set (--slot-checkpoints): placement, cap,
+# eviction, deepest-at-or-below, legacy pair. Pure and model-free.
+add_executable(slot-checkpoints-tests
+    unit/test_slot_checkpoints.cpp
+)
+target_link_libraries(slot-checkpoints-tests PRIVATE
+    GTest::gtest_main
+)
+target_compile_features(slot-checkpoints-tests PRIVATE cxx_std_17)
+gtest_discover_tests(slot-checkpoints-tests)
+
 # Prefix library (Phase 4 L2 service surface). Model-free — links core (pulls
 # qinf-session for CompatHeader + snapshot_io). Key stability, hit/miss, the
 # fail-loud header refusal (the Phase 4 non-negotiable), eviction, atomic store.
