@@ -109,6 +109,54 @@ ggml_tensor* DeltaNetState::conv_tensor(uint32_t dn_idx) {
     return conv_tensors_[dn_idx];
 }
 
+// ── Staging (deferred recurrent write) ────────────────────────────────────────
+
+void DeltaNetState::enable_staging(uint32_t max_tokens) {
+    if (max_tokens == 0)
+        throw std::runtime_error("deltanet_state: enable_staging: max_tokens expected > 0, actual 0");
+    if (staging_max_ != 0) {
+        if (staging_max_ == max_tokens) return;
+        throw std::runtime_error("deltanet_state: enable_staging: max_tokens expected " +
+            std::to_string(staging_max_) + " (already enabled), actual " + std::to_string(max_tokens));
+    }
+    struct ggml_init_params params = {
+        /* .mem_size   = */ (static_cast<size_t>(hp_.n_dn_layers) * 5 + 8) * ggml_tensor_overhead(),
+        /* .mem_buffer = */ nullptr,
+        /* .no_alloc   = */ true,
+    };
+    stage_ctx_.reset(ggml_init(params));
+    if (!stage_ctx_)
+        throw std::runtime_error("deltanet_state: enable_staging: ggml_init failed");
+
+    const int64_t conv_floats = static_cast<int64_t>(conv_slot_floats_) +
+                                static_cast<int64_t>(max_tokens) * hp_.conv_channels;
+    stages_.resize(hp_.n_dn_layers);
+    for (uint32_t il = 0; il < hp_.n_dn_layers; ++il) {
+        DeltaNetStage& s = stages_[il];
+        ggml_context* c = stage_ctx_.get();
+        s.k    = ggml_new_tensor_3d(c, GGML_TYPE_F32, hp_.head_k_dim, hp_.num_v_heads, max_tokens);
+        s.v    = ggml_new_tensor_3d(c, GGML_TYPE_F32, hp_.head_v_dim, hp_.num_v_heads, max_tokens);
+        s.g    = ggml_new_tensor_3d(c, GGML_TYPE_F32, 1, hp_.num_v_heads, max_tokens);
+        s.beta = ggml_new_tensor_3d(c, GGML_TYPE_F32, 1, hp_.num_v_heads, max_tokens);
+        s.conv = ggml_new_tensor_1d(c, GGML_TYPE_F32, conv_floats);
+        s.max_tokens = max_tokens;
+    }
+    stage_buf_.reset(ggml_backend_alloc_ctx_tensors_from_buft(
+        stage_ctx_.get(), ggml_backend_get_default_buffer_type(hp_.backend)));
+    if (!stage_buf_)
+        throw std::runtime_error("deltanet_state: enable_staging: failed to allocate backend buffer");
+    staging_max_ = max_tokens;
+}
+
+DeltaNetStage DeltaNetState::stage(uint32_t dn_idx) const {
+    if (staging_max_ == 0)
+        throw std::runtime_error("deltanet_state: stage: staging expected enabled, actual not enabled");
+    if (dn_idx >= hp_.n_dn_layers)
+        throw std::runtime_error("deltanet_state: stage: dn_idx=" + std::to_string(dn_idx) +
+            " >= n_dn_layers=" + std::to_string(hp_.n_dn_layers));
+    return stages_[dn_idx];
+}
+
 // ── Direct read / write ───────────────────────────────────────────────────────
 
 void DeltaNetState::get_recurrent(uint32_t dn_idx, uint32_t slot, float* dst) const {

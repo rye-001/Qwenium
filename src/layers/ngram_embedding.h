@@ -66,4 +66,16 @@ ggml_tensor* build_ngram_inject(ggml_context* ctx, const NgramWeights& w,
                                 ggml_tensor* emb, ggml_tensor* hidden,
                                 ggml_tensor* conv_state, const NgramShape& sh,
                                 int64_t n_seq_tokens, int64_t n_seqs,
-                                float rms_eps, int il, ggml_tensor** new_state);
+                                float rms_eps, int il, ggml_tensor** new_state,
+                                // Non-null: also receives the whole
+                                // [hc·n_embd, history + n_seq_tokens, n_seqs]
+                                // sequence the conv read (history, then the new
+                                // columns) — a deferred write stores it.
+                                ggml_tensor** history_and_new = nullptr);
+
+// Commits a deferred n-gram history write: columns [keep, keep + history) of
+// `staged` (the history_and_new of an n_staged-token, one-sequence pass, as
+// F32 [hc·n_embd · (history + n_staged)] floats) into `dst` [hc·n_embd, history].
+void build_ngram_history_commit(ggml_context* ctx, ggml_cgraph* gf, ggml_tensor* staged,
+                                ggml_tensor* dst, const NgramShape& sh,
+                                int64_t n_staged, int64_t keep);

@@ -25,9 +25,13 @@
 //   flash_attn_ext_rows from an F16 KV cache. Context up to 128 K per slot.
 //
 // Not yet supported, fail-loud: images, the NextN/MTP head (held out of the
-//   stack), speculative rollback and slot snapshots (snapshot_recurrent throws:
-//   the n-gram conv history is a second recurrent state the single-DeltaNetState
-//   rollback paths would not restore), flash attention. The persistent decode graph
+//   stack), slot snapshots and the checkpoint-style speculative rollback
+//   (snapshot_recurrent throws: the n-gram conv history is a second recurrent
+//   state the single-DeltaNetState paths would not restore), flash attention.
+//   Copy speculation is supported by deferred commit (verify_tokens /
+//   commit_verified): the verify pass stages the recurrence inputs and conv
+//   histories and writes neither state; the commit runs the recurrence over the
+//   accepted prefix. The persistent decode graph
 //   is supported at exact width (supports_persistent_decode).
 //   The --chat-prefix-cache prompt-end rewind is supported: it goes through
 //   recurrent_states(), which names both states (P5, 2026-12-06).
@@ -114,10 +118,17 @@ public:
     // Text-only, so no image span can straddle a chunk (E2).
     bool supports_chunked_prefill() const override { return true; }
 
+    bool supports_copy_speculation() const override { return true; }
+    uint32_t max_verify_tokens() const override { return kMaxVerify; }
+    std::vector<float> verify_tokens(const std::vector<int32_t>& tokens, uint32_t slot,
+                                     ggml_backend_sched_t scheduler) override;
+    void commit_verified(uint32_t keep, uint32_t slot, ggml_backend_sched_t scheduler) override;
+
     void advance_cache(uint32_t n_tokens, uint32_t slot_idx) override {
         kv_cache_->advance(n_tokens, slot_idx);
     }
     void clear_slot(uint32_t slot_idx) override {
+        if (staged_.n != 0 && staged_.slot == slot_idx) staged_ = {};
         kv_cache_->clear_slot(slot_idx);
         idx_cache_->clear_slot(slot_idx);
         dn_state_->clear_slot(slot_idx);
@@ -193,6 +204,17 @@ private:
     NgramWeights ngram_w_;
 
     static constexpr uint32_t kMaxContext = 131072;   // E1: 128 K per slot
+    // The pending token plus up to 15 drafted. Above 16 rows ggml-metal runs
+    // the dense weights through mul_mm, whose results differ from the narrower
+    // kernels' by whole logit units on some positions (measured, K = 17).
+    static constexpr uint32_t kMaxVerify = 16;
+
+    // The verify pass awaiting its commit; n == 0 when none.
+    struct Staged { uint32_t slot = 0, base = 0, n = 0; };
+    Staged staged_;
+    bool   staging_ = false;   // set while the verify graph is built
+    // Fail-loud: no pass may touch a slot whose verify is uncommitted.
+    void require_committed(const std::vector<uint32_t>& slots, const char* what) const;
 
     std::unique_ptr<simple_kv_cache> kv_cache_;
     std::unique_ptr<simple_kv_cache> idx_cache_;      // QSA indexer cache (E3)

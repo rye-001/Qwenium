@@ -76,6 +76,9 @@ struct Qwen35LayerCommon {
     // DeltaNetShape::fused_gates. Qwen4 sets it unless the pass reads
     // intermediate values; false for every other recipe.
     bool                     dn_fused_gates = false;
+    // Prefill only: DeltaNet layers write their state to DeltaNetState::stage
+    // instead of the state (a copy-speculation verify pass). Qwen4 sets it.
+    bool                     dn_staged = false;
 };
 
 // ── Typed graph inputs ──────────────────────────────────────────────────────

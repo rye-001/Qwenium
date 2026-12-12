@@ -121,6 +121,27 @@ target_link_libraries(suffix-decoding-tests PRIVATE
 target_compile_features(suffix-decoding-tests PRIVATE cxx_std_17)
 add_test(NAME suffix-decoding-tests COMMAND suffix-decoding-tests)
 
+# SuffixPathDraft — Qwen4's copy drafter. Model-free: pure token-vector tests.
+add_executable(suffix-path-draft-tests
+    unit/test_suffix_path_draft.cpp
+)
+target_link_libraries(suffix-path-draft-tests PRIVATE
+    GTest::gtest_main
+    sampling
+)
+target_compile_features(suffix-path-draft-tests PRIVATE cxx_std_17)
+gtest_discover_tests(suffix-path-draft-tests)
+
+add_executable(draft-config-tests
+    unit/test_draft_config.cpp
+)
+target_link_libraries(draft-config-tests PRIVATE
+    GTest::gtest_main
+    sampling
+)
+target_compile_features(draft-config-tests PRIVATE cxx_std_17)
+gtest_discover_tests(draft-config-tests)
+
 # Sampler semantics, co-located with src/sampling/sampling.cpp. Pins "greedy
 # means argmax" -- see the comment at the top of the test file.
 add_executable(sampling-tests
@@ -881,6 +902,26 @@ target_compile_definitions(qwen4-fused-gates-tests PRIVATE
     QINF_MODELS_DIR="${PROJECT_SOURCE_DIR}/models")
 target_compile_features(qwen4-fused-gates-tests PRIVATE cxx_std_17)
 gtest_discover_tests(qwen4-fused-gates-tests)
+
+# Qwen4 copy speculation: deferred commit equals plain decode of the accepted
+# tokens. Self-skips without the GGUF.
+add_executable(qwen4-copy-speculation-tests
+    unit/test_qwen4_copy_speculation.cpp
+)
+
+target_link_libraries(qwen4-copy-speculation-tests PRIVATE
+    GTest::gtest_main
+    qinf-models
+    qinf-engine
+    qinf-loader
+    ggml
+)
+
+target_compile_definitions(qwen4-copy-speculation-tests PRIVATE
+    QINF_MODELS_DIR="${PROJECT_SOURCE_DIR}/models"
+    QINF_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_compile_features(qwen4-copy-speculation-tests PRIVATE cxx_std_17)
+gtest_discover_tests(qwen4-copy-speculation-tests)
 
 # Prefill output-ID slice (last-token LM-head elision). No-model fail-loud
 # unit tests run unconditionally; the qwen35 + gemma1 bit-identical /

@@ -1036,6 +1036,43 @@ TEST(RunawayGuard, TheSpeculativePathEndsALoopToo) {
     std::remove(path.c_str());
 }
 
+// Copy speculation: one step delivers several tokens through emit, a step with
+// no draft falls through to the batched decode, and the stream and its end are
+// those of plain decode. The fake takes its position from `generated`, as the
+// real step does.
+TEST(CopySpeculation, EmittedTokensAndTheBatchedFallbackMakeOnePlainStream) {
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    InferenceServer s(c);
+    wire_looping_decoder(s);
+    auto position = std::make_shared<std::atomic<uint64_t>>(1);
+    s.set_batched_decode([position](const std::vector<int32_t>& t, const std::vector<int>&) {
+        std::vector<int> out(t.size());
+        for (auto& o : out) o = looped_token(position->fetch_add(1));
+        return out;
+    });
+    auto copy_steps = std::make_shared<int>(0), declined = std::make_shared<int>(0);
+    s.set_copy_speculate([position, copy_steps, declined](
+            int, const std::vector<int32_t>& prompt, const std::vector<int32_t>& generated,
+            const std::function<bool(int32_t)>& emit) {
+        EXPECT_EQ(prompt.size(), 3u);
+        EXPECT_EQ(generated.back(), looped_token(position->load() - 1)) << "generated ends with the unfed token";
+        if (generated.size() % 3 == 0) { ++*declined; return false; }
+        ++*copy_steps;
+        for (int j = 0; j < 4; ++j)
+            if (!emit(looped_token(position->fetch_add(1)))) break;
+        return true;
+    });
+    auto r = endless_request();
+    r->max_tokens = 101;
+    const std::string out = run_one(s, r);
+    EXPECT_EQ(r->finish_reason, "length");
+    EXPECT_EQ(r->completion_tokens, 101);
+    EXPECT_GT(*copy_steps, 0);
+    EXPECT_GT(*declined, 0);
+    expect_one_outcome(s, 1, 0);
+}
+
 TEST(RunawayGuard, ALongNonRepeatingAnswerIsNotCut) {
     InferenceServer::Config c;
     c.max_slots = 1;
@@ -2278,6 +2315,23 @@ TEST(PrefillInterleave, SpeculativeDecodingKeepsThePrefillInOnePiece) {
     loop.join();
     EXPECT_EQ(e.monolithic_prefills.load(), 1);
     EXPECT_EQ(count_of(e.tl.snapshot(), "P"), 0u);
+}
+
+TEST(CopySpeculation, ThePrefillStaysInterleaved) {
+    InferenceServer s(interleave_config());
+    InterleaveEngine e;
+    wire_interleave_engine(s, e);
+    s.set_copy_speculate([](int, const std::vector<int32_t>&, const std::vector<int32_t>&,
+                            const std::function<bool(int32_t)>&) { return false; });
+    e.prompts["L"] = seq_from(10, 10000);
+    auto l = prompt_request("L", 1);
+    ASSERT_TRUE(s.submit(l));
+    std::thread loop([&s] { s.run(); });
+    drain(l);
+    s.stop();
+    loop.join();
+    EXPECT_EQ(e.monolithic_prefills.load(), 0);
+    EXPECT_GT(count_of(e.tl.snapshot(), "P"), 0u);
 }
 
 TEST(PrefillInterleave, TheCheckpointSetIsCommittedWhenTheJobEnds) {

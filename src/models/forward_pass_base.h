@@ -299,6 +299,28 @@ public:
     // head (wasteful) or shipping an unverified state-advance path.
     virtual bool feed_tokens_supported() const { return false; }
 
+    // ── Copy speculation: verify, then commit what was accepted ─────────────
+    // verify_tokens runs tokens of one slot in one pass and returns the logits
+    // of EVERY position ([n·vocab]), leaving the recurrent state as it was;
+    // the KV position moves by n. commit_verified(keep) then makes the slot's
+    // state that of having fed only the first `keep` of them (1..n). Exactly
+    // one commit per verify, before any other pass on the slot (fail-loud).
+    // Family-neutral: a pure-attention recipe would commit by moving the KV
+    // position, a checkpoint hybrid by restore + feed. Only Qwen4 implements it.
+    virtual bool supports_copy_speculation() const { return false; }
+    // The largest n verify_tokens takes.
+    virtual uint32_t max_verify_tokens() const { return 0; }
+    virtual std::vector<float> verify_tokens(const std::vector<int32_t>& /*tokens*/, uint32_t /*slot*/,
+                                             ggml_backend_sched_t /*scheduler*/) {
+        throw std::runtime_error(
+            "verify_tokens: supports_copy_speculation expected=true actual=false");
+    }
+    virtual void commit_verified(uint32_t /*keep*/, uint32_t /*slot*/,
+                                 ggml_backend_sched_t /*scheduler*/) {
+        throw std::runtime_error(
+            "commit_verified: supports_copy_speculation expected=true actual=false");
+    }
+
     // ── L2 session snapshot reach-through ────────────────────────────────────
     // Accessors (not logic) exposing the per-sequence state an L2 snapshot
     // serializes: the AppendKV cache and the OverwriteRecurrent state. A recipe

@@ -8,6 +8,7 @@
 //     build_deltanet_layer — full pipeline: projections → conv → L2-norm →
 //         ggml_gated_delta_net_ext → state write-back → gated RMSNorm → out-proj.
 // Public surface (class):
+//     build_deltanet_commit — the second half of a deferred-write pass.
 //     DeltaNetLayer::build() — unified entry point dispatching on Phase enum.
 //       Prefill: processes n_tokens tokens from a single slot.
 //       Decode:  processes one token per entry in the slots vector.
@@ -97,7 +98,18 @@ ggml_tensor* build_deltanet_layer(
     float           rms_norm_eps,
     int             il,           // physical layer index (for tensor naming)
     DeltaNetOutGate out_gate = DeltaNetOutGate::Silu,
-    const DeltaNetShape& shape = DeltaNetShape{});
+    const DeltaNetShape& shape = DeltaNetShape{},
+    // Non-null: deferred write. The pass computes its outputs as usual but
+    // writes NEITHER state; the recurrence inputs and the conv history with the
+    // new columns go to `stage` (n_tokens <= stage->max_tokens).
+    const DeltaNetStage* stage = nullptr);
+
+// Commits a deferred write: the state becomes what a pass over the first
+// `keep` of the `n_staged` staged tokens would have left. Runs the recurrence
+// alone (no projections) from the unwritten state and moves the conv window.
+void build_deltanet_commit(
+    ggml_context* ctx, ggml_cgraph* gf, DeltaNetState* dn_state,
+    uint32_t dn_idx, uint32_t slot_idx, uint32_t n_staged, uint32_t keep);
 
 // ── DeltaNetLayer class (canonical Phase 3 interface) ────────────────────────
 

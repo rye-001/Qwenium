@@ -4,6 +4,7 @@
 #include "../engine/model.h"
 #include "../graph_inputs/qsa_plan_input.h"
 #include "../qinf_error.h"
+#include "../engine/graph_compute.h"
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -403,7 +404,8 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
     const Qwen35LayerCommon lc{
         ctx, gf, &cfg_.base, &meta_, kv_cache_.get(), dn_state_.get(),
         &moe_hp_, /*use_flash=*/false, policy_.routing_source(), DeltaNetOutGate::Sigmoid,
-        /*prefill_mask=*/nullptr, /*dn_fused_gates=*/!reads_intermediates()};
+        /*prefill_mask=*/nullptr, /*dn_fused_gates=*/!reads_intermediates(),
+        /*dn_staged=*/staging_};
     const NgramShape sh = ngram_shape();
     const int64_t hc_dim = static_cast<int64_t>(cfg_.hc) * meta_.embedding_length;
 
@@ -424,8 +426,18 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
                 state_in = ggml_concat(ctx, state_in, row_of(step_slots[b]), 2);
 
             ggml_tensor* new_state = nullptr;
+            ggml_tensor* history_and_new = nullptr;
             res = build_ngram_inject(ctx, ngram_view(), ngram_emb, res, state_in, sh,
-                                     n_seq_tokens, n_seqs, eps, static_cast<int>(il), &new_state);
+                                     n_seq_tokens, n_seqs, eps, static_cast<int>(il), &new_state,
+                                     staging_ ? &history_and_new : nullptr);
+            if (staging_) {
+                // Deferred write: the commit windows this.
+                ggml_tensor* staged = ngram_state_->stage(0).conv;
+                ggml_tensor* dst = ggml_view_3d(ctx, staged, hc_dim, history_and_new->ne[1], 1,
+                                                hc_dim * ggml_element_size(staged),
+                                                hc_dim * history_and_new->ne[1] * ggml_element_size(staged), 0);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx, history_and_new, dst));
+            } else
             for (size_t b = 0; b < step_slots.size(); ++b) {
                 ggml_tensor* src = ggml_view_3d(ctx, new_state, hc_dim, sh.history(), 1,
                                                 new_state->nb[1], new_state->nb[2], b * new_state->nb[2]);
@@ -473,6 +485,7 @@ ggml_cgraph* Qwen4ForwardPass::build_prefill_graph(const std::vector<int32_t>& t
     const int64_t n_embd = meta_.embedding_length;
     const int64_t hc     = cfg_.hc;
     (void)pos;
+    require_committed({slot_idx}, "prefill");
 
     register_qwen35_common_inputs(graph_inputs_, cfg_.base);
     add_routing_replay_input();
@@ -530,6 +543,7 @@ ggml_cgraph* Qwen4ForwardPass::build_decoding_graph(const std::vector<int32_t>& 
     ggml_cgraph* gf = new_graph();
     ggml_context* ctx = arena_.ctx();
     const uint32_t n_batch = static_cast<uint32_t>(tokens.size());
+    require_committed(slots, "decode");
 
     ggml_tensor* inpL = embedding(gf, tokens);
     set_tensor_name(gf, inpL, "inpL");
@@ -563,6 +577,79 @@ ggml_cgraph* Qwen4ForwardPass::build_decoding_graph(const std::vector<int32_t>& 
     HcMix head = build_hc_mix(ctx, res, hc_view(hc_head_), meta_.rms_norm_eps, -1);
     build_output_head_prenormed(gf, head.mixed);
     return gf;
+}
+
+// ── Copy speculation: verify, then commit ────────────────────────────────────
+
+void Qwen4ForwardPass::require_committed(const std::vector<uint32_t>& slots, const char* what) const {
+    if (staged_.n == 0) return;
+    for (uint32_t s : slots)
+        if (s == staged_.slot)
+            throw std::runtime_error(std::string("qwen4exp ") + what + ": slot " + std::to_string(s) +
+                                     " expected no uncommitted verify, actual " + std::to_string(staged_.n) +
+                                     " tokens awaiting commit_verified");
+}
+
+std::vector<float> Qwen4ForwardPass::verify_tokens(const std::vector<int32_t>& tokens, uint32_t slot,
+                                                   ggml_backend_sched_t scheduler)
+{
+    const uint32_t n = static_cast<uint32_t>(tokens.size());
+    if (n < 1 || n > kMaxVerify)
+        throw std::runtime_error("qwen4exp verify: slot 'tokens' expected 1.." + std::to_string(kMaxVerify) +
+                                 ", actual " + std::to_string(n));
+    if (staged_.n != 0)
+        throw std::runtime_error("qwen4exp verify: slot " + std::to_string(slot) +
+                                 " expected no uncommitted verify, actual " + std::to_string(staged_.n) +
+                                 " tokens of slot " + std::to_string(staged_.slot));
+    dn_state_->enable_staging(kMaxVerify);
+    ngram_state_->enable_staging(kMaxVerify);
+
+    const uint32_t base = get_cache_pos(slot);
+    const bool slice = slice_prefill_head();
+    set_slice_prefill_head(false);   // every row of the verify is read
+    staging_ = true;
+    std::vector<float> logits;
+    try {
+        logits = run_prefill(tokens, get_rope_pos(slot), slot, scheduler);
+    } catch (...) {
+        staging_ = false;
+        set_slice_prefill_head(slice);
+        throw;
+    }
+    staging_ = false;
+    set_slice_prefill_head(slice);
+    staged_ = {slot, base, n};
+    return logits;
+}
+
+void Qwen4ForwardPass::commit_verified(uint32_t keep, uint32_t slot, ggml_backend_sched_t scheduler)
+{
+    if (staged_.n == 0 || staged_.slot != slot)
+        throw std::runtime_error("qwen4exp commit: slot " + std::to_string(slot) +
+                                 " expected a verify awaiting commit, actual none");
+    if (keep < 1 || keep > staged_.n)
+        throw std::runtime_error("qwen4exp commit: slot 'keep' expected 1.." + std::to_string(staged_.n) +
+                                 ", actual " + std::to_string(keep));
+    reset_context();
+    ggml_cgraph* gf = new_graph();
+    ggml_context* ctx = arena_.ctx();
+    uint32_t n_dn = dn_state_->n_dn_layers();
+    for (uint32_t i = 0; i < n_dn; ++i)
+        build_deltanet_commit(ctx, gf, dn_state_.get(), i, slot, staged_.n, keep);
+
+    const NgramShape sh = ngram_shape();
+    const int64_t hc_dim = static_cast<int64_t>(cfg_.hc) * meta_.embedding_length;
+    ggml_tensor* conv_all = ngram_state_->conv_tensor(0);
+    ggml_tensor* dst = ggml_view_2d(ctx, conv_all, hc_dim, sh.history(), hc_dim * ggml_element_size(conv_all),
+                                    static_cast<size_t>(slot) * conv_all->nb[1]);
+    build_ngram_history_commit(ctx, gf, ngram_state_->stage(0).conv, dst, sh, staged_.n, keep);
+
+    ggml_backend_sched_reset(scheduler);
+    ggml_backend_sched_alloc_graph(scheduler, gf);
+    qinf::engine::require_compute_success(
+        ggml_backend_sched_graph_compute(scheduler, gf), "commit_verified");
+    set_cache_pos(staged_.base + keep, slot);
+    staged_ = {};
 }
 
 // ── Persistent decode graph (exact width) ────────────────────────────────────

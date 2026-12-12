@@ -300,6 +300,80 @@ public:
         return result;
     }
 
+    // ========================================================================
+    // copy_step: one forward pass per step (recipes with verify/commit)
+    //
+    // The caller has a token it sampled but has not fed: generated.back().
+    // The draft source proposes what follows prompt ++ generated; the pass
+    // runs [that token, draft...] and row i predicts the token after the first
+    // i+1 of them. Each row is SAMPLED by the request's own sampler; the draft
+    // token after it is accepted iff the sample equals it, and the sample is
+    // emitted either way. A draft token is therefore accepted with probability
+    // p(x), and a rejection is distributed as p without x — the speculative
+    // sampling rule for a point-mass draft, at any temperature, with the same
+    // random stream plain decode consumes. commit(keep) then settles the
+    // recipe's state on the tokens fed up to the last emitted one.
+    // ========================================================================
+    using VerifyAllFunc = std::function<std::vector<float>(const std::vector<int32_t>& tokens)>;
+    using CommitFunc    = std::function<void(uint32_t keep)>;
+    // The sampler may modify the row (it is a scratch copy).
+    using SampleFunc    = std::function<int32_t(std::vector<float>& row)>;
+    // Takes one emitted token; false = it ends the generation (it is not fed,
+    // and nothing after it is emitted).
+    using EmitFunc      = std::function<bool(int32_t token)>;
+
+    // Returns false, having touched nothing, when there is no draft: the
+    // caller runs its ordinary decode step. max_draft caps the draft to what
+    // the recipe's verify and the KV cache can take.
+    bool copy_step(const std::vector<int32_t>& prompt_tokens,
+                   const std::vector<int32_t>& generated_tokens,
+                   uint32_t max_draft,
+                   const VerifyAllFunc& verify, const CommitFunc& commit,
+                   const SampleFunc& sample, const EmitFunc& emit)
+    {
+        assert(vocab_size_ > 0 && "Must set vocab_size before calling");
+        if (generated_tokens.empty())
+            throw std::runtime_error("copy_step: slot 'generated_tokens' expected the unfed token, actual empty");
+
+        stats_.drafts_attempted++;
+        static const std::vector<float> no_hidden;
+        DraftContext ctx{prompt_tokens, generated_tokens, no_hidden, 0, 0, -1};
+        std::vector<int32_t> draft = draft_source_->propose(ctx);
+        if (draft.size() > max_draft) draft.resize(max_draft);
+        if (draft.empty()) {
+            stats_.normal_decodes++;
+            return false;
+        }
+        stats_.drafts_found++;
+        stats_.tokens_drafted += static_cast<int64_t>(draft.size());
+
+        std::vector<int32_t> fed;
+        fed.reserve(draft.size() + 1);
+        fed.push_back(generated_tokens.back());
+        fed.insert(fed.end(), draft.begin(), draft.end());
+        const std::vector<float> logits = verify(fed);
+        if (logits.size() != fed.size() * static_cast<std::size_t>(vocab_size_))
+            throw std::runtime_error(
+                "copy_step: verify logits size expected " + std::to_string(fed.size() * vocab_size_) +
+                " (" + std::to_string(fed.size()) + " rows * vocab " + std::to_string(vocab_size_) +
+                "), actual " + std::to_string(logits.size()));
+
+        std::vector<float> row(static_cast<std::size_t>(vocab_size_));
+        std::size_t i = 0;
+        for (;; ++i) {
+            std::copy_n(logits.begin() + static_cast<std::ptrdiff_t>(i * vocab_size_), vocab_size_, row.begin());
+            const int32_t t = sample(row);
+            const bool hit = i < draft.size() && t == draft[i];
+            const bool more = emit(t);
+            if (hit) stats_.tokens_accepted++;
+            if (!hit) stats_.bonus_tokens++;
+            if (!hit || !more) break;
+        }
+        // Rows 0..i were fed up to the last emitted token, which was not.
+        commit(static_cast<uint32_t>(i + 1));
+        return true;
+    }
+
     const SpeculativeStats& stats() const { return stats_; }
     void reset_stats() { stats_.reset(); }
 

@@ -48,10 +48,16 @@ ggml_tensor* build_deltanet_layer(
     float           rms_norm_eps,
     int             il,
     DeltaNetOutGate out_gate,
-    const DeltaNetShape& shape)
+    const DeltaNetShape& shape,
+    const DeltaNetStage* stage)
 {
     const int64_t n_seq_tokens = static_cast<int64_t>(n_tokens);
     const int64_t n_seqs       = 1;
+
+    if (stage && n_tokens > stage->max_tokens)
+        throw std::runtime_error(
+            "build_deltanet_layer: slot \"stage\" expected n_tokens <= " + std::to_string(stage->max_tokens) +
+            ", actual " + std::to_string(n_tokens) + " (layer " + std::to_string(il) + ")");
 
     // ── 1. Input projections ─────────────────────────────────────────────────
 
@@ -142,6 +148,13 @@ ggml_tensor* build_deltanet_layer(
     ggml_tensor* conv_input = ggml_concat(ctx, conv_states, qkv_t, 0);
     dn_set_name(gf, conv_input, "dn_conv_in", il);
 
+    // Deferred write: keep history ‖ new columns for the commit to window.
+    if (stage) {
+        ggml_tensor* dst = ggml_view_2d(ctx, stage->conv,
+            conv_input->ne[0], conv_channels, conv_input->ne[0] * ggml_element_size(stage->conv), 0);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, conv_input, dst));
+    }
+
     // Update conv state: keep last (conv_kernel-1) tokens
     ggml_tensor* last_conv = ggml_view_3d(ctx, conv_input,
         conv_kernel - 1, conv_channels, n_seqs,
@@ -149,7 +162,7 @@ ggml_tensor* build_deltanet_layer(
         static_cast<size_t>(conv_input->ne[0] - (conv_kernel - 1)) * ggml_element_size(conv_input));
     ggml_tensor* conv_dst = ggml_view_1d(ctx, conv_all,
         conv_state_elems, static_cast<size_t>(slot_idx) * conv_all->nb[1]);
-    ggml_build_forward_expand(gf, ggml_cpy(ctx, last_conv, conv_dst));
+    if (!stage) ggml_build_forward_expand(gf, ggml_cpy(ctx, last_conv, conv_dst));
 
     // Depthwise conv1d + SiLU activation
     ggml_tensor* conv_out = ggml_ssm_conv(ctx, conv_input, w_conv);
@@ -207,6 +220,19 @@ ggml_tensor* build_deltanet_layer(
     S = ggml_reshape_4d(ctx, S, head_v_dim, head_k_dim, num_v_heads, n_seqs);
     dn_set_name(gf, S, "dn_state_in", il);
 
+    if (stage) {
+        // The first n_tokens of each staging tensor, strides kept.
+        auto staged = [&](ggml_tensor* x, ggml_tensor* s) {
+            ggml_tensor* dst = ggml_view_3d(ctx, s, s->ne[0], s->ne[1], n_seq_tokens, s->nb[1], s->nb[2], 0);
+            ggml_tensor* src = ggml_view_3d(ctx, x, x->ne[0], x->ne[1], x->ne[2], x->nb[1], x->nb[2], 0);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, src, dst));
+        };
+        staged(k_conv, stage->k);
+        staged(v_conv, stage->v);
+        staged(decay_gate, stage->g);
+        staged(beta, stage->beta);
+    }
+
     // ggml_gated_delta_net_ext: fused gated-delta-rule forward pass.
     // Returns a tensor that packs both the per-token output AND the final state:
     //   output:    [head_v_dim, num_v_heads, n_seq_tokens, n_seqs]   (first part)
@@ -243,7 +269,7 @@ ggml_tensor* build_deltanet_layer(
     // it): that is the shape the Metal backend fuses into GATED_DELTA_NET, so
     // the kernel writes the cache directly and the scratch copy per layer is
     // gone. On other backends it is the same copy of the same floats.
-    ggml_build_forward_expand(gf, ggml_cpy(ctx, new_state, rec_dst));
+    if (!stage) ggml_build_forward_expand(gf, ggml_cpy(ctx, new_state, rec_dst));
 
     // ── 7. Gated RMSNorm ─────────────────────────────────────────────────────
 
@@ -277,6 +303,60 @@ ggml_tensor* build_deltanet_layer(
     out_proj = ggml_reshape_2d(ctx, out_proj, n_embd, n_seq_tokens * n_seqs);
 
     return out_proj;
+}
+
+// ── Commit of a deferred write ────────────────────────────────────────────────
+
+void build_deltanet_commit(
+    ggml_context* ctx, ggml_cgraph* gf, DeltaNetState* dn_state,
+    uint32_t dn_idx, uint32_t slot_idx, uint32_t n_staged, uint32_t keep)
+{
+    const DeltaNetStage st = dn_state->stage(dn_idx);
+    if (n_staged == 0 || n_staged > st.max_tokens || keep == 0 || keep > n_staged)
+        throw std::runtime_error(
+            "build_deltanet_commit: slot \"keep\" expected 1.." + std::to_string(n_staged) + " (staged, max " +
+            std::to_string(st.max_tokens) + "), actual " + std::to_string(keep) +
+            " (layer " + std::to_string(dn_idx) + ")");
+
+    const int64_t head_v = st.v->ne[0];
+    const int64_t head_k = st.k->ne[0];
+    const int64_t n_v    = st.v->ne[1];
+    const int64_t hist   = static_cast<int64_t>(dn_state->conv_kernel()) - 1;
+    const int64_t cc     = static_cast<int64_t>(dn_state->conv_slot_floats()) / hist;
+
+    auto first = [&](ggml_tensor* t) {
+        return ggml_view_4d(ctx, t, t->ne[0], t->ne[1], keep, 1, t->nb[1], t->nb[2], t->nb[2] * keep, 0);
+    };
+    ggml_tensor* k    = first(st.k);
+    ggml_tensor* v    = first(st.v);
+    ggml_tensor* g    = first(st.g);
+    ggml_tensor* beta = first(st.beta);
+
+    ggml_tensor* rec_all = dn_state->recurrent_tensor(dn_idx);
+    const int64_t rec_floats = static_cast<int64_t>(dn_state->rec_slot_floats());
+    ggml_tensor* rec_view = ggml_view_1d(ctx, rec_all, rec_floats, static_cast<size_t>(slot_idx) * rec_all->nb[1]);
+    ggml_tensor* S = ggml_reshape_4d(ctx, rec_view, head_v, head_k, n_v, 1);
+
+    // q only shapes the attention output, which is discarded; k has its shape.
+    ggml_tensor* result = ggml_gated_delta_net_ext(ctx, k, k, v, g, beta, S,
+                                                   nullptr, nullptr, nullptr, nullptr, /*keep=*/false);
+    ggml_tensor* new_state = ggml_view_4d(ctx, result, head_v, head_k, n_v, 1,
+        ggml_row_size(result->type, head_v),
+        ggml_row_size(result->type, head_v * head_k),
+        ggml_row_size(result->type, head_v * head_k * n_v),
+        ggml_row_size(result->type, head_v * n_v * keep));
+    ggml_tensor* rec_dst = ggml_view_1d(ctx, rec_all, rec_floats, static_cast<size_t>(slot_idx) * rec_all->nb[1]);
+    ggml_build_forward_expand(gf, ggml_cpy(ctx, new_state, rec_dst));
+
+    // Conv window: columns [keep, keep + hist) of history ‖ new. Time is dim 0
+    // and the verify pass wrote rows of hist + n_staged.
+    ggml_tensor* conv_all = dn_state->conv_tensor(dn_idx);
+    ggml_tensor* window = ggml_view_2d(ctx, st.conv, hist, cc,
+        static_cast<size_t>(hist + n_staged) * ggml_element_size(st.conv),
+        static_cast<size_t>(keep) * ggml_element_size(st.conv));
+    ggml_tensor* conv_dst = ggml_view_2d(ctx, conv_all, hist, cc, hist * ggml_element_size(conv_all),
+                                         static_cast<size_t>(slot_idx) * conv_all->nb[1]);
+    ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_cont(ctx, window), conv_dst));
 }
 
 // ── DeltaNetLayer class ───────────────────────────────────────────────────────

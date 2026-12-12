@@ -60,6 +60,8 @@
 // flagged in the task report as a smell worth a real home (sampling/ or
 // models/) if a third front end ever needs it too.
 #include "sampling/speculative.h"
+#include "sampling/suffix_path_draft.h"
+#include "sampling/draft_config.h"
 #include "sampling/draft_source.h"
 #include "models/i_mtp_draftable.h"
 #include "models/graph_arena.h"     // FP_GRAPH_SIZE (MTP head's dedicated scheduler)
@@ -424,11 +426,41 @@ public:
     // decode path byte-identical. Returns false with a printed reason on any
     // failure (bad --suffix-* value, or an MTP GGUF/recipe mismatch) — same
     // shape as enable_flash_attn, so main() can just `return 1`.
+    // True when --speculative runs as copy speculation (a recipe with
+    // verify/commit): interleaved prefill stays on for it.
+    bool copy_speculation() const { return copy_speculation_; }
+
     bool enable_speculative(const std::string& mode, int pld_ngram, int pld_max_draft,
                             int suffix_max_match, int suffix_min_match,
                             int suffix_max_draft, size_t suffix_max_indexed,
                             int mtp_max_draft) {
         const auto& meta = model_.get_metadata();
+        if (forward_pass_->supports_copy_speculation()) {
+            if (mode != "suffix") {
+                std::cerr << "--speculative: architecture '" << meta.architecture
+                          << "' speculates by copy drafting only: expected 'suffix', actual '"
+                          << mode << "'" << std::endl;
+                return false;
+            }
+            try {
+                qinf::SuffixPathConfig cfg = qinf::suffix_path_config_from_flags(
+                    suffix_max_match, suffix_min_match, suffix_max_draft, suffix_max_indexed,
+                    forward_pass_->max_verify_tokens() - 1, meta.stop_token_ids);
+                std::cout << "Copy speculation ON (--speculative suffix): suffix match "
+                          << cfg.min_match << ".." << cfg.max_match << ", draft <= " << cfg.max_draft
+                          << ", tau " << cfg.tau << ". One pass per step on a sole decoding slot; "
+                             "batched decode otherwise and on grammar requests. Token-stable, not "
+                             "byte-identical, vs speculation off." << std::endl;
+                spec_ = std::make_unique<qinf::SpeculativeDecoder>(
+                    std::make_unique<qinf::SuffixPathDraft>(std::move(cfg)), (int)meta.vocab_size);
+            } catch (const std::exception& e) {
+                std::cerr << "--speculative suffix: " << e.what() << std::endl;
+                return false;
+            }
+            copy_speculation_ = true;
+            speculative_mode_ = mode;
+            return true;
+        }
         if (mode == "pld") {
             qinf::PromptLookupConfig cfg;
             cfg.ngram_size = pld_ngram;
@@ -436,11 +468,8 @@ public:
             spec_ = std::make_unique<qinf::SpeculativeDecoder>(cfg, (int)meta.vocab_size);
         } else if (mode == "suffix") {
             try {
-                qinf::SuffixDecodingConfig cfg;
-                cfg.max_match_len = suffix_max_match;
-                cfg.min_match_len = suffix_min_match;
-                cfg.max_draft = suffix_max_draft;
-                cfg.max_indexed_tokens = suffix_max_indexed;
+                qinf::SuffixDecodingConfig cfg = qinf::suffix_decoding_config_from_flags(
+                    suffix_max_match, suffix_min_match, suffix_max_draft, suffix_max_indexed);
                 spec_ = std::make_unique<qinf::SpeculativeDecoder>(
                     std::make_unique<qinf::SuffixDecodingDraft>(cfg), (int)meta.vocab_size);
             } catch (const std::exception& e) {
@@ -540,6 +569,7 @@ public:
         // Build this slot's sampler (+ grammar) from the request before prefill.
         server.set_prepare_slot([this](int slot_id, const qinf::InferenceRequest& req) {
             prepare_slot(slot_id, req);
+            if (copy_speculation_) log_speculative_stats();
         });
 
         // A slot with a constrained-output grammar is done once that grammar
@@ -583,6 +613,14 @@ public:
         // the flag leaves both callbacks unset — decode_step() never takes
         // the speculative branch and the batched path above is untouched.
         if (spec_) {
+            if (copy_speculation_) {
+                server.set_copy_speculate(
+                    [this](int slot_id, const std::vector<int32_t>& prompt_tokens,
+                           const std::vector<int32_t>& generated_tokens,
+                           const std::function<bool(int32_t)>& emit) {
+                        return run_copy_step(slot_id, prompt_tokens, generated_tokens, emit);
+                    });
+            } else
             server.set_speculative_decode(
                 [this](int slot_id, int32_t last_token,
                        const std::vector<int32_t>& prompt_tokens,
@@ -1239,6 +1277,42 @@ private:
         };
     }
 
+    // One copy-speculation step for slot_id (the CopySpeculateFunc body).
+    bool run_copy_step(int slot_id, const std::vector<int32_t>& prompt_tokens,
+                       const std::vector<int32_t>& generated_tokens,
+                       const std::function<bool(int32_t)>& emit) {
+        std::lock_guard<std::mutex> lock(model_mutex_);
+        const uint32_t slot = static_cast<uint32_t>(slot_id);
+        const uint32_t rows = forward_pass_->get_cache_pos(slot);
+        const uint32_t ctx  = static_cast<uint32_t>(max_ctx_per_slot_);
+        if (rows + 1 >= ctx) return false;   // no room for a draft
+        auto& sampler = slot_samplers_[slot_id];
+        return spec_->copy_step(
+            prompt_tokens, generated_tokens, std::min(forward_pass_->max_verify_tokens(), ctx - rows) - 1,
+            [&](const std::vector<int32_t>& tokens) {
+                return forward_pass_->verify_tokens(tokens, slot, scheduler_);
+            },
+            [&](uint32_t keep) { forward_pass_->commit_verified(keep, slot, scheduler_); },
+            [&](std::vector<float>& row) {
+                const int32_t t = sampler->sample(row, {}, vocab_);   // as run_batched_decode
+                sampler->accept_token(t);
+                return t;
+            },
+            emit);
+    }
+
+    // Totals since the server started; printed when the next request arrives.
+    void log_speculative_stats() {
+        std::lock_guard<std::mutex> lock(model_mutex_);
+        const auto& s = spec_->stats();
+        std::cout << "[speculative] drafted_steps=" << s.drafts_found
+                  << " undrafted_steps=" << s.normal_decodes
+                  << " tokens_drafted=" << s.tokens_drafted
+                  << " tokens_accepted=" << s.tokens_accepted
+                  << " wasted=" << (s.tokens_drafted - s.tokens_accepted)
+                  << " tokens_per_step=" << s.tokens_per_step() << std::endl;
+    }
+
     // One speculative decode step for slot_id (the SpeculativeDecodeFunc body
     // registered in configure_server). Mirrors cli/complete.cpp's per-
     // iteration speculative block exactly: feed last_token, sample the
@@ -1424,6 +1498,7 @@ private:
     // decode_step() never leaves the batched path — the byte-identical gate.
     std::unique_ptr<qinf::SpeculativeDecoder> spec_;
     std::string speculative_mode_;  // "pld" | "mtp" | "suffix"; empty if off
+    bool copy_speculation_ = false; // recipe verify/commit (Qwen4): spec_ drives copy_step
     // MTP's dedicated scheduler (--speculative mtp only); freed in ~QweniumServerIntegration.
     ggml_backend_sched_t mtp_sched_ = nullptr;
 };
@@ -2506,10 +2581,11 @@ int main(int argc, char* argv[]) {
     // reject re-feeds the accepted prefix) fires on 28%/61%/95% of
     // rounds. Measured end-to-end: 28 / 23 / 18 tok/s.
     int mtp_max_draft = 1;
-    int suffix_max_match_len = 12;
-    int suffix_min_match_len = 2;
-    int suffix_max_draft = 4;
-    size_t suffix_max_indexed_tokens = 8192;
+    // -1 / SIZE_MAX = not given: the draft source's own default.
+    int suffix_max_match_len = -1;
+    int suffix_min_match_len = -1;
+    int suffix_max_draft = -1;
+    size_t suffix_max_indexed_tokens = SIZE_MAX;
     bool embed = false;      // --embed: serve /v1/embeddings for an embedding model
     bool slots_set = false;  // --slots given explicitly (refused with --embed)
 
@@ -2708,7 +2784,8 @@ int main(int argc, char* argv[]) {
                       << "  --speculative [pld|mtp|suffix]  Opt-in: speculative "
                          "decoding; bare/pld = Prompt Lookup, mtp = trained "
                          "NextN head (MTP GGUFs only), suffix = session-scoped "
-                         "adaptive-length lookup. Engages only when exactly one "
+                         "adaptive-length lookup (qwen4exp: suffix only, run as copy speculation: "
+                         "one pass per step, exact at any temperature). Engages only when exactly one "
                          "slot is active (falls back to batched decode otherwise, "
                          "logged once) and never on a slot running a per-request "
                          "grammar. Token-stable, not byte-identical.\n"
@@ -2723,7 +2800,7 @@ int main(int argc, char* argv[]) {
                       << "  --suffix-min-match N      Suffix: shortest n-gram "
                          "tried (default: 2)\n"
                       << "  --suffix-max-draft K      Suffix: draft width B "
-                         "(default: 4; wider measured worse)\n"
+                         "(default: 4; qwen4exp: 15)\n"
                       << "  --suffix-max-indexed N    Suffix: cap on indexed "
                          "session tokens (default: 8192)\n"
                       << "  --embed                   Serve an embedding model "
@@ -2872,7 +2949,7 @@ int main(int argc, char* argv[]) {
         if (!prefill_interleave)
             std::cout << "Prefill interleave OFF (--no-prefill-interleave): a text prefill "
                          "holds every other slot's decode until it ends." << std::endl;
-        else if (speculative)
+        else if (speculative && !integration.copy_speculation())
             std::cout << "Prefill interleave OFF: --speculative drives its own engine calls; "
                          "text prefill stays in one piece (image prefill, --conversational and "
                          "the system-prefix disk cache always do)." << std::endl;

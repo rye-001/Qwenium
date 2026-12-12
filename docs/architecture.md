@@ -351,7 +351,7 @@ Every directory in `src/` is concept-named; each module's unit test lives at
 | `src/models/` | Recipes + registry | one file per family (`qwen3`, `qwen35`, `qwen36`, `qwen4`, `gemma1`–`gemma4`, and the encoder `gemma_embedding2`), `i_embedding_output` (the embedding capability: build per-token vectors, report the pooling — §6), `model_registry` (GGUF arch string → factory + tensor-inventory validator), `forward_pass_base` (the recipe interface plus the graph scaffolding recipes share: embed, output head, the Seam B image splice, decode masks and Gemma's per-window prefill masks — each of which builds nodes *and* declares the typed input they consume; per-step arming lives here too. Context and run-time policy were extracted out to `graph_arena` / `decode_policy`), `i_image_embeddable` (Seam B, §7 — implemented by `gemma3`, `gemma4`, `qwen36`, `qwen35`, and the encoder `gemma_embedding2`), `graph_arena` (the per-pass ggml context + metadata buffer, held not inherited; counts its resets as a `generation()`), `decode_shape_key` (the recipe-supplied persistent-decode shape key, a plain integer list, §5), `decode_policy` (the pass's run-time policy as one value; its defaults are the byte-reproducible path), `qwen35_family` (what the two Qwen 3.5-family hybrids share: typed-input declarations and the layer body, with the FFN as a parameter. Since 2026-12-05 (D1) its two blocks are public on their own, without the residual wiring — `build_qwen35_mixer_{prefill,decode}` (DeltaNet or gated attention) and `build_qwen35_ffn` — so a recipe that wires the residual differently, Qwen4's hyper-connections, runs the same blocks; the plain layer calls them in the same node order, gated byte-identical on Qwen 3.5-0.8B, Qwen 3.6 35B-A3B and gemma-3-1b), `i_mtp_draftable` (MTP/NextN draft capability — qwen36 only; see §5; qwen35 binds NextN weights when the GGUF carries a head, e.g. Qwen 3.8, but does not yet draft from it) |
 | `src/graph_inputs/` | Typed graph inputs — named tensors a recipe declares and a setter fills at run time | `tokens`, `positions`, `mrope_positions` (4 components/token, component-major — Qwen 3.5 family), `attn_mask` (causal/sliding/bidi-span), `bidirectional_mask` (an encoder's: open, or a band |q − k| ≤ radius), `sparse_head`, `output_ids`, `image_embeddings`, `gather_indices`, `qsa_plan` (Qwen4: the per-step QSA block tables — absolute rows, blocks to pool, visible-block mask, tail rows; row lists padded to 256; the tail mask is F32. Prefill carries its plan; decode **recomputes** it from the step on every `set_input`, which is what lets a retained decode graph be refilled. `make_qsa_plan_shape` gives the plan's sizes alone — the persistent graph's key), `ngram_rows` (Qwen4: records the step's tokens at their KV rows in a per-slot `NgramHistory`, then hashes each token with its two predecessors into 16 table rows — llama.cpp's rule) |
 | `src/state/` | What persists across tokens | `kv_cache_simple` (append semantics, O(1) truncate, per-slot batch axis, cross-layer KV sharing), `recurrent_state` + `deltanet_state` (overwrite semantics, checkpoint/restore), `token_sequence_section` |
-| `src/sampling/` | Decode-time algorithms | `sampling` (greedy/temperature+top-k/top-p/min-p/rep-penalty, sparse variants), `sampling_defaults` (request > GGUF `general.sampling.*` > built-in fallback, pure; §6), `grammar_vocab` (GBNF engine, §8), `token-trie` (candidate narrowing), `speculative` + `draft_source` (draft-source seam: `IDraftSource`) + `prompt_lookup` (PLD) + `suffix_decoding` (SuffixDecoding: session-scoped, adaptive-length lookup, §5), `sampling_snapshot` |
+| `src/sampling/` | Decode-time algorithms | `sampling` (greedy/temperature+top-k/top-p/min-p/rep-penalty, sparse variants), `sampling_defaults` (request > GGUF `general.sampling.*` > built-in fallback, pure; §6), `grammar_vocab` (GBNF engine, §8), `token-trie` (candidate narrowing), `speculative` (the verify/rewind loop and `copy_step`, §5) + `draft_source` (draft-source seam: `IDraftSource`) + `prompt_lookup` (PLD) + `suffix_decoding` (SuffixDecoding: session-scoped, adaptive-length lookup, §5) + `suffix_path_draft` (copy drafting: a scored single path over this stream and a store of earlier outputs, Qwen4) + `draft_config` (the `--suffix-*` flags onto either suffix source, shared by both front ends), `sampling_snapshot` |
 | `src/loader/` | GGUF → live model | `gguf_loader` (mmap + metadata; reads **split GGUFs** — a first shard declaring `split.count` N pulls in its `-0000i-of-N` siblings and merges their tensor tables, `TensorMetadata::split_idx` saying which file, 2026-12-05; and the three fail-loud gates: tensor **type** — is every ggml type id one this build knows, checked at parse because `ggml_type_size`'s own bounds check is a plain `assert` that Release removes; **architecture** — is `general.architecture` in the registry allow-list; **inventory** — does the file carry every tensor the recipe needs, correctly shaped), `tokenizer` (a `gemma4` vocabulary merges by **rank** in its merges list, as llama.cpp does — every Gemma 4 score is -1000; until 2026-10-07 it merged by score and mis-split common words, " result" → " re"+"su"+"lt"; a `qwen4` pre-tokenizer is Qwen 3.5 segmentation plus llama.cpp's `ignore_merges` — a pre-token that is already a vocab entry is one id, no BPE), `chat_template` (per-family prompt rendering; Qwen4 has its own, `Qwen4ChatTemplate` — the effort system turn and a generation prompt that opens `<think>`, so `opens_reasoning()` tells the server the reply starts inside its reasoning), `tool_format` (a tool request rendered in the checkpoint's own trained format. There are three dialects: hermes-json for Qwen3, qwen-xml for Qwen3.5/3.6/3.8 and Qwen4, and gemma4. Qwen4 keeps qwen-xml's call body — so its parser and grammar — but not the turn structure, so it is its own renderer, `Qwen4ToolFormat`, 2026-12-06. The format is chosen by the sha256 of the GGUF's chat template; only the 9 measured templates have one, each gated byte for byte against Hugging Face's renderer. It also parses the model's reply back into calls, typing Qwen-XML values by the schema and checking each call against the schema's top level; a failure throws `ToolCallError`. These are P1 and P2 of `docs/plan-tool-calling.md`, and P3 wired both into the chat route, §6. It is the reason `qinf-loader` links nlohmann_json), `channel_filter` (Gemma 4 thought/answer channel split), `multimodal_check`, `gguf_value` (generic GGUF scalar/array KV bag), `platform` (mmap wrapper) |
 | `src/engine/` | The loaded model, and the orchestration of one step over it | `model` (owns weights/backend/scheduler; the load path), `decode_plan`/`decode_step` (batched decode orchestration), `decode_graph_cache` (opt-in persistent decode graph — reuse one built+allocated graph across steps on a dedicated scheduler while {slot set, the recipe's `decode_shape_key`, arena generation} hold, §5), `multimodal_prefill`, `readout` (one prefill or decode step with what a client reads back — taps, logits, MoE routing — every override scoped to the call; the client seam, §6), `worst_case_reserve` (size the scheduler once for the deepest decode batch and the largest prefill — one copy for every server; `reserve_worst_decode` / `reserve_decode_headroom` are its decode half, used for the persistent graph's dedicated scheduler), `embed` (one embedding: frame BOS/EOS, run an `IEmbeddingOutput` recipe, pool, L2-normalise; an `EmbedInput` can carry one image span armed through Seam B — §6), `graph_compute` (the one place a compute status is checked — fail-loud on backend failure) |
 | `src/vision/` | Image → soft tokens (§7) | `i_vision_encoder` (Seam A), `siglip_encoder` (Gemma 3, 27-layer ViT), `gemma4uv_encoder` (Gemma 4, blockless), `qwen3vl_encoder` (Qwen 3.5 family, ViT + 2×2 merger, in-ViT M-RoPE), `gemma4v_encoder` (EmbeddingGemma-2's ViT: Gemma blocks, 2-D learned positions + 2-D RoPE, 3×3 pool), `vision_profile` (projector → encoder+recipe dispatch), `image_preprocess` (preprocessing recipes; a `resample` parameter: align-corners bilinear by default, Pillow bicubic for gemma4v), `vision_loader` (4 projectors: `gemma3`, `gemma4uv`, `gemma4v` — vision tensors only, its audio tower is never loaded — and `qwen3vl_merger`), `vision_model`, `bitmap` |
@@ -669,6 +669,55 @@ batch-shape numerical forks (§11) mean speculative-on is token-stable, not
 byte-identical, vs speculative-off — true for all three draft sources, since
 they share verification.
 
+**Copy speculation (Qwen4, 2026-12-12; `--speculative suffix`, default off).**
+A recipe with `ForwardPassBase::supports_copy_speculation()` does not use the
+loop above; it uses `SpeculativeDecoder::copy_step` — **one forward pass per
+step**. The token sampled last and not yet fed goes in with the draft,
+`[p, d1…dn]`; each logit row is sampled by the request's own sampler, and the
+next draft token is accepted iff the sample equals it (the sample is emitted
+either way). A draft token is accepted with probability p(x) and a rejection
+is distributed as p without x, so the output distribution is that of plain
+decode **at any temperature**, with the same random stream (the legacy loop
+above compares against the argmax only). A step with no draft is an ordinary
+decode step on the ordinary path (persistent graph included).
+
+*Draft source* (`sampling/suffix_path_draft`, SuffixDecoding's scored rule):
+longest suffix match (2–64 tokens) among the last 1,024 occurrences of the
+final bigram, then the most frequent continuation token by token while the
+product of its shares stays ≥ τ = 0.6, no longer than the match and ≤ 15;
+searched over this stream (whole context) and over a bounded in-memory store of
+earlier streams' outputs, the larger expected accepted length winning. On the
+user's recorded Qwen Code chats draft-length control mattered more than the
+source (long fixed drafts lose). The `--suffix-*` flags override its
+defaults.
+
+*Rollback is a deferred commit*, not a restore. `verify_tokens` runs the pass
+with the DeltaNet and n-gram writes staged (`DeltaNetState::stage`: each
+layer's recurrence inputs k, v, decay gate, beta and the conv history with the
+new columns) and writes neither state; `commit_verified(keep)` runs the
+recurrence alone over the first `keep` staged tokens from the untouched state
+and windows the conv histories. KV is truncated by position. The QSA indexer
+cache and the n-gram token history need nothing: both are addressed by row, and
+a block completed by a rejected token is re-pooled when it completes again (the
+prompt-end rewind's rule, §6). Measured: the commit costs 1.1–1.3 ms
+(M5 Pro), against 2 ms of checkpoint/restore plus a whole re-feed pass (≥17 ms)
+for the restore design. The state is current after every step, so nothing that
+reads it (checkpoints, slot fork, chat prefix cache, interleaved prefill)
+knows about speculation; a pass on a slot with an uncommitted verify throws.
+
+**The verify pass is capped at 16 tokens.** Above 16 rows ggml-metal runs the
+dense weights through `mul_mm`, whose results differ from the narrower kernels'
+by whole logit units on some positions (measured on Qwen4 at K = 17, against
+both a plain prefill of fewer tokens and one-token steps). Numbers for this
+path: `~/qwenium-traces/qwen4-copy-spec.md` (local).
+
+*Measured* (Qwen4 UD-Q2_K_XL, M5 Pro, 2026-12-12; code edit / prose): greedy
+1.75× / 1.08× at 1 K and 1.44× / 1.05× at 30 K; at temperature 1 (what the
+agent sends) 1.58× / 1.07× and 1.08× / 1.02×. Each token beyond the first in a
+verify pass costs 0.15–0.2 of a decode step (0.32 for the second). Gemma
+recipes are untouched; a pure-attention recipe could implement the seam with a
+position move.
+
 ---
 
 ## 6. Dataflow 2 — a server request
@@ -730,7 +779,8 @@ distribution (llama.cpp applies temperature last — identical at the recommende
 temperature 1.0); the decode loop passes the sampler no token history, so a
 request `repetition_penalty` acts only on the first generated token; and with
 `--speculative`, drafts are accepted against the argmax, so a sampled slot is
-sampled only at the first token of each speculative step.
+sampled only at the first token of each speculative step (not Qwen4's copy
+speculation, §5, which samples every row).
 
 **Runaway guard (`--no-repetition-guard` turns it off; 2026-12-10).** Qwen
 Code sends `max_tokens` 32768–64000, so a generation that falls into a loop
@@ -1306,7 +1356,18 @@ since 2026-12-06, below).
   re-send had taken the least-recently-released slot — the conversation's.
 
 **Speculative decoding (opt-in `--speculative [pld|mtp|suffix]`, off by
-default).** The draft sources, the verify/rewind mechanics, and the
+default).** On Qwen4 (`suffix` only; `pld`/`mtp` are refused at startup) the
+server runs copy speculation (§5) through a second callback,
+`InferenceServer::set_copy_speculate`: it is given an `emit` function so every
+token goes through `deliver_token` before the commit, which therefore leaves the
+KV exactly as plain decode would after a stop inside a draft. It returns false
+when there is no draft, and the batched path takes the step. It shares the
+eligibility rule below (one active slot, no grammar, no banned ids) but, unlike
+the legacy path, keeps **interleaved prefill on** (a step settles its state
+before returning, and a prefilling slot is not an active one). The rest of this
+section is the legacy path.
+
+ The draft sources, the verify/rewind mechanics, and the
 per-source measurements are §5's — this covers only what's server-specific:
 how it engages here, why it's restricted the way it is, and how it sits
 inside the request lifecycle above.
@@ -1733,7 +1794,10 @@ rather than resumed under another.
 
 They are **never unified** behind a shared base class — a common interface
 would force no-ops on one side and hide the rewind asymmetry that matters for
-speculative decoding and every warm-KV feature. Hybrids (Qwen 3.5/3.6) carry
+speculative decoding and every warm-KV feature. Speculation on a hybrid either
+restores a checkpoint and re-feeds (Qwen 3.5/3.6) or defers the recurrent write
+until acceptance is known (Qwen4: `DeltaNetState::stage` +
+`build_deltanet_commit`, §5). Hybrids (Qwen 3.5/3.6) carry
 both kinds simultaneously, which is why every prefix-reuse feature in §6 is
 **strict-append only**: an append is safe for both state kinds; a rewind is
 safe only for pure-attention models.
@@ -2126,10 +2190,12 @@ Current, verified against the tree at time of writing:
 - **Qwen4 (`qwen4exp`) is partial (2026-12-05, QSA 2026-12-06).** Open, each
   refused fail-loud rather than approximated: images (the mmproj is a Qwen3-VL tower our
   `qwen3vl_encoder` should host; the n-gram hash needs the image token id for
-  image rows); the MTP head (held out); speculative rollback and slot snapshots
-  (`snapshot_recurrent` throws — the n-gram conv history is a second recurrent
-  state the single-`DeltaNetState` rollback would not restore); flash attention
-  (not enabled, not tested). The persistent decode graph is supported at exact
+  image rows); the MTP head (held out); slot snapshots and the checkpoint-style
+  speculative loop (`snapshot_recurrent` throws — the n-gram conv history is a
+  second recurrent state the single-`DeltaNetState` paths would not restore;
+  Qwen4 speculates by deferred commit instead, §5: `--speculative suffix` only,
+  CLI single-prompt mode and server, not CLI chat mode, which has never
+  speculated); flash attention (not enabled, not tested). The persistent decode graph is supported at exact
   width (§5, 2026-12-12), opt-in, with a hit-rate ceiling of 50 %: running the
   pooling subgraph every step on each slot's last complete block (an idempotent
   rewrite, same bits) would lift it to 75 % for one slot, at a few extra kernels

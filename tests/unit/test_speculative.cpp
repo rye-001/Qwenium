@@ -1,10 +1,18 @@
+// This harness checks with assert(), so it must stay on in Release builds.
+#undef NDEBUG
 #include <iostream>
 #include <vector>
 #include <cassert>
 #include <cstring>
 
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <random>
+
 #include "prompt_lookup.h"
 #include "speculative.h"
+#include "sampling.h"
 
 using namespace qinf;
 
@@ -411,6 +419,139 @@ void test_speculative_stats() {
 // Main
 // ============================================================================
 
+// ============================================================================
+// copy_step (single pass, verify/commit). A toy first-order Markov model: the
+// logits after a stream are a function of its last token only, so "state" is the
+// list of fed tokens and the exact next-token law is known.
+// ============================================================================
+
+static constexpr int kV = 4;
+static const float kP[kV][kV] = {
+    {0.60f, 0.25f, 0.10f, 0.05f},
+    {0.10f, 0.55f, 0.30f, 0.05f},
+    {0.05f, 0.10f, 0.45f, 0.40f},
+    {0.70f, 0.10f, 0.10f, 0.10f},
+};
+
+static std::vector<float> toy_row(int32_t last) {
+    std::vector<float> r(kV);
+    for (int i = 0; i < kV; ++i) r[i] = std::log(kP[last][i]);
+    return r;
+}
+
+// Proposes a random draft of random length, good or bad.
+struct RandomDraft : IDraftSource {
+    std::mt19937 rng{7};
+    std::vector<int32_t> propose(const DraftContext&) override {
+        std::vector<int32_t> d(rng() % 6);
+        for (int32_t& t : d) t = static_cast<int32_t>(rng() % kV);
+        return d;
+    }
+    bool needs_hidden_state() const override { return false; }
+};
+
+struct ToyRun {
+    std::vector<int32_t> out;    // every emitted token, the first one included
+    std::vector<int32_t> fed;    // what the model has ingested
+    int draft_steps = 0;
+};
+
+static ToyRun toy_generate(Sampler& sampler, int n, bool copy) {
+    ToyRun r;
+    SpeculativeDecoder dec(std::make_unique<RandomDraft>(), kV);
+    r.out = {0};
+    auto emit = [&](int32_t t) { r.out.push_back(t); return (int)r.out.size() <= n; };
+    auto sample = [&](const std::vector<float>& row) {
+        std::vector<float> l = row;
+        return (int32_t)sampler.sample(l, {}, {});
+    };
+    std::vector<int32_t> prompt;
+    while ((int)r.out.size() <= n) {
+        std::vector<int32_t> pending;
+        auto verify = [&](const std::vector<int32_t>& toks) {
+            pending = toks;
+            std::vector<float> logits;
+            for (int32_t t : toks) { auto row = toy_row(t); logits.insert(logits.end(), row.begin(), row.end()); }
+            return logits;
+        };
+        auto commit = [&](uint32_t keep) {
+            assert(keep >= 1 && keep <= pending.size());
+            r.fed.insert(r.fed.end(), pending.begin(), pending.begin() + keep);
+        };
+        if (copy && dec.copy_step(prompt, r.out, 16, verify, commit, sample, emit)) { r.draft_steps++; continue; }
+        const int32_t last = r.out.back();
+        r.fed.push_back(last);
+        if (!emit(sample(toy_row(last)))) break;
+    }
+    return r;
+}
+
+void test_copy_step_same_stream_as_plain() {
+    TEST("copy_step: greedy and T=1 output identical to plain decode, fed rows too");
+    for (float temp : {0.0f, 1.0f}) {
+        auto make = [&]() -> std::unique_ptr<Sampler> {
+            if (temp == 0.0f) return std::make_unique<GreedySampler>();
+            auto s = std::make_unique<TemperatureSampler>(temp, /*rep_penalty=*/1.0f, 64, /*top_k=*/0, /*top_p=*/1.0f);
+            s->seed(1234);
+            return s;
+        };
+        auto a = make(), b = make();
+        const ToyRun plain = toy_generate(*a, 4000, false);
+        const ToyRun spec  = toy_generate(*b, 4000, true);
+        assert(spec.draft_steps > 100);
+        assert(plain.out == spec.out);
+        // Fed = every emitted token but the last (as plain decode leaves it).
+        assert(spec.fed == plain.fed);
+        assert(std::vector<int32_t>(spec.out.begin(), spec.out.end() - 1) == spec.fed);
+    }
+    PASS();
+}
+
+void test_copy_step_sampling_law() {
+    TEST("copy_step: T=1 transition frequencies match the model (chi-square)");
+    auto s = std::make_unique<TemperatureSampler>(1.0f, /*rep_penalty=*/1.0f, 64, /*top_k=*/0, /*top_p=*/1.0f);
+    s->seed(99);
+    const ToyRun r = toy_generate(*s, 200000, true);
+    assert(r.draft_steps > 10000);
+    double count[kV][kV] = {}, total[kV] = {};
+    for (size_t i = 1; i < r.out.size(); ++i) { count[r.out[i - 1]][r.out[i]]++; total[r.out[i - 1]]++; }
+    double chi2 = 0;
+    for (int a = 0; a < kV; ++a)
+        for (int b = 0; b < kV; ++b) {
+            const double e = total[a] * kP[a][b];
+            chi2 += (count[a][b] - e) * (count[a][b] - e) / e;
+        }
+    // 12 degrees of freedom; 32.9 is the 0.001 critical value.
+    std::cout << "chi2=" << chi2 << " ";
+    assert(chi2 < 32.9);
+    PASS();
+}
+
+void test_copy_step_stop_inside_draft() {
+    TEST("copy_step: a stop inside the draft commits up to, not including, it");
+    struct Fixed : IDraftSource {
+        std::vector<int32_t> propose(const DraftContext&) override { return {1, 2, 3}; }
+        bool needs_hidden_state() const override { return false; }
+    };
+    SpeculativeDecoder dec(std::make_unique<Fixed>(), 4);
+    uint32_t keep = 0;
+    std::vector<int32_t> emitted, generated{0};
+    auto verify = [](const std::vector<int32_t>& t) {
+        std::vector<float> l(t.size() * 4, 0.0f);
+        for (size_t i = 0; i < t.size(); ++i) l[i * 4 + (i + 1) % 4] = 10.0f;   // predicts 1,2,3,0
+        return l;
+    };
+    auto sample = [](const std::vector<float>& row) {
+        return (int32_t)(std::max_element(row.begin(), row.end()) - row.begin());
+    };
+    const bool did = dec.copy_step({}, generated, 16, verify, [&](uint32_t k) { keep = k; }, sample,
+                                   [&](int32_t t) { emitted.push_back(t); return t != 2; });
+    assert(did);
+    assert((emitted == std::vector<int32_t>{1, 2}));
+    assert(keep == 2);   // the unfed token and draft[0]; the stop token 2 is not fed
+    PASS();
+}
+
 int main() {
     std::cout << "\n=== PromptLookup Tests ===\n" << std::endl;
     test_lookup_basic_match();
@@ -428,6 +569,11 @@ int main() {
     test_speculative_eos_in_draft();
     test_speculative_first_token_guard();
     test_speculative_stats();
+
+    std::cout << "\n=== copy_step Tests ===\n" << std::endl;
+    test_copy_step_same_stream_as_plain();
+    test_copy_step_sampling_law();
+    test_copy_step_stop_inside_draft();
 
     std::cout << "\n=== Results: " << tests_passed << "/" << tests_total
               << " passed ===" << std::endl;

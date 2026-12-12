@@ -1,0 +1,153 @@
+#include "suffix_path_draft.h"
+
+#include "../qinf_error.h"
+
+#include <algorithm>
+#include <string>
+
+namespace qinf {
+
+namespace {
+
+constexpr int32_t kSeparator = -1;   // between outputs in the global store; matches nothing
+
+uint64_t bigram(int32_t a, int32_t b) {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) | static_cast<uint32_t>(b);
+}
+
+}  // namespace
+
+SuffixPathDraft::SuffixPathDraft(SuffixPathConfig config) : config_(std::move(config)) {
+    QINF_ASSERT(config_.min_match >= 2,
+        "SuffixPathDraft: min_match expected >= 2, got " + std::to_string(config_.min_match));
+    QINF_ASSERT(config_.max_match >= config_.min_match,
+        "SuffixPathDraft: max_match expected >= min_match (" + std::to_string(config_.min_match) +
+        "), got " + std::to_string(config_.max_match));
+    QINF_ASSERT(config_.max_draft >= 1,
+        "SuffixPathDraft: max_draft expected >= 1, got " + std::to_string(config_.max_draft));
+    QINF_ASSERT(config_.max_occurrences >= 1,
+        "SuffixPathDraft: max_occurrences expected >= 1, got " + std::to_string(config_.max_occurrences));
+}
+
+void SuffixPathDraft::Corpus::push(int32_t t) {
+    tokens.push_back(t);
+    const std::size_t n = tokens.size();
+    if (n >= 2) ends[bigram(tokens[n - 2], tokens[n - 1])].push_back(static_cast<int32_t>(n));
+}
+
+void SuffixPathDraft::Corpus::truncate(std::size_t len) {
+    while (tokens.size() > len) {
+        const std::size_t n = tokens.size();
+        if (n >= 2) ends[bigram(tokens[n - 2], tokens[n - 1])].pop_back();
+        tokens.pop_back();
+    }
+}
+
+void SuffixPathDraft::add_to_global(const std::vector<int32_t>& output) {
+    if (config_.max_global_tokens == 0 || output.empty()) return;
+    for (int32_t t : output) global_.push(t);
+    global_.push(kSeparator);
+    if (global_.tokens.size() > config_.max_global_tokens) {
+        const std::vector<int32_t> keep(global_.tokens.end() - static_cast<std::ptrdiff_t>(config_.max_global_tokens / 2),
+                                        global_.tokens.end());
+        global_.clear();
+        for (int32_t t : keep) global_.push(t);
+    }
+}
+
+void SuffixPathDraft::sync(const std::vector<int32_t>& prompt, const std::vector<int32_t>& generated) {
+    const std::size_t total = prompt.size() + generated.size();
+    auto at = [&](std::size_t i) { return i < prompt.size() ? prompt[i] : generated[i - prompt.size()]; };
+    std::size_t common = 0;
+    const std::size_t limit = std::min(total, stream_.tokens.size());
+    while (common < limit && stream_.tokens[common] == at(common)) ++common;
+    // Another stream took over: what the previous one had generated goes to the
+    // global store (a later turn of the same conversation carries it in its
+    // prompt, and then also matches it locally).
+    if (common < stream_.tokens.size() && stream_.tokens.size() > prompt_len_) {
+        add_to_global(std::vector<int32_t>(stream_.tokens.begin() + static_cast<std::ptrdiff_t>(prompt_len_),
+                                           stream_.tokens.end()));
+    }
+    stream_.truncate(common);
+    for (std::size_t i = common; i < total; ++i) stream_.push(at(i));
+    prompt_len_ = prompt.size();
+}
+
+SuffixPathDraft::Draft SuffixPathDraft::draft_from(const Corpus& src, bool is_stream) const {
+    Draft r;
+    const std::vector<int32_t>& t = stream_.tokens;
+    const std::size_t L = t.size();
+    if (L < 2) return r;
+    const auto it = src.ends.find(bigram(t[L - 2], t[L - 1]));
+    if (it == src.ends.end()) return r;
+
+    const std::size_t lo = is_stream && config_.max_indexed_tokens && L > config_.max_indexed_tokens
+        ? L - config_.max_indexed_tokens : 0;
+    const std::vector<int32_t>& occ = it->second;
+    const std::vector<int32_t>& s = src.tokens;
+    const std::size_t n_src = s.size();
+
+    // The occurrences with the longest match, most recent first.
+    std::vector<std::size_t> paths;
+    int best = 0, seen = 0;
+    for (std::size_t q = occ.size(); q-- > 0 && seen < config_.max_occurrences; ) {
+        const std::size_t e = static_cast<std::size_t>(occ[q]);
+        if (is_stream && e >= L) continue;       // the suffix itself: nothing follows
+        if (is_stream && e < lo + 2) break;
+        ++seen;
+        int m = 0;
+        const std::size_t floor = is_stream ? lo : 0;
+        while (m < config_.max_match && e >= floor + 1 + static_cast<std::size_t>(m) &&
+               L >= 1 + static_cast<std::size_t>(m) &&
+               s[e - 1 - m] == t[L - 1 - m] && s[e - 1 - m] != kSeparator) ++m;
+        if (m < config_.min_match) continue;
+        if (m > best) { best = m; paths.clear(); }
+        if (m == best) paths.push_back(e);
+    }
+    if (paths.empty()) return r;
+
+    const int max_len = std::min(config_.max_draft, static_cast<int>(config_.alpha * best));
+    double cum = 1.0;
+    std::vector<std::pair<int32_t, int>> next;   // token, count, in first-seen order
+    std::vector<std::size_t> kept;
+    for (int depth = 0; depth < max_len; ++depth) {
+        next.clear();
+        for (std::size_t e : paths) {
+            const std::size_t p = e + static_cast<std::size_t>(depth);
+            if (p >= n_src || (is_stream && p >= L) || s[p] == kSeparator) continue;
+            auto f = std::find_if(next.begin(), next.end(), [&](const auto& x) { return x.first == s[p]; });
+            if (f != next.end()) ++f->second;
+            else if (next.size() < 64) next.emplace_back(s[p], 1);
+        }
+        if (next.empty()) break;
+        auto top = next.begin();
+        for (auto f = next.begin(); f != next.end(); ++f)
+            if (f->second > top->second) top = f;
+        const double share = static_cast<double>(top->second) / static_cast<double>(paths.size());
+        if (cum * share < config_.tau) break;
+        cum *= share;
+        r.score += cum;
+        const int32_t tok = top->first;
+        r.tokens.push_back(tok);
+        if (std::find(config_.stop_tokens.begin(), config_.stop_tokens.end(), tok) != config_.stop_tokens.end()) break;
+        kept.clear();
+        for (std::size_t e : paths) {
+            const std::size_t p = e + static_cast<std::size_t>(depth);
+            if (p < n_src && !(is_stream && p >= L) && s[p] == tok) kept.push_back(e);
+        }
+        paths.swap(kept);
+    }
+    return r;
+}
+
+std::vector<int32_t> SuffixPathDraft::propose(const DraftContext& ctx) {
+    sync(ctx.prompt_tokens, ctx.generated_tokens);
+    Draft local = draft_from(stream_, /*is_stream=*/true);
+    if (!global_.tokens.empty()) {
+        Draft global = draft_from(global_, /*is_stream=*/false);
+        if (global.score > local.score) return std::move(global.tokens);
+    }
+    return std::move(local.tokens);
+}
+
+}  // namespace qinf

@@ -45,6 +45,20 @@ class SnapshotWriter;
 class SnapshotReader;
 }  // namespace qinf::session
 
+// Staging for one layer of a single-slot verify pass whose recurrent write is
+// deferred (copy speculation): the recurrence inputs of up to max_tokens new
+// tokens and the conv history with them appended. See DeltaNetState::stage.
+struct DeltaNetStage {
+    ggml_tensor* k    = nullptr;  // [head_k_dim, num_v_heads, max_tokens]
+    ggml_tensor* v    = nullptr;  // [head_v_dim, num_v_heads, max_tokens]
+    ggml_tensor* g    = nullptr;  // [1, num_v_heads, max_tokens]  decay gate
+    ggml_tensor* beta = nullptr;  // [1, num_v_heads, max_tokens]
+    // (conv_kernel-1 + max_tokens) · conv_channels floats. The caller reads it
+    // in its own layout (the history is followed by the new columns).
+    ggml_tensor* conv = nullptr;
+    uint32_t     max_tokens = 0;
+};
+
 class DeltaNetState : public LayerState {
 public:
     struct Hparams {
@@ -110,6 +124,13 @@ public:
     void serialize_slot(qinf::session::SnapshotWriter& w, uint32_t slot) const;
     void deserialize_slot(qinf::session::SnapshotReader& r, uint32_t slot);
 
+    // Allocate the staging buffers (once; a second call with another size
+    // throws). Not part of the state: never checkpointed, cloned or cleared.
+    void enable_staging(uint32_t max_tokens);
+    // Staging tensors of layer dn_idx. Throws unless enable_staging ran.
+    DeltaNetStage stage(uint32_t dn_idx) const;
+    uint32_t staging_max_tokens() const { return staging_max_; }
+
     // Zero all state across all layers for the given slot.
     void clear_slot(uint32_t slot);
 
@@ -131,6 +152,11 @@ private:
 
     std::unique_ptr<ggml_context,       void(*)(ggml_context*)>          ctx_;
     std::unique_ptr<ggml_backend_buffer, void(*)(ggml_backend_buffer*)>  buf_;
+
+    uint32_t staging_max_ = 0;
+    std::unique_ptr<ggml_context,        void(*)(ggml_context*)>        stage_ctx_{nullptr, ggml_free};
+    std::unique_ptr<ggml_backend_buffer, void(*)(ggml_backend_buffer*)> stage_buf_{nullptr, ggml_backend_buffer_free};
+    std::vector<DeltaNetStage> stages_;       // [n_dn_layers] once enabled
 
     std::vector<ggml_tensor*> rec_tensors_;   // [n_dn_layers]: [rec_slot_floats, n_slots]
     std::vector<ggml_tensor*> conv_tensors_;  // [n_dn_layers]: [conv_slot_floats, n_slots]

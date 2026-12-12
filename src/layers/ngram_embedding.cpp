@@ -49,7 +49,8 @@ ggml_tensor* build_ngram_inject(ggml_context* ctx, const NgramWeights& w,
                                 ggml_tensor* emb, ggml_tensor* hidden,
                                 ggml_tensor* conv_state, const NgramShape& sh,
                                 int64_t n_seq_tokens, int64_t n_seqs,
-                                float rms_eps, int il, ggml_tensor** new_state)
+                                float rms_eps, int il, ggml_tensor** new_state,
+                                ggml_tensor** history_and_new)
 {
     require("key", w.key, il);   require("value", w.value, il);
     require("norm_key", w.norm_key, il); require("norm_query", w.norm_query, il);
@@ -95,6 +96,7 @@ ggml_tensor* build_ngram_inject(ggml_context* ctx, const NgramWeights& w,
     normed = ggml_reshape_3d(ctx, normed, hc_dim, n_seq_tokens, n_seqs);
     ggml_tensor* P = ggml_concat(ctx, conv_state, normed, 1);                        // [hc_dim, hist+T, n_seqs]
     name_ng(P, "ngram_conv_in", il);
+    if (history_and_new) *history_and_new = P;
 
     // Conv weight as one [hc_dim] F32 column per tap. Files store it F16, and
     // elementwise mul takes no F16 operand on either backend, so cast first
@@ -120,4 +122,24 @@ ggml_tensor* build_ngram_inject(ggml_context* ctx, const NgramWeights& w,
     ggml_tensor* out = ggml_add(ctx, hidden, ggml_add(ctx, gated, conv_out));
     name_ng(out, "ngram_out", il);
     return out;
+}
+
+void build_ngram_history_commit(ggml_context* ctx, ggml_cgraph* gf, ggml_tensor* staged,
+                                ggml_tensor* dst, const NgramShape& sh,
+                                int64_t n_staged, int64_t keep)
+{
+    const int64_t hist   = sh.history();
+    const int64_t hc_dim = dst->ne[0];
+    if (dst->ne[1] != hist)
+        throw std::runtime_error("build_ngram_history_commit: slot \"dst\" ne1 expected " +
+                                 std::to_string(hist) + ", actual " + std::to_string(dst->ne[1]));
+    if (keep < 1 || keep > n_staged || ggml_nelements(staged) < hc_dim * (hist + n_staged))
+        throw std::runtime_error("build_ngram_history_commit: slot \"keep\" expected 1.." +
+                                 std::to_string(n_staged) + " within a staged buffer of at least " +
+                                 std::to_string(hc_dim * (hist + n_staged)) + " floats, actual keep " +
+                                 std::to_string(keep) + ", buffer " + std::to_string(ggml_nelements(staged)));
+    // Time is dim 1, so the window is contiguous.
+    ggml_tensor* window = ggml_view_2d(ctx, staged, hc_dim, hist, hc_dim * ggml_element_size(staged),
+                                       static_cast<size_t>(keep * hc_dim) * ggml_element_size(staged));
+    ggml_build_forward_expand(gf, ggml_cpy(ctx, window, dst));
 }

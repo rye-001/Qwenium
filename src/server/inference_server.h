@@ -669,6 +669,21 @@ public:
     // gate depends on that. Set together; speculative_eligible_ alone with no
     // decode fn is a no-op (decode_step() only branches on the decode fn).
     void set_speculative_decode(SpeculativeDecodeFunc fn) { speculative_decode_ = std::move(fn); }
+
+    // Copy speculation (--speculative suffix on a recipe with verify/commit,
+    // Qwen4): one forward pass per step, every token decided by the slot's own
+    // sampler and handed to `emit` as it is (false = the generation ended).
+    // `generated` ends with the token sampled but not yet fed. Returns false,
+    // having done nothing, when there is no draft: the batched path takes the
+    // step. The slot's state is settled when it returns, so interleaved prefill
+    // stays on. Same eligibility as the legacy path (one active slot,
+    // speculative_eligible). Mutually exclusive with set_speculative_decode.
+    using CopySpeculateFunc = std::function<bool(
+        int slot_id,
+        const std::vector<int32_t>& prompt_tokens,
+        const std::vector<int32_t>& generated_tokens,
+        const std::function<bool(int32_t)>& emit)>;
+    void set_copy_speculate(CopySpeculateFunc fn) { copy_speculate_ = std::move(fn); }
     void set_speculative_eligible(SpeculativeEligibleFunc fn) { speculative_eligible_ = std::move(fn); }
     void set_clear_slot(ClearSlotFunc fn) { clear_slot_ = std::move(fn); }
     // Required when Config::chat_prefix_cache is on; harmless otherwise.
@@ -2463,6 +2478,8 @@ private:
             }
         }
 
+        if (copy_speculate_ && copy_speculate_step()) return;
+
         // Gather tokens from all active slots
         std::vector<int32_t> batch_tokens;
         std::vector<int> batch_slot_ids;
@@ -2567,6 +2584,61 @@ private:
         std::cout << "[speculative] fallback to batched decode: " << reason
                   << std::endl;
         spec_fallback_logged_ = true;
+    }
+
+    // Copy speculation's step, when exactly one eligible slot is decoding.
+    // False => nothing was done and the batched path takes this step (also for
+    // a cancelled or timed-out request, so it ends there like any other).
+    bool copy_speculate_step() {
+        if (active_slot_ids_.size() != 1) {
+            log_speculative_fallback(std::to_string(active_slot_ids_.size()) +
+                                     " active slots (>1) — one pass per step verifies one slot's draft");
+            return false;
+        }
+        const int slot_id = *active_slot_ids_.begin();
+        if (speculative_eligible_ && !speculative_eligible_(slot_id)) {
+            log_speculative_fallback("grammar or banned tokens on slot " + std::to_string(slot_id));
+            return false;
+        }
+        spec_fallback_logged_ = false;
+        Slot& slot = slots_[slot_id];
+        if (slot.request->cancelled || request_timed_out(*slot.request)) return false;
+
+        const std::vector<int32_t> prompt_tokens(
+            slot.context_tokens.begin(), slot.context_tokens.begin() + slot.request->prompt_tokens);
+        const std::vector<int32_t> generated_tokens(
+            slot.context_tokens.begin() + slot.request->prompt_tokens, slot.context_tokens.end());
+        bool ended = false;
+        auto emit = [&](int32_t tok) {
+            slot.tokens_generated++;
+            ended = deliver_token(slot, tok);
+            return !ended;
+        };
+        auto teardown = [this, slot_id]() {
+            release_slot_kv(slot_id);
+            slots_[slot_id].reset();
+            active_slot_ids_.erase(slot_id);
+            refresh_active_stat();
+        };
+        try {
+            if (!copy_speculate_(slot_id, prompt_tokens, generated_tokens, emit)) return false;
+        } catch (const std::exception& e) {
+            // Same fail-loud contract as the batched path's compute failure.
+            slot.request->error_message = e.what();
+            slot.request->finish_reason = "error";
+            log_slot_end(slot, "decode-error");
+            slot.request->token_queue->finish();
+            stats_.requests_failed++;
+            teardown();
+            return true;
+        }
+        if (ended) {
+            log_slot_end(slot, "deliver-speculative");
+            slot.request->token_queue->finish();
+            count_delivered_end(*slot.request);
+            teardown();
+        }
+        return true;
     }
 
     // One speculative decode step for the single active slot (decode_step()
@@ -2704,6 +2776,7 @@ private:
     uint64_t prefill_order_ = 0;          // next PendingPrefill::order
     IsStopTokenFunc is_stop_token_;
     SpeculativeDecodeFunc speculative_decode_;      // optional; --speculative
+    CopySpeculateFunc copy_speculate_;              // optional; --speculative suffix on Qwen4
     SpeculativeEligibleFunc speculative_eligible_;  // optional; false => grammar active
     // Edge-triggered latch for log_speculative_fallback: true once the
     // operator has been told about the CURRENT fallback stretch, reset the

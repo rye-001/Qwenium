@@ -9,6 +9,7 @@
 #include "../models/model_registry.h"
 #include "../models/i_mtp_draftable.h"
 #include "../sampling/draft_source.h"
+#include "../sampling/draft_config.h"
 #include "../state/deltanet_state.h"
 
 int run_complete(
@@ -212,6 +213,29 @@ int run_complete(
                       << args.mtp_max_draft << ")" << std::endl;
         }
 
+        // --speculative on a recipe with verify/commit (Qwen4): copy
+        // speculation replaces the decoder built in main(). Same draft source
+        // and step as the server's.
+        const bool copy_mode = use_speculative && forward_pass->supports_copy_speculation();
+        std::unique_ptr<qinf::SpeculativeDecoder> copy_spec;
+        if (copy_mode) {
+            if (args.speculative_mode != "suffix")
+                throw std::runtime_error(
+                    "--speculative: architecture '" + cmp_meta.architecture +
+                    "' speculates by copy drafting only: expected 'suffix', actual '" +
+                    args.speculative_mode + "'");
+            qinf::SuffixPathConfig cfg = qinf::suffix_path_config_from_flags(
+                args.suffix_max_match_len, args.suffix_min_match_len, args.suffix_max_draft,
+                args.suffix_max_indexed_tokens, forward_pass->max_verify_tokens() - 1,
+                cmp_meta.stop_token_ids);
+            std::cout << "Copy speculation: suffix match " << cfg.min_match << ".." << cfg.max_match
+                      << ", draft <= " << cfg.max_draft << ", tau " << cfg.tau
+                      << " (replaces the fixed-width suffix decoder)" << std::endl;
+            copy_spec = std::make_unique<qinf::SpeculativeDecoder>(
+                std::make_unique<qinf::SuffixPathDraft>(std::move(cfg)), (int)cmp_meta.vocab_size);
+            spec = copy_spec.get();
+        }
+
         // Prefill phase
         using Clock = std::chrono::steady_clock;
         const size_t n_prompt_tokens = tokens.size();
@@ -265,6 +289,39 @@ int run_complete(
 
 
         auto t_decode_start = Clock::now();
+        if (copy_mode) {
+            // One pass per step: copy_step emits every token it decides; a
+            // step without a draft is an ordinary decode_step.
+            auto emit_token = [&](int32_t t) -> bool {   // false = generation ended
+                const std::string s = tokenizer->decode(t);
+                if (t == eos_token_id || s == im_end_str || s == eos_str) return false;
+                log_token(t);
+                tokens.push_back(t);
+                generated_tokens.push_back(t);
+                print_token(s);
+                return static_cast<int>(generated_tokens.size()) < args.max_tokens;
+            };
+            int32_t unfed = next_token_id;
+            bool more = args.max_tokens > 0 && emit_token(unfed);
+            while (more) {
+                const uint32_t rows = forward_pass->get_cache_pos(0);
+                const uint32_t ctx  = static_cast<uint32_t>(args.context_length);
+                const bool drafted = rows + 1 < ctx && spec->copy_step(
+                    prompt_tokens_for_pld, generated_tokens,
+                    std::min(forward_pass->max_verify_tokens(), ctx - rows) - 1,
+                    [&](const std::vector<int32_t>& t) { return forward_pass->verify_tokens(t, 0, scheduler); },
+                    [&](uint32_t keep) { forward_pass->commit_verified(keep, 0, scheduler); },
+                    [&](std::vector<float>& row) { return (int32_t)sampler->sample(row, tokens, vocab); },
+                    [&](int32_t t) { unfed = t; more = emit_token(t); return more; });
+                if (!drafted) {
+                    unfed = decode_step(
+                        forward_pass.get(), scheduler, sampler.get(), unfed, 0,
+                        tokens, vocab, vocab_size,
+                        /*force_dense=*/false, /*forced_run=*/nullptr, graph_cache.get());
+                    more = emit_token(unfed);
+                }
+            }
+        } else
         for (int i = 0; i < args.max_tokens; ++i) {
             std::string decoded_token = tokenizer->decode(next_token_id);
 
