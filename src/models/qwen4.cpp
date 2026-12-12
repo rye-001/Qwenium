@@ -403,7 +403,7 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
     const Qwen35LayerCommon lc{
         ctx, gf, &cfg_.base, &meta_, kv_cache_.get(), dn_state_.get(),
         &moe_hp_, /*use_flash=*/false, policy_.routing_source(), DeltaNetOutGate::Sigmoid,
-        /*prefill_mask=*/nullptr};
+        /*prefill_mask=*/nullptr, /*dn_fused_gates=*/!reads_intermediates()};
     const NgramShape sh = ngram_shape();
     const int64_t hc_dim = static_cast<int64_t>(cfg_.hc) * meta_.embedding_length;
 
@@ -613,13 +613,15 @@ DecodeShapeKey Qwen4ForwardPass::decode_shape_key(const std::vector<uint32_t>& s
     const QsaPlanParams pp = qsa_plan_params();
     const QsaPlanShape sh = make_qsa_plan_shape(slots, decode_kv_rows(slots, positions), pp.n_ctx_max,
                                                 pp.kpool, pp.top_blocks, pp.n_pos);
-    return DecodeShapeKey{{sh.n_tokens, sh.n_new, sh.n_pool, sh.n_top, sh.tail_len, sh.n_sel(), sh.n_pos, sh.kpool}};
+    // The last entry is the fused-gates choice: a graph built with it is not the graph a readout needs.
+    return DecodeShapeKey{{sh.n_tokens, sh.n_new, sh.n_pool, sh.n_top, sh.tail_len, sh.n_sel(), sh.n_pos, sh.kpool,
+                           reads_intermediates() ? 0 : 1}};
 }
 
 void Qwen4ForwardPass::verify_decode_graph_shape(ggml_cgraph* gf, const DecodeShapeKey& key)
 {
-    if (key.v.size() != 8)
-        throw std::runtime_error("qwen4exp: decode shape key expected 8 entries, actual " + key.describe());
+    if (key.v.size() != 9)
+        throw std::runtime_error("qwen4exp: decode shape key expected 9 entries, actual " + key.describe());
     const int64_t n_tokens = key.v[0], n_new = key.v[1], n_pool = key.v[2], tail_len = key.v[4];
 
     auto need = [&](const char* name, int dim, int64_t want) {

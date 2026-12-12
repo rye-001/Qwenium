@@ -73,6 +73,9 @@ struct Qwen35LayerCommon {
     // is for callers that never reach one (decode; Qwen4, whose attention is
     // QSA).
     ggml_tensor*             prefill_mask = nullptr;
+    // DeltaNetShape::fused_gates. Qwen4 sets it unless the pass reads
+    // intermediate values; false for every other recipe.
+    bool                     dn_fused_gates = false;
 };
 
 // ── Typed graph inputs ──────────────────────────────────────────────────────

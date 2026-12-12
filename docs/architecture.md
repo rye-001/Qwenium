@@ -302,15 +302,17 @@ Rules that follow from this (violations are the classic bug sources):
 
 ggml itself is pinned to a fixed revision and extended via **build-time
 patches** ([`patches/`](../patches/), applied idempotently by `apply-all.sh`):
-currently the two fused DeltaNet kernels, each landed as a CPU + Metal pair so
-they can be differentially tested against each other: `0001` is a sentinel,
-`0002`/`0003` add `deltanet_post_state` (CPU, Metal), `0004`/`0005` add
-`deltanet_pre_state` (CPU, Metal). Patch-not-fork was a
+fused DeltaNet kernels, each landed as a CPU + Metal pair so they can be
+differentially tested against each other, and one backend change: `0001` is a
+sentinel, `0002`/`0003` add `deltanet_post_state` (CPU, Metal), `0004`/`0005`
+add `deltanet_pre_state` (CPU, Metal), `0006` caches ggml-metal's graph reorder
+(§10), `0007`/`0008` add `deltanet_gates` and the sigmoid form of
+`deltanet_post_state` (CPU, Metal; Qwen4, §10). Patch-not-fork was a
 deliberate call: reproducible builds, no merge treadmill, upstream optional.
 
 **Pinned at `b13175`** (`757b728aa`, bumped 2026-12-12 from `b12541`; upstream
 has no tag for that build number, so `GIT_TAG` is the full SHA;
-`~/qwenium-traces/ggml-bump-b13175.md`, local). The five patches were re-ported
+`~/qwenium-traces/ggml-bump-b13175.md`, local). The five patches of that time (`0001`–`0005`) were re-ported
 with their added lines unchanged except the `GGML_OP_COUNT` asserts. DeltaNet
 calls `ggml_gated_delta_net_ext` with upstream's pending-token replay off (the
 old `ggml_gated_delta_net` is deprecated). The bump is **not bit-identical for
@@ -345,7 +347,7 @@ Every directory in `src/` is concept-named; each module's unit test lives at
 
 | Directory | Concept | Key files |
 |---|---|---|
-| `src/layers/` | Layer modules — graph-building ML primitives | `attention` (GQA, QK-norm, RoPE/p-RoPE — p-RoPE takes optional frequency factors, softcap, sliding-window mask), `ffn` (SwiGLU/GEGLU), `moe` (top-k routing, 3× `mul_mat_id`, shared expert), `deltanet` (gated delta rule; the state write-back is the plain view the backend fuses into `GATED_DELTA_NET`, for every recipe; `DeltaNetShape` carries the merged qkv+z and beta+alpha tensors when the GGUF stores them merged — Qwen4 only — for one matmul each on one-token passes), `norm` (RMSNorm + Gemma `(1+w)` variant), `ple` (per-layer embeddings: the once-per-pass per-layer inputs and the post-FFN gated injection — the real Gemma 4-family flow, first hosted by `gemma_embedding2`; rewritten 2026-10-07, the earlier block-entry `build_ple` matched no real model), `transformer_block` (standard block assembly), `hyper_connection` (Qwen4's 4-stream residual: the gated low-rank mixer before a block and the 2·sigmoid scatter after it, on ggml's fused `dsv4_hc_pre_gated`/`dsv4_hc_post`), `qsa` (Qwen4's sparse attention: gated-attention prologue, KV + indexer-cache writes by absolute row, block pooling, lightning-indexer top-k selection, `flash_attn_ext_rows` in 128-query chunks), `ngram_embedding` (Qwen4's n-gram table gather + key/query gate + dilated depthwise conv into the residual — not Gemma's `ple`; the conv history is passed in and returned); `deltanet` takes a `DeltaNetOutGate` (Silu fused / Sigmoid for Qwen4) |
+| `src/layers/` | Layer modules — graph-building ML primitives | `attention` (GQA, QK-norm, RoPE/p-RoPE — p-RoPE takes optional frequency factors, softcap, sliding-window mask), `ffn` (SwiGLU/GEGLU), `moe` (top-k routing, 3× `mul_mat_id`, shared expert), `deltanet` (gated delta rule; the state write-back is the plain view the backend fuses into `GATED_DELTA_NET`, for every recipe; `DeltaNetShape` carries the merged qkv+z and beta+alpha tensors when the GGUF stores them merged — Qwen4 only — for one matmul each on one-token passes), `norm` (RMSNorm + Gemma `(1+w)` variant), `ple` (per-layer embeddings: the once-per-pass per-layer inputs and the post-FFN gated injection — the real Gemma 4-family flow, first hosted by `gemma_embedding2`; rewritten 2026-10-07, the earlier block-entry `build_ple` matched no real model), `transformer_block` (standard block assembly), `hyper_connection` (Qwen4's 4-stream residual: the gated low-rank mixer before a block and the 2·sigmoid scatter after it, on ggml's fused `dsv4_hc_pre_gated`/`dsv4_hc_post`), `qsa` (Qwen4's sparse attention: gated-attention prologue, KV + indexer-cache writes by absolute row, block pooling, lightning-indexer top-k selection, `flash_attn_ext_rows` in 128-query chunks), `ngram_embedding` (Qwen4's n-gram table gather + key/query gate + dilated depthwise conv into the residual — not Gemma's `ple`; the conv history is passed in and returned); `deltanet` takes a `DeltaNetOutGate` (Silu / Sigmoid for Qwen4) and `DeltaNetShape::fused_gates` (Qwen4: the decay and beta gates, and the sigmoid output gate with its norm, as one patched op each — same bits as the plain chain; off when the pass reads intermediates, §10) |
 | `src/models/` | Recipes + registry | one file per family (`qwen3`, `qwen35`, `qwen36`, `qwen4`, `gemma1`–`gemma4`, and the encoder `gemma_embedding2`), `i_embedding_output` (the embedding capability: build per-token vectors, report the pooling — §6), `model_registry` (GGUF arch string → factory + tensor-inventory validator), `forward_pass_base` (the recipe interface plus the graph scaffolding recipes share: embed, output head, the Seam B image splice, decode masks and Gemma's per-window prefill masks — each of which builds nodes *and* declares the typed input they consume; per-step arming lives here too. Context and run-time policy were extracted out to `graph_arena` / `decode_policy`), `i_image_embeddable` (Seam B, §7 — implemented by `gemma3`, `gemma4`, `qwen36`, `qwen35`, and the encoder `gemma_embedding2`), `graph_arena` (the per-pass ggml context + metadata buffer, held not inherited; counts its resets as a `generation()`), `decode_shape_key` (the recipe-supplied persistent-decode shape key, a plain integer list, §5), `decode_policy` (the pass's run-time policy as one value; its defaults are the byte-reproducible path), `qwen35_family` (what the two Qwen 3.5-family hybrids share: typed-input declarations and the layer body, with the FFN as a parameter. Since 2026-12-05 (D1) its two blocks are public on their own, without the residual wiring — `build_qwen35_mixer_{prefill,decode}` (DeltaNet or gated attention) and `build_qwen35_ffn` — so a recipe that wires the residual differently, Qwen4's hyper-connections, runs the same blocks; the plain layer calls them in the same node order, gated byte-identical on Qwen 3.5-0.8B, Qwen 3.6 35B-A3B and gemma-3-1b), `i_mtp_draftable` (MTP/NextN draft capability — qwen36 only; see §5; qwen35 binds NextN weights when the GGUF carries a head, e.g. Qwen 3.8, but does not yet draft from it) |
 | `src/graph_inputs/` | Typed graph inputs — named tensors a recipe declares and a setter fills at run time | `tokens`, `positions`, `mrope_positions` (4 components/token, component-major — Qwen 3.5 family), `attn_mask` (causal/sliding/bidi-span), `bidirectional_mask` (an encoder's: open, or a band |q − k| ≤ radius), `sparse_head`, `output_ids`, `image_embeddings`, `gather_indices`, `qsa_plan` (Qwen4: the per-step QSA block tables — absolute rows, blocks to pool, visible-block mask, tail rows; row lists padded to 256; the tail mask is F32. Prefill carries its plan; decode **recomputes** it from the step on every `set_input`, which is what lets a retained decode graph be refilled. `make_qsa_plan_shape` gives the plan's sizes alone — the persistent graph's key), `ngram_rows` (Qwen4: records the step's tokens at their KV rows in a per-slot `NgramHistory`, then hashes each token with its two predecessors into 16 table rows — llama.cpp's rule) |
 | `src/state/` | What persists across tokens | `kv_cache_simple` (append semantics, O(1) truncate, per-slot batch axis, cross-layer KV sharing), `recurrent_state` + `deltanet_state` (overwrite semantics, checkpoint/restore), `token_sequence_section` |
@@ -1831,6 +1833,51 @@ doctrine, each rule earned by a measurement:
   and to flag-off at 1 K and ~32 K; server completions (3.3 K and 26 K prompts,
   300 tokens) identical flag on vs off. Data and scripts:
   `~/qwenium-traces/qwen4-graph-reuse*`.
+
+- **Decode fusion, what a one-token step pays for (Qwen4, 2026-12-12).** A
+  step is ~2,300 Metal dispatches and ~1,500 memory barriers. **The cost
+  follows the barriers (serial levels), not the dispatch count:** removing 240
+  dispatches that add no level saved 0.05 ms, while removing 455 barriers'
+  worth of chain saved 1.4 ms. Judge a fusion by the levels it removes, with a
+  timing-only ablation, before writing a kernel. Data and method:
+  `~/qwenium-traces/qwen4-decode-fusion-plan.md`.
+  - **Graph reorder cache (`patches/0006`, every recipe, always on).**
+    `ggml_graph_optimize` costs ~0.5 ms of CPU on every allocated graph (4,700
+    nodes), with the GPU waiting. The backend now keeps the last 16 orders,
+    keyed by everything the reorder reads and compared word for word, so a hit
+    returns exactly what a fresh reorder would (verified on 500+ hits by
+    recomputing; logits byte-identical on Qwen 3.5-0.8B, Qwen 3.6-35B-A3B,
+    gemma-3-1b, Gemma 4 12B and Qwen4). A hit still costs ~0.2 ms (grouping and
+    key). Widening the reorder's list of movable ops was measured and dropped:
+    +0.3 tok/s, inside the noise, and a miss then costs ~5 ms.
+  - **DeltaNet gates (`patches/0007`/`0008`, Qwen4, on unless the pass reads
+    intermediates).** `deltanet_gates` builds `sigmoid(beta)` and
+    `softplus(alpha + dt_bias) * a_log` in one dispatch;
+    `deltanet_post_state_sigmoid` fuses the sigmoid output gate with its norm.
+    The kernels repeat the arithmetic (and the row-sum layout) of the kernels
+    they replace, so the bits are the same (`deltanet-gates-tests`,
+    `qwen4-fused-gates-tests`). **Unfused-for-readout rule:** a pass with
+    attention taps, an MoE routing capture or a hidden output
+    (`ForwardPassBase::reads_intermediates`) builds the plain ops, and the
+    choice is part of Qwen4's persistent-graph shape key.
+  - **Result (M5 Pro 48 GB, AC, UD-Q2_K_XL, CLI, 256 greedy tokens, six
+    alternating runs, text identical), decode tok/s:**
+
+    | | b13175 | + reorder cache | + DeltaNet gates |
+    |---|---:|---:|---:|
+    | 1 K | 55.8 | 58.7 | **59.8 (+7 %)** |
+    | 1 K, `--persistent-graph` | 58.4 | 60.2 | **61.4 (+5 %)** |
+    | 32 K | 52.1 | 53.9 | **54.5 (+5 %)** |
+    | 32 K, `--persistent-graph` | 54.2 | 54.5 | **55.1 (+2 %)** |
+
+    The 32 K runs spread ±1.5 tok/s, so the small steps there are not resolved.
+    Server (`-c 33000 -s 3`, base → all three, three alternating starts,
+    medians; aggregate over the window where every stream decodes): 1 stream at
+    1 K 55.2 → 59.5, 2 streams at 8 K 71.5 → 78.1, 3 streams at 8 K 83.0 → 88.0
+    (the multi-stream runs spread ~8 tok/s). Each stream's text is identical
+    between the two builds.
+    Not built: fused hyper-connection mixer matvecs (ablation bound 0.7 ms) and
+    a QSA selection op.
 
 - **Qwen4 cold prefill, where the time goes (2026-12-11, nothing kept).** An
   8 K-token prompt (4 chunks, UD-Q2_K_XL, M5 Pro, 1 slot) takes 6.8 s of graph

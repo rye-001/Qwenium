@@ -1,0 +1,193 @@
+From: qwen-inference downstream
+Subject: [PATCH] metal: cache the graph reorder by topology
+
+ggml_graph_optimize runs on every graph that is allocated: about 0.5 ms of CPU
+for a 4700-node Qwen4 decode step, although the step builds the same graph each
+time. This keeps the last 16 results per backend context, keyed by everything
+the reorder reads (ops, fused grouping, and the memory range of every src and
+dst). Entries are compared word for word, so a hit returns the order a fresh
+reorder would compute: the graph, the barriers and the numbers are unchanged.
+
+---
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index 60a6f6dbb..d86b77cbd 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -5,6 +5,7 @@
+ #include "ggml-impl.h"
+ #include "ggml-backend-impl.h"
+ 
++#include <algorithm>
+ #include <vector>
+ 
+ // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
+@@ -570,7 +571,97 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
+     return res;
+ }
+ 
+-void ggml_graph_optimize(ggml_cgraph * gf) {
++// qinf downstream patch — reorder cache.
++//
++// The reorder reads only: each node's op, the fused grouping, and for every src and dst the memory range it
++// covers (the base tensor) and whether a src is a member of its own fused group. The key holds exactly that and
++// entries are compared word for word, so an equal key gives an equal order and the graph is ordered as if the
++// reorder had run again.
++//
++// A tensor that is not allocated yet is its own range. It is named by its address relative to the first node:
++// any one-to-one naming is correct, and this one does not change when the same graph is built again in the same
++// arena. If it does change, the cost is one miss.
++struct ggml_metal_order_cache {
++    static constexpr size_t CAPACITY = 16;
++
++    struct entry {
++        std::vector<uint64_t> key;
++        std::vector<int>      order;
++    };
++
++    std::vector<entry>    entries; // most recently used first
++    std::vector<uint64_t> key;     // scratch for the graph at hand
++};
++
++ggml_metal_order_cache_t ggml_metal_order_cache_init(void) {
++    return new ggml_metal_order_cache;
++}
++
++void ggml_metal_order_cache_free(ggml_metal_order_cache_t cache) {
++    delete cache;
++}
++
++static void ggml_metal_order_cache_key(const std::vector<node_info> & nodes, std::vector<uint64_t> & key) {
++    key.clear();
++
++    const uintptr_t ref = nodes.empty() ? 0 : (uintptr_t) nodes[0].node;
++
++    const auto add_range = [&](const ggml_tensor * t, bool internal) {
++        const ggml_tensor * base = t->view_src ? t->view_src : t;
++
++        // bit 0: internal to the fused group, bit 1: allocated
++        if (base->buffer) {
++            key.push_back(2 | (internal ? 1 : 0));
++            key.push_back((uint64_t) base->buffer);
++            key.push_back((uint64_t) base->data);
++            key.push_back((uint64_t) ggml_nbytes(base));
++        } else {
++            key.push_back((uint64_t) ((uintptr_t) base - ref) << 2 | (internal ? 1 : 0));
++        }
++    };
++
++    for (const auto & node : nodes) {
++        // the op and the group size fix how many tensors follow
++        key.push_back((uint64_t) node.node->op << 32 | (uint64_t) node.fused.size());
++
++        for (size_t m = 0; m <= node.fused.size(); ++m) {
++            const ggml_tensor * t = m == 0 ? node.node : node.fused[m - 1];
++
++            add_range(t, false);
++
++            for (int i = 0; i < GGML_MAX_SRC; i++) {
++                if (t->src[i]) {
++                    add_range(t->src[i], node.is_output(t->src[i]));
++                }
++            }
++
++            key.push_back(UINT64_MAX); // end of this tensor
++        }
++    }
++}
++
++static const std::vector<int> & ggml_metal_order_cache_get(ggml_metal_order_cache_t cache, const std::vector<node_info> & nodes) {
++    ggml_metal_order_cache_key(nodes, cache->key);
++
++    auto & entries = cache->entries;
++
++    for (size_t i = 0; i < entries.size(); ++i) {
++        if (entries[i].key == cache->key) {
++            std::rotate(entries.begin(), entries.begin() + i, entries.begin() + i + 1);
++            return entries.front().order;
++        }
++    }
++
++    if (entries.size() == ggml_metal_order_cache::CAPACITY) {
++        entries.pop_back();
++    }
++
++    entries.insert(entries.begin(), { cache->key, ggml_metal_graph_optimize_reorder(nodes) });
++
++    return entries.front().order;
++}
++
++void ggml_graph_optimize(ggml_cgraph * gf, ggml_metal_order_cache_t cache) {
+     const int n = gf->n_nodes;
+ 
+     std::vector<node_info> nodes;
+@@ -603,7 +694,7 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
+ 
+ #if 1
+     // reorder to improve concurrency
+-    const auto order = ggml_metal_graph_optimize_reorder(nodes);
++    const auto & order = ggml_metal_order_cache_get(cache, nodes);
+ #else
+     std::vector<int> order(nodes.size());
+     for (size_t i = 0; i < nodes.size(); i++) {
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.h b/ggml/src/ggml-metal/ggml-metal-common.h
+index c86d92b9d..9bfe7dba3 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.h
++++ b/ggml/src/ggml-metal/ggml-metal-common.h
+@@ -44,11 +44,17 @@ bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, const struct ggml_tensor * tenso
+ // - new dst range overlaps with any existing range (src or dst)
+ bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, const struct ggml_tensor * tensor);
+ 
++// qinf downstream patch — reorder results of earlier graphs, keyed by topology (one per backend context)
++typedef struct ggml_metal_order_cache * ggml_metal_order_cache_t;
++
++ggml_metal_order_cache_t ggml_metal_order_cache_init(void);
++void ggml_metal_order_cache_free(ggml_metal_order_cache_t cache);
++
+ // reorder the nodes in the graph to improve concurrency, while respecting the fusions of a device with props
+ //
+ // note: this implementation is generic and not specific to metal
+ //       if it proves to work well, we can start using it for other backends in the future
+-void ggml_graph_optimize(struct ggml_cgraph * gf);
++void ggml_graph_optimize(struct ggml_cgraph * gf, ggml_metal_order_cache_t cache);
+ 
+ // mat-mat vs mat-vec dispatch; used by both supports_op and ggml_metal_op_mul_mat*
+ bool ggml_metal_op_mul_mat_use_fwht (const struct ggml_tensor * op, size_t max_tg_mem);
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index b35067724..0bb39bd17 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -41,6 +41,8 @@ struct ggml_metal {
+     bool use_concurrency;
+     bool use_graph_optimize;
+ 
++    ggml_metal_order_cache_t order_cache;
++
+     int debug_graph;
+ 
+     struct ggml_metal_fusion_info * finfo;
+@@ -147,6 +149,7 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
+         }
+ 
+         res->use_graph_optimize = true;
++        res->order_cache        = ggml_metal_order_cache_init();
+ 
+         if (getenv("GGML_METAL_GRAPH_OPTIMIZE_DISABLE") != NULL) {
+             res->use_graph_optimize = false;
+@@ -244,6 +247,8 @@ void ggml_metal_free(ggml_metal_t ctx) {
+     ggml_metal_device_event_free(ctx->dev, ctx->ev_cpy);
+     ggml_metal_device_event_free(ctx->dev, ctx->ev_sync);
+ 
++    ggml_metal_order_cache_free(ctx->order_cache);
++
+     free(ctx);
+ }
+ 
+@@ -730,7 +735,7 @@ void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+     //const int64_t t_start = ggml_time_us();
+ 
+     if (ctx->use_graph_optimize) {
+-        ggml_graph_optimize(gf);
++        ggml_graph_optimize(gf, ctx->order_cache);
+     }
+ 
+     //printf("%s: graph optimize took %.3f ms\n", __func__, (ggml_time_us() - t_start) / 1000.0);

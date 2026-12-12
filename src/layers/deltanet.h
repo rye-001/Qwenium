@@ -37,8 +37,8 @@ struct ggml_cgraph;
 // Output gate on the gated RMSNorm: out = rms_norm(o) * w_norm * act(z).
 //   Silu    — Qwen 3.5 / 3.6 (fused ggml_deltanet_post_state, patches 0002/0003).
 //   Sigmoid — Qwen4 (qwen4exp): llama.cpp's "one numerical difference from
-//             Qwen3.5's GDN". Built from plain ops: the fused kernel has silu
-//             baked in.
+//             Qwen3.5's GDN". Plain ops, or ggml_deltanet_post_state_sigmoid
+//             with DeltaNetShape::fused_gates.
 enum class DeltaNetOutGate { Silu, Sigmoid };
 
 // Merged projection tensors, present when the GGUF stores each pair as one
@@ -55,6 +55,12 @@ enum class DeltaNetOutGate { Silu, Sigmoid };
 struct DeltaNetShape {
     ggml_tensor* w_qkvz = nullptr;
     ggml_tensor* w_ba   = nullptr;
+    // Build the decay and beta gates as one op, and the Sigmoid output gate
+    // with its norm as another (patches 0007/0008), to cut serial steps out of
+    // a one-token pass. On Metal the numbers are those of the chain of plain
+    // ops. A recipe leaves it off when the pass reads intermediate values, and
+    // only Qwen4 sets it.
+    bool         fused_gates = false;
 };
 
 // ── Free function (internal / legacy call sites) ──────────────────────────────

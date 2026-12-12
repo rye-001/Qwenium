@@ -587,6 +587,24 @@ endif()
 target_compile_features(deltanet-post-state-tests PRIVATE cxx_std_17)
 gtest_discover_tests(deltanet-post-state-tests)
 
+# ggml_deltanet_gates and the sigmoid post-state op (patches 0007/0008): bitwise
+# against the plain chain on Metal, tolerance on CPU. No model file needed.
+add_executable(deltanet-gates-tests
+    unit/test_deltanet_gates.cpp
+)
+
+target_link_libraries(deltanet-gates-tests PRIVATE
+    GTest::gtest_main
+    ggml
+)
+
+if(GGML_USE_METAL)
+    target_link_libraries(deltanet-gates-tests PRIVATE ggml-metal)
+endif()
+
+target_compile_features(deltanet-gates-tests PRIVATE cxx_std_17)
+gtest_discover_tests(deltanet-gates-tests)
+
 # PR 4.2.B — equivalence test for ggml_deltanet_pre_state (qinf-patched ggml op).
 # Exercises the fused op against the chained 4-op reference (l2_norm × 2 +
 # repeat_4d × 2). Parameterized over CPU and Metal backends; the Metal case
@@ -845,6 +863,24 @@ target_compile_definitions(qwen4-decode-graph-reuse-tests PRIVATE
     QINF_MODELS_DIR="${PROJECT_SOURCE_DIR}/models")
 target_compile_features(qwen4-decode-graph-reuse-tests PRIVATE cxx_std_17)
 gtest_discover_tests(qwen4-decode-graph-reuse-tests)
+
+# Qwen4's fused DeltaNet gates: plain ops for passes that read intermediates,
+# bitwise the same logits either way. Self-skips without the GGUF.
+add_executable(qwen4-fused-gates-tests
+    unit/test_qwen4_fused_gates.cpp
+)
+
+target_link_libraries(qwen4-fused-gates-tests PRIVATE
+    GTest::gtest_main
+    qinf-models
+    qinf-engine
+    ggml
+)
+
+target_compile_definitions(qwen4-fused-gates-tests PRIVATE
+    QINF_MODELS_DIR="${PROJECT_SOURCE_DIR}/models")
+target_compile_features(qwen4-fused-gates-tests PRIVATE cxx_std_17)
+gtest_discover_tests(qwen4-fused-gates-tests)
 
 # Prefill output-ID slice (last-token LM-head elision). No-model fail-loud
 # unit tests run unconditionally; the qwen35 + gemma1 bit-identical /

@@ -438,6 +438,12 @@ public:
     // needs_hidden_state(). A no-op on recipes that don't read it (Gemma), so
     // their byte gate is unaffected. Honoured by qwen36's prefill AND decode
     // graphs (the Phase-3 "prefill + batched decode" scope decision).
+    // True when the caller reads values from inside the graph: hidden state,
+    // attention taps or an MoE routing capture. A recipe then builds the plain
+    // ops, not the fused ones, so every intermediate tensor exists.
+    bool reads_intermediates() const {
+        return policy_.output_hidden || !policy_.attention_taps.empty() || routing_capture_ != nullptr;
+    }
     void set_output_hidden(bool on) { policy_.output_hidden = on; }
     bool output_hidden() const { return policy_.output_hidden; }
     std::vector<float> get_output_hidden(ggml_cgraph* gf);

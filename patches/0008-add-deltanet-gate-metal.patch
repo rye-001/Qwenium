@@ -1,0 +1,281 @@
+From: qwen-inference downstream
+Subject: [PATCH] metal: DeltaNet gate kernels for Qwen4
+
+The Metal half of 0007. The kernels repeat the arithmetic of the kernels they replace (the
+unary and binary kernels; the row sum of the fused RMS_NORM + MUL kernel).
+
+---
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 1bb74545e..4210282bb 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -798,6 +798,20 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
+     return res;
+ }
+ 
++// qinf downstream patch — pipeline lookup for ggml_deltanet_gates
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_deltanet_gates(ggml_metal_library_t lib, const ggml_tensor * op) {
++    GGML_ASSERT(op->op == GGML_OP_DELTANET_GATES);
++
++    const char * name = "kernel_deltanet_gates_f32";
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++    }
++
++    return res;
++}
++
+ // qinf downstream patch — pipeline lookup for ggml_deltanet_pre_state.
+ // Single F32 variant; constraints enforced in supports_op (F32 + dim-0 contiguous + ne00 % 32 == 0).
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_deltanet_pre_state(ggml_metal_library_t lib, const ggml_tensor * op) {
+@@ -835,6 +849,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_deltanet_post_st
+     char name[256];
+ 
+     snprintf(base, 256, "kernel_deltanet_post_state_f32");
++    if (ggml_get_op_params_i32(op, 1) == 1) {
++        snprintf(base, 256, "kernel_deltanet_post_state_sigmoid_f32"); // qinf downstream patch
++    }
+     snprintf(name, 256, "%s", base);
+ 
+     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 88b136663..050c748dc 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -136,6 +136,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan_
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rwkv              (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net   (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_deltanet_post_state(ggml_metal_library_t lib, const struct ggml_tensor * op); // qinf downstream patch
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_deltanet_gates   (ggml_metal_library_t lib, const struct ggml_tensor * op); // qinf downstream patch
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_deltanet_pre_state (ggml_metal_library_t lib, const struct ggml_tensor * op); // qinf downstream patch
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri         (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext        (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, int nxpsg, int r1ptg);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 38a28cc51..044e70d60 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -2042,6 +2042,12 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+                 && ggml_is_contiguous(op->src[1])
+                 && ggml_is_contiguous(op->src[2])
+                 && op->src[0]->ne[0] % 32 == 0;
++        case GGML_OP_DELTANET_GATES: // qinf downstream patch
++            return op->type         == GGML_TYPE_F32
++                && op->src[0]->type == GGML_TYPE_F32
++                && op->src[1]->type == GGML_TYPE_F32
++                && op->src[2]->type == GGML_TYPE_F32
++                && op->src[3]->type == GGML_TYPE_F32;
+         case GGML_OP_DELTANET_PRE_STATE: // qinf downstream patch
+             // Inputs may be strided views (Q/K split out of conv output) — we
+             // require dim-0 contiguity (sizeof(float) row stride) but not full
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index a422af70f..4f0b1d60a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -1068,6 +1068,15 @@ typedef struct {
+     uint64_t nb83;
+ } ggml_metal_kargs_gated_delta_net;
+ 
++// qinf downstream patch — ggml_deltanet_gates
++typedef struct {
++    int32_t  ne00;
++    uint64_t nb01; // beta row stride
++    uint64_t nb11; // alpha row stride
++    uint64_t nb1;  // dst row stride
++    uint64_t nb2;  // dst plane stride
++} ggml_metal_kargs_deltanet_gates;
++
+ // qinf downstream patch — see qwen-inference/patches/0003-add-deltanet-post-state-metal.patch
+ // Fused post-state epoxy: rms_norm(x, eps) * w_norm * silu(z).
+ // src0 = x, src1 = z (same shape), src2 = w_norm [ne00] broadcast.
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index e77afb088..b2437fea9 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -385,6 +385,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+             {
+                 n_fuse = ggml_metal_op_deltanet_post_state(ctx, idx);
+             } break;
++        case GGML_OP_DELTANET_GATES: // qinf downstream patch
++            {
++                n_fuse = ggml_metal_op_deltanet_gates(ctx, idx);
++            } break;
+         case GGML_OP_DELTANET_PRE_STATE: // qinf downstream patch
+             {
+                 n_fuse = ggml_metal_op_deltanet_pre_state(ctx, idx);
+@@ -2257,6 +2261,19 @@ int ggml_metal_op_deltanet_post_state(ggml_metal_op_t ctx, int idx) {
+     nth = std::min(nth, (int) ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+     nth = std::min(nth, ne00);
+ 
++    // qinf downstream patch: the sigmoid kernel sums the row the way the fused RMS_NORM + MUL kernel does (float4,
++    // the same thread count), so it returns the numbers of the unfused chain
++    if (ggml_get_op_params_i32(op, 1) == 1) {
++        const int ne00_t = ne00/4;
++
++        nth = 32;
++        while (nth < ne00_t && nth < (int) ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
++            nth *= 2;
++        }
++        nth = std::min(nth, (int) ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++        nth = std::min(nth, (ne00_t + 31)/32*32);
++    }
++
+     const size_t smem = pipeline.smem;
+ 
+     ggml_metal_encoder_set_pipeline(enc, pipeline);
+@@ -2341,6 +2358,38 @@ int ggml_metal_op_deltanet_pre_state(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+ 
++// qinf downstream patch — Metal dispatch for ggml_deltanet_gates: one threadgroup per token
++int ggml_metal_op_deltanet_gates(ggml_metal_op_t ctx, int idx) {
++    ggml_tensor * op = ctx->node(idx);
++
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    auto pipeline = ggml_metal_library_get_pipeline_deltanet_gates(lib, op);
++
++    ggml_metal_kargs_deltanet_gates args = {
++        /*.ne00 =*/ (int32_t) op->ne[0],
++        /*.nb01 =*/ op->src[0]->nb[1],
++        /*.nb11 =*/ op->src[1]->nb[1],
++        /*.nb1  =*/ op->nb[1],
++        /*.nb2  =*/ op->nb[2],
++    };
++
++    const int nth = std::min((int) op->ne[0], (int) ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args),                  0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), 3);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3]), 4);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         5);
++
++    ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[1], 1, 1, nth, 1, 1);
++
++    return 1;
++}
++
+ int ggml_metal_op_solve_tri(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index fd60c68a6..25dc6cda1 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -76,6 +76,7 @@ int ggml_metal_op_ssm_scan          (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_rwkv              (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_gated_delta_net   (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_deltanet_post_state(ggml_metal_op_t ctx, int idx); // qinf downstream patch
++int ggml_metal_op_deltanet_gates    (ggml_metal_op_t ctx, int idx); // qinf downstream patch
+ int ggml_metal_op_deltanet_pre_state (ggml_metal_op_t ctx, int idx); // qinf downstream patch
+ int ggml_metal_op_solve_tri         (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_set               (ggml_metal_op_t ctx, int idx);
+diff --git a/ggml/src/ggml-metal/kernels/gated_delta_net.metal b/ggml/src/ggml-metal/kernels/gated_delta_net.metal
+index b24a76ee5..439be3bed 100644
+--- a/ggml/src/ggml-metal/kernels/gated_delta_net.metal
++++ b/ggml/src/ggml-metal/kernels/gated_delta_net.metal
+@@ -455,3 +455,59 @@ kernel void kernel_deltanet_post_state_f32(
+         y[i00] = x[i00] * scale * w[i00] * silu_zi;
+     }
+ }
++
++// qinf downstream patch — ggml_deltanet_post_state_sigmoid: x / rms(x_row) * w_norm * sigmoid(z).
++// The row sum is that of kernel_rms_norm_fuse_impl<float4, 2> (the fused RMS_NORM + MUL), thread for thread.
++kernel void kernel_deltanet_post_state_sigmoid_f32(
++        constant ggml_metal_kargs_deltanet_post_state & args,
++        device const char * src0, // x
++        device const char * src1, // z
++        device const char * src2, // w_norm [ne00]
++        device       char * dst,
++        threadgroup float * shmem_f32 [[threadgroup(0)]],
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort3 tpitg[[thread_position_in_threadgroup]],
++        ushort  sgitg[[simdgroup_index_in_threadgroup]],
++        ushort  tiisg[[thread_index_in_simdgroup]],
++        ushort3   ntg[[threads_per_threadgroup]]) {
++    if (sgitg == 0) {
++        shmem_f32[tiisg] = 0.0f;
++    }
++
++    const int i01 = tgpig.x;
++    const int i02 = tgpig.y;
++    const int i03 = tgpig.z;
++
++    const int ne00_4 = args.ne00/4;
++
++    device const float4 * x = (device const float4 *) (src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01);
++    device const float4 * z = (device const float4 *) (src1 + i03*args.nb13 + i02*args.nb12 + i01*args.nb11);
++    device const float4 * w = (device const float4 *) src2;
++    device       float4 * y = (device       float4 *) (dst  + i03*args.nb3  + i02*args.nb2  + i01*args.nb1);
++
++    float sumf = 0.0f;
++    for (int i00 = tpitg.x; i00 < ne00_4; i00 += ntg.x) {
++        sumf += dot(x[i00], x[i00]);
++    }
++    sumf = simd_sum(sumf);
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (tiisg == 0) {
++        shmem_f32[sgitg] = sumf;
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    sumf = shmem_f32[tiisg];
++    sumf = simd_sum(sumf);
++
++    const float mean  = sumf / args.ne00;
++    const float scale = 1.0f / sqrt(mean + args.eps);
++
++    for (int i00 = tpitg.x; i00 < ne00_4; i00 += ntg.x) {
++        const float4 normed = (x[i00]*scale)*w[i00];
++        const float4 gate   = 1 / (1 + exp(-z[i00]));
++        y[i00] = normed * gate;
++    }
++}
+diff --git a/ggml/src/ggml-metal/kernels/unary.metal b/ggml/src/ggml-metal/kernels/unary.metal
+index c3e075a30..c37bf5d70 100644
+--- a/ggml/src/ggml-metal/kernels/unary.metal
++++ b/ggml/src/ggml-metal/kernels/unary.metal
+@@ -465,3 +465,35 @@ typedef decltype(kernel_geglu_quick<float>) kernel_geglu_quick_t;
+ 
+ template [[host_name("kernel_geglu_quick_f32")]] kernel kernel_geglu_quick_t kernel_geglu_quick<float>;
+ template [[host_name("kernel_geglu_quick_f16")]] kernel kernel_geglu_quick_t kernel_geglu_quick<half>;
++
++// qinf downstream patch — ggml_deltanet_gates: plane 0 = sigmoid(beta), plane 1 = softplus(alpha + dt_bias) * a_log.
++// The expressions are those of kernel_unary_impl and the binary kernels, so the numbers match the unfused chain.
++kernel void kernel_deltanet_gates_f32(
++        constant ggml_metal_kargs_deltanet_gates & args,
++        device const char * src0, // beta
++        device const char * src1, // alpha
++        device const char * src2, // dt_bias
++        device const char * src3, // a_log
++        device       char * dst,
++        uint3 tgpig[[threadgroup_position_in_grid]],
++        uint3 tpitg[[thread_position_in_threadgroup]],
++        uint3   ntg[[threads_per_threadgroup]]) {
++    const int t = tgpig.x;
++
++    device const float * beta    = (device const float *) (src0 + t*args.nb01);
++    device const float * alpha   = (device const float *) (src1 + t*args.nb11);
++    device const float * dt_bias = (device const float *) src2;
++    device const float * a_log   = (device const float *) src3;
++
++    device float * out_beta  = (device float *) (dst + t*args.nb1);
++    device float * out_decay = (device float *) (dst + args.nb2 + t*args.nb1);
++
++    for (int i = tpitg.x; i < args.ne00; i += ntg.x) {
++        const float b = beta[i];
++        out_beta[i] = 1 / (1 + exp(-b));
++
++        const float a  = alpha[i] + dt_bias[i];
++        const float sp = select(ggml_metal_log1p(precise::exp(a)), a, a > 20.0f);
++        out_decay[i] = sp * a_log[i];
++    }
++}

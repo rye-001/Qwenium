@@ -99,17 +99,31 @@ ggml_tensor* build_deltanet_layer(
         alpha = ggml_mul_mat(ctx, w_a, cur);
     }
 
-    // Beta: sigmoid([n_embd, num_v_heads] @ cur) → [1, num_v_heads, n_tokens, 1]
-    beta = ggml_reshape_4d(ctx, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
-    beta = ggml_sigmoid(ctx, beta);
-    dn_set_name(gf, beta, "dn_beta", il);
+    ggml_tensor* decay_gate = nullptr;
+    if (shape.fused_gates) {
+        // One op for both gates: plane 0 of the result is beta, plane 1 the
+        // decay gate, each [num_v_heads, n_tokens]; viewed as the 4D shape the
+        // recurrence reads.
+        ggml_tensor* gates = ggml_deltanet_gates(ctx, beta, alpha, w_dt_bias, w_a_log);
+        const size_t row = static_cast<size_t>(num_v_heads) * ggml_element_size(gates);
+        beta = ggml_view_4d(ctx, gates, 1, num_v_heads, n_seq_tokens, n_seqs,
+                            ggml_element_size(gates), row, row * n_seq_tokens, 0);
+        decay_gate = ggml_view_4d(ctx, gates, 1, num_v_heads, n_seq_tokens, n_seqs,
+                                  ggml_element_size(gates), row, row * n_seq_tokens, gates->nb[2]);
+        dn_set_name(gf, beta, "dn_beta", il);
+    } else {
+        // Beta: sigmoid([n_embd, num_v_heads] @ cur) → [1, num_v_heads, n_tokens, 1]
+        beta = ggml_reshape_4d(ctx, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
+        beta = ggml_sigmoid(ctx, beta);
+        dn_set_name(gf, beta, "dn_beta", il);
 
-    // Alpha → decay gate: softplus(alpha @ cur + dt_bias) * A_log
-    alpha = ggml_reshape_3d(ctx, alpha, num_v_heads, n_seq_tokens, n_seqs);
-    ggml_tensor* alpha_biased = ggml_add(ctx, alpha, w_dt_bias);
-    ggml_tensor* alpha_sp     = ggml_softplus(ctx, alpha_biased);
-    ggml_tensor* decay_gate   = ggml_mul(ctx, alpha_sp, w_a_log);
-    decay_gate = ggml_reshape_4d(ctx, decay_gate, 1, num_v_heads, n_seq_tokens, n_seqs);
+        // Alpha → decay gate: softplus(alpha @ cur + dt_bias) * A_log
+        alpha = ggml_reshape_3d(ctx, alpha, num_v_heads, n_seq_tokens, n_seqs);
+        ggml_tensor* alpha_biased = ggml_add(ctx, alpha, w_dt_bias);
+        ggml_tensor* alpha_sp     = ggml_softplus(ctx, alpha_biased);
+        decay_gate                = ggml_mul(ctx, alpha_sp, w_a_log);
+        decay_gate = ggml_reshape_4d(ctx, decay_gate, 1, num_v_heads, n_seq_tokens, n_seqs);
+    }
     dn_set_name(gf, decay_gate, "dn_decay", il);
 
     // ── 3. Causal conv1d ─────────────────────────────────────────────────────
@@ -244,8 +258,11 @@ ggml_tensor* build_deltanet_layer(
     ggml_tensor* gated = nullptr;
     if (out_gate == DeltaNetOutGate::Silu) {
         gated = ggml_deltanet_post_state(ctx, output, z_4d, w_norm, rms_norm_eps);
+    } else if (shape.fused_gates) {
+        // Qwen4: the same norm with a sigmoid gate, as one op.
+        gated = ggml_deltanet_post_state_sigmoid(ctx, output, z_4d, w_norm, rms_norm_eps);
     } else {
-        // Qwen4: same norm, sigmoid gate. Unfused — the patched kernel is silu-only.
+        // Qwen4 as plain ops: a pass that reads intermediates, or a test.
         ggml_tensor* normed = ggml_mul(ctx, ggml_rms_norm(ctx, output, rms_norm_eps), w_norm);
         gated = ggml_mul(ctx, normed, ggml_sigmoid(ctx, z_4d));
     }
