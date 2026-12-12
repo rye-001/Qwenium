@@ -1725,6 +1725,42 @@ doctrine, each rule earned by a measurement:
   their own in 2026-12-11's first attempt) and llama.cpp's `TOP_K_MASK` selection
   (a full-length mask attention, a different design from our row-list one).
 
+- **Qwen4 cold prefill, where the time goes (2026-12-11, nothing kept).** An
+  8 K-token prompt (4 chunks, UD-Q2_K_XL, M5 Pro, 1 slot) takes 6.8 s of graph
+  compute; each group was removed in turn (timing only, numbers ignored, an
+  env-gated hook, reverted): QSA attention layers 2.3 s (`flash_attn_ext_rows`
+  1.6 s, selection = indexer score + top-k + row lists 0.4 s), MoE blocks 1.65 s,
+  the DeltaNet pre-state + recurrence + state write 0.4–0.5 s, hyper-connection
+  mixers, n-gram, embedding and head 0.9 s (all three of attention, DeltaNet
+  and MoE off), the rest is the projections. At 31 K tokens (29 s) the row-list
+  attention is 9–11 s (30–35 %) and selection 2.3 s. Ablating the DeltaNet or
+  the SwiGLU is not a valid probe: it changes the router's input and the expert
+  load, and the time moves with it. Measured with the same server, ctx and
+  alternating starts, llama.cpp b13175 (`-b 2048 -ub 2048`) is 1.09–1.12× faster
+  (1266 vs 1158 tok/s at 5.7 K, 1195 vs 1078 at 27 K), not the 1.3–1.45× of the
+  first A/B; a run beside other GPU work reads 5–20 % slow, so only alternating
+  A/B starts are comparable. **Tried, no gain (all inside the 2–3 % noise, or
+  worse): ** `ggml_swiglu_split` for the expert and shared SwiGLU (prefill ±1 %);
+  one `flash_attn_ext_rows` call per 2048 queries instead of 16 of 128 (8 K
+  equal, 32 K **−9 %**: the smaller calls keep each query group's selected rows in
+  cache); 4 instead of 32 KV workgroups in the vec kernel for a large batch of
+  slices (8 K +3 %, 32 K −2…−9 %, 2 K +34 % in one run and +0 % in the next);
+  one pre-state op that normalizes the 16 Q and K heads and leaves the repeat to
+  `gated_delta_net`, which broadcasts `i % ne1` on both backends (bit-identical
+  by construction, not byte-checked; 8 K 1112 vs 1112 tok/s). Grouping queries so that a slice
+  holds 8–32 of them (llama.cpp's `n_group`, which puts the matrix kernel on
+  the attention) needs the union of the group's picked blocks: 2 × 2048 rows
+  at 8 K, 7–9 × at 32 K (measured), so it pays only below ~8 K. The prefill is
+  near the matmul ceiling (3 B active parameters × 2 FLOP × 2048 tokens ≈ 12
+  TFLOP per chunk in ~1.7 s). **Not the ggml version (2026-12-12):**
+  `test-backend-ops` built from b12541 and b13175, timed at these prefill shapes
+  (MUL_MAT_ID iq3_xxs/iq3_s/iq4_xs, the q5_K/q8_0 matmuls, `flash_attn_ext_rows`,
+  `gated_delta_net`, n = 2048), gives ratios 0.92–1.02: a bump buys ~0 % here, as
+  it did for decode in 2026-09. What is left against llama.cpp is graph-level
+  (it fuses more node groups per step); closed as not worth it (~6 s on a 60 s
+  compression). A ggml bump is still owed for its own sake (fixes, new ops),
+  not as a speed lever.
+
 ### MoE routing replay (`RoutingSource`, 2026-09-16)
 
 A MoE router's top-k is an `argmax`: a discrete choice with no margin. Perturb
