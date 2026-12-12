@@ -24,6 +24,7 @@
 #include "engine/model.h"
 #include "engine/worst_case_reserve.h"
 #include "engine/graph_compute.h"
+#include "engine/decode_graph_cache.h"
 #include "models/model_registry.h"
 #include "loader/tokenizer.h"
 #include "loader/chat_template.h"
@@ -335,6 +336,7 @@ public:
     // ggml_backend_sched_free at end of run_complete; the server's instance
     // lives for the process, so this is the equivalent teardown point).
     ~QweniumServerIntegration() {
+        log_persistent_graph_stats();
         if (mtp_sched_) ggml_backend_sched_free(mtp_sched_);
     }
 
@@ -363,6 +365,54 @@ public:
                      "byte-identical; attention receipts unavailable."
                   << std::endl;
         return true;
+    }
+
+    // ── Persistent decode graph (--persistent-graph) ─────────────────────────
+    // Reuses one built+allocated batched decode graph across steps on a
+    // dedicated scheduler (engine/decode_graph_cache). Qwen4 reuses at exact
+    // width, so its output is bit-identical to the per-step rebuild; Qwen
+    // 3.5/3.6 and Gemma 3 pad n_kv to a bucket (token-stable only). Refused
+    // fail-loud on a recipe without a value-driven decode graph. Anything else
+    // that builds a graph on the forward pass (prefill chunks, feed_tokens,
+    // speculative verify) resets its arena; the cache sees that through the
+    // arena generation and rebuilds, so nothing here has to invalidate by hand.
+    bool enable_persistent_graph() {
+        if (!forward_pass_->supports_persistent_decode()) {
+            std::cerr << "--persistent-graph: architecture '"
+                      << model_.get_metadata().architecture
+                      << "' is not persistent-capable (supported: qwen35/qwen36/qwen4exp/gemma3)"
+                      << std::endl;
+            return false;
+        }
+        enable_persistent_decode(forward_pass_.get());
+        graph_cache_ = std::make_unique<DecodeGraphCache>(model_, forward_pass_.get());
+        // Size its scheduler for the deepest batched decode now, like the main
+        // one, plus headroom for the plans of near-worst graphs: a miss then never
+        // reallocates the buffer mid-request (it did on ~half of them without).
+        qinf::engine::reserve_decode_headroom(*forward_pass_, graph_cache_->scheduler(),
+                                           static_cast<int>(max_slots_), static_cast<int>(max_ctx_per_slot_));
+        graph_cache_->invalidate();   // the reserve built a graph on the forward pass
+        std::cout << "Persistent decode graph: dedicated scheduler reserved, "
+                  << graph_cache_->compute_buffer_bytes() / (1024.0 * 1024.0) << " MiB compute buffer" << std::endl;
+        std::cout << "Persistent decode graph ON (--persistent-graph): one batched decode graph "
+                     "reused while the slot set and its shape key hold; rebuilt after any prefill "
+                     "chunk or feed_tokens."
+                  << (forward_pass_->decode_kv_bucket() != 0 &&
+                      model_.get_metadata().architecture != "qwen4exp"
+                          ? " n_kv padded to a bucket: token-stable, NOT byte-identical."
+                          : " Exact width: bit-identical to the per-step rebuild.")
+                  << std::endl;
+        return true;
+    }
+
+    // Reuse counters for the server log (0/0 when the flag is off).
+    void log_persistent_graph_stats() const {
+        if (!graph_cache_) return;
+        const uint64_t hits = graph_cache_->reuses(), misses = graph_cache_->rebuilds();
+        std::cout << "[persistent-graph] rebuilds=" << misses << " reuses=" << hits
+                  << " hit_rate=" << (hits + misses ? 100.0 * hits / (hits + misses) : 0.0)
+                  << "% compute_buffer_MiB=" << graph_cache_->compute_buffer_bytes() / (1024.0 * 1024.0)
+                  << std::endl;
     }
 
     // ── Speculative decoding (--speculative [pld|mtp|suffix]) ───────────────
@@ -1111,7 +1161,9 @@ private:
                                         const std::vector<int>& slot_ids) {
         std::lock_guard<std::mutex> lock(model_mutex_);
 
-        ggml_backend_sched_reset(scheduler_);
+        // With --persistent-graph the decode graph lives on its own scheduler;
+        // the main one is left alone (prefill resets it itself).
+        if (!graph_cache_) ggml_backend_sched_reset(scheduler_);
         
         size_t n_batch = slot_ids.size();
         std::vector<uint32_t> slot_ids_u32;
@@ -1125,11 +1177,20 @@ private:
             positions.push_back(forward_pass_->get_rope_pos(slot_id));
         }
 
-        ggml_cgraph* gf = forward_pass_->build_decoding_graph(tokens, slot_ids_u32, positions);
-        ggml_backend_sched_alloc_graph(scheduler_, gf);
-        forward_pass_->set_decode_inputs(gf, tokens, slot_ids_u32, positions);
-        qinf::engine::require_compute_success(
-            ggml_backend_sched_graph_compute(scheduler_, gf), "server_decode");
+        ggml_cgraph* gf = nullptr;
+        if (graph_cache_) {
+            // Hit: refill inputs + recompute. Miss (new slot set, new shape key,
+            // or any other graph built on the forward pass since): rebuild.
+            gf = graph_cache_->step(tokens, slot_ids_u32, positions);
+            if (((graph_cache_->rebuilds() + graph_cache_->reuses()) & 0x3FF) == 0)
+                log_persistent_graph_stats();
+        } else {
+            gf = forward_pass_->build_decoding_graph(tokens, slot_ids_u32, positions);
+            ggml_backend_sched_alloc_graph(scheduler_, gf);
+            forward_pass_->set_decode_inputs(gf, tokens, slot_ids_u32, positions);
+            qinf::engine::require_compute_success(
+                ggml_backend_sched_graph_compute(scheduler_, gf), "server_decode");
+        }
 
         std::vector<int> next_tokens;
         next_tokens.reserve(n_batch);
@@ -1289,6 +1350,9 @@ private:
     std::vector<std::string> vocab_;
     ggml_backend_sched_t scheduler_;
     std::mutex model_mutex_;  // Protects all model operations
+    // --persistent-graph: the retained batched decode graph (null = per-step rebuild).
+    // Declared after forward_pass_ and model_, destroyed before them.
+    std::unique_ptr<DecodeGraphCache> graph_cache_;
 
     // Per slot: the saved recurrent checkpoints, by BOS-free position (the
     // server's slot_checkpoints.h set names the same positions). Each holds one
@@ -2419,6 +2483,7 @@ int main(int argc, char* argv[]) {
     bool repetition_guard = true;        // --no-repetition-guard clears it: end verbatim-loop generations early
     bool gguf_sampling = true;           // --no-gguf-sampling clears it: ignore the GGUF's general.sampling.* defaults
     bool flash_attn = false;             // opt-in: flash attention on prefill and decode
+    bool persistent_graph = false;       // opt-in: reuse one batched decode graph across steps
     // --kv-type <f32|f16|q8_0|q4_0> (--kv-f16 is the kept alias). Quantized
     // types are flash-only; see state/kv_cache_simple.h.
     ggml_type kv_type = GGML_TYPE_F32;
@@ -2527,6 +2592,8 @@ int main(int argc, char* argv[]) {
             conversational = true;
         } else if (arg == "--flash-attn") {
             flash_attn = true;
+        } else if (arg == "--persistent-graph") {
+            persistent_graph = true;
         } else if (arg == "--kv-f16") {
             kv_type = GGML_TYPE_F16;   // alias, kept so existing invocations work
         } else if (arg == "--kv-type") {
@@ -2633,6 +2700,11 @@ int main(int argc, char* argv[]) {
                       << "  --flash-attn              Opt-in: flash attention "
                          "(one fused kernel per attention layer) on prefill and "
                          "decode. Token-stable, not byte-identical. Every recipe.\n"
+                      << "  --persistent-graph        Opt-in: reuse one batched decode graph "
+                         "across steps (rebuilt when the slot set or its shape changes, "
+                         "and after any prefill chunk). Qwen4: exact width, bit-identical "
+                         "to the default; Qwen3.5/3.6 + Gemma3: n_kv bucketed, token-"
+                         "stable. Costs one extra decode compute buffer on the GPU\n"
                       << "  --speculative [pld|mtp|suffix]  Opt-in: speculative "
                          "decoding; bare/pld = Prompt Lookup, mtp = trained "
                          "NextN head (MTP GGUFs only), suffix = session-scoped "
@@ -2704,6 +2776,7 @@ int main(int argc, char* argv[]) {
             {speculative,                     "--speculative"},
             {kv_type != GGML_TYPE_F32,        "--kv-type / --kv-f16"},
             {slots_set,                       "--slots"},
+            {persistent_graph,                "--persistent-graph"},
         };
         for (const Conflict& c : conflicts)
             if (c.set) {
@@ -2778,6 +2851,7 @@ int main(int argc, char* argv[]) {
                                           image_embed_cache_dir, image_prefix_cache_dir,
                                           prefix_cache_dir, kv_type, gguf_sampling);
         if (flash_attn && !integration.enable_flash_attn()) return 1;
+        if (persistent_graph && !integration.enable_persistent_graph()) return 1;
         if (speculative && !integration.enable_speculative(
                 speculative_mode, pld_ngram_size, pld_max_draft,
                 suffix_max_match_len, suffix_min_match_len, suffix_max_draft,

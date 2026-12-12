@@ -68,7 +68,14 @@ public:
     void reset() {
         if (ctx_) ggml_free(ctx_);
         init();
+        ++generation_;
     }
+
+    // Counts resets. A caller that retains a graph built in this arena (the
+    // persistent decode graph) records the value after its build; any later
+    // reset — a prefill, a feed_tokens, a different decode build — makes the
+    // retained graph dangling, and the counter no longer matches.
+    uint64_t generation() const { return generation_; }
 
     ggml_cgraph* new_graph() {
         return ggml_new_graph_custom(ctx_, FP_GRAPH_SIZE, false);
@@ -93,4 +100,5 @@ private:
 
     std::vector<uint8_t> buffer_;
     ggml_context*        ctx_ = nullptr;
+    uint64_t             generation_ = 0;
 };

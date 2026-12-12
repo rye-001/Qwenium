@@ -251,7 +251,7 @@ int run_complete(
             if (!forward_pass->supports_persistent_decode()) {
                 std::cerr << "--persistent-graph: architecture '"
                           << cmp_meta.architecture << "' is not persistent-"
-                          << "capable (supported: qwen2/qwen3/qwen35/qwen36/gemma1/gemma2/gemma3/gemma4)\n";
+                          << "capable (supported: qwen35/qwen36/qwen4exp/gemma3)\n";
                 return 1;
             }
             enable_persistent_decode(forward_pass.get());
@@ -441,6 +441,12 @@ int run_complete(
                       << " (" << n_decoded << " tokens, "
                       << static_cast<int>(decode_tps) << " t/s)"
                       << std::endl;
+        }
+
+        if (graph_cache) {
+            const uint64_t hits = graph_cache->reuses(), misses = graph_cache->rebuilds();
+            std::cerr << "[persistent-graph] rebuilds=" << misses << " reuses=" << hits
+                      << " hit_rate=" << (hits + misses ? 100.0 * hits / (hits + misses) : 0.0) << "%\n";
         }
 
         // Print speculative stats. Label by source: was a PLD-only "PLD"/"MTP"

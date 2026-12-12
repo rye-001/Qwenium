@@ -9,11 +9,9 @@
 
 namespace qinf::engine {
 
-void reserve_worst_case(ForwardPassBase& fp, ggml_backend_sched_t sched,
-                        int max_slots, int max_ctx_per_slot) {
-    std::cout << "Reserving memory for max batch size: " << max_slots << " and max ctx: " << max_ctx_per_slot << std::endl;
-
-    // 1. Reserve for max decode batch — at MAXIMUM KV depth.
+void reserve_worst_decode(ForwardPassBase& fp, ggml_backend_sched_t sched,
+                          int max_slots, int max_ctx_per_slot) {
+    // Reserve for max decode batch — at MAXIMUM KV depth.
     //
     // build_decoding_graph sizes its growing per-step inputs (gather_indices
     // and the per-window attention masks) from get_cache_pos(slot), i.e. the
@@ -64,6 +62,49 @@ void reserve_worst_case(ForwardPassBase& fp, ggml_backend_sched_t sched,
             fp.clear_slot(i);
         }
     }
+}
+
+// Reserve once at the worst depth, then again at depths just below it, with slots
+// in and out of step. ggml's allocator reallocates its whole buffer whenever a
+// later graph's plan needs even a few KB more than the buffer it holds, and the
+// plan of a smaller graph can need more than the worst one's (different live
+// ranges). Qwen4's decode graph changes shape every block, so after a single
+// worst-case reserve half of the first 260 real graphs reallocated (a Metal buffer
+// allocation, ~1.5 ms each). The buffer only grows, so reserving a spread of
+// worst-like graphs leaves it at the largest plan any of them needs.
+void reserve_decode_headroom(ForwardPassBase& fp, ggml_backend_sched_t sched,
+                             int max_slots, int max_ctx_per_slot) {
+    reserve_worst_decode(fp, sched, max_slots, max_ctx_per_slot);
+    const int32_t max_depth = max_ctx_per_slot > 0 ? max_ctx_per_slot - 1 : 0;
+    // The recipe's graph shape may depend on depth modulo a block size (Qwen4:
+    // 4); sweep a few depths below the maximum, aligned and staggered across slots.
+    constexpr int kSweep = 8;
+    std::vector<int32_t>  tokens(max_slots, 0);
+    std::vector<uint32_t> slot_ids(max_slots);
+    for (int i = 0; i < max_slots; ++i) slot_ids[i] = i;
+    for (int stagger = 0; stagger < 2; ++stagger) {
+        for (int back = 0; back < kSweep; ++back) {
+            std::vector<int32_t> depth(max_slots);
+            for (int i = 0; i < max_slots; ++i) {
+                const int d = max_depth - back - (stagger ? i : 0);
+                depth[i] = d > 0 ? d : 0;
+                if (depth[i] > 0) fp.advance_cache(static_cast<uint32_t>(depth[i]), i);
+            }
+            ggml_backend_sched_reset(sched);
+            ggml_cgraph* gf = fp.build_decoding_graph(tokens, slot_ids, depth);
+            if (!ggml_backend_sched_reserve(sched, gf))
+                std::cerr << "WARNING: Failed to reserve memory for decode headroom!" << std::endl;
+            for (int i = 0; i < max_slots; ++i) fp.clear_slot(i);
+        }
+    }
+}
+
+void reserve_worst_case(ForwardPassBase& fp, ggml_backend_sched_t sched,
+                        int max_slots, int max_ctx_per_slot) {
+    std::cout << "Reserving memory for max batch size: " << max_slots << " and max ctx: " << max_ctx_per_slot << std::endl;
+
+    // 1. The deepest batched decode, every slot at the context ceiling.
+    reserve_worst_decode(fp, sched, max_slots, max_ctx_per_slot);
 
     // 2. Reserve for max prefill batch
     // We reserve for the maximum number of tokens we might process in a single prefill step.

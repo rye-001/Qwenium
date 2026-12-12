@@ -88,3 +88,85 @@ TEST(QsaPlan, RefusesBadInput) {
     EXPECT_THROW(make_qsa_plan({0}, {kCtx}, kCtx, kPool, 512, 1), std::runtime_error);     // past the slot
     EXPECT_THROW(make_qsa_plan({}, {}, kCtx, kPool, 512, 1), std::runtime_error);
 }
+
+// make_qsa_plan_shape is the decode graph's shape key: it must agree with the
+// sizes of the real plan for every step the engine can take — prefill runs, one
+// decode token, several slots in lock-step or out of phase, and the top-k cap.
+TEST(QsaPlanShape, AgreesWithMakePlanOnEveryStep) {
+    constexpr uint32_t kBig = 4096, kTop = 512;
+    size_t checked = 0;
+    for (uint32_t top : {kTop, 3u}) {
+        // One slot, a decode token at every row 0..1100 (crosses n_top = top cap
+        // and several 256-row padding steps of tail_len).
+        for (uint32_t r = 0; r < 1100; ++r) {
+            const std::vector<uint32_t> s{0u}, rows{r};
+            const QsaStepPlan p = make_qsa_plan(s, rows, kBig, kPool, top, 1);
+            const QsaPlanShape sh = make_qsa_plan_shape(s, rows, kBig, kPool, top, 1);
+            ASSERT_EQ(sh.n_tokens, p.n_tokens); ASSERT_EQ(sh.n_new, p.n_new);
+            ASSERT_EQ(sh.n_pool, p.n_pool);     ASSERT_EQ(sh.n_top, p.n_top);
+            ASSERT_EQ(sh.tail_len, p.tail_len); ASSERT_EQ(sh.n_sel(), p.n_sel());
+            ASSERT_EQ(sh.kpool, p.kpool);       ASSERT_EQ(sh.n_pos, p.n_pos);
+            ++checked;
+        }
+        // Two slots at different phases and depths, one token each.
+        for (uint32_t r0 = 0; r0 < 70; ++r0)
+            for (uint32_t d : {0u, 1u, 2u, 5u, 300u}) {
+                const std::vector<uint32_t> s{0u, 1u}, rows{r0, r0 + d};
+                const QsaStepPlan p = make_qsa_plan(s, rows, kBig, kPool, top, 4);
+                const QsaPlanShape sh = make_qsa_plan_shape(s, rows, kBig, kPool, top, 4);
+                ASSERT_EQ(sh.n_new, p.n_new); ASSERT_EQ(sh.n_pool, p.n_pool);
+                ASSERT_EQ(sh.n_top, p.n_top); ASSERT_EQ(sh.tail_len, p.tail_len);
+                ++checked;
+            }
+        // Prefill runs of several lengths from several starts.
+        for (uint32_t row0 : {0u, 3u, 8u, 301u})
+            for (uint32_t n : {1u, 2u, 4u, 5u, 17u, 130u}) {
+                std::vector<uint32_t> s(n, 1u), rows(n);
+                for (uint32_t t = 0; t < n; ++t) rows[t] = row0 + t;
+                const QsaStepPlan p = make_qsa_plan(s, rows, kBig, kPool, top, 1);
+                const QsaPlanShape sh = make_qsa_plan_shape(s, rows, kBig, kPool, top, 1);
+                ASSERT_EQ(sh.n_new, p.n_new); ASSERT_EQ(sh.n_pool, p.n_pool);
+                ASSERT_EQ(sh.n_top, p.n_top); ASSERT_EQ(sh.tail_len, p.tail_len);
+                ++checked;
+            }
+    }
+    EXPECT_GT(checked, 2000u);
+}
+
+// A decode step's shape changes exactly when its graph must: n_new toggles and
+// n_pool grows at a block completion; n_top and tail_len move only while the
+// context is short. Documents the hit pattern the persistent graph can reach.
+TEST(QsaPlanShape, DecodeShapeChangesOnlyAtBlockCompletion) {
+    auto key = [](uint32_t r) {
+        const QsaPlanShape s = make_qsa_plan_shape({0u}, {r}, 8192, kPool, 512, 1);
+        return std::vector<uint32_t>{s.n_new, s.n_pool, s.n_top, s.tail_len};
+    };
+    // Long context (n_top capped): rows 4k+3 complete a block (n_new 1, n_pool +1);
+    // 4k+4 differs again (n_new back to 0); 4k+5 and 4k+6 repeat 4k+4.
+    for (uint32_t k = 600; k < 640; ++k) {
+        EXPECT_NE(key(4 * k + 3), key(4 * k + 2));
+        EXPECT_NE(key(4 * k + 4), key(4 * k + 3));
+        EXPECT_EQ(key(4 * k + 5), key(4 * k + 4));
+        EXPECT_EQ(key(4 * k + 6), key(4 * k + 5));
+    }
+}
+
+// Recompute mode: the input rebuilds its plan from the StepContext, so a graph
+// retained across steps is refilled with the CURRENT step's rows. Checked at the
+// plan level (no graph): the plan() after set_input names this step's rows.
+TEST(QsaPlanInputRecompute, UsesTheStepNotTheBuild) {
+    QsaPlanParams pp; pp.n_ctx_max = kCtx; pp.kpool = kPool; pp.top_blocks = 512; pp.n_pos = 1;
+    QsaPlanInput in(pp);
+    EXPECT_TRUE(in.recomputes());
+    // No graph: the plan is built, then the upload finds no tensors and throws —
+    // after plan_ was replaced, which is what this test reads.
+    for (uint32_t row : {7u, 11u}) {
+        const std::vector<uint32_t> slots{1u};
+        const std::vector<int32_t> tokens{5}, positions{static_cast<int32_t>(row)};
+        StepContext step;
+        step.tokens = &tokens; step.positions = &positions; step.slots = &slots;
+        EXPECT_ANY_THROW(in.set_input(step));
+        EXPECT_EQ(in.plan().step_rows, (std::vector<int64_t>{static_cast<int64_t>(kCtx) + row}));
+        EXPECT_EQ(in.plan().n_new, 1u);   // rows 7 and 11 each complete a block
+    }
+}

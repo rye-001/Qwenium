@@ -27,7 +27,8 @@
 // Not yet supported, fail-loud: images, the NextN/MTP head (held out of the
 //   stack), speculative rollback and slot snapshots (snapshot_recurrent throws:
 //   the n-gram conv history is a second recurrent state the single-DeltaNetState
-//   rollback paths would not restore), the persistent decode graph, flash attention.
+//   rollback paths would not restore), flash attention. The persistent decode graph
+//   is supported at exact width (supports_persistent_decode).
 //   The --chat-prefix-cache prompt-end rewind is supported: it goes through
 //   recurrent_states(), which names both states (P5, 2026-12-06).
 //
@@ -54,6 +55,7 @@
 #include "../state/deltanet_state.h"
 #include "../graph_inputs/ngram_rows_input.h"
 #include "../graph_inputs/mrope_positions_input.h"
+#include "../graph_inputs/qsa_plan_input.h"
 
 #include <cstdint>
 #include <memory>
@@ -99,6 +101,16 @@ public:
                                       const std::vector<int32_t>&  positions) override;
 
     bool feed_tokens_supported() const override { return true; }
+
+    // Persistent decode graph at EXACT width (no padding, so bit-identical to
+    // the per-step rebuild): every per-step quantity is a graph-input value
+    // refilled each step — tokens, positions, n-gram rows, and the QSA plan
+    // (QsaPlanInput recomputes it from the StepContext). What changes the graph
+    // itself is the QSA plan's SIZES, which decode_shape_key returns.
+    bool supports_persistent_decode() const override { return true; }
+    DecodeShapeKey decode_shape_key(const std::vector<uint32_t>& slots,
+                                    const std::vector<int32_t>& positions) override;
+    void verify_decode_graph_shape(ggml_cgraph* gf, const DecodeShapeKey& key) override;
     // Text-only, so no image span can straddle a chunk (E2).
     bool supports_chunked_prefill() const override { return true; }
 
@@ -164,6 +176,11 @@ private:
                               const std::vector<int32_t>& positions,
                               const QsaPlanTensors& qsa);
     QsaAttnParams qsa_params() const;
+    QsaPlanParams qsa_plan_params() const;
+    // One KV row per decode token: the cache position of its slot. The step's
+    // `positions` must equal it (text only: rope position == KV row).
+    std::vector<uint32_t> decode_kv_rows(const std::vector<uint32_t>& slots,
+                                         const std::vector<int32_t>& positions) const;
 
     Qwen4Config cfg_;
     uint32_t    n_main_layers_ = 0;

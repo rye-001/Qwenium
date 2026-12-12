@@ -14,6 +14,7 @@
 #include "../engine/graph_compute.h"
 #include "graph_arena.h"
 #include "decode_policy.h"
+#include "decode_shape_key.h"
 #include "ggml-backend.h"
 
 struct ggml_context;
@@ -865,6 +866,29 @@ public:
     // can be recomputed across steps without rebuild. Consumed by the P3
     // DecodeGraphCache; false keeps the recipe on the rebuild-per-step path.
     virtual bool supports_persistent_decode() const { return false; }
+
+    // ── Persistent-decode shape key (the DecodeGraphCache seam) ──────────────
+    // The cache reuses a built+allocated decode graph while {active slot set,
+    // decode_shape_key()} is unchanged and the arena has not been reset since.
+    // The recipe says what makes ITS graph's topology or tensor shapes change:
+    //   default (Qwen 3.5/3.6, Gemma 3): {bucketed n_kv of the deepest slot} —
+    //     the n_kv bucket the recipe sizes its mask/gather with.
+    //   Qwen4: the QSA plan's sizes, exact (no bucket, so bit-identical).
+    // Must be cheap (called every step) and must NOT build graph nodes.
+    // Only meaningful when supports_persistent_decode().
+    virtual DecodeShapeKey decode_shape_key(const std::vector<uint32_t>& slots,
+                                            const std::vector<int32_t>& positions);
+
+    // Fail-loud: the graph the recipe built (or the cache retained) must have
+    // the shapes `key` promises. Called after a build AND on every hit, so a
+    // recipe that mis-keys throws naming expected and actual rather than
+    // computing into a mis-sized graph. Default: the decode mask's width equals
+    // key.v[0] (the n_kv bucket); a graph with no mask is not checked.
+    virtual void verify_decode_graph_shape(ggml_cgraph* gf, const DecodeShapeKey& key);
+
+    // Number of arena resets so far (every build_* resets it). A graph retained
+    // across a changed value is dangling. DecodeGraphCache compares it per step.
+    uint64_t graph_generation() const { return arena_.generation(); }
 
     // True ⇒ this recipe threads use_flash into its decode attention builder
     // AND casts its kq_mask to F16 (ggml_flash_attn_ext hard-asserts an F16

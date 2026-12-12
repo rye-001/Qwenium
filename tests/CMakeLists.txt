@@ -828,6 +828,24 @@ target_link_libraries(decode-graph-cache-tests PRIVATE
 target_compile_features(decode-graph-cache-tests PRIVATE cxx_std_17)
 gtest_discover_tests(decode-graph-cache-tests)
 
+# Qwen4 persistent decode graph at exact width: reuse vs per-step rebuild, bitwise,
+# >= 240 steps, short/long context, 1-2 slots, invalidation. Self-skips without the GGUF.
+add_executable(qwen4-decode-graph-reuse-tests
+    unit/test_qwen4_decode_graph_reuse.cpp
+)
+
+target_link_libraries(qwen4-decode-graph-reuse-tests PRIVATE
+    GTest::gtest_main
+    qinf-models
+    qinf-engine
+    ggml
+)
+
+target_compile_definitions(qwen4-decode-graph-reuse-tests PRIVATE
+    QINF_MODELS_DIR="${PROJECT_SOURCE_DIR}/models")
+target_compile_features(qwen4-decode-graph-reuse-tests PRIVATE cxx_std_17)
+gtest_discover_tests(qwen4-decode-graph-reuse-tests)
+
 # Prefill output-ID slice (last-token LM-head elision). No-model fail-loud
 # unit tests run unconditionally; the qwen35 + gemma1 bit-identical /
 # composition differentials self-skip when their model is absent.
@@ -997,6 +1015,18 @@ target_link_libraries(qwen35-family-tests PRIVATE
 
 target_compile_features(qwen35-family-tests PRIVATE cxx_std_17)
 gtest_discover_tests(qwen35-family-tests)
+
+# DecodeShapeKey — the recipe-supplied persistent-decode shape key (no model).
+add_executable(decode-shape-key-tests
+    unit/test_decode_shape_key.cpp
+)
+
+target_link_libraries(decode-shape-key-tests PRIVATE
+    GTest::gtest_main
+)
+
+target_compile_features(decode-shape-key-tests PRIVATE cxx_std_17)
+gtest_discover_tests(decode-shape-key-tests)
 
 # GraphArena — context lifetime, testable without a model or a backend.
 add_executable(graph-arena-tests

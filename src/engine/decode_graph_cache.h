@@ -2,7 +2,7 @@
 // decode_graph_cache.h — the persistent decode graph (opt-in, --persistent-graph).
 //
 // Responsibility: build + allocate the single-token decode graph ONCE per
-//   {active slots, n_kv bucket} key and reuse it across steps — on a key hit
+//   {active slots, recipe shape key} and reuse it across steps — on a key hit
 //   only refill the typed inputs and recompute, skipping the ~12 ms galloc
 //   replan that decode_breakdown localized (docs/note-decode-overhead-probes.md).
 //   Delivered 1.32× decode on Qwen 3.6 (20 → 27 tok/s, stable ×3); the
@@ -13,9 +13,12 @@
 //   work on the main scheduler can never invalidate the persistent allocation
 //   (same galloc-isolation rule as the MTP head and image-prefill scheds;
 //   docs/server-image-multirequest-bug.md).
-// Correctness: decode is token-stable but NOT byte-identical vs the exact-n_kv
-//   rebuild path (bucketing re-blocks the reduction — plan §0.1), which is why
-//   the whole path is opt-in.
+// The shape key is the RECIPE's (ForwardPassBase::decode_shape_key): bucketed
+//   n_kv for Qwen 3.5/3.6/Gemma 3, the exact QSA plan sizes for Qwen4.
+// Correctness: Qwen 3.5/3.6/Gemma 3 are token-stable but NOT byte-identical vs
+//   the exact-n_kv rebuild path (bucketing re-blocks the reduction — plan §0.1).
+//   Qwen4 reuses at exact width and IS bit-identical to the per-step rebuild.
+//   Either way the whole path is opt-in.
 // NOT for: sparse-head (grammar) steps, or recipes with
 //   supports_persistent_decode()==false — those keep the per-step rebuild.
 // Unit test: tests/unit/test_decode_graph_cache.cpp
@@ -24,6 +27,8 @@
 #include <vector>
 
 #include "ggml-backend.h"
+
+#include "../models/decode_shape_key.h"
 
 class Model;
 class ForwardPassBase;
@@ -44,8 +49,19 @@ public:
     DecodeGraphCache(const DecodeGraphCache&) = delete;
     DecodeGraphCache& operator=(const DecodeGraphCache&) = delete;
 
+    // A caller that wants the scheduler sized once for the deepest batched decode
+    // (as the main one is) reserves it itself: engine/worst_case_reserve
+    // reserve_decode_headroom(fp, cache.scheduler(), ...), then invalidate(). The
+    // cache cannot (that module sits above qinf-models; this one below). Without
+    // a reserve the scheduler grows its compute buffer as Qwen4's n_pool grows;
+    // with only a worst-case reserve it still reallocates on about half the
+    // misses, because the plan of a smaller graph can need a few KB more than the
+    // worst one's (measured on Qwen4, 2 slots, 8 K: miss alloc 3.0 ms, 1.6 ms with
+    // the headroom sweep).
+
     // One single-token-per-slot decode step. Rebuilds (reset+build+alloc) when
-    // the {slots, bucket} key changes or the cache was invalidated; otherwise
+    // the {slots, recipe shape key} changes, any other graph was built on the
+    // forward pass since (arena generation), or invalidate() was called; otherwise
     // refills inputs + recomputes on the retained graph. Returns the graph so
     // the caller reads logits via fp->get_output_logits(gf). Does NOT advance
     // the KV position — the caller owns advance_cache, exactly as the rebuild
@@ -54,14 +70,19 @@ public:
                       const std::vector<uint32_t>& slots,
                       const std::vector<int32_t>& positions);
 
-    // Force the next step() to rebuild. MUST be called after anything that
-    // resets the forward pass's ggml_context out from under the retained graph
-    // (prefill, feed_tokens, a sparse/bridge decode step) — the retained
-    // graph's tensors are then dangling. Cheap (a bool); the rebuild is the
-    // normal ~13 ms miss path.
+    // Force the next step() to rebuild. Anything that resets the forward pass's
+    // ggml_context (prefill, feed_tokens, a sparse/bridge decode step) leaves
+    // the retained graph dangling; step() detects that itself via the arena
+    // generation, so this is belt and braces. Cheap (a bool); the rebuild is the
+    // normal ~13 ms miss path. Redundant with the arena-generation check (which
+    // catches every reset), kept for callers that want it explicit.
     void invalidate() { has_cached_ = false; }
 
     ggml_backend_sched_t scheduler() const { return sched_; }
+
+    // GPU/host bytes the dedicated scheduler holds for the retained graph's
+    // intermediates (summed over its backends) — the memory this feature costs.
+    size_t compute_buffer_bytes() const;
 
     // Diagnostics for the perf/A-B harness.
     uint64_t rebuilds() const { return rebuilds_; }
@@ -71,12 +92,14 @@ private:
     ForwardPassBase*     fp_;
     ggml_backend_sched_t sched_ = nullptr;
     bool                 owns_sched_ = false;
+    std::vector<ggml_backend_t> backends_;   // the scheduler's backends, for compute_buffer_bytes
 
     // The retained graph and the key it was built for.
     ggml_cgraph*          gf_ = nullptr;
     bool                  has_cached_ = false;
     std::vector<uint32_t> key_slots_;
-    uint32_t              key_bucket_nkv_ = 0;
+    DecodeShapeKey        key_shape_;            // the recipe's key (decode_shape_key)
+    uint64_t              built_generation_ = 0; // fp->graph_generation() right after our build
 
     uint64_t rebuilds_ = 0;
     uint64_t reuses_   = 0;

@@ -540,12 +540,13 @@ ggml_cgraph* Qwen4ForwardPass::build_decoding_graph(const std::vector<int32_t>& 
     ggml_build_forward_expand(gf, inp_pos);
 
     register_qwen35_common_inputs(graph_inputs_, cfg_.base);
-    std::vector<uint32_t> kv_rows(n_batch);
-    for (uint32_t b = 0; b < n_batch; ++b) kv_rows[b] = get_cache_pos(slots[b]);
-    QsaStepPlan plan = make_qsa_plan(slots, kv_rows, kv_cache_->get_n_ctx_max(), cfg_.kpool,
-                                     cfg_.indexer_top_k / cfg_.kpool, static_cast<uint32_t>(n_pos_per_token()));
+    const QsaPlanParams plan_params = qsa_plan_params();
+    const QsaStepPlan plan = make_qsa_plan(slots, decode_kv_rows(slots, positions), plan_params.n_ctx_max,
+                                           plan_params.kpool, plan_params.top_blocks, plan_params.n_pos);
     const QsaPlanTensors qsa = build_qsa_plan_tensors(ctx, gf, plan);
-    graph_inputs_.add(std::make_unique<QsaPlanInput>(std::move(plan)));
+    // The plan is RECOMPUTED from each step's slots and rows (not carried from
+    // this build), so a retained graph is refilled with the current step's rows.
+    graph_inputs_.add(std::make_unique<QsaPlanInput>(plan_params));
     add_routing_replay_input();
     graph_inputs_.add(std::make_unique<NgramRowsInput>(cfg_.hash, ngram_history_, /*prefill_slot=*/0u));
 
@@ -562,4 +563,91 @@ ggml_cgraph* Qwen4ForwardPass::build_decoding_graph(const std::vector<int32_t>& 
     HcMix head = build_hc_mix(ctx, res, hc_view(hc_head_), meta_.rms_norm_eps, -1);
     build_output_head_prenormed(gf, head.mixed);
     return gf;
+}
+
+// ── Persistent decode graph (exact width) ────────────────────────────────────
+
+QsaPlanParams Qwen4ForwardPass::qsa_plan_params() const
+{
+    QsaPlanParams p;
+    p.n_ctx_max  = kv_cache_->get_n_ctx_max();
+    p.kpool      = cfg_.kpool;
+    p.top_blocks = cfg_.indexer_top_k / cfg_.kpool;
+    p.n_pos      = static_cast<uint32_t>(n_pos_per_token());
+    return p;
+}
+
+std::vector<uint32_t> Qwen4ForwardPass::decode_kv_rows(const std::vector<uint32_t>& slots,
+                                                       const std::vector<int32_t>& positions) const
+{
+    if (positions.size() != slots.size())
+        throw std::runtime_error("qwen4exp decode: slot 'positions' expected one per slot (" +
+                                 std::to_string(slots.size()) + "), actual " + std::to_string(positions.size()));
+    std::vector<uint32_t> rows(slots.size());
+    for (size_t b = 0; b < slots.size(); ++b) {
+        rows[b] = get_cache_pos(slots[b]);
+        if (positions[b] != static_cast<int32_t>(rows[b]))
+            throw std::runtime_error("qwen4exp decode: slot " + std::to_string(slots[b]) +
+                                     " position expected the KV row " + std::to_string(rows[b]) +
+                                     " (text only: rope position == KV row), actual " + std::to_string(positions[b]));
+    }
+    return rows;
+}
+
+// Everything that fixes the decode graph's topology or tensor shapes besides the
+// active-slot set (which the cache keys separately: it selects the DeltaNet and
+// n-gram state rows baked into the graph):
+//   n_tokens  tokens / positions / n-gram rows / logits widths
+//   n_new     blocks completed this step: the pooling subgraph exists iff > 0,
+//             and new_members / new_rep / new_pos are sized by it
+//   n_pool    pool_rep / pool_members / pool_mask and the indexer's score width
+//   n_top     top_k width (min(n_pool, 512)), hence the gathered row list
+//   tail_len  the padded tail of the row list
+//   n_sel     n_top·kpool + tail_len: the flash_attn_ext_rows row-list width
+//   kpool, n_pos  constant per model; listed so a key is self-describing
+// Every other per-step quantity (tokens, positions, KV rows, QSA row lists and
+// masks) is an input VALUE refilled by set_decode_inputs.
+DecodeShapeKey Qwen4ForwardPass::decode_shape_key(const std::vector<uint32_t>& slots,
+                                                  const std::vector<int32_t>& positions)
+{
+    const QsaPlanParams pp = qsa_plan_params();
+    const QsaPlanShape sh = make_qsa_plan_shape(slots, decode_kv_rows(slots, positions), pp.n_ctx_max,
+                                                pp.kpool, pp.top_blocks, pp.n_pos);
+    return DecodeShapeKey{{sh.n_tokens, sh.n_new, sh.n_pool, sh.n_top, sh.tail_len, sh.n_sel(), sh.n_pos, sh.kpool}};
+}
+
+void Qwen4ForwardPass::verify_decode_graph_shape(ggml_cgraph* gf, const DecodeShapeKey& key)
+{
+    if (key.v.size() != 8)
+        throw std::runtime_error("qwen4exp: decode shape key expected 8 entries, actual " + key.describe());
+    const int64_t n_tokens = key.v[0], n_new = key.v[1], n_pool = key.v[2], tail_len = key.v[4];
+
+    auto need = [&](const char* name, int dim, int64_t want) {
+        ggml_tensor* t = ggml_graph_get_tensor(gf, name);
+        if (!t)
+            throw std::runtime_error(std::string("qwen4exp: retained decode graph tensor '") + name +
+                                     "' expected present for key " + key.describe() + ", actual absent");
+        if (t->ne[dim] != want)
+            throw std::runtime_error(std::string("qwen4exp: retained decode graph tensor '") + name + "' dim " +
+                                     std::to_string(dim) + " expected " + std::to_string(want) + " for key " +
+                                     key.describe() + ", actual " + std::to_string(t->ne[dim]));
+    };
+    need("tokens", 0, n_tokens);
+    need("qsa_step_rows", 0, n_tokens);
+    need("qsa_tail_rows", 0, tail_len);
+    need("qsa_tail_rows", 1, n_tokens);
+    if (n_pool > 0) {
+        need("qsa_pool_rep", 0, n_pool);
+        need("qsa_pool_members", 1, n_pool);
+        need("qsa_pool_mask", 0, n_pool);
+        need("qsa_pool_mask", 1, n_tokens);
+    }
+    // n_new: present (and sized) iff the key says a block completes this step.
+    if (n_new > 0) {
+        need("qsa_new_rep", 0, n_new);
+        need("qsa_new_members", 0, n_new * key.v[7]);
+    } else if (ggml_graph_get_tensor(gf, "qsa_new_rep")) {
+        throw std::runtime_error("qwen4exp: retained decode graph has a pooling subgraph (qsa_new_rep) but key " +
+                                 key.describe() + " expected n_new 0");
+    }
 }
