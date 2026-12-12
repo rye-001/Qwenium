@@ -108,7 +108,8 @@ re-measured.
 2026-10-03).** Beyond serving answers, the engine exposes its own computation —
 *"where it looked, what decided it, and proof it happened"*: **attention**
 (materialized decode rows, tappable by name, `kq_soft.<il>`, §12), **determinism**
-(byte-reproducible greedy decode with forkable state) and **integrity**
+(byte-reproducible greedy decode with forkable state; see §12 for the one
+known exception, repeated prefills inside one process) and **integrity**
 (weights-hash, version-gated snapshots, fail-loud replay). Calibrating those rows
 into citations, coverage and verdicts is a client's job: the Qemmi-Lens server
 (`qemmi-lens-server`, a separate repo since 2026-10-03, §6). The engine's
@@ -302,21 +303,38 @@ Rules that follow from this (violations are the classic bug sources):
 ggml itself is pinned to a fixed revision and extended via **build-time
 patches** ([`patches/`](../patches/), applied idempotently by `apply-all.sh`):
 currently the two fused DeltaNet kernels, each landed as a CPU + Metal pair so
-they can be differentially tested against each other. Patch-not-fork was a
+they can be differentially tested against each other: `0001` is a sentinel,
+`0002`/`0003` add `deltanet_post_state` (CPU, Metal), `0004`/`0005` add
+`deltanet_pre_state` (CPU, Metal). Patch-not-fork was a
 deliberate call: reproducible builds, no merge treadmill, upstream optional.
 
-**Pinned at `b12541`** (`76f186df7`, bumped 2026-11-19 from `b10964`;
-`docs/note-ggml-upgrade-b12541.md`, local). Upstream replaced the per-op
-`ggml_mul_mat_set_prec` / `ggml_flash_attn_ext_set_prec` with
-`ggml_prec_set_acc`, which returns false instead of asserting, so each call
-site wraps it in `GGML_ASSERT`. The bump gate is old-vs-new logits per recipe.
-Qwen3.5-0.8B, Qwen3-1.7B, gemma-3-1b and Qwen3.6-35B-A3B one-token decode
-stayed **byte-identical**. **Gemma 4 26B-A4B moved** (top-20 logits by up to
-4.8e-3; the top token and greedy output were unchanged over 40 steps; it
-persists with fusion off, so a kernel numeric changed). That was accepted as
-**token-stable**, on the user's call, as for `feed_tokens`. Outputs with 2+ rows
-(verify, batched decode) round differently with the new few-row kernels: the
-known batch-shape fork.
+**Pinned at `b13175`** (`757b728aa`, bumped 2026-12-12 from `b12541`; upstream
+has no tag for that build number, so `GIT_TAG` is the full SHA;
+`~/qwenium-traces/ggml-bump-b13175.md`, local). The five patches were re-ported
+with their added lines unchanged except the `GGML_OP_COUNT` asserts. DeltaNet
+calls `ggml_gated_delta_net_ext` with upstream's pending-token replay off (the
+old `ggml_gated_delta_net` is deprecated). The bump is **not bit-identical for
+any DeltaNet recipe**: upstream's Metal softplus, which forms the recurrence's
+decay gate, changed from `log(1 + exp(x))` to `log1p(precise::exp(x))`.
+Non-DeltaNet recipes are not byte-identical either (decode moves ~1e-5). The
+whole bump is **token-stable + logits-close** against `b12541`, not
+byte-identical, accepted on the user's call (2026-12-12), together with the
+slower Qwen4 decode below. Upstream's "internal ops" are not used.
+Old-vs-new gate (M5 Pro, teacher-forced, one token per step unless said):
+Qwen3.5-0.8B, Qwen 3.6-35B-A3B and Gemma 4 (12B, 26B-A4B) agree on the top
+token at all 768 positions, max |logit diff| 2e-5 to 8e-3; 40 greedy decode
+steps agree on the top token on every recipe tested, Qwen4 included.
+Qwen3-1.7B and gemma-3-1b are byte-identical on 2048 multi-row positions, but
+their decode steps are not (max 8e-6). Qwen4's greedy CLI text is identical at
+~1 K tokens and splits at generated token 50 at ~24 K. **Multi-row prefill is
+looser on both pins**: a 256-token chunk disagrees with the same build's
+one-token results by up to ~19 logits on Gemma 4 26B and ~4 on Qwen 3.6, so
+old-vs-new on chunked logits is just as far apart; that is the batch-shape
+fork (§11), not the bump. Two identical prefills in one process can also differ
+by ~1e-5 on both pins (§12).
+Qwen4 A/B (M5 Pro): cold prefill flat; decode 1–2 % slower (56.1 → 55.5 tok/s
+at 1 K, 52.2 → 51.3 at 31 K; equal with `--persistent-graph` at 1 K), cause not
+established.
 
 ---
 
@@ -459,7 +477,8 @@ applies repetition penalty, temperature/top-k/top-p (or argmax), constrained
 by the grammar mask if one is active. **Greedy means argmax**: `GreedySampler`
 applies no repetition penalty unless a caller passes one explicitly, so
 temperature 0 is the model's actual argmax — the precondition for §1's
-byte-reproducible-greedy-decode claim (on the server, greedy now needs
+byte-reproducible-greedy-decode claim (bounded by §12's repeat-prefill drift;
+on the server, greedy now needs
 `temperature: 0` on a model whose GGUF recommends sampling — see §6, *Sampling
 defaults*). It defaulted to a 1.2 penalty until
 2026-08, which silently steered every temperature-0 generation and was the
@@ -1846,8 +1865,7 @@ doctrine, each rule earned by a measurement:
   `gated_delta_net`, n = 2048), gives ratios 0.92–1.02: a bump buys ~0 % here, as
   it did for decode in 2026-09. What is left against llama.cpp is graph-level
   (it fuses more node groups per step); closed as not worth it (~6 s on a 60 s
-  compression). A ggml bump is still owed for its own sake (fixes, new ops),
-  not as a speed lever.
+  compression). The bump itself landed 2026-12-12 (b13175, §3).
 
 ### MoE routing replay (`RoutingSource`, 2026-09-16)
 
@@ -1972,7 +1990,9 @@ used only for the output-head matmul, overlapping with the next token's body.
 
 - **Byte-identical extraction gates.** Any refactor of the forward pass must
   produce bit-for-bit identical logits before/after, on a Qwen *and* a Gemma
-  model. Extraction and optimization are never combined in one step.
+  model. Extraction and optimization are never combined in one step. Compare
+  runs with the same call history, on one ggml pin: a repeated prefill inside
+  one process can drift (§12), and a pin bump is gated token-stable (§3).
 - **…except where the hardware forbids it.** Metal selects different kernels
   by matmul batch size (matrix×matrix vs matrix×vector), and float addition
   isn't associative — so any transform that changes batch shape (batching,
@@ -2046,6 +2066,16 @@ used only for the output-head matmul, overlapping with the next token's body.
 
 Current, verified against the tree at time of writing:
 
+- **Two identical prefills in one process are not always bit-identical**
+  (~1e-5 on Metal, gemma-3-1b; seen on `b12541` from the fourth call, on
+  `b13175` from the second; cause not found). The three tests that compare two
+  such prefills (`MultimodalPrefill.EmptyImagesEqualsTextPrefill`,
+  `Gemma3ImageSubstitution` / `Gemma4ImageSubstitution`
+  `.ArmingIsConsumedAfterOnePrefill`) allow 1e-4 on each logit
+  (`kRepeatPrefillTol`).
+- **Qwen4 aborts on a one-token prefill from position 0** (`GraphInput: slot
+  'qsa_tail_rows' … absent`), on both pins. Seen through `logits-dump` and
+  `tf-logits-dump`; whether the server or CLI can reach it is not checked.
 - **Qwen4 (`qwen4exp`) is partial (2026-12-05, QSA 2026-12-06).** Open, each
   refused fail-loud rather than approximated: images (the mmproj is a Qwen3-VL tower our
   `qwen3vl_encoder` should host; the n-gram hash needs the image token id for

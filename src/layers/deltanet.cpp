@@ -193,19 +193,16 @@ ggml_tensor* build_deltanet_layer(
     S = ggml_reshape_4d(ctx, S, head_v_dim, head_k_dim, num_v_heads, n_seqs);
     dn_set_name(gf, S, "dn_state_in", il);
 
-    // ggml_gated_delta_net: fused gated-delta-rule forward pass.
+    // ggml_gated_delta_net_ext: fused gated-delta-rule forward pass.
     // Returns a tensor that packs both the per-token output AND the final state:
     //   output:    [head_v_dim, num_v_heads, n_seq_tokens, n_seqs]   (first part)
     //   new_state: [head_v_dim, head_k_dim,  num_v_heads,  n_seqs]  (second part)
     //
-    // K is the number of trailing state snapshots the op writes, most-recent
-    // first. We keep only the final state, so K = 1 — which reproduces the
-    // single-state layout the op had before ggml b10582 made K explicit. Any
-    // K > 1 would grow the result tensor and shift the state view below.
-    constexpr int64_t kStateSnapshots = 1;
-
-    ggml_tensor* result = ggml_gated_delta_net(ctx,
-        q_conv, k_conv, v_conv, decay_gate, beta, S, kStateSnapshots);
+    // The null pend_k / pend_v / pend_gb / n_rep arguments turn off upstream's
+    // replay of pending tokens (a speculative-rollback aid we do not use).
+    ggml_tensor* result = ggml_gated_delta_net_ext(ctx,
+        q_conv, k_conv, v_conv, decay_gate, beta, S,
+        nullptr, nullptr, nullptr, nullptr, /*keep=*/false);
     dn_set_name(gf, result, "dn_gdn_result", il);
 
     // Extract per-token output view

@@ -53,12 +53,15 @@ Re-ported 2026-11-19 from b10964 to b12541 / 76f186df7 (see
 docs/note-ggml-upgrade-b12541.md). Position drift only; ggml-metal-device.h
 re-anchored by hand after the 0003 declaration. Added lines unchanged.
 
+Re-ported 2026-12-12 from b12541 to b13175 / 757b728aa (no upstream tag; pinned
+by SHA). Position drift only; added lines unchanged.
+
 ---
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
-index 1fec48b03..53cd0f2fa 100644
+index 9168a3929..1bb74545e 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
-@@ -780,6 +780,30 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
+@@ -798,6 +798,30 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
      return res;
  }
  
@@ -90,10 +93,10 @@ index 1fec48b03..53cd0f2fa 100644
  // Single F32 variant; constraints enforced in supports_op (F32 + contiguous + ne00 % 32 == 0).
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_deltanet_post_state(ggml_metal_library_t lib, const ggml_tensor * op) {
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
-index 1babe3ffe..15ebf7add 100644
+index bf3ee6ce5..88b136663 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.h
 +++ b/ggml/src/ggml-metal/ggml-metal-device.h
-@@ -135,6 +135,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan_
+@@ -136,6 +136,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan_
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rwkv              (ggml_metal_library_t lib, const struct ggml_tensor * op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net   (ggml_metal_library_t lib, const struct ggml_tensor * op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_deltanet_post_state(ggml_metal_library_t lib, const struct ggml_tensor * op); // qinf downstream patch
@@ -102,10 +105,10 @@ index 1babe3ffe..15ebf7add 100644
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext        (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, int nxpsg, int r1ptg);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma        (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, int nt, int rt, bool add);
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
-index 9719d6e1b..f496e5cd6 100644
+index dc9c077d3..38a28cc51 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.m
 +++ b/ggml/src/ggml-metal/ggml-metal-device.m
-@@ -1914,6 +1914,17 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+@@ -2042,6 +2042,17 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                  && ggml_is_contiguous(op->src[1])
                  && ggml_is_contiguous(op->src[2])
                  && op->src[0]->ne[0] % 32 == 0;
@@ -124,10 +127,10 @@ index 9719d6e1b..f496e5cd6 100644
              return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32;
          case GGML_OP_MUL_MAT:
 diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
-index 17d65e03d..b73556f6f 100644
+index 5b8d32d5f..a422af70f 100644
 --- a/ggml/src/ggml-metal/ggml-metal-impl.h
 +++ b/ggml/src/ggml-metal/ggml-metal-impl.h
-@@ -1045,6 +1045,27 @@ typedef struct {
+@@ -1085,6 +1085,27 @@ typedef struct {
      float    eps;
  } ggml_metal_kargs_deltanet_post_state;
  
@@ -156,10 +159,10 @@ index 17d65e03d..b73556f6f 100644
      int32_t  ne00;
      int32_t  ne01;
 diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
-index 443191632..2540665b6 100644
+index 4750e91da..e77afb088 100644
 --- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
-@@ -380,6 +380,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+@@ -385,6 +385,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
              {
                  n_fuse = ggml_metal_op_deltanet_post_state(ctx, idx);
              } break;
@@ -170,7 +173,7 @@ index 443191632..2540665b6 100644
          case GGML_OP_SOLVE_TRI:
              {
                  n_fuse = ggml_metal_op_solve_tri(ctx, idx);
-@@ -2226,6 +2230,74 @@ int ggml_metal_op_deltanet_post_state(ggml_metal_op_t ctx, int idx) {
+@@ -2269,6 +2273,74 @@ int ggml_metal_op_deltanet_post_state(ggml_metal_op_t ctx, int idx) {
      return 1;
  }
  
@@ -246,10 +249,10 @@ index 443191632..2540665b6 100644
      ggml_tensor * op = ctx->node(idx);
  
 diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
-index dcc8b81c7..52602746f 100644
+index bae5f28dd..fd60c68a6 100644
 --- a/ggml/src/ggml-metal/ggml-metal-ops.h
 +++ b/ggml/src/ggml-metal/ggml-metal-ops.h
-@@ -69,6 +69,7 @@ int ggml_metal_op_ssm_scan          (ggml_metal_op_t ctx, int idx);
+@@ -76,6 +76,7 @@ int ggml_metal_op_ssm_scan          (ggml_metal_op_t ctx, int idx);
  int ggml_metal_op_rwkv              (ggml_metal_op_t ctx, int idx);
  int ggml_metal_op_gated_delta_net   (ggml_metal_op_t ctx, int idx);
  int ggml_metal_op_deltanet_post_state(ggml_metal_op_t ctx, int idx); // qinf downstream patch
@@ -258,10 +261,10 @@ index dcc8b81c7..52602746f 100644
  int ggml_metal_op_set               (ggml_metal_op_t ctx, int idx);
  int ggml_metal_op_cpy               (ggml_metal_op_t ctx, int idx);
 diff --git a/ggml/src/ggml-metal/kernels/gated_delta_net.metal b/ggml/src/ggml-metal/kernels/gated_delta_net.metal
-index 5467f898a..96990aa4f 100644
+index 760c0d737..b24a76ee5 100644
 --- a/ggml/src/ggml-metal/kernels/gated_delta_net.metal
 +++ b/ggml/src/ggml-metal/kernels/gated_delta_net.metal
-@@ -263,6 +263,78 @@ template [[host_name("kernel_gated_delta_net_f32_2")]] kernel kernel_gated_delta
+@@ -325,6 +325,78 @@ template [[host_name("kernel_gated_delta_net_f32_2")]] kernel kernel_gated_delta
  template [[host_name("kernel_gated_delta_net_f32_4")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<float4, 4>;
  #endif
  

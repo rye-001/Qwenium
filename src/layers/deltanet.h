@@ -6,7 +6,7 @@
 //   S = S * decay + k * beta * (v - S*k), with 1D causal conv on Q/K/V.
 // Public surface (free function):
 //     build_deltanet_layer — full pipeline: projections → conv → L2-norm →
-//         ggml_gated_delta_net → state write-back → gated RMSNorm → out-proj.
+//         ggml_gated_delta_net_ext → state write-back → gated RMSNorm → out-proj.
 // Public surface (class):
 //     DeltaNetLayer::build() — unified entry point dispatching on Phase enum.
 //       Prefill: processes n_tokens tokens from a single slot.
@@ -61,7 +61,7 @@ struct DeltaNetShape {
 
 // Build the full GatedDeltaNet subgraph for one layer, single-slot prefill.
 // Performs: QKV proj → Z-gate proj → beta/alpha proj → conv1d → L2-norm →
-//   ggml_gated_delta_net (fused) → state write-back → gated RMSNorm → out-proj.
+//   ggml_gated_delta_net_ext (fused) → state write-back → gated RMSNorm → out-proj.
 // Returns output tensor [n_embd, n_tokens].
 ggml_tensor* build_deltanet_layer(
     ggml_context*   ctx,
