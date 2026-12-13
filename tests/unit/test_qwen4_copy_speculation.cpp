@@ -36,11 +36,12 @@
 
 namespace {
 
-// The prompt text of both gates (QINF_TEST_TEXT overrides).
+// The prompt text of both gates: a frozen copy of docs/architecture.md as of
+// c9eebed, so doc edits do not change the test input (QINF_TEST_TEXT overrides).
 std::string text_path() {
     if (const char* e = std::getenv("QINF_TEST_TEXT"))
         if (e[0]) return e;
-    return std::string(QINF_SOURCE_DIR) + "/docs/architecture.md";
+    return std::string(QINF_SOURCE_DIR) + "/tests/fixtures/copy_spec_prompt.md";
 }
 
 std::string model_path() {
@@ -271,7 +272,7 @@ TEST(Qwen4CopySpeculation, CommitEqualsPlainDecodeOfTheKeptTokens) {
     g_model->load_tensors();
 
     std::ifstream in(text_path(), std::ios::binary);
-    ASSERT_TRUE(in) << "docs/architecture.md not found";
+    ASSERT_TRUE(in) << "prompt text not found: " << text_path();
     std::stringstream ss;
     ss << in.rdbuf();
     const std::vector<int32_t> text = g_model->get_tokenizer()->encode(ss.str());
