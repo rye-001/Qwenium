@@ -1,5 +1,7 @@
 #include "tool_request.h"
 
+#include "reply_end.h"
+
 #include <atomic>
 #include <cstdio>
 #include <random>
@@ -332,7 +334,7 @@ std::string tool_choice_violation(const qinf::tools::ParsedReply& reply, const T
     if ((req.choice == ToolChoice::Required || req.choice == ToolChoice::Named) && reply.calls.empty())
         return std::string("tool_calls: expected a call (tool_choice is ") +
                (req.choice == ToolChoice::Named ? "\"" + req.named + "\"" : "\"required\"") +
-               "), actual: none" + (finish_reason == "length" ? " (the reply hit max_tokens)" : "");
+               "), actual: none" + cut_reply_note(finish_reason);
     if (req.choice == ToolChoice::Named && reply.calls[0].name != req.named)
         return "tool_calls[0].name: expected \"" + req.named + "\", actual: \"" + reply.calls[0].name + "\"";
     if (req.choice == ToolChoice::None && !reply.calls.empty())

@@ -40,13 +40,15 @@ inline std::chrono::nanoseconds awake_clock_now() {
 #endif
 }
 
-// The finish reason a client sees. "repetition" is the scheduler's own
-// outcome (a generation that fell into a verbatim loop, see
-// InferenceServer::tail_is_verbatim_loop); to a client the answer was cut off,
-// which OpenAI calls "length". Every other reason passes through unchanged
-// ("timeout" stays outside OpenAI's enum on purpose).
+// The finish reason a client sees. "repetition" (a generation that fell into a
+// verbatim loop, see InferenceServer::tail_is_verbatim_loop) and "timeout" both
+// mean the answer was cut off, which OpenAI calls "length". Every other reason
+// passes through unchanged. A client must know the word: Qwen Code 0.29.9 maps
+// an unknown reason to UNSPECIFIED and takes the cut reply as complete, while on
+// "length" it says the reply was truncated and continues it. The log, the trace
+// and the stats keep the internal reason.
 inline std::string client_finish_reason(const std::string& internal) {
-    return internal == "repetition" ? std::string("length") : internal;
+    return internal == "repetition" || internal == "timeout" ? std::string("length") : internal;
 }
 
 // Forward declarations - these come from your existing codebase
@@ -192,9 +194,13 @@ struct InferenceRequest {
     // Timing info (set by server)
     std::chrono::steady_clock::time_point submitted_at;
     std::chrono::steady_clock::time_point started_at;
-    // started_at on the awake clock (awake_clock_now): what the request
-    // timeout measures from. steady_clock above stays for the trace and logs.
+    // started_at on the awake clock (awake_clock_now), for the [server-stop]
+    // line's awake= figure. steady_clock above stays for the trace and logs.
     std::chrono::nanoseconds started_awake{0};
+    // Time of the scheduler steps this request took part in, on the awake
+    // clock: what the request timeout measures (request_timed_out). Written by
+    // the inference thread only.
+    std::chrono::nanoseconds charged{0};
 
     // --request-trace bookkeeping, written by the inference thread. Counts and
     // routing only, never content: how the prompt was served and when.
@@ -381,8 +387,13 @@ public:
         int max_queue_depth = 100;  // 0 = unlimited
         int max_context = 0;        // Per-slot prompt-token ceiling; 0 = no limit (fail-loud guard)
         std::chrono::seconds request_timeout{60};
-        // The clock the request timeout reads, replaceable so a test can make
-        // the machine "sleep" without sleeping it. Default: time awake only.
+        // request_timeout bounds the time a request is CHARGED, not its age:
+        // the work of placing it on a slot (a whole monolithic prefill), its own
+        // prefill chunks, and the decode steps it is in. Waiting in the queue
+        // and waiting while another slot's prefill runs are free.
+        //
+        // The clock it reads, replaceable so a test can make the machine
+        // "sleep" without sleeping it. Default: time awake only.
         std::function<std::chrono::nanoseconds()> awake_clock = awake_clock_now;
         // Runaway guard (--no-repetition-guard turns it off). A slot whose most
         // recent generated tokens are one block of 1..512 tokens repeated at
@@ -423,7 +434,8 @@ public:
         // stuck behind a big one. Cancel and timeout are checked between chunks.
         // The chunk offsets are the monolithic ones (prefill_plan.h): same
         // numerics. Needs set_prefill_interleave; image prefill, conversations,
-        // the system-prefix disk cache and --speculative stay monolithic.
+        // the system-prefix disk cache and the verify/rewind --speculative loop
+        // stay monolithic (copy speculation interleaves).
         bool prefill_interleave = true;
         // Batched decode steps run after each prefill chunk while a prefill is in
         // flight (--prefill-decode-steps K, 1-64): up to K, fewer when no slot is
@@ -795,7 +807,8 @@ public:
     // a long prefill waits while shorter ones keep arriving. That is bounded in
     // practice by the slot count (at most max_slots - 1 others can be ahead of it
     // at once, and each ends within its own few chunks); a stream of short
-    // requests can still delay it by their sum.
+    // requests can still delay it by their sum. The wait is not charged to the
+    // request timeout, so such a delay never cuts it.
     struct PrefillCandidate { int slot_id; size_t remaining; uint64_t order; };
     static int prefill_pick(const std::vector<PrefillCandidate>& c) {
         int best = -1;
@@ -1852,6 +1865,7 @@ private:
 
         req->trace.route = "conversational";
         req->trace.reused = tokens.size() - prefill_tokens.size();
+        charge(*req, req->started_awake);
         activate_slot(slot_id, req, std::move(tokens), first_token);
     }
 
@@ -1912,10 +1926,13 @@ private:
         const int id = prefill_pick(cands);
         Slot& slot = slots_[id];
         bool done = false;
+        const auto chunk_start = config_.awake_clock();
         try {
             done = slot.pf->job->step();
             slot.pf->chunks++;
+            charge(*slot.request, chunk_start);
         } catch (const std::exception& e) {
+            charge(*slot.request, chunk_start);
             slot.request->error_message = e.what();
             slot.request->finish_reason = "error";
             log_slot_end(slot, "prefill-error");
@@ -2228,6 +2245,7 @@ private:
             }
         }
 
+        charge(*req, req->started_awake);   // placement, and a monolithic prefill
         if (deferred) {
             park_prefilling(slot_id, std::move(req), std::move(tokens),
                             /*observe_bos=*/warm_text && fork.src < 0 && warm_lcp == 0);
@@ -2306,23 +2324,33 @@ private:
         else stats_.requests_completed++;
     }
 
-    // The request timeout, on the awake clock (see Config::awake_clock).
+    // Charge a request for the scheduler step that began at `since`.
+    void charge(InferenceRequest& req, std::chrono::nanoseconds since) const {
+        req.charged += config_.awake_clock() - since;
+    }
+
+    // The request timeout, over charged time (see Config::request_timeout).
     bool request_timed_out(const InferenceRequest& req) const {
-        return config_.awake_clock() - req.started_awake > config_.request_timeout;
+        return req.charged > config_.request_timeout;
     }
 
     // DEBUG: one line at every generation-end boundary, naming the reason and
-    // the numbers that tell them apart — awake≈timeout ⇒ timed out (elapsed
-    // is wall time and runs past awake by however long the machine slept);
+    // the numbers that tell them apart — charged≈timeout ⇒ timed out (awake is
+    // the time on a slot and runs past charged by the time spent waiting on
+    // other slots; elapsed is wall time and runs past awake by however long the
+    // machine slept);
     // gen==max_tokens ⇒ length; reason="stop" mid-sentence ⇒ an EOS/stop-seq
     // hit. If the server dies WITHOUT printing this first, the decode path threw.
     void log_slot_end(const Slot& slot, const char* where) {
         const auto& req = *slot.request;
         const double elapsed_s = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - req.started_at).count();
-        // The timeout's own measure: elapsed minus any time the machine slept.
+        // elapsed minus any time the machine slept.
         const double awake_s = std::chrono::duration<double>(
             config_.awake_clock() - req.started_awake).count();
+        // The timeout's own measure.
+        const double charged_s =
+            std::chrono::duration<double>(req.charged).count();
         std::cout << "[server-stop] slot=" << slot.slot_id
                   << " reason=" << req.finish_reason
                   << " where=" << where
@@ -2330,6 +2358,7 @@ private:
                   << " max_tokens=" << req.max_tokens
                   << " elapsed=" << elapsed_s << "s"
                   << " awake=" << awake_s << "s"
+                  << " charged=" << charged_s << "s"
                   << " timeout=" << config_.request_timeout.count() << "s"
                   << std::endl;
         write_token_log(slot);
@@ -2502,12 +2531,16 @@ private:
         // That is deliberate and honest: every client gets a clear error until the
         // process is restarted, instead of one wrong answer followed by more.
         std::vector<int> next_tokens;
+        // Every slot of the batch takes part in the step and is charged all of
+        // it (not 1/n): a request's budget does not grow with its neighbours.
+        const auto step_start = config_.awake_clock();
         try {
             next_tokens = batched_decode_(batch_tokens, batch_slot_ids);
         } catch (const std::exception& e) {
             for (int slot_id : batch_slot_ids) {
                 auto& slot = slots_[slot_id];
                 if (slot.request) {
+                    charge(*slot.request, step_start);
                     slot.request->error_message = e.what();
                     slot.request->finish_reason = "error";
                     log_slot_end(slot, "decode-error");
@@ -2522,6 +2555,9 @@ private:
             refresh_active_stat();
             return;
         }
+
+        const auto step_time = config_.awake_clock() - step_start;
+        for (int slot_id : batch_slot_ids) slots_[slot_id].request->charged += step_time;
 
         // Process results
         std::vector<int> slots_to_remove;
@@ -2620,9 +2656,13 @@ private:
             active_slot_ids_.erase(slot_id);
             refresh_active_stat();
         };
+        const auto step_start = config_.awake_clock();
         try {
-            if (!copy_speculate_(slot_id, prompt_tokens, generated_tokens, emit)) return false;
+            const bool stepped = copy_speculate_(slot_id, prompt_tokens, generated_tokens, emit);
+            charge(*slot.request, step_start);
+            if (!stepped) return false;
         } catch (const std::exception& e) {
+            charge(*slot.request, step_start);
             // Same fail-loud contract as the batched path's compute failure.
             slot.request->error_message = e.what();
             slot.request->finish_reason = "error";
@@ -2684,10 +2724,13 @@ private:
             slot.context_tokens.end());
 
         SpeculativeStepResult result;
+        const auto step_start = config_.awake_clock();
         try {
             result = speculative_decode_(slot_id, slot.last_token,
                                          prompt_tokens, generated_tokens);
+            charge(*slot.request, step_start);
         } catch (const std::exception& e) {
+            charge(*slot.request, step_start);
             // Same fail-loud contract as the batched path's compute failure:
             // this slot's request gets a named error, the slot is released.
             slot.request->error_message = e.what();

@@ -125,6 +125,8 @@ TEST(ToolRequest, NamesAToolChoiceViolation) {
     req.choice = ToolChoice::Required;
     EXPECT_EQ(tool_choice_violation(none_called, req, "length"),
               "tool_calls: expected a call (tool_choice is \"required\"), actual: none (the reply hit max_tokens)");
+    EXPECT_EQ(tool_choice_violation(none_called, req, "timeout"),
+              "tool_calls: expected a call (tool_choice is \"required\"), actual: none (the reply hit the request timeout)");
     req.choice = ToolChoice::Named;
     req.named = "get_time";
     EXPECT_EQ(tool_choice_violation(called, req, "stop"),

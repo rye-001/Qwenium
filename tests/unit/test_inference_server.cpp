@@ -464,14 +464,22 @@ TEST(StopInFlight, SubmitAfterStopIsRefusedWithAReason) {
     EXPECT_EQ(late->error_status, 503);
 }
 
-// The chat route reports this reason as is (it used to flatten it to "stop",
-// so a timed-out answer looked complete).
+// The internal reason is "timeout" (log, trace, stats); a client sees "length"
+// (RepetitionRule.ClientsSeeLength...).
 TEST(StopInFlight, TimeoutEndsTheRequestWithReasonTimeout) {
+    std::atomic<int64_t> awake_ns{0};
     InferenceServer::Config c;
     c.max_slots = 1;
     c.request_timeout = std::chrono::seconds(1);
+    c.awake_clock = [&awake_ns] { return std::chrono::nanoseconds(awake_ns.load()); };
     InferenceServer s(c);
     wire_endless_decoder(s);
+    // Only decode steps are charged, so each one costs 1 ms of the fake clock.
+    auto n = std::make_shared<std::atomic<uint64_t>>(0);
+    s.set_batched_decode([n, &awake_ns](const std::vector<int32_t>& t, const std::vector<int>&) {
+        awake_ns += 1'000'000;
+        return std::vector<int>(t.size(), aperiodic_token(n->fetch_add(1)));
+    });
     std::thread loop([&s] { s.run(); });
 
     auto r = endless_request();
@@ -913,9 +921,10 @@ TEST(RepetitionRule, ThePromptIsNeverCounted) {
         concat(prompt, repeat_block(37, 56)), prompt.size()));
 }
 
-TEST(RepetitionRule, ClientsSeeLengthAndNothingElseChanges) {
+TEST(RepetitionRule, ClientsSeeLengthForACutReplyAndNothingElseChanges) {
     EXPECT_EQ(qinf::client_finish_reason("repetition"), "length");
-    for (const char* r : {"stop", "length", "timeout", "cancelled", "error"})
+    EXPECT_EQ(qinf::client_finish_reason("timeout"), "length");
+    for (const char* r : {"stop", "length", "cancelled", "error"})
         EXPECT_EQ(qinf::client_finish_reason(r), r);
 }
 
@@ -1145,7 +1154,9 @@ TEST(AwakeTimeout, WallTimePassingWhileTheMachineSleepsDoesNotTimeOutTheRequest)
     InferenceServer s(c);
     wire_endless_decoder(s);
     auto n = std::make_shared<std::atomic<uint64_t>>(0);
-    s.set_batched_decode([n](const std::vector<int32_t>& t, const std::vector<int>&) {
+    std::atomic<bool> past_the_limit{false};
+    s.set_batched_decode([n, &awake_ns, &past_the_limit](const std::vector<int32_t>& t, const std::vector<int>&) {
+        if (past_the_limit) awake_ns = 1'500'000'000;   // inside a step: only steps are charged
         std::this_thread::sleep_for(std::chrono::milliseconds(1));  // a slow decoder keeps the queue small
         return std::vector<int>(t.size(), aperiodic_token(n->fetch_add(1)));
     });
@@ -1160,7 +1171,7 @@ TEST(AwakeTimeout, WallTimePassingWhileTheMachineSleepsDoesNotTimeOutTheRequest)
     EXPECT_EQ(s.stats().active_slots.load(), 1u);
 
     // Awake time now passes the limit: the request times out.
-    awake_ns = 1'500'000'000;
+    past_the_limit = true;
     while (r->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {}
     s.stop();
     loop.join();
@@ -1220,6 +1231,35 @@ TEST(AwakeTimeout, TheSpeculativePathReadsTheAwakeClockToo) {
     run_one(s, r);
 
     EXPECT_EQ(r->finish_reason, "timeout");
+    EXPECT_EQ(s.stats().requests_timed_out.load(), 1u);
+}
+
+// Copy speculation (--speculative suffix on Qwen4) is a third decode path: its
+// steps are charged too, or a lone request on it would never time out.
+TEST(AwakeTimeout, TheCopySpeculationPathIsChargedToo) {
+    std::atomic<int64_t> awake_ns{0};
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    c.request_timeout = std::chrono::seconds(60);
+    c.repetition_guard = false;  // the fake stream loops; this test is about the clock
+    c.awake_clock = [&awake_ns] { return std::chrono::nanoseconds(awake_ns.load()); };
+    InferenceServer s(c);
+    wire_endless_decoder(s);
+    auto position = std::make_shared<std::atomic<uint64_t>>(0);
+    s.set_copy_speculate([&awake_ns, position](int, const std::vector<int32_t>&, const std::vector<int32_t>&,
+                                               const std::function<bool(int32_t)>& emit) {
+        awake_ns += 10'000'000;   // the batched decoder of this fake costs nothing
+        for (int j = 0; j < 4; ++j)
+            if (!emit(aperiodic_token(position->fetch_add(1)))) break;
+        return true;
+    });
+    auto r = endless_request();
+    r->max_tokens = 100000;
+    run_one(s, r);
+
+    EXPECT_EQ(r->finish_reason, "timeout");
+    EXPECT_GT(r->completion_tokens, 20000);
+    EXPECT_LT(r->completion_tokens, 28000);
     EXPECT_EQ(s.stats().requests_timed_out.load(), 1u);
 }
 
@@ -2366,4 +2406,135 @@ TEST(PrefillInterleave, TheCheckpointSetIsCommittedWhenTheJobEnds) {
     EXPECT_EQ(e.drops, (std::vector<std::pair<int, size_t>>{{0, 32768}, {0, 39996}}));
     EXPECT_NE(out.find("HIT slot=0: reused 16384 tokens (rewound to its periodic checkpoint)"),
               std::string::npos) << out;
+}
+
+// ── The request timeout charges the steps a request takes part in ───────────
+// (2026-12-13: two 60-80 K prefills starved two decoding requests past 300 s.)
+
+namespace {
+
+InferenceServer::Config charged_config(std::atomic<long long>& awake_ns) {
+    auto c = interleave_config();
+    c.request_timeout = std::chrono::seconds(5);
+    c.awake_clock = [&awake_ns] { return std::chrono::nanoseconds(awake_ns.load()); };
+    return c;
+}
+
+// The interleave engine with a decode step that costs `ns` of awake time.
+void wire_timed_decode(InferenceServer& s, InterleaveEngine& e,
+                       std::atomic<long long>& awake_ns, long long ns) {
+    wire_interleave_engine(s, e);
+    s.set_batched_decode([&e, &awake_ns, ns](const std::vector<int32_t>& t, const std::vector<int>&) {
+        awake_ns += ns;
+        std::vector<int> out(t.size());
+        for (auto& o : out) o = aperiodic_token(e.n.fetch_add(1));
+        return out;
+    });
+}
+
+void run_to_end(InferenceServer& s, std::vector<std::shared_ptr<qinf::InferenceRequest>> rs) {
+    for (auto& r : rs) ASSERT_TRUE(s.submit(r));
+    std::thread loop([&s] { s.run(); });
+    for (auto& r : rs) drain(r);
+    s.stop();
+    loop.join();
+}
+
+}  // namespace
+
+TEST(ChargedTimeout, ADecodeStarvedByAnotherSlotsPrefillIsNotTimedOut) {
+    std::atomic<long long> awake_ns{0};
+    InferenceServer s(charged_config(awake_ns));
+    InterleaveEngine e;
+    wire_timed_decode(s, e, awake_ns, 100'000'000);               // 0.1 s per decode step
+    e.prompts["S"] = seq_from(10, 100);
+    e.prompts["L"] = seq_from(1000, 40000);
+    e.hooks[1] = [&awake_ns](size_t) { awake_ns += 2'000'000'000LL; };   // L: 2 s per chunk
+    auto small = prompt_request("S", 30);
+    auto large = prompt_request("L", 8);
+    testing::internal::CaptureStdout();
+    run_to_end(s, {small, large});
+    const std::string out = testing::internal::GetCapturedStdout();
+
+    // S lived through 6 s of L's chunks on a 5 s limit and ran to its end; L,
+    // whose own chunks passed the limit, did not.
+    EXPECT_EQ(small->finish_reason, "length") << out;
+    EXPECT_EQ(small->completion_tokens, 30);
+    EXPECT_EQ(large->finish_reason, "timeout") << out;
+    EXPECT_EQ(s.stats().requests_timed_out.load(), 1u);
+    EXPECT_GT(awake_ns.load(), 8'000'000'000LL);
+    EXPECT_NE(out.find(" charged="), std::string::npos) << out;
+    EXPECT_NE(out.find(" awake="), std::string::npos) << out;
+}
+
+TEST(ChargedTimeout, OwnPrefillChunksAndOwnDecodeStepsAddUp) {
+    std::atomic<long long> awake_ns{0};
+    InferenceServer s(charged_config(awake_ns));
+    InterleaveEngine e;
+    wire_timed_decode(s, e, awake_ns, 1'000'000'000);             // 1 s per decode step
+    e.prompts["L"] = seq_from(10, 4000);                          // 2 chunks
+    e.hooks[0] = [&awake_ns](size_t) { awake_ns += 2'000'000'000LL; };
+    auto r = prompt_request("L", 100);
+    run_to_end(s, {r});
+
+    // 4 s of chunks, then the second decode step is the sixth second.
+    EXPECT_EQ(r->finish_reason, "timeout");
+    EXPECT_EQ(r->completion_tokens, 2);
+    EXPECT_EQ(r->charged, std::chrono::seconds(6));
+}
+
+TEST(ChargedTimeout, AMonolithicPrefillIsCharged) {
+    std::atomic<long long> awake_ns{0};
+    auto c = charged_config(awake_ns);
+    c.prefill_interleave = false;
+    InferenceServer s(c);
+    InterleaveEngine e;
+    wire_timed_decode(s, e, awake_ns, 0);
+    s.set_prefill([&awake_ns](int, const std::vector<int32_t>&, int) {
+        awake_ns += 6'000'000'000LL;
+        return 7;
+    });
+    e.prompts["L"] = seq_from(10, 100);
+    auto r = prompt_request("L", 100);
+    run_to_end(s, {r});
+
+    EXPECT_EQ(r->finish_reason, "timeout");
+    EXPECT_EQ(r->completion_tokens, 1);   // the prefill's own token
+}
+
+TEST(ChargedTimeout, EachSlotOfABatchIsChargedTheWholeStep) {
+    std::atomic<long long> awake_ns{0};
+    auto c = charged_config(awake_ns);
+    c.prefill_interleave = false;   // both slots decode from the first step
+    InferenceServer s(c);
+    InterleaveEngine e;
+    wire_timed_decode(s, e, awake_ns, 1'000'000'000);
+    e.prompts["A"] = seq_from(10, 100);
+    e.prompts["B"] = seq_from(1000, 100);
+    auto a = prompt_request("A", 100);
+    auto b = prompt_request("B", 100);
+    run_to_end(s, {a, b});
+
+    EXPECT_EQ(a->finish_reason, "timeout");
+    EXPECT_EQ(b->finish_reason, "timeout");
+    // Not 5 s shared between them: each had its own 5 s of steps.
+    EXPECT_LE(awake_ns.load(), 8'000'000'000LL);
+}
+
+TEST(ChargedTimeout, WaitingInTheQueueIsFree) {
+    std::atomic<long long> awake_ns{0};
+    auto c = charged_config(awake_ns);
+    c.max_slots = 1;
+    InferenceServer s(c);
+    InterleaveEngine e;
+    wire_timed_decode(s, e, awake_ns, 1'000'000'000);
+    e.prompts["A"] = seq_from(10, 100);
+    e.prompts["B"] = seq_from(1000, 100);
+    auto a = prompt_request("A", 5);   // 4 decode steps
+    auto b = prompt_request("B", 5);
+    run_to_end(s, {a, b});
+
+    EXPECT_EQ(a->finish_reason, "length");
+    EXPECT_EQ(b->finish_reason, "length");
+    EXPECT_EQ(b->charged, std::chrono::seconds(4));
 }

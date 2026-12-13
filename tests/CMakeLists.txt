@@ -342,6 +342,15 @@ target_link_libraries(tool-stream-tests PRIVATE qinf-server GTest::gtest_main)
 target_compile_features(tool-stream-tests PRIVATE cxx_std_17)
 gtest_discover_tests(tool-stream-tests)
 
+# How an ended reply reaches the client (server/reply_end.h): the
+# /v1/completions stream's finish_reason, the cut-off note.
+add_executable(reply-end-tests
+    unit/test_reply_end.cpp
+)
+target_link_libraries(reply-end-tests PRIVATE qinf-server GTest::gtest_main)
+target_compile_features(reply-end-tests PRIVATE cxx_std_17)
+gtest_discover_tests(reply-end-tests)
+
 # Chat-request tool fields refused by name (docs/plan-tool-calling.md P0).
 add_executable(tool-request-tests
     unit/test_tool_request.cpp

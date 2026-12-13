@@ -43,6 +43,7 @@
 #include "embedding_service.h"
 #include "tool_request.h"
 #include "tool_stream.h"
+#include "reply_end.h"
 #include "loader/tool_format.h"
 // Text prefix cache (server §1 decision A follow-on): the shipped, transparent,
 // content-keyed L2 PrefixLibrary wired into the TEXT prefill path — a recurring
@@ -1817,9 +1818,11 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                             // The reply's size, not its text (it carries the client's content).
                             std::cout << "[server-response] completion_tokens=" << inf_req->completion_tokens
                                       << " chars=" << inf_req->output_text.size() << std::endl;
-                            // Send final event
-                            std::string done_event = "data: [DONE]\n\n";
-                            sink.write(done_event.c_str(), done_event.size());
+                            // finish_reason (or the named error), then [DONE]
+                            const std::string tail = qinf::server::completion_stream_tail(
+                                qinf::client_finish_reason(inf_req->finish_reason),
+                                inf_req->error_message, inf_req->error_status);
+                            sink.write(tail.c_str(), tail.size());
                             sink.done();
                             return false;  // Stop
                         }
@@ -2247,11 +2250,11 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                                 try {
                                     reply = tool_stream->finish(inf_req->output_text, rest);
                                 } catch (const qinf::tools::ToolCallError& e) {
-                                    why = e.what();
+                                    why = e.what() + qinf::server::cut_reply_note(inf_req->finish_reason);
                                 }
                                 if (why.empty())
                                     why = qinf::server::tool_choice_violation(reply, *stream_tools,
-                                                                              qinf::client_finish_reason(inf_req->finish_reason));
+                                                                              inf_req->finish_reason);
                                 if (!why.empty()) {
                                     json err = {{"error", {
                                         {"message", "tool call: " + why},
@@ -2373,12 +2376,12 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                 try {
                     reply = integration.tool_format()->parse(inf_req->output_text, tool_req->chat);
                 } catch (const qinf::tools::ToolCallError& e) {
-                    bad_gateway(std::string("tool call: ") + e.what());
+                    bad_gateway(std::string("tool call: ") + e.what() +
+                                qinf::server::cut_reply_note(inf_req->finish_reason));
                     return;
                 }
                 const std::string violation =
-                    qinf::server::tool_choice_violation(reply, *tool_req,
-                                                        qinf::client_finish_reason(inf_req->finish_reason));
+                    qinf::server::tool_choice_violation(reply, *tool_req, inf_req->finish_reason);
                 if (!violation.empty()) {
                     bad_gateway("tool call: " + violation);
                     return;

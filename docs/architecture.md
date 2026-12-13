@@ -356,7 +356,7 @@ Every directory in `src/` is concept-named; each module's unit test lives at
 | `src/engine/` | The loaded model, and the orchestration of one step over it | `model` (owns weights/backend/scheduler; the load path), `decode_plan`/`decode_step` (batched decode orchestration), `decode_graph_cache` (opt-in persistent decode graph — reuse one built+allocated graph across steps on a dedicated scheduler while {slot set, the recipe's `decode_shape_key`, arena generation} hold, §5), `multimodal_prefill`, `readout` (one prefill or decode step with what a client reads back — taps, logits, MoE routing — every override scoped to the call; the client seam, §6), `worst_case_reserve` (size the scheduler once for the deepest decode batch and the largest prefill — one copy for every server; `reserve_worst_decode` / `reserve_decode_headroom` are its decode half, used for the persistent graph's dedicated scheduler), `embed` (one embedding: frame BOS/EOS, run an `IEmbeddingOutput` recipe, pool, L2-normalise; an `EmbedInput` can carry one image span armed through Seam B — §6), `graph_compute` (the one place a compute status is checked — fail-loud on backend failure) |
 | `src/vision/` | Image → soft tokens (§7) | `i_vision_encoder` (Seam A), `siglip_encoder` (Gemma 3, 27-layer ViT), `gemma4uv_encoder` (Gemma 4, blockless), `qwen3vl_encoder` (Qwen 3.5 family, ViT + 2×2 merger, in-ViT M-RoPE), `gemma4v_encoder` (EmbeddingGemma-2's ViT: Gemma blocks, 2-D learned positions + 2-D RoPE, 3×3 pool), `vision_profile` (projector → encoder+recipe dispatch), `image_preprocess` (preprocessing recipes; a `resample` parameter: align-corners bilinear by default, Pillow bicubic for gemma4v), `vision_loader` (4 projectors: `gemma3`, `gemma4uv`, `gemma4v` — vision tensors only, its audio tower is never loaded — and `qwen3vl_merger`), `vision_model`, `bitmap` |
 | `src/session/` | Persisting and reusing session state | The **format**: `snapshot_io`, `session_manifest`, `compat_header`, `section_ids` — versioned, sectioned, fail-loud on mismatch (built as `qinf-session`, deliberately dependency-free so it unit-tests in isolation). The **services** on top of it: `slot_snapshot` (extract/restore a slot), `prefix_library` (disk warm-KV blobs, hash-keyed, version-gated), `image_embedding_cache` + `persistent_image_embedding_store`. The services that need `models/`/`graph_inputs/` build into `qinf-engine` or `qinf-snapshot` rather than into `qinf-session` — directory is the concept, target is the layering (see `session/CMakeLists.txt`). As of 2026-08-30 every one of them has exactly one home: `image_embedding_cache` is pure std so it joined `qinf-session`; `slot_snapshot` needs the model, so it is `qinf-snapshot`. |
-| `src/server/` | HTTP serving (§6) | `inference_server.h` (slots, queues, batching, warm paths — the engine-agnostic core), `slot_checkpoints.h` (the per-slot recurrent-checkpoint set: placement, cap, eviction — pure, 2026-12-11), `prefill_plan.h` (the engine-call list of one text prefill, for interleaved prefill — pure, 2026-12-11), `http_server.cpp` (endpoints, SSE, OpenAI mapping), `server_vision` (image input on chat; its accessors also serve the lens server's image verdict), `embedding_service` (`/v1/embeddings` under `--embed`, §6), `image_data_uri` and `tool_request` (both in `qinf-server`. `image_data_uri` was the library's only source after the lens and the image verdict moved to qemmi-lens-server on 2026-10-03. `tool_request` holds the chat request's tool contract: tool requests parsed into a `ToolChat`, every unserved field refused by name, the reply message and the tool_choice check, §6; `tool_stream` (2026-12-06) streams a tool reply: reasoning and content live, calls whole after the parse, §6) |
+| `src/server/` | HTTP serving (§6) | `inference_server.h` (slots, queues, batching, warm paths — the engine-agnostic core), `slot_checkpoints.h` (the per-slot recurrent-checkpoint set: placement, cap, eviction — pure, 2026-12-11), `prefill_plan.h` (the engine-call list of one text prefill, for interleaved prefill — pure, 2026-12-11), `http_server.cpp` (endpoints, SSE, OpenAI mapping), `server_vision` (image input on chat; its accessors also serve the lens server's image verdict), `embedding_service` (`/v1/embeddings` under `--embed`, §6), `image_data_uri` and `tool_request` (both in `qinf-server`. `image_data_uri` was the library's only source after the lens and the image verdict moved to qemmi-lens-server on 2026-10-03. `tool_request` holds the chat request's tool contract: tool requests parsed into a `ToolChat`, every unserved field refused by name, the reply message and the tool_choice check, §6; `tool_stream` (2026-12-06) streams a tool reply: reasoning and content live, calls whole after the parse, §6), `reply_end.h` (how an ended reply is told to the client: the `/v1/completions` stream tail and the cut-off note — pure, 2026-12-13) |
 | `src/image/` | Host-side image pipeline (IO, not encoding) | `image_loader` (decode/resample/normalize → `Bitmap`; the encoder is content-blind, and the preprocessing *recipe* it applies lives in `vision/image_preprocess`), `image_prompt` (token-level marker expansion → the soft-token span). Both front ends consume these, which is why they are not in `cli/`. |
 | `src/cli/` | Terminal front end | `main` (flag parsing, wiring), `chat`/`complete`, `session_mode`, `speculative-bridge` |
 | `src/qinf_error.h` | The fail-loud error contract: errors name the slot/parameter, expected, then actual | `QINF_ASSERT`. The format is the rule, not the macro — most errors are written by hand, e.g. `assign_tensor_pointers`' `require()` |
@@ -746,7 +746,8 @@ unit-testable with fake engines. The two speculative callbacks
 new to this seam — see below.
 
 Production edges, all converging on the same slot-release path: full queue →
-503; cooperative cancellation checked once per decode step or prefill chunk; per-request timeout;
+503; cooperative cancellation checked once per decode step or prefill chunk; per-request timeout
+over the time the request is charged (below);
 fail-loud rejection of oversized prompts; on stop (SIGTERM / SIGINT) every
 in-flight and queued request ends with a 503 "server is shutting down", and a
 submit after stop is refused the same way. The port is bound before the model
@@ -799,15 +800,49 @@ timed_out + repetition + failed). The client sees `finish_reason: "length"`
 `http_server.cpp`): the answer was cut off. Tokens already streamed stay
 streamed. The slot's KV is released like any other finish.
 
-**The request timeout counts awake time.** `std::chrono::steady_clock` keeps
-counting through system sleep on macOS, so a lid closed for >300 s timed out
-every request in flight at the next dark wake (four requests with `elapsed`
-920–1093 s on 2026-12-09). The timeout check reads
-`Config::awake_clock` instead (default `awake_clock_now()`:
-`CLOCK_UPTIME_RAW` on macOS, `CLOCK_MONOTONIC` on Linux — both stop while
-asleep), against `InferenceRequest::started_awake`. `steady_clock` stays for
-the trace's millisecond fields and `[server-stop] elapsed=`; the line also
-prints `awake=`, the figure the timeout used.
+**The request timeout charges the steps a request takes part in (300 s;
+2026-12-13).** `InferenceRequest::charged` is added up by the inference thread,
+and `request_timed_out` is `charged > Config::request_timeout`. Charged:
+placing the request on a slot (restore, fork copy, and the whole of a
+monolithic prefill: image, `--conversational`, `--prefix-cache`,
+`--speculative`; not Qwen4's copy speculation, which interleaves), its own
+prefill chunks, and every decode step it is in (batched, speculative or copy
+speculation). Not
+charged: the queue, other slots' prefill chunks and monolithic prefills, and
+the loop's bookkeeping. Before this, the timeout measured the age on the slot,
+and two cold prefills (81 K and 61.5 K tokens) cut two decoding requests at
+1,427 and 917 tokens that had had little of the GPU (2026-12-12).
+- A batched decode step is charged **in full to each slot in it**, not 1/n: a
+  step's cost grows with the batch, so neighbours still spend some of a
+  request's budget (bounded by `max_slots`), but a runaway generation is not
+  given n times longer for having company.
+- **There is no wall-clock bound.** Every admitted request is cut after 300 s
+  of its own steps, so slots turn over and the FIFO queue drains. The one wait
+  without a bound is a long prefill behind a continuing stream of shorter ones
+  (shortest-remaining-first, above). And a streaming client that gave up is
+  noticed only at the next write, so a queued or prefilling request can run on
+  for nobody, up to its own 300 s.
+- The clock is `Config::awake_clock` (default `awake_clock_now()`:
+  `CLOCK_UPTIME_RAW` on macOS, `CLOCK_MONOTONIC` on Linux — both stop while
+  asleep). `std::chrono::steady_clock` keeps counting through system sleep on
+  macOS, so a lid closed for >300 s used to time out every request in flight
+  (four with `elapsed` 920–1093 s on 2026-12-09).
+- `[server-stop]` prints `elapsed=` (wall), `awake=` (on a slot, asleep time
+  excluded) and `charged=` (what the timeout used).
+
+**How a timeout reaches the client.** `finish_reason: "length"` on both
+completion routes, streamed or not; a timeout during prefill is a 200 with
+empty text and that reason (`client_finish_reason`; the log, the trace and the
+stats keep `timeout`). The client has to know the word: Qwen Code 0.29.9 maps
+an unknown reason to `UNSPECIFIED` and takes the cut reply as complete, while on
+`"length"` it says the reply was truncated and continues it. This reverses the
+2026-11-19 choice to send `"timeout"`. A streamed `/v1/completions` ends with a chunk
+carrying `finish_reason` (and a failed one with an `error` event) before
+`[DONE]` (`server/reply_end.h`; until 2026-12-13 it sent neither, so a cut
+reply looked complete). A tool reply cut **after** a complete call still
+reports `"tool_calls"`; one cut inside a call is the 502 / `tool_call_error`
+below, whose message ends "(the reply hit the request timeout)", the one place a
+client still sees which limit cut it.
 
 **Warm paths.** Prefill is the dominant repeated cost in this workload, so the
 server has three opt-in, mutually-layered KV-reuse mechanisms — kept separate
@@ -1063,16 +1098,18 @@ but never yielded. Now the prefill is a resumable **job**:
   engine failure in a chunk ends the request with a named error (`failed`).
   The checkpoint plan of part A (§ Checkpoint set) is committed when the job
   ends (`finish_prefill`), as the monolithic path does after its call. The
-  request timeout now also covers the prefill (it used to be checked only from
-  the first decode step), and the trace's `prefill_ms` includes the time spent
-  waiting behind other slots' chunks and decode steps.
+  request timeout covers the prefill's own chunks; waiting behind other slots'
+  chunks and decode steps is not charged to it (below), though the trace's
+  `prefill_ms` includes that wait.
 - *Scope.* Text prefill on the chat and completions routes: cold, warm
   suffix, rewind to a checkpoint, fork, and the stateless path without
   `--chat-prefix-cache`. **Not interleaved** (one piece, as before): image
   prefill, `--conversational`, the system-prefix disk cache
-  (`--prefix-cache`), and everything under `--speculative` (its decode step
-  engages only with exactly one active slot and drives its own engine calls;
-  the startup line says so). A recipe that does not chunk
+  (`--prefix-cache`), and everything under the verify/rewind `--speculative`
+  loop (its decode step engages only with exactly one active slot and drives its
+  own engine calls; the startup line says so). Copy speculation
+  (`--speculative suffix` on a recipe with verify/commit, Qwen4, §5) does
+  interleave: its step leaves the slot settled. A recipe that does not chunk
   (`supports_chunked_prefill()` false: the Gemma recipes today) has one step
   per span, so it gains nothing but is served correctly.
 - *Policy.* A chunk of 2048 tokens takes about 2 s on Qwen4 (860 tok/s); a
@@ -1262,13 +1299,15 @@ since 2026-12-06, below).
   - Each call gets an id `call_<24 hex>` and `arguments` as a JSON string.
   - `finish_reason` is `"tool_calls"` when there are calls.
   - Otherwise `finish_reason` is the engine's own reason, as on `/v1/completions`:
-    `"stop"`, `"length"` or `"timeout"` (outside OpenAI's enum on purpose; a
-    timed-out answer is cut off, not complete). A request the runaway guard
-    ended (internal reason `repetition`) is reported as `"length"`.
+    `"stop"` or `"length"`. A request the request timeout or the runaway guard
+    ended (internal reasons `timeout`, `repetition`) is reported as `"length"`:
+    the answer is cut off, not complete (why, in *How a timeout reaches the
+    client* above).
   - Output that does not parse as the format, a call that breaks the
     checked schema subset, or a call under `none` gives **502**
     `{error, raw_output, finish_reason, usage}`. It is never returned as an
-    answer.
+    answer. On a cut reply `error` says so ("hit max_tokens" / "hit the
+    request timeout" / "stopped for repeating itself").
 - **Gates:**
   - `tool-request-tests`;
   - `tool-format-tests`: G1 render, G2 parse round trip, and G4 grammar
@@ -1440,7 +1479,7 @@ the byte-identical-with-speculation-off gate holds structurally, not by
 convention.
 
 Cancellation and the per-request timeout are still checked **once per decode
-step**, unchanged from the batched path — but a speculative step can now
+step** (a speculative step is charged to its one slot), unchanged from the batched path — but a speculative step can now
 discard up to `draft_width` already-computed, undelivered tokens on a
 cancel/timeout instead of at most one. The compute already happened either
 way (the batched path also discards one computed-but-undelivered token on
