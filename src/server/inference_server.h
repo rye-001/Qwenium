@@ -292,6 +292,11 @@ struct PrefillJob {
     // Prompt tokens the remaining steps still feed (the scheduler runs the job
     // with the fewest left first).
     virtual size_t remaining_tokens() const = 0;
+    // BOS-free prompt tokens the slot's state holds after the steps run so far,
+    // the reused prefix it started from included. Between two steps every state
+    // of the slot (KV, recurrent, host-side) is that of exactly these tokens:
+    // the next step continues from them, so a later request can too.
+    virtual size_t resident_tokens() const = 0;
 };
 
 // What a slot remembers while its prefill is in flight.
@@ -1886,9 +1891,55 @@ private:
         refresh_active_stat();
     }
 
-    // Release a slot whose prefill ended without a first token (cancelled, timed
-    // out, failed): its KV is half-written and its checkpoints describe a stream
-    // that is gone, so it is cleared like a failed prefill's.
+    // End a cancelled or timed-out prefill. A warm-text request keeps what its
+    // finished steps fed: the slot becomes an idle warm slot holding that part
+    // of the prompt and the checkpoints saved inside it, so a resend prefills
+    // only the rest. Everything else (cache off, or nothing fed) is cleared.
+    void end_prefill_early(int slot_id) {
+        Slot& slot = slots_[slot_id];
+        const size_t have = keepable_prefill_tokens(slot_id);
+        if (have == 0) {
+            abort_prefill(slot_id);
+            return;
+        }
+        if (slot.pf->plan_valid) commit_plan(slot_id, slot.pf->plan, slot.pf->job->saved_at());
+        for (size_t pos : slot_ckpt::trim_above(slot_ckpts_[slot_id], have))
+            drop_checkpoint_at(slot_id, pos);
+        slot_resident_tokens_[slot_id].assign(
+            slot.context_tokens.begin(), slot.context_tokens.begin() + static_cast<long>(have));
+        slot_keep_score_[slot_id] = eviction_clock_ + have;   // as release_slot_kv
+        std::cout << "[chat-cache] KEPT slot=" << slot_id << ": " << have << " of "
+                  << slot.context_tokens.size() << " prompt tokens after a "
+                  << slot.request->finish_reason << " prefill" << std::endl;
+        prefilling_ids_.erase(slot_id);
+        slot.reset();
+        refresh_active_stat();
+    }
+
+    // How many prompt tokens a stopped prefill may leave resident; 0 = none,
+    // clear the slot.
+    size_t keepable_prefill_tokens(int slot_id) {
+        const Slot& slot = slots_[slot_id];
+        if (!is_warm_text_request(*slot.request) || !get_cache_pos_) return 0;
+        const size_t have = slot.pf->job->resident_tokens();
+        if (have == 0 || have > slot.context_tokens.size()) return 0;
+        // The warm path appends at get_cache_pos == bos + resident: check it
+        // here, a slot off by one would corrupt the next reply.
+        const int pos = get_cache_pos_(slot_id);
+        const int bos = kv_bos_count_ >= 0 ? kv_bos_count_
+                                           : (slot.pf->observe_bos ? pos - static_cast<int>(have) : 0);
+        if (bos < 0 || bos > 1 || pos != bos + static_cast<int>(have)) {
+            std::cerr << "[chat-cache] error: slot " << slot_id
+                      << ": kept prefill: KV position expected " << std::max(bos, 0) + static_cast<int>(have)
+                      << ", actual " << pos << "; slot cleared" << std::endl;
+            return 0;
+        }
+        kv_bos_count_ = bos;
+        return have;
+    }
+
+    // Release a slot whose prefill FAILED: the engine stopped mid-compute, so
+    // nothing in it can be trusted. Also the path for a stop that keeps nothing.
     void abort_prefill(int slot_id) {
         if (clear_slot_) clear_slot_(slot_id);
         slot_resident_tokens_[slot_id].clear();
@@ -1910,13 +1961,13 @@ private:
                 log_slot_end(slot, "cancelled-prefill");
                 slot.request->token_queue->finish();
                 stats_.requests_cancelled++;
-                abort_prefill(id);
+                end_prefill_early(id);
             } else if (request_timed_out(*slot.request)) {
                 slot.request->finish_reason = "timeout";
                 log_slot_end(slot, "timeout-prefill");
                 slot.request->token_queue->finish();
                 stats_.requests_timed_out++;
-                abort_prefill(id);
+                end_prefill_early(id);
             }
         }
         if (prefilling_ids_.empty()) return;

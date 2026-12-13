@@ -1993,11 +1993,12 @@ struct Timeline {
 };
 
 // A prefill of ceil(n / 2048) chunks; `hook` runs inside each step (chunk k, 1-based).
+// A cut counts as saved once the steps have passed it, as in the real job.
 struct FakeJob final : qinf::PrefillJob {
     FakeJob(Timeline* t, int slot, size_t tokens, std::function<void(size_t)> hook,
-            std::vector<size_t> cuts = {})
+            std::vector<size_t> cuts = {}, size_t base = 0)
         : tl_(t), slot_(slot), tokens_(tokens), chunks_((tokens + 2047) / 2048),
-          hook_(std::move(hook)), cuts_(std::move(cuts)) {}
+          hook_(std::move(hook)), cuts_(std::move(cuts)), base_(base) {}
     bool step() override {
         ++k_;
         tl_->add("P" + std::to_string(slot_) + ":" + std::to_string(k_));
@@ -2005,13 +2006,21 @@ struct FakeJob final : qinf::PrefillJob {
         return k_ >= chunks_;
     }
     int first_token() const override { return 7; }
-    std::vector<size_t> saved_at() const override { return cuts_; }
+    std::vector<size_t> saved_at() const override {
+        if (k_ >= chunks_) return cuts_;
+        std::vector<size_t> out;
+        for (size_t c : cuts_)
+            if (c < resident_tokens()) out.push_back(c);
+        return out;
+    }
     size_t remaining_tokens() const override { return tokens_ - std::min(tokens_, k_ * 2048); }
+    size_t resident_tokens() const override { return base_ + std::min(tokens_, k_ * 2048); }
     Timeline* tl_;
     int slot_;
     size_t tokens_, chunks_, k_ = 0;
     std::function<void(size_t)> hook_;
     std::vector<size_t> cuts_;
+    size_t base_ = 0;
 };
 
 struct InterleaveEngine {
@@ -2537,4 +2546,166 @@ TEST(ChargedTimeout, WaitingInTheQueueIsFree) {
     EXPECT_EQ(a->finish_reason, "length");
     EXPECT_EQ(b->finish_reason, "length");
     EXPECT_EQ(b->charged, std::chrono::seconds(4));
+}
+
+// ── A cancelled or timed-out prefill keeps what its chunks fed ──────────────
+// (2026-12-13: the client resends nearly the same prompt; it should prefill
+// only the rest.) The fake's KV position advances with each chunk, as the
+// engine's does.
+
+namespace {
+
+struct KeepEngine {
+    CkptEngine e;
+    Timeline tl;
+    std::function<void(int slot, size_t chunk)> on_chunk;
+};
+
+void wire_keep_engine(InferenceServer& s, KeepEngine& k, bool advance_position = true) {
+    wire_ckpt_engine(s, k.e, false);
+    s.set_prefill_interleave(
+        [&k, advance_position](int slot, const std::vector<int32_t>& t, int start, size_t base,
+                               const std::vector<size_t>& cuts) {
+            k.e.prefills.push_back({slot, t.size(), start, base, cuts});
+            const size_t n = t.size();
+            return std::unique_ptr<qinf::PrefillJob>(new FakeJob(
+                &k.tl, slot, n,
+                [&k, slot, start, n, advance_position](size_t chunk) {
+                    if (advance_position)
+                        k.e.pos[slot] = start + static_cast<int>(std::min(n, chunk * 2048));
+                    if (k.on_chunk) k.on_chunk(slot, chunk);
+                },
+                cuts, base));
+        });
+}
+
+// Prompt A (40000 tokens, system end 3000, periodic 16384 / 32768) is served
+// and stopped at chunk `at` by `stop`; then `then` is served.
+struct KeptRun {
+    std::shared_ptr<qinf::InferenceRequest> first, second;
+    std::string out;
+};
+
+KeptRun stop_then_resend(InferenceServer& s, KeepEngine& k, const std::string& then, size_t at,
+                         const std::function<void(qinf::InferenceRequest&)>& stop) {
+    KeptRun r;
+    k.e.prompts["A"] = long_prompt(10);
+    r.first = prompt_request("A", 1);
+    k.on_chunk = [&r, &stop, at](int, size_t chunk) {
+        if (chunk == at && r.first->token_queue && !r.second) stop(*r.first);
+    };
+    testing::internal::CaptureStdout();
+    std::thread loop([&s] { s.run(); });
+    EXPECT_TRUE(s.submit(r.first));
+    drain(r.first);
+    r.second = prompt_request(then, 1);
+    EXPECT_TRUE(s.submit(r.second));
+    drain(r.second);
+    s.stop();
+    loop.join();
+    r.out = testing::internal::GetCapturedStdout();
+    return r;
+}
+
+void cancel_it(qinf::InferenceRequest& r) { r.cancelled = true; }
+
+}  // namespace
+
+TEST(KeptPrefill, AResendPrefillsOnlyWhatTheCancelledOneHadNotFed) {
+    InferenceServer s(ckpt_config(8));
+    KeepEngine k;
+    wire_keep_engine(s, k);
+    k.e.prompts["A2"] = long_prompt(10);          // the same prompt again
+    const KeptRun r = stop_then_resend(s, k, "A2", 10, cancel_it);
+
+    EXPECT_EQ(r.first->finish_reason, "cancelled");
+    EXPECT_NE(r.out.find("KEPT slot=0: 20480 of 40000 prompt tokens after a cancelled prefill"),
+              std::string::npos) << r.out;
+    ASSERT_EQ(k.e.prefills.size(), 2u);
+    EXPECT_EQ(k.e.prefills[1].start, 20480);
+    EXPECT_EQ(k.e.prefills[1].n, 40000u - 20480u);
+    // 3000 and 16384 were saved by the stopped job; only what lies ahead is new.
+    EXPECT_EQ(k.e.prefills[1].cuts, (std::vector<size_t>{32768, 39996}));
+    EXPECT_TRUE(k.e.rewinds.empty());
+    EXPECT_EQ(r.second->finish_reason, "length");
+    EXPECT_EQ(s.stats().requests_cancelled.load(), 1u);
+    EXPECT_EQ(s.stats().requests_completed.load(), 1u);
+    EXPECT_EQ(s.stats().requests_failed.load(), 0u);
+}
+
+TEST(KeptPrefill, ACheckpointInsideTheKeptPartServesAResendThatDiverges) {
+    InferenceServer s(ckpt_config(8));
+    KeepEngine k;
+    wire_keep_engine(s, k);
+    k.e.prompts["B"] = concat(long_prompt(10, 18000), seq_from(900000, 1000));
+    const KeptRun r = stop_then_resend(s, k, "B", 10, cancel_it);
+
+    ASSERT_EQ(k.e.rewinds.size(), 1u) << r.out;
+    EXPECT_EQ(k.e.rewinds[0].pos, 16384u);        // the periodic one the stopped job saved
+    ASSERT_EQ(k.e.prefills.size(), 2u);
+    EXPECT_EQ(k.e.prefills[1].start, 16384);
+    EXPECT_EQ(r.second->finish_reason, "length");
+}
+
+TEST(KeptPrefill, ATimedOutPrefillIsKeptToo) {
+    std::atomic<long long> awake_ns{0};
+    auto c = ckpt_config(8);
+    c.request_timeout = std::chrono::seconds(5);
+    c.awake_clock = [&awake_ns] { return std::chrono::nanoseconds(awake_ns.load()); };
+    InferenceServer s(c);
+    KeepEngine k;
+    wire_keep_engine(s, k);
+    k.e.prompts["A2"] = long_prompt(10);
+    k.e.prompts["A"] = long_prompt(10);
+    auto first = prompt_request("A", 1);
+    k.on_chunk = [&awake_ns, &first](int, size_t) {
+        if (first->finish_reason.empty()) awake_ns += 2'000'000'000LL;   // 2 s a chunk
+    };
+    testing::internal::CaptureStdout();
+    std::thread loop([&s] { s.run(); });
+    ASSERT_TRUE(s.submit(first));
+    drain(first);
+    auto second = prompt_request("A2", 1);
+    ASSERT_TRUE(s.submit(second));
+    drain(second);
+    s.stop();
+    loop.join();
+    const std::string out = testing::internal::GetCapturedStdout();
+
+    EXPECT_EQ(first->finish_reason, "timeout");
+    ASSERT_EQ(k.e.prefills.size(), 2u) << out;
+    EXPECT_EQ(k.e.prefills[1].start, 6144);       // three chunks
+    EXPECT_EQ(s.stats().requests_timed_out.load(), 1u);
+}
+
+TEST(KeptPrefill, AnEngineFailureStillClearsAndTheResendIsCold) {
+    InferenceServer s(ckpt_config(8));
+    KeepEngine k;
+    wire_keep_engine(s, k);
+    k.e.prompts["A2"] = long_prompt(10);
+    const KeptRun r = stop_then_resend(s, k, "A2", 10, [](qinf::InferenceRequest&) {
+        throw std::runtime_error("slot 0: compute failed");
+    });
+
+    EXPECT_EQ(r.first->finish_reason, "error");
+    EXPECT_EQ(r.out.find("KEPT"), std::string::npos) << r.out;
+    ASSERT_EQ(k.e.prefills.size(), 2u);
+    EXPECT_EQ(k.e.prefills[1].start, 0);
+    EXPECT_EQ(k.e.prefills[1].n, 40000u);
+}
+
+TEST(KeptPrefill, AKvPositionThatDisagreesClearsTheSlot) {
+    InferenceServer s(ckpt_config(8));
+    KeepEngine k;
+    wire_keep_engine(s, k, /*advance_position=*/false);
+    k.e.prompts["A2"] = long_prompt(10);
+    testing::internal::CaptureStderr();
+    const KeptRun r = stop_then_resend(s, k, "A2", 10, cancel_it);
+    const std::string err = testing::internal::GetCapturedStderr();
+
+    EXPECT_NE(err.find("slot 0: kept prefill: KV position expected 20480, actual 0; slot cleared"),
+              std::string::npos) << err;
+    ASSERT_EQ(k.e.prefills.size(), 2u);
+    EXPECT_EQ(k.e.prefills[1].start, 0);
+    EXPECT_EQ(r.second->finish_reason, "length");
 }

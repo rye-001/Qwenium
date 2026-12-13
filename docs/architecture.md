@@ -1093,14 +1093,36 @@ but never yielded. Now the prefill is a resumable **job**:
   a stream of short requests can still push it back by their total. Cancel and timeout are checked
   for every prefilling slot before each chunk, so a cancelled 60 K prefill
   stops at the next chunk boundary; the request is counted `cancelled` /
-  `timed_out` (the accounting invariant holds), the slot's half-written KV and
-  checkpoints are cleared like a failed prefill's (`abort_prefill`), and an
-  engine failure in a chunk ends the request with a named error (`failed`).
+  `timed_out` (the accounting invariant holds), the slot **keeps what its
+  finished steps fed** (below), and an engine failure in a chunk ends the
+  request with a named error (`failed`) and clears the slot (`abort_prefill`).
   The checkpoint plan of part A (§ Checkpoint set) is committed when the job
   ends (`finish_prefill`), as the monolithic path does after its call. The
   request timeout covers the prefill's own chunks; waiting behind other slots'
   chunks and decode steps is not charged to it (below), though the trace's
   `prefill_ms` includes that wait.
+- *A stopped prefill is kept (2026-12-13; until then the slot was cleared like
+  a failed one's).* On cancel or timeout of a warm-text request
+  (`--chat-prefix-cache`), `end_prefill_early` makes the slot an idle warm slot
+  holding the first `PrefillJob::resident_tokens()` prompt tokens, with the
+  checkpoints saved inside them, logged as `[chat-cache] KEPT slot=…`. A resend
+  then takes the normal warm path (append at the kept length, or rewind to a
+  checkpoint) and the slot is evicted by the normal rules. **Why it is sound:**
+  between two steps of a job nothing lives outside the slot (that is what lets
+  other slots' work run there), so KV rows, Qwen4's indexer rows and n-gram
+  token history (all addressed by row) and the recurrent states (DeltaNet, the
+  n-gram conv) are those of exactly that token count; a resume from a chunk
+  boundary plans the same chunks the stopped run had left
+  (`test_prefill_plan.cpp`). KV-only stacks (Gemma, whose two Gemma 4 caches
+  advance together) only need the KV rows. A recipe that cannot split a prefill
+  (Qwen3 dense) has a one-step job, so there is never anything to keep. The
+  server checks `get_cache_pos == bos + kept` first and clears the slot with an
+  error line if it disagrees. Nothing is kept with the cache off, or from the
+  monolithic paths.
+  **In practice** a disconnect is noticed only when a write fails, and a stream
+  has nothing to write during its prefill: a client that leaves mid-prefill is
+  usually found at the first token, with the whole prompt prefilled and retained.
+  So this path serves timeouts, and whatever cancels earlier.
 - *Scope.* Text prefill on the chat and completions routes: cold, warm
   suffix, rewind to a checkpoint, fork, and the stateless path without
   `--chat-prefix-cache`. **Not interleaved** (one piece, as before): image

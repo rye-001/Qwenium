@@ -934,10 +934,13 @@ private:
     // can decode other slots, or run another request's chunk, in between.
     class ChunkedPrefill final : public qinf::PrefillJob {
     public:
+        // `base` is the BOS-free position of the first prompt token in `seq`,
+        // `shift` the leading BOS tokens in it (as in prefill_plan::Inputs).
         ChunkedPrefill(QweniumServerIntegration* owner, int slot_id, std::vector<int32_t> seq,
-                       int start_pos, std::vector<qinf::prefill_plan::Action> plan)
+                       int start_pos, size_t base, size_t shift,
+                       std::vector<qinf::prefill_plan::Action> plan)
             : owner_(owner), slot_(slot_id), seq_(std::move(seq)), start_pos_(start_pos),
-              plan_(std::move(plan)) {}
+              base_(base), shift_(shift), plan_(std::move(plan)) {}
 
         bool step() override {
             namespace pp = qinf::prefill_plan;
@@ -964,6 +967,12 @@ private:
         }
         int first_token() const override { return first_; }
         std::vector<size_t> saved_at() const override { return saved_; }
+        size_t resident_tokens() const override {
+            size_t fed = 0;   // seq_ index just past the last span run
+            for (size_t i = 0; i < next_; ++i)
+                if (plan_[i].kind != qinf::prefill_plan::Kind::Save) fed = plan_[i].end;
+            return fed > shift_ ? base_ + fed - shift_ : base_;
+        }
         size_t remaining_tokens() const override {
             size_t n = 0;
             for (size_t i = next_; i < plan_.size(); ++i)
@@ -983,6 +992,7 @@ private:
         int slot_;
         std::vector<int32_t> seq_;
         int start_pos_;
+        size_t base_, shift_;
         std::vector<qinf::prefill_plan::Action> plan_;
         size_t next_ = 0;
         int first_ = -1;
@@ -1018,8 +1028,8 @@ private:
         in.feed_chunk = forward_pass_->feed_chunk_size();
         in.head_chunk = forward_pass_->head_chunk_size();
         in.feed_supported = forward_pass_->feed_tokens_supported();
-        return std::make_unique<ChunkedPrefill>(this, slot_id, std::move(seq), start_pos,
-                                                qinf::prefill_plan::make_plan(in));
+        return std::make_unique<ChunkedPrefill>(this, slot_id, std::move(seq), start_pos, base,
+                                                in.shift, qinf::prefill_plan::make_plan(in));
     }
 
     // cuts != nullptr (the --chat-prefix-cache checkpoints, P5 and the set):
