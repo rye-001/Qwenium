@@ -164,3 +164,23 @@ TEST(SuffixPathDraft, ThePathCarriesItsSharesAndCounts) {
     EXPECT_EQ(p.steps[0].count, 2);
     EXPECT_DOUBLE_EQ(p.steps[0].share, 0.5);
 }
+
+TEST(SuffixPathDraft, SlotsKeepTheirOwnIndexAndShareTheGlobalStore) {
+    SuffixPathDraft d;
+    static const std::vector<float> no_hidden;
+    const std::vector<int32_t> pa{100}, ga{1, 2, 3, 4}, pb{200}, gb{1, 2};
+    DraftContext a{pa, ga, no_hidden, 0, 0, -1}, b{pb, gb, no_hidden, 1, 0, -1};
+    // Alternating between two slots is not "another stream took over".
+    for (int i = 0; i < 3; ++i) {
+        d.propose(a);
+        EXPECT_TRUE(d.propose(b).empty()) << "slot 1 has nothing to copy from";
+        EXPECT_EQ(d.global_size(), 0u);
+    }
+    // Slot 0 moves to another conversation: its old output goes to the store,
+    // and slot 1 drafts from it.
+    const std::vector<int32_t> pc{300}, gc{7};
+    DraftContext c{pc, gc, no_hidden, 0, 0, -1};
+    d.propose(c);
+    EXPECT_EQ(d.propose(b), (std::vector<int32_t>{3, 4}));
+}
+

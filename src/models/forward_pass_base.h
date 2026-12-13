@@ -321,6 +321,25 @@ public:
             "commit_verified: supports_copy_speculation expected=true actual=false");
     }
 
+    // The same, for several slots in ONE pass (distinct slots, at most
+    // max_verify_slots(), at most max_verify_tokens() rows IN TOTAL — above
+    // that the backend's kernels change and results stop being token-stable).
+    // verify_batch returns every row's logits, in request order. commit_batch
+    // takes one keep per request, in the same order; a request of one token
+    // cannot be rejected and is settled by the pass itself (keep 1).
+    struct VerifyRequest {
+        uint32_t             slot = 0;
+        std::vector<int32_t> tokens;
+    };
+    virtual uint32_t max_verify_slots() const { return 1; }
+    virtual std::vector<float> verify_batch(const std::vector<VerifyRequest>& /*requests*/,
+                                            ggml_backend_sched_t /*scheduler*/) {
+        throw std::runtime_error("verify_batch: max_verify_slots expected > 1, actual 1");
+    }
+    virtual void commit_batch(const std::vector<uint32_t>& /*keep*/, ggml_backend_sched_t /*scheduler*/) {
+        throw std::runtime_error("commit_batch: max_verify_slots expected > 1, actual 1");
+    }
+
     // ── L2 session snapshot reach-through ────────────────────────────────────
     // Accessors (not logic) exposing the per-sequence state an L2 snapshot
     // serializes: the AppendKV cache and the OverwriteRecurrent state. A recipe

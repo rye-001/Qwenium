@@ -122,6 +122,22 @@ struct PathStep {
     int    count = 0;   // occurrences still on the path before it
 };
 
+// P(token j and every token before it are accepted), per path token.
+inline std::vector<double> cumulative_accept(const AcceptTable& table, Region region, int match,
+                                             const std::vector<PathStep>& path) {
+    std::vector<double> out;
+    out.reserve(path.size());
+    double all_so_far = 1.0;
+    for (std::size_t j = 0; j < path.size(); ++j) {
+        all_so_far *= table.p[static_cast<int>(region)]
+                             [match_bucket(match + static_cast<int>(j))]
+                             [share_bucket(path[j].share)]
+                             [count_bucket(path[j].count)];
+        out.push_back(all_so_far);
+    }
+    return out;
+}
+
 struct Choice {
     int    length = 0;      // draft tokens to propose (0 = a plain step)
     double value = 1.0;     // (1 + E[accepted]) / cost(length + 1); 1.0 for 0
@@ -132,18 +148,82 @@ struct Choice {
 inline Choice best_length(const AcceptTable& table, Region region, int match,
                           const std::vector<PathStep>& path, double floor) {
     Choice best;
-    double all_so_far = 1.0, expected = 0.0, best_value = floor;
+    double expected = 0.0, best_value = floor;
+    const std::vector<double> accept = cumulative_accept(table, region, match, path);
     for (std::size_t j = 0; j < path.size(); ++j) {
-        all_so_far *= table.p[static_cast<int>(region)]
-                             [match_bucket(match + static_cast<int>(j))]
-                             [share_bucket(path[j].share)]
-                             [count_bucket(path[j].count)];
-        expected += all_so_far;
+        expected += accept[j];
         const double value = (1.0 + expected) / verify_cost(static_cast<int>(j) + 2);
         if (value > best_value) {
             best_value = value;
             best.length = static_cast<int>(j) + 1;
             best.value = value;
+        }
+    }
+    return best;
+}
+
+// ── Several decoding slots in one pass ──────────────────────────────────────
+// Cost in one-slot plain decode steps, Qwen4-35B-A3B, M5 Pro
+// (qwen4-copy-spec-multislot.md). The batched path is one token per slot.
+constexpr int kMaxMultiSlots = 3;
+inline double batched_cost(int slots) {
+    return slots <= 1 ? 1.0 : slots == 2 ? 1.40 : 1.74;
+}
+
+// One verify pass of `rows` tokens over `slots` slots (2 or 3), plus the commit
+// for the `drafting` of them that had a draft.
+inline double multi_verify_cost(int slots, int rows, int drafting) {
+    static constexpr int    kRows2[] = {2, 4, 6, 8, 10, 16};
+    static constexpr double kCost2[] = {1.40, 1.84, 2.05, 2.30, 2.70, 3.42};
+    static constexpr int    kRows3[] = {3, 6, 9, 12, 15, 16};
+    static constexpr double kCost3[] = {1.76, 2.39, 2.93, 3.30, 3.65, 3.77};
+    const int*    at = slots <= 2 ? kRows2 : kRows3;
+    const double* c  = slots <= 2 ? kCost2 : kCost3;
+    double pass = c[0];
+    for (int i = 1; i < 6; ++i) {
+        if (rows <= at[i]) {
+            if (rows > at[i - 1]) pass = c[i - 1] + (c[i] - c[i - 1]) * (rows - at[i - 1]) / (at[i] - at[i - 1]);
+            break;
+        }
+        pass = c[i];
+    }
+    return drafting > 0 ? pass + 0.06 + 0.02 * (drafting - 1) : pass;
+}
+
+struct Allocation {
+    std::vector<int> length;   // draft tokens per slot; all 0 = use the batched path
+    double value = 0;          // tokens per plain step, over all slots
+};
+
+// Draft lengths chosen together. accept[s][j] = P(slot s's path is right up to
+// token j); cap[s] bounds slot s. Tokens are taken in order of probability and
+// the most valuable prefix of that order is kept: value = (slots + Σ accept) /
+// cost, which must beat the batched step's slots / batched_cost. max_rows
+// bounds the pass in total (one unfed token per slot plus the drafts).
+inline Allocation allocate(const std::vector<std::vector<double>>& accept,
+                           const std::vector<int>& cap, int max_rows) {
+    const int slots = static_cast<int>(accept.size());
+    Allocation best;
+    best.length.assign(accept.size(), 0);
+    best.value = slots / batched_cost(slots);
+    std::vector<int> d(accept.size(), 0);
+    double expected = 0;
+    for (int rows = slots + 1, drafting = 0; rows <= max_rows; ++rows) {
+        int pick = -1;
+        double p = 0;
+        for (int s = 0; s < slots; ++s) {
+            const int j = d[s];
+            if (j >= cap[s] || j >= static_cast<int>(accept[s].size())) continue;
+            if (accept[s][j] > p) { p = accept[s][j]; pick = s; }
+        }
+        if (pick < 0) break;
+        drafting += d[pick] == 0 ? 1 : 0;
+        ++d[pick];
+        expected += p;
+        const double value = (slots + expected) / multi_verify_cost(slots, rows, drafting);
+        if (value > best.value) {
+            best.value = value;
+            best.length = d;
         }
     }
     return best;

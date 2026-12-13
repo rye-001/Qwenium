@@ -107,3 +107,42 @@ TEST(AcceptTable, TheShippedTableIsAProbabilityEverywhere) {
     EXPECT_GT(kQwen4Accept.p[static_cast<int>(Region::ToolCall)][5][2][1], 0.9f);
     EXPECT_LT(kQwen4Accept.p[static_cast<int>(Region::Thinking)][0][0][0], 0.32f);
 }
+
+// ── Several slots in one pass ──────────────────────────────────────────────
+
+TEST(MultiSlot, CostGrowsWithRowsSlotsAndCommits) {
+    EXPECT_DOUBLE_EQ(batched_cost(2), 1.40);
+    EXPECT_DOUBLE_EQ(multi_verify_cost(2, 2, 0), 1.40);   // no draft = the batched step
+    EXPECT_DOUBLE_EQ(multi_verify_cost(2, 4, 0), 1.84);
+    EXPECT_NEAR(multi_verify_cost(2, 5, 0), 1.945, 1e-9);   // between the measured points
+    EXPECT_NEAR(multi_verify_cost(3, 3, 0), 1.76, 1e-9);
+    EXPECT_NEAR(multi_verify_cost(3, 16, 0), 3.77, 1e-9);
+    EXPECT_NEAR(multi_verify_cost(2, 4, 2) - multi_verify_cost(2, 4, 0), 0.08, 1e-9);
+    for (int rows = 4; rows <= 16; ++rows)
+        EXPECT_GT(multi_verify_cost(2, rows, 1), multi_verify_cost(2, rows - 1, 1)) << rows;
+}
+
+TEST(MultiSlot, NothingWorthDraftingKeepsTheBatchedPath) {
+    const Allocation a = allocate({{0.2, 0.1}, {}}, {15, 15}, 16);
+    EXPECT_EQ(a.length, (std::vector<int>{0, 0}));
+    EXPECT_NEAR(a.value, 2 / 1.40, 1e-9);
+}
+
+TEST(MultiSlot, LikelyTokensAreTakenAcrossSlotsUnderTheRowBound) {
+    const std::vector<double> sure(15, 0.99), poor(15, 0.05);
+    const Allocation a = allocate({sure, poor}, {15, 15}, 16);
+    EXPECT_GT(a.length[0], 8);
+    EXPECT_EQ(a.length[1], 0);
+    EXPECT_GT(a.value, 2 / 1.40);
+    const Allocation b = allocate({sure, sure, sure}, {15, 15, 15}, 16);
+    EXPECT_LE(b.length[0] + b.length[1] + b.length[2] + 3, 16);
+    EXPECT_GT(b.length[0] + b.length[1] + b.length[2], 9);
+}
+
+TEST(MultiSlot, ASlotsCapIsRespected) {
+    const std::vector<double> sure(15, 0.99);
+    const Allocation a = allocate({sure, sure}, {0, 3}, 16);
+    EXPECT_EQ(a.length[0], 0);
+    EXPECT_LE(a.length[1], 3);
+    EXPECT_GT(a.length[1], 0);
+}

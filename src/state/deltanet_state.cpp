@@ -111,13 +111,15 @@ ggml_tensor* DeltaNetState::conv_tensor(uint32_t dn_idx) {
 
 // ── Staging (deferred recurrent write) ────────────────────────────────────────
 
-void DeltaNetState::enable_staging(uint32_t max_tokens) {
-    if (max_tokens == 0)
-        throw std::runtime_error("deltanet_state: enable_staging: max_tokens expected > 0, actual 0");
+void DeltaNetState::enable_staging(uint32_t max_tokens, uint32_t max_slots) {
+    if (max_tokens == 0 || max_slots == 0)
+        throw std::runtime_error("deltanet_state: enable_staging: max_tokens and max_slots expected > 0, actual " +
+            std::to_string(max_tokens) + " and " + std::to_string(max_slots));
     if (staging_max_ != 0) {
-        if (staging_max_ == max_tokens) return;
-        throw std::runtime_error("deltanet_state: enable_staging: max_tokens expected " +
-            std::to_string(staging_max_) + " (already enabled), actual " + std::to_string(max_tokens));
+        if (staging_max_ == max_tokens && staging_slots_ == max_slots) return;
+        throw std::runtime_error("deltanet_state: enable_staging: max_tokens/max_slots expected " +
+            std::to_string(staging_max_) + "/" + std::to_string(staging_slots_) + " (already enabled), actual " +
+            std::to_string(max_tokens) + "/" + std::to_string(max_slots));
     }
     struct ggml_init_params params = {
         /* .mem_size   = */ (static_cast<size_t>(hp_.n_dn_layers) * 5 + 8) * ggml_tensor_overhead(),
@@ -128,7 +130,7 @@ void DeltaNetState::enable_staging(uint32_t max_tokens) {
     if (!stage_ctx_)
         throw std::runtime_error("deltanet_state: enable_staging: ggml_init failed");
 
-    const int64_t conv_floats = static_cast<int64_t>(conv_slot_floats_) +
+    const int64_t conv_floats = static_cast<int64_t>(conv_slot_floats_) * max_slots +
                                 static_cast<int64_t>(max_tokens) * hp_.conv_channels;
     stages_.resize(hp_.n_dn_layers);
     for (uint32_t il = 0; il < hp_.n_dn_layers; ++il) {
@@ -146,15 +148,24 @@ void DeltaNetState::enable_staging(uint32_t max_tokens) {
     if (!stage_buf_)
         throw std::runtime_error("deltanet_state: enable_staging: failed to allocate backend buffer");
     staging_max_ = max_tokens;
+    staging_slots_ = max_slots;
 }
 
-DeltaNetStage DeltaNetState::stage(uint32_t dn_idx) const {
+DeltaNetStage DeltaNetState::stage(uint32_t dn_idx, uint32_t group, uint32_t row0) const {
     if (staging_max_ == 0)
         throw std::runtime_error("deltanet_state: stage: staging expected enabled, actual not enabled");
     if (dn_idx >= hp_.n_dn_layers)
         throw std::runtime_error("deltanet_state: stage: dn_idx=" + std::to_string(dn_idx) +
             " >= n_dn_layers=" + std::to_string(hp_.n_dn_layers));
-    return stages_[dn_idx];
+    if (group >= staging_slots_ || row0 >= staging_max_)
+        throw std::runtime_error("deltanet_state: stage: group/row0 expected < " + std::to_string(staging_slots_) +
+            "/" + std::to_string(staging_max_) + ", actual " + std::to_string(group) + "/" + std::to_string(row0));
+    DeltaNetStage s = stages_[dn_idx];
+    s.row0 = row0;
+    s.max_tokens = staging_max_ - row0;
+    // Earlier slots used row0 new columns plus one history each.
+    s.conv0 = static_cast<size_t>(group) * conv_slot_floats_ + static_cast<size_t>(row0) * hp_.conv_channels;
+    return s;
 }
 
 // ── Direct read / write ───────────────────────────────────────────────────────

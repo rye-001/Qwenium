@@ -61,6 +61,16 @@ public:
     // NextN head's private KV — lives and dies inside one propose()).
     virtual std::vector<int32_t> propose(const DraftContext& ctx) = 0;
 
+    // A draft with, per token, the probability that it and every token before
+    // it are accepted: what choosing lengths across several slots needs
+    // (draft_value::allocate). Only a source with values_drafts() gives one.
+    struct ValuedDraft {
+        std::vector<int32_t> tokens;
+        std::vector<double>  accept;
+    };
+    virtual bool values_drafts() const { return false; }
+    virtual ValuedDraft propose_valued(const DraftContext& /*ctx*/) { return {}; }
+
     // Whether the decode loop must compute and pass ctx.last_hidden. This is
     // the switch behind D3's opt-in hidden-state graph output: false ⇒ the
     // forward pass is node-for-node what it is today (the PLD/byte-identity

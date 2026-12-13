@@ -595,7 +595,7 @@ struct DeferRig {
     ggml_backend_t be;
     DeltaNetState state;
     explicit DeferRig(ggml_backend_t backend) : be(backend), state(make_dn_state(backend)) {
-        state.enable_staging(8);
+        state.enable_staging(8, 3);
         // A non-zero start, so a commit that started from zeros would show.
         std::vector<float> rec(state.rec_slot_floats()), conv(state.conv_slot_floats());
         for (size_t i = 0; i < rec.size(); ++i) rec[i] = 0.001f * static_cast<float>(i % 17);
@@ -612,7 +612,7 @@ struct DeferRig {
     }
 
     // One pass over tokens [0, n); staged or writing. Returns the output.
-    std::vector<float> pass(int n, bool staged) {
+    std::vector<float> pass(int n, bool staged, uint32_t group = 0, uint32_t row0 = 0) {
         ggml_init_params gp{4096 * ggml_tensor_overhead() + 32 * 1024 * 1024, nullptr, false};
         ggml_context* ctx = ggml_init(gp);
         ggml_cgraph* gf = ggml_new_graph_custom(ctx, 8192, false);
@@ -621,7 +621,7 @@ struct DeferRig {
             const std::vector<float> x = token(t);
             std::memcpy(static_cast<float*>(inp->data) + t * N_EMBD, x.data(), N_EMBD * sizeof(float));
         }
-        const DeltaNetStage st = state.stage(0);
+        const DeltaNetStage st = state.stage(0, group, row0);
         ggml_tensor* out = build_deltanet_layer(ctx, gf, inp, &state, 0, 0, n,
             w.qkv, w.gate, w.beta, w.a, w.dt_bias, w.a_log, w.conv, w.norm, w.out,
             N_EMBD, D_INNER, HEAD_K_DIM, NUM_K_HEADS, NUM_V_HEADS, HEAD_V_DIM,
@@ -635,11 +635,11 @@ struct DeferRig {
         return r;
     }
 
-    void commit(int n_staged, int keep) {
+    void commit(int n_staged, int keep, uint32_t group = 0, uint32_t row0 = 0) {
         ggml_init_params gp{4096 * ggml_tensor_overhead() + 32 * 1024 * 1024, nullptr, false};
         ggml_context* ctx = ggml_init(gp);
         ggml_cgraph* gf = ggml_new_graph_custom(ctx, 8192, false);
-        build_deltanet_commit(ctx, gf, &state, 0, 0, n_staged, keep);
+        build_deltanet_commit(ctx, gf, &state, 0, 0, n_staged, keep, group, row0);
         compute(gf);
         ggml_free(ctx);
     }
@@ -676,6 +676,24 @@ TEST_F(DeltaNetLayerTest, CommitEqualsAPassOverTheKeptTokens) {
             const auto a = plain.read(), b = deferred.read();
             for (size_t i = 0; i < a.first.size(); ++i) ASSERT_NEAR(b.first[i], a.first[i], 1e-5f) << "rec " << i;
             for (size_t i = 0; i < a.second.size(); ++i) ASSERT_EQ(b.second[i], a.second[i]) << "conv " << i;
+        }
+    }
+}
+
+// A multi-slot pass stages each slot at its own row and conv offset.
+TEST_F(DeltaNetLayerTest, CommitAtARowOffsetEqualsAPassOverTheKeptTokens) {
+    for (const uint32_t group : {0u, 1u, 2u}) {
+        for (const uint32_t row0 : {0u, 3u}) {
+            for (int keep = 1; keep <= 5; ++keep) {
+                SCOPED_TRACE("group=" + std::to_string(group) + " row0=" + std::to_string(row0) + " keep=" + std::to_string(keep));
+                DeferRig plain(backend_), deferred(backend_);
+                plain.pass(keep, false);
+                deferred.pass(5, true, group, row0);
+                deferred.commit(5, keep, group, row0);
+                const auto a = plain.read(), b = deferred.read();
+                for (size_t i = 0; i < a.first.size(); ++i) ASSERT_NEAR(b.first[i], a.first[i], 1e-5f) << "rec " << i;
+                for (size_t i = 0; i < a.second.size(); ++i) ASSERT_EQ(b.second[i], a.second[i]) << "conv " << i;
+            }
         }
     }
 }

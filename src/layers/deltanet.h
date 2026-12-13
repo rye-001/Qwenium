@@ -109,7 +109,8 @@ ggml_tensor* build_deltanet_layer(
 // alone (no projections) from the unwritten state and moves the conv window.
 void build_deltanet_commit(
     ggml_context* ctx, ggml_cgraph* gf, DeltaNetState* dn_state,
-    uint32_t dn_idx, uint32_t slot_idx, uint32_t n_staged, uint32_t keep);
+    uint32_t dn_idx, uint32_t slot_idx, uint32_t n_staged, uint32_t keep,
+    uint32_t group = 0, uint32_t row0 = 0);   // the pass's slot number and first row
 
 // ── DeltaNetLayer class (canonical Phase 3 interface) ────────────────────────
 

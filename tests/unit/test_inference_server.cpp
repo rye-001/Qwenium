@@ -2452,6 +2452,59 @@ TEST(CopySpeculation, ThePrefillStaysInterleaved) {
     EXPECT_GT(count_of(e.tl.snapshot(), "P"), 0u);
 }
 
+// Two decoding slots go to the batch step together; each gets its own tokens,
+// ends on its own, and a declined step falls to the batched decode.
+TEST(CopySpeculation, TwoSlotsShareOnePassAndEndSeparately) {
+    InferenceServer::Config c;
+    c.max_slots = 2;
+    InferenceServer s(c);
+    wire_looping_decoder(s);
+    s.set_batched_decode([](const std::vector<int32_t>& t, const std::vector<int>&) {
+        std::vector<int> out(t.size());
+        for (size_t i = 0; i < t.size(); ++i) out[i] = t[i] == 3 ? looped_token(0) : looped_token(t[i] - 500 + 1);
+        return out;
+    });
+    s.set_copy_speculate([](int, const std::vector<int32_t>&, const std::vector<int32_t>&,
+                            const std::function<bool(int32_t)>&) { return false; });
+    auto passes = std::make_shared<std::atomic<int>>(0), calls = std::make_shared<std::atomic<int>>(0);
+    s.set_copy_speculate_batch([passes, calls](const std::vector<InferenceServer::CopySlot>& slots) {
+        EXPECT_EQ(slots.size(), 2u);
+        if (calls->fetch_add(1) % 3 == 0) return false;
+        passes->fetch_add(1);
+        for (const auto& sl : slots) {
+            EXPECT_TRUE(sl.draft);
+            EXPECT_EQ(sl.prompt_tokens.size(), 3u);
+            int32_t last = sl.generated_tokens.back();
+            for (int j = 0; j < 3; ++j) {
+                last = looped_token(last - 500 + 1);
+                if (!sl.emit(last)) break;
+            }
+        }
+        return true;
+    }, 3);
+    auto a = endless_request(), b = endless_request();
+    a->max_tokens = 40;
+    b->max_tokens = 90;
+    testing::internal::CaptureStdout();
+    ASSERT_TRUE(s.submit(a));
+    ASSERT_TRUE(s.submit(b));
+    std::thread loop([&s] { s.run(); });
+    std::vector<int> ta, tb;
+    for (int t; (t = a->token_queue->pop_blocking()) != qinf::TokenQueue::QUEUE_END; ) ta.push_back(t);
+    for (int t; (t = b->token_queue->pop_blocking()) != qinf::TokenQueue::QUEUE_END; ) tb.push_back(t);
+    s.stop();
+    loop.join();
+    testing::internal::GetCapturedStdout();
+    EXPECT_EQ(a->finish_reason, "length");
+    EXPECT_EQ(b->finish_reason, "length");
+    EXPECT_EQ(ta.size(), 40u);
+    EXPECT_EQ(tb.size(), 90u);
+    for (size_t i = 0; i < tb.size(); ++i) EXPECT_EQ(tb[i], looped_token(i)) << i;
+    for (size_t i = 0; i < ta.size(); ++i) EXPECT_EQ(ta[i], looped_token(i)) << i;
+    EXPECT_GT(passes->load(), 0);
+    EXPECT_EQ(s.stats().requests_completed.load(), 2u);
+}
+
 TEST(PrefillInterleave, TheCheckpointSetIsCommittedWhenTheJobEnds) {
     // The same scenario as SlotCheckpoints.ARequestThatDivergesMidPrompt..., with
     // the prefills run as jobs: B rewinds to the 16384 state A's job saved.

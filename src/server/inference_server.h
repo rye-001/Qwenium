@@ -723,6 +723,24 @@ public:
         const std::vector<int32_t>& generated_tokens,
         const std::function<bool(int32_t)>& emit)>;
     void set_copy_speculate(CopySpeculateFunc fn) { copy_speculate_ = std::move(fn); }
+
+    // Copy speculation over SEVERAL decoding slots in one pass. Same contract as
+    // CopySpeculateFunc for each entry (`draft` false = the slot advances one
+    // token and drafts nothing: a per-request grammar or bans), and false =
+    // nothing done, the batched path takes the step. Consulted when 2..max_slots
+    // slots are decoding; unset, or max_slots < 2, keeps the batched path.
+    struct CopySlot {
+        int                          slot_id = 0;
+        std::vector<int32_t>         prompt_tokens;
+        std::vector<int32_t>         generated_tokens;   // ends with the unfed token
+        bool                         draft = true;
+        std::function<bool(int32_t)> emit;
+    };
+    using CopySpeculateBatchFunc = std::function<bool(const std::vector<CopySlot>& slots)>;
+    void set_copy_speculate_batch(CopySpeculateBatchFunc fn, size_t max_slots) {
+        copy_speculate_batch_ = std::move(fn);
+        copy_batch_max_slots_ = max_slots;
+    }
     void set_speculative_eligible(SpeculativeEligibleFunc fn) { speculative_eligible_ = std::move(fn); }
     void set_clear_slot(ClearSlotFunc fn) { clear_slot_ = std::move(fn); }
     // Required when Config::chat_prefix_cache is on; harmless otherwise.
@@ -2598,6 +2616,7 @@ private:
             }
         }
 
+        if (copy_speculate_ && active_slot_ids_.size() > 1 && copy_speculate_batch_step()) return;
         if (copy_speculate_ && copy_speculate_step()) return;
 
         // Gather tokens from all active slots
@@ -2718,8 +2737,12 @@ private:
     // a cancelled or timed-out request, so it ends there like any other).
     bool copy_speculate_step() {
         if (active_slot_ids_.size() != 1) {
-            log_speculative_fallback(std::to_string(active_slot_ids_.size()) +
-                                     " active slots (>1) — one pass per step verifies one slot's draft");
+            if (!copy_speculate_batch_)
+                log_speculative_fallback(std::to_string(active_slot_ids_.size()) +
+                                         " active slots (>1) — one pass per step verifies one slot's draft");
+            else if (active_slot_ids_.size() > copy_batch_max_slots_)
+                log_speculative_fallback(std::to_string(active_slot_ids_.size()) +
+                                         " active slots, one pass takes " + std::to_string(copy_batch_max_slots_));
             return false;
         }
         const int slot_id = *active_slot_ids_.begin();
@@ -2768,6 +2791,72 @@ private:
             slot.request->token_queue->finish();
             count_delivered_end(*slot.request);
             teardown();
+        }
+        return true;
+    }
+
+    // Copy speculation's step for every decoding slot at once. False => nothing
+    // was done (too many slots, a cancelled or timed-out one, or no draft worth
+    // verifying) and the batched path takes the step.
+    bool copy_speculate_batch_step() {
+        if (!copy_speculate_batch_ || active_slot_ids_.size() < 2 ||
+            active_slot_ids_.size() > copy_batch_max_slots_)
+            return false;
+        const std::vector<int> ids(active_slot_ids_.begin(), active_slot_ids_.end());
+        for (int id : ids)
+            if (slots_[id].request->cancelled || request_timed_out(*slots_[id].request)) return false;
+
+        std::vector<char> ended(ids.size(), 0);
+        std::vector<CopySlot> batch(ids.size());
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const int id = ids[i];
+            Slot& slot = slots_[id];
+            const auto split = slot.context_tokens.begin() + slot.request->prompt_tokens;
+            batch[i].slot_id = id;
+            batch[i].prompt_tokens.assign(slot.context_tokens.begin(), split);
+            batch[i].generated_tokens.assign(split, slot.context_tokens.end());
+            batch[i].draft = !speculative_eligible_ || speculative_eligible_(id);
+            batch[i].emit = [this, id, i, &ended](int32_t tok) {
+                Slot& s = slots_[id];
+                s.tokens_generated++;
+                ended[i] = deliver_token(s, tok);
+                return !ended[i];
+            };
+        }
+        auto teardown = [this](int id) {
+            release_slot_kv(id);
+            slots_[id].reset();
+            active_slot_ids_.erase(id);
+            refresh_active_stat();
+        };
+        // As the batched step: every slot takes part and is charged all of it.
+        const auto step_start = config_.awake_clock();
+        try {
+            if (!copy_speculate_batch_(batch)) return false;
+        } catch (const std::exception& e) {
+            // The pass computes for every slot at once: all of them fail.
+            for (int id : ids) {
+                Slot& slot = slots_[id];
+                charge(*slot.request, step_start);
+                slot.request->error_message = e.what();
+                slot.request->finish_reason = "error";
+                log_slot_end(slot, "decode-error");
+                slot.request->token_queue->finish();
+                stats_.requests_failed++;
+                teardown(id);
+            }
+            return true;
+        }
+        spec_fallback_logged_ = false;
+        const auto step_time = config_.awake_clock() - step_start;
+        for (int id : ids) slots_[id].request->charged += step_time;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (!ended[i]) continue;
+            Slot& slot = slots_[ids[i]];
+            log_slot_end(slot, "deliver-speculative");
+            slot.request->token_queue->finish();
+            count_delivered_end(*slot.request);
+            teardown(ids[i]);
         }
         return true;
     }
@@ -2911,6 +3000,8 @@ private:
     IsStopTokenFunc is_stop_token_;
     SpeculativeDecodeFunc speculative_decode_;      // optional; --speculative
     CopySpeculateFunc copy_speculate_;              // optional; --speculative suffix on Qwen4
+    CopySpeculateBatchFunc copy_speculate_batch_;   // optional; several slots, one pass
+    size_t copy_batch_max_slots_ = 0;
     SpeculativeEligibleFunc speculative_eligible_;  // optional; false => grammar active
     // Edge-triggered latch for log_speculative_fallback: true once the
     // operator has been told about the CURRENT fallback stretch, reset the

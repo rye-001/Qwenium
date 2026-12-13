@@ -79,6 +79,9 @@ struct Qwen35LayerCommon {
     // Prefill only: DeltaNet layers write their state to DeltaNetState::stage
     // instead of the state (a copy-speculation verify pass). Qwen4 sets it.
     bool                     dn_staged = false;
+    // Which part of the staging this call's slot uses (a multi-slot pass).
+    uint32_t                 dn_stage_group = 0;
+    uint32_t                 dn_stage_row0  = 0;
 };
 
 // ── Typed graph inputs ──────────────────────────────────────────────────────

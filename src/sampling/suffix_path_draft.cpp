@@ -57,27 +57,30 @@ void SuffixPathDraft::add_to_global(const std::vector<int32_t>& output) {
     }
 }
 
-void SuffixPathDraft::sync(const std::vector<int32_t>& prompt, const std::vector<int32_t>& generated) {
+void SuffixPathDraft::sync(uint32_t slot, const std::vector<int32_t>& prompt,
+                           const std::vector<int32_t>& generated) {
+    Stream& st = streams_[slot];
     const std::size_t total = prompt.size() + generated.size();
     auto at = [&](std::size_t i) { return i < prompt.size() ? prompt[i] : generated[i - prompt.size()]; };
     std::size_t common = 0;
-    const std::size_t limit = std::min(total, stream_.tokens.size());
-    while (common < limit && stream_.tokens[common] == at(common)) ++common;
-    // Another stream took over: what the previous one had generated goes to the
-    // global store (a later turn of the same conversation carries it in its
-    // prompt, and then also matches it locally).
-    if (common < stream_.tokens.size() && stream_.tokens.size() > prompt_len_) {
-        add_to_global(std::vector<int32_t>(stream_.tokens.begin() + static_cast<std::ptrdiff_t>(prompt_len_),
-                                           stream_.tokens.end()));
+    const std::size_t limit = std::min(total, st.corpus.tokens.size());
+    while (common < limit && st.corpus.tokens[common] == at(common)) ++common;
+    // Another stream took over the slot: what the previous one had generated
+    // goes to the global store (a later turn of the same conversation carries
+    // it in its prompt, and then also matches it locally).
+    if (common < st.corpus.tokens.size() && st.corpus.tokens.size() > st.prompt_len) {
+        add_to_global(std::vector<int32_t>(st.corpus.tokens.begin() + static_cast<std::ptrdiff_t>(st.prompt_len),
+                                           st.corpus.tokens.end()));
     }
-    stream_.truncate(common);
-    for (std::size_t i = common; i < total; ++i) stream_.push(at(i));
-    prompt_len_ = prompt.size();
+    st.corpus.truncate(common);
+    for (std::size_t i = common; i < total; ++i) st.corpus.push(at(i));
+    st.prompt_len = prompt.size();
+    stream_ = &st.corpus;
 }
 
 SuffixPathDraft::Draft SuffixPathDraft::draft_from(const Corpus& src, bool is_stream, double tau) const {
     Draft r;
-    const std::vector<int32_t>& t = stream_.tokens;
+    const std::vector<int32_t>& t = stream_->tokens;
     const std::size_t L = t.size();
     if (L < 2) return r;
     const auto it = src.ends.find(bigram(t[L - 2], t[L - 1]));
@@ -145,15 +148,15 @@ SuffixPathDraft::Draft SuffixPathDraft::draft_from(const Corpus& src, bool is_st
 }
 
 SuffixPathDraft::Path SuffixPathDraft::path(const DraftContext& ctx, bool global_store, double tau) {
-    sync(ctx.prompt_tokens, ctx.generated_tokens);
+    sync(ctx.slot, ctx.prompt_tokens, ctx.generated_tokens);
     if (global_store && global_.tokens.empty()) return {};
-    return draft_from(global_store ? global_ : stream_, /*is_stream=*/!global_store, tau);
+    return draft_from(global_store ? global_ : *stream_, /*is_stream=*/!global_store, tau);
 }
 
 std::vector<int32_t> SuffixPathDraft::propose(const DraftContext& ctx) {
-    sync(ctx.prompt_tokens, ctx.generated_tokens);
+    sync(ctx.slot, ctx.prompt_tokens, ctx.generated_tokens);
     const double tau = config_.by_value ? config_.value_path_tau : config_.tau;
-    Draft local = draft_from(stream_, /*is_stream=*/true, tau);
+    Draft local = draft_from(*stream_, /*is_stream=*/true, tau);
     Draft global;
     if (!global_.tokens.empty()) global = draft_from(global_, /*is_stream=*/false, tau);
     if (!config_.by_value)
@@ -168,6 +171,26 @@ std::vector<int32_t> SuffixPathDraft::propose(const DraftContext& ctx) {
     Draft& pick = b.value > a.value ? global : local;   // a tie keeps this stream's
     pick.tokens.resize(static_cast<std::size_t>(b.value > a.value ? b.length : a.length));
     return std::move(pick.tokens);
+}
+
+IDraftSource::ValuedDraft SuffixPathDraft::propose_valued(const DraftContext& ctx) {
+    if (!config_.by_value) return {};
+    sync(ctx.slot, ctx.prompt_tokens, ctx.generated_tokens);
+    Draft local = draft_from(*stream_, /*is_stream=*/true, config_.value_path_tau);
+    Draft global;
+    if (!global_.tokens.empty()) global = draft_from(global_, /*is_stream=*/false, config_.value_path_tau);
+    const draft_value::Region region =
+        draft_value::region_of(ctx.prompt_tokens, ctx.generated_tokens, config_.markers);
+    const auto value = [&](const Draft& d) {
+        return draft_value::best_length(*config_.table, region, d.match, d.steps, 1.0).value;
+    };
+    const double a = value(local), b = value(global);
+    // A tie keeps this stream's, unless it has no path at all.
+    Draft& pick = b > a || local.tokens.empty() ? global : local;
+    ValuedDraft out;
+    out.accept = draft_value::cumulative_accept(*config_.table, region, pick.match, pick.steps);
+    out.tokens = std::move(pick.tokens);
+    return out;
 }
 
 }  // namespace qinf

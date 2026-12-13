@@ -11,6 +11,7 @@
 
 #include "prompt_lookup.h"
 #include "draft_source.h"
+#include "draft_value.h"
 
 namespace qinf {
 
@@ -329,7 +330,7 @@ public:
                    const std::vector<int32_t>& generated_tokens,
                    uint32_t max_draft,
                    const VerifyAllFunc& verify, const CommitFunc& commit,
-                   const SampleFunc& sample, const EmitFunc& emit)
+                   const SampleFunc& sample, const EmitFunc& emit, uint32_t slot = 0)
     {
         assert(vocab_size_ > 0 && "Must set vocab_size before calling");
         if (generated_tokens.empty())
@@ -337,7 +338,7 @@ public:
 
         stats_.drafts_attempted++;
         static const std::vector<float> no_hidden;
-        DraftContext ctx{prompt_tokens, generated_tokens, no_hidden, 0, 0, -1};
+        DraftContext ctx{prompt_tokens, generated_tokens, no_hidden, slot, 0, -1};
         std::vector<int32_t> draft = draft_source_->propose(ctx);
         if (draft.size() > max_draft) draft.resize(max_draft);
         if (draft.empty()) {
@@ -358,10 +359,108 @@ public:
                 " (" + std::to_string(fed.size()) + " rows * vocab " + std::to_string(vocab_size_) +
                 "), actual " + std::to_string(logits.size()));
 
+        // Rows 0..i were fed up to the last emitted token, which was not.
+        commit(walk(logits, 0, draft, sample, emit));
+        return true;
+    }
+
+    // ========================================================================
+    // copy_step_batch: copy_step for several decoding slots in ONE pass
+    //
+    // Each slot's pass rows are [its unfed token, its draft...], one after the
+    // other; each slot walks its own rows with its own sampler and commits its
+    // own keep. The draft lengths are chosen together (draft_value::allocate):
+    // a slot may draft nothing and still advance its one token. Returns false,
+    // having touched nothing, when no slot is worth a draft — the caller runs
+    // its batched decode step.
+    // ========================================================================
+    struct BatchSlot {
+        uint32_t                    slot = 0;
+        const std::vector<int32_t>* prompt = nullptr;
+        const std::vector<int32_t>* generated = nullptr;   // ends with the unfed token
+        uint32_t                    max_draft = 0;         // 0 = never drafts
+        SampleFunc                  sample;
+        EmitFunc                    emit;
+    };
+    using Rows = std::pair<uint32_t, std::vector<int32_t>>;   // slot, tokens
+    using VerifyBatchFunc = std::function<std::vector<float>(const std::vector<Rows>&)>;
+    using CommitBatchFunc = std::function<void(const std::vector<uint32_t>& keep)>;
+
+    // True when the draft source can choose lengths across slots.
+    bool batches() const { return draft_source_->values_drafts(); }
+
+    bool copy_step_batch(const std::vector<BatchSlot>& slots, uint32_t max_rows,
+                         const VerifyBatchFunc& verify, const CommitBatchFunc& commit)
+    {
+        assert(vocab_size_ > 0 && "Must set vocab_size before calling");
+        if (slots.size() < 2 || slots.size() > static_cast<std::size_t>(draft_value::kMaxMultiSlots))
+            throw std::runtime_error("copy_step_batch: slot 'slots' expected 2.." +
+                std::to_string(draft_value::kMaxMultiSlots) + ", actual " + std::to_string(slots.size()));
+
+        static const std::vector<float> no_hidden;
+        std::vector<IDraftSource::ValuedDraft> drafts(slots.size());
+        std::vector<std::vector<double>> accept(slots.size());
+        std::vector<int> cap(slots.size(), 0);
+        for (std::size_t s = 0; s < slots.size(); ++s) {
+            const BatchSlot& b = slots[s];
+            if (b.generated->empty())
+                throw std::runtime_error("copy_step_batch: slot 'generated_tokens' expected the unfed token, actual empty");
+            cap[s] = static_cast<int>(b.max_draft);
+            if (cap[s] == 0) continue;
+            DraftContext ctx{*b.prompt, *b.generated, no_hidden, b.slot, 0, -1};
+            drafts[s] = draft_source_->propose_valued(ctx);
+            accept[s] = drafts[s].accept;
+        }
+        const draft_value::Allocation a = draft_value::allocate(accept, cap, static_cast<int>(max_rows));
+        std::size_t drafting = 0;
+        for (int d : a.length) drafting += d > 0 ? 1 : 0;
+        if (drafting == 0) return false;
+
+        std::vector<Rows> fed(slots.size());
+        std::size_t n_rows = 0;
+        for (std::size_t s = 0; s < slots.size(); ++s) {
+            std::vector<int32_t>& d = drafts[s].tokens;
+            d.resize(static_cast<std::size_t>(a.length[s]));
+            fed[s] = {slots[s].slot, {slots[s].generated->back()}};
+            fed[s].second.insert(fed[s].second.end(), d.begin(), d.end());
+            n_rows += fed[s].second.size();
+            stats_.drafts_attempted++;
+            if (d.empty()) stats_.normal_decodes++;
+            else { stats_.drafts_found++; stats_.tokens_drafted += static_cast<int64_t>(d.size()); }
+        }
+        const std::vector<float> logits = verify(fed);
+        if (logits.size() != n_rows * static_cast<std::size_t>(vocab_size_))
+            throw std::runtime_error(
+                "copy_step_batch: verify logits size expected " + std::to_string(n_rows * vocab_size_) +
+                " (" + std::to_string(n_rows) + " rows * vocab " + std::to_string(vocab_size_) +
+                "), actual " + std::to_string(logits.size()));
+
+        std::vector<uint32_t> keep(slots.size());
+        std::size_t row0 = 0;
+        for (std::size_t s = 0; s < slots.size(); ++s) {
+            keep[s] = walk(logits, row0, drafts[s].tokens, slots[s].sample, slots[s].emit);
+            row0 += fed[s].second.size();
+        }
+        commit(keep);
+        batch_passes_++;
+        return true;
+    }
+
+    int64_t batch_passes() const { return batch_passes_; }
+
+    const SpeculativeStats& stats() const { return stats_; }
+    void reset_stats() { stats_.reset(); }
+
+private:
+    // One slot's verified rows, from row0: sample row i, emit, go on while the
+    // sample is the draft's next token. Returns the rows to keep (those fed up
+    // to the last emitted token, which was not).
+    uint32_t walk(const std::vector<float>& logits, std::size_t row0, const std::vector<int32_t>& draft,
+                  const SampleFunc& sample, const EmitFunc& emit) {
         std::vector<float> row(static_cast<std::size_t>(vocab_size_));
         std::size_t i = 0;
         for (;; ++i) {
-            std::copy_n(logits.begin() + static_cast<std::ptrdiff_t>(i * vocab_size_), vocab_size_, row.begin());
+            std::copy_n(logits.begin() + static_cast<std::ptrdiff_t>((row0 + i) * vocab_size_), vocab_size_, row.begin());
             const int32_t t = sample(row);
             const bool hit = i < draft.size() && t == draft[i];
             const bool more = emit(t);
@@ -369,15 +468,11 @@ public:
             if (!hit) stats_.bonus_tokens++;
             if (!hit || !more) break;
         }
-        // Rows 0..i were fed up to the last emitted token, which was not.
-        commit(static_cast<uint32_t>(i + 1));
-        return true;
+        return static_cast<uint32_t>(i + 1);
     }
 
-    const SpeculativeStats& stats() const { return stats_; }
-    void reset_stats() { stats_.reset(); }
+    int64_t batch_passes_ = 0;
 
-private:
     static int argmax(const float* data, int size) {
         int best = 0;
         float best_val = data[0];

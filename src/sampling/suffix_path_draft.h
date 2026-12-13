@@ -17,9 +17,9 @@
 //   store, a probability cut and no window.
 // Why these numbers: docs/architecture.md §5 — on recorded Qwen Code chats the
 //   draft length control (tau + match cap) matters more than the source.
-// State: a bigram index of the current stream (a memo: checked against the
-//   context on every call, rebuilt where it differs) and the global store (in
-//   memory, bounded). Proposals only; every token is still decided by the
+// State: a bigram index of each slot's current stream (a memo: checked against
+//   the context on every call, rebuilt where it differs) and the global store
+//   (in memory, bounded, shared by the slots). Proposals only; every token is still decided by the
 //   model, so neither can change the output distribution.
 // Unit test: tests/unit/test_suffix_path_draft.cpp
 
@@ -62,6 +62,9 @@ public:
 
     std::vector<int32_t> propose(const DraftContext& ctx) override;
     bool needs_hidden_state() const override { return false; }
+    bool values_drafts() const override { return config_.by_value; }
+    // The more valuable source's whole path (up to max_draft), not cut.
+    ValuedDraft propose_valued(const DraftContext& ctx) override;
 
     // Adds a finished output to the global store. propose() calls this itself
     // for the previous stream's output when the stream changes to another one.
@@ -92,13 +95,21 @@ private:
     struct Draft : Path {
         double score = 0;   // sum of the path probabilities
     };
-    // Makes stream_ equal to prompt ++ generated.
-    void sync(const std::vector<int32_t>& prompt, const std::vector<int32_t>& generated);
+    // One slot's stream as indexed. A memo: checked against the context on
+    // every call.
+    struct Stream {
+        Corpus      corpus;
+        std::size_t prompt_len = 0;
+    };
+    // Makes slot's index equal to prompt ++ generated and returns it; it is the
+    // stream draft_from reads until the next call.
+    void sync(uint32_t slot, const std::vector<int32_t>& prompt, const std::vector<int32_t>& generated);
     Draft draft_from(const Corpus& src, bool is_stream, double tau) const;
 
     SuffixPathConfig config_;
-    Corpus stream_, global_;
-    std::size_t prompt_len_ = 0;   // of the stream indexed
+    std::unordered_map<uint32_t, Stream> streams_;   // one per slot
+    const Corpus* stream_ = nullptr;                 // the slot last synced
+    Corpus global_;
 };
 
 }  // namespace qinf

@@ -124,11 +124,22 @@ public:
                                      ggml_backend_sched_t scheduler) override;
     void commit_verified(uint32_t keep, uint32_t slot, ggml_backend_sched_t scheduler) override;
 
+    uint32_t max_verify_slots() const override { return kMaxVerifySlots; }
+    std::vector<float> verify_batch(const std::vector<VerifyRequest>& requests,
+                                    ggml_backend_sched_t scheduler) override;
+    void commit_batch(const std::vector<uint32_t>& keep, ggml_backend_sched_t scheduler) override;
+
     void advance_cache(uint32_t n_tokens, uint32_t slot_idx) override {
         kv_cache_->advance(n_tokens, slot_idx);
     }
     void clear_slot(uint32_t slot_idx) override {
-        if (staged_.n != 0 && staged_.slot == slot_idx) staged_ = {};
+        // A cleared slot's pending verify is moot; the others stay pending.
+        bool all_cleared = true;
+        for (Staged& s : staged_) {
+            if (s.slot == slot_idx) s.cleared = true;
+            all_cleared = all_cleared && s.cleared;
+        }
+        if (all_cleared) staged_.clear();
         kv_cache_->clear_slot(slot_idx);
         idx_cache_->clear_slot(slot_idx);
         dn_state_->clear_slot(slot_idx);
@@ -209,10 +220,17 @@ private:
     // kernels' by whole logit units on some positions (measured, K = 17).
     static constexpr uint32_t kMaxVerify = 16;
 
-    // The verify pass awaiting its commit; n == 0 when none.
-    struct Staged { uint32_t slot = 0, base = 0, n = 0; };
-    Staged staged_;
-    bool   staging_ = false;   // set while the verify graph is built
+    static constexpr uint32_t kMaxVerifySlots = 3;   // the cost table's reach
+
+    // The requests of the verify pass awaiting its commit, in request order;
+    // empty when none. row0: the request's first row in the pass. A one-token
+    // request of a batch pass is not staged (the pass wrote its state).
+    struct Staged { uint32_t slot = 0, base = 0, n = 0, row0 = 0; bool staged = true, cleared = false; };
+    std::vector<Staged> staged_;
+    bool   staging_ = false;   // set while the single-slot verify graph is built
+    // The multi-slot pass under construction (verify_batch); null otherwise.
+    const std::vector<Staged>* batch_ = nullptr;
+    void commit_staged(const std::vector<uint32_t>& keep, ggml_backend_sched_t scheduler);
     // Fail-loud: no pass may touch a slot whose verify is uncommitted.
     void require_committed(const std::vector<uint32_t>& slots, const char* what) const;
 

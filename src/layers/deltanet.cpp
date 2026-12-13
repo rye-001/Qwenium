@@ -151,7 +151,8 @@ ggml_tensor* build_deltanet_layer(
     // Deferred write: keep history ‖ new columns for the commit to window.
     if (stage) {
         ggml_tensor* dst = ggml_view_2d(ctx, stage->conv,
-            conv_input->ne[0], conv_channels, conv_input->ne[0] * ggml_element_size(stage->conv), 0);
+            conv_input->ne[0], conv_channels, conv_input->ne[0] * ggml_element_size(stage->conv),
+            stage->conv0 * ggml_element_size(stage->conv));
         ggml_build_forward_expand(gf, ggml_cpy(ctx, conv_input, dst));
     }
 
@@ -223,7 +224,8 @@ ggml_tensor* build_deltanet_layer(
     if (stage) {
         // The first n_tokens of each staging tensor, strides kept.
         auto staged = [&](ggml_tensor* x, ggml_tensor* s) {
-            ggml_tensor* dst = ggml_view_3d(ctx, s, s->ne[0], s->ne[1], n_seq_tokens, s->nb[1], s->nb[2], 0);
+            ggml_tensor* dst = ggml_view_3d(ctx, s, s->ne[0], s->ne[1], n_seq_tokens, s->nb[1], s->nb[2],
+                                            stage->row0 * s->nb[2]);
             ggml_tensor* src = ggml_view_3d(ctx, x, x->ne[0], x->ne[1], x->ne[2], x->nb[1], x->nb[2], 0);
             ggml_build_forward_expand(gf, ggml_cpy(ctx, src, dst));
         };
@@ -309,9 +311,10 @@ ggml_tensor* build_deltanet_layer(
 
 void build_deltanet_commit(
     ggml_context* ctx, ggml_cgraph* gf, DeltaNetState* dn_state,
-    uint32_t dn_idx, uint32_t slot_idx, uint32_t n_staged, uint32_t keep)
+    uint32_t dn_idx, uint32_t slot_idx, uint32_t n_staged, uint32_t keep,
+    uint32_t group, uint32_t row0)
 {
-    const DeltaNetStage st = dn_state->stage(dn_idx);
+    const DeltaNetStage st = dn_state->stage(dn_idx, group, row0);
     if (n_staged == 0 || n_staged > st.max_tokens || keep == 0 || keep > n_staged)
         throw std::runtime_error(
             "build_deltanet_commit: slot \"keep\" expected 1.." + std::to_string(n_staged) + " (staged, max " +
@@ -325,7 +328,8 @@ void build_deltanet_commit(
     const int64_t cc     = static_cast<int64_t>(dn_state->conv_slot_floats()) / hist;
 
     auto first = [&](ggml_tensor* t) {
-        return ggml_view_4d(ctx, t, t->ne[0], t->ne[1], keep, 1, t->nb[1], t->nb[2], t->nb[2] * keep, 0);
+        return ggml_view_4d(ctx, t, t->ne[0], t->ne[1], keep, 1, t->nb[1], t->nb[2], t->nb[2] * keep,
+                            static_cast<size_t>(st.row0) * t->nb[2]);
     };
     ggml_tensor* k    = first(st.k);
     ggml_tensor* v    = first(st.v);
@@ -353,7 +357,7 @@ void build_deltanet_commit(
     ggml_tensor* conv_all = dn_state->conv_tensor(dn_idx);
     ggml_tensor* window = ggml_view_2d(ctx, st.conv, hist, cc,
         static_cast<size_t>(hist + n_staged) * ggml_element_size(st.conv),
-        static_cast<size_t>(keep) * ggml_element_size(st.conv));
+        (st.conv0 + keep) * ggml_element_size(st.conv));
     ggml_tensor* conv_dst = ggml_view_2d(ctx, conv_all, hist, cc, hist * ggml_element_size(conv_all),
                                          static_cast<size_t>(slot_idx) * conv_all->nb[1]);
     ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_cont(ctx, window), conv_dst));

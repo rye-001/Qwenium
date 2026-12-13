@@ -169,7 +169,7 @@ ggml_tensor* build_qwen35_mixer_prefill(
 
     if (cfg.is_ssm_layer(il)) {
         DeltaNetStage stage;
-        if (c.dn_staged) stage = c.dn_state->stage(dn_idx);
+        if (c.dn_staged) stage = c.dn_state->stage(dn_idx, c.dn_stage_group, c.dn_stage_row0);
         cur = build_deltanet_layer(
             c.ctx, c.gf, cur, c.dn_state, dn_idx, slot_idx, n_tokens,
             blk.attn_qkv_weight, blk.attn_gate_weight,

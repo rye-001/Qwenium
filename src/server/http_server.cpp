@@ -431,6 +431,8 @@ public:
     // True when --speculative runs as copy speculation (a recipe with
     // verify/commit): interleaved prefill stays on for it.
     bool copy_speculation() const { return copy_speculation_; }
+    // --no-multi-speculation: copy speculation on a sole decoding slot only.
+    void set_multi_speculation(bool on) { multi_speculation_ = on; }
 
     bool enable_speculative(const std::string& mode, int pld_ngram, int pld_max_draft,
                             int suffix_max_match, int suffix_min_match,
@@ -454,9 +456,17 @@ public:
                     : ", tau " + std::to_string(cfg.tau) + " (--suffix-length tau)";
                 std::cout << "Copy speculation ON (--speculative suffix): suffix match "
                           << cfg.min_match << ".." << cfg.max_match << ", draft <= " << cfg.max_draft
-                          << length << ". One pass per step on a sole decoding slot; "
-                             "batched decode otherwise and on grammar requests. Token-stable, not "
-                             "byte-identical, vs speculation off." << std::endl;
+                          << length << ". One pass per step; batched decode when no draft is "
+                             "worth verifying. Token-stable, not byte-identical, vs speculation off."
+                          << std::endl;
+                // Several slots need lengths chosen by value (--suffix-length value).
+                multi_speculation_ = multi_speculation_ && cfg.by_value &&
+                                     forward_pass_->max_verify_slots() > 1;
+                std::cout << "Copy speculation over several decoding slots: "
+                          << (multi_speculation_
+                                  ? "ON, one pass for 2.." + std::to_string(forward_pass_->max_verify_slots()) +
+                                    " slots (--no-multi-speculation turns it off)"
+                                  : std::string("OFF, a sole decoding slot only")) << std::endl;
                 spec_ = std::make_unique<qinf::SpeculativeDecoder>(
                     std::make_unique<qinf::SuffixPathDraft>(std::move(cfg)), (int)meta.vocab_size);
             } catch (const std::exception& e) {
@@ -631,6 +641,12 @@ public:
                            const std::function<bool(int32_t)>& emit) {
                         return run_copy_step(slot_id, prompt_tokens, generated_tokens, emit);
                     });
+                if (multi_speculation_)
+                    server.set_copy_speculate_batch(
+                        [this](const std::vector<qinf::InferenceServer::CopySlot>& slots) {
+                            return run_copy_step_batch(slots);
+                        },
+                        forward_pass_->max_verify_slots());
             } else
             server.set_speculative_decode(
                 [this](int slot_id, int32_t last_token,
@@ -1319,7 +1335,43 @@ private:
                 sampler->accept_token(t);
                 return t;
             },
-            emit);
+            emit, slot);
+    }
+
+    // One copy-speculation pass over several slots (the CopySpeculateBatchFunc
+    // body). The rows of the pass are bounded in total, not per slot.
+    bool run_copy_step_batch(const std::vector<qinf::InferenceServer::CopySlot>& slots) {
+        std::lock_guard<std::mutex> lock(model_mutex_);
+        const uint32_t ctx = static_cast<uint32_t>(max_ctx_per_slot_);
+        const uint32_t max_rows = forward_pass_->max_verify_tokens();
+        std::vector<qinf::SpeculativeDecoder::BatchSlot> batch;
+        batch.reserve(slots.size());
+        for (const auto& s : slots) {
+            const uint32_t slot = static_cast<uint32_t>(s.slot_id);
+            const uint32_t rows = forward_pass_->get_cache_pos(slot);
+            if (rows >= ctx) return false;   // the batched step reports it
+            auto* sampler = slot_samplers_[s.slot_id].get();
+            qinf::SpeculativeDecoder::BatchSlot b;
+            b.slot      = slot;
+            b.prompt    = &s.prompt_tokens;
+            b.generated = &s.generated_tokens;
+            b.max_draft = s.draft ? std::min(max_rows, ctx - rows) - 1 : 0;
+            b.sample    = [this, sampler](std::vector<float>& row) {
+                const int32_t t = sampler->sample(row, {}, vocab_);   // as run_batched_decode
+                sampler->accept_token(t);
+                return t;
+            };
+            b.emit      = s.emit;
+            batch.push_back(std::move(b));
+        }
+        return spec_->copy_step_batch(
+            batch, max_rows,
+            [&](const std::vector<qinf::SpeculativeDecoder::Rows>& rows) {
+                std::vector<ForwardPassBase::VerifyRequest> requests;
+                for (const auto& [slot, tokens] : rows) requests.push_back({slot, tokens});
+                return forward_pass_->verify_batch(requests, scheduler_);
+            },
+            [&](const std::vector<uint32_t>& keep) { forward_pass_->commit_batch(keep, scheduler_); });
     }
 
     // Totals since the server started; printed when the next request arrives.
@@ -1331,7 +1383,8 @@ private:
                   << " tokens_drafted=" << s.tokens_drafted
                   << " tokens_accepted=" << s.tokens_accepted
                   << " wasted=" << (s.tokens_drafted - s.tokens_accepted)
-                  << " tokens_per_step=" << s.tokens_per_step() << std::endl;
+                  << " tokens_per_step=" << s.tokens_per_step()
+                  << " multi_slot_passes=" << spec_->batch_passes() << std::endl;
     }
 
     // One speculative decode step for slot_id (the SpeculativeDecodeFunc body
@@ -1520,6 +1573,7 @@ private:
     std::unique_ptr<qinf::SpeculativeDecoder> spec_;
     std::string speculative_mode_;  // "pld" | "mtp" | "suffix"; empty if off
     bool copy_speculation_ = false; // recipe verify/commit (Qwen4): spec_ drives copy_step
+    bool multi_speculation_ = true; // one pass over several slots (--no-multi-speculation)
     // MTP's dedicated scheduler (--speculative mtp only); freed in ~QweniumServerIntegration.
     ggml_backend_sched_t mtp_sched_ = nullptr;
 };
@@ -2640,6 +2694,7 @@ int main(int argc, char* argv[]) {
     int suffix_max_draft = -1;
     size_t suffix_max_indexed_tokens = SIZE_MAX;
     std::string suffix_length;   // empty = not given (copy speculation: "value")
+    bool multi_speculation = true;
     bool embed = false;      // --embed: serve /v1/embeddings for an embedding model
     bool slots_set = false;  // --slots given explicitly (refused with --embed)
 
@@ -2767,6 +2822,8 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--suffix-length") {
             if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
             suffix_length = argv[++i];
+        } else if (arg == "--no-multi-speculation") {
+            multi_speculation = false;
         } else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: " << argv[0] << " [options]\n"
                       << "Options:\n"
@@ -2863,6 +2920,8 @@ int main(int argc, char* argv[]) {
                       << "  --suffix-length value|tau qwen4exp copy drafting: draft length "
                          "by expected value per region (default) or the earlier probability "
                          "cut\n"
+                      << "  --no-multi-speculation    qwen4exp copy drafting on a sole decoding "
+                         "slot only; by default 2-3 decoding slots are verified in one pass\n"
                       << "  --embed                   Serve an embedding model "
                          "(e.g. EmbeddingGemma-2): POST /v1/embeddings (OpenAI shape, "
                          "float or base64), GET /health, GET /v1/models only. --ctx "
@@ -2989,6 +3048,13 @@ int main(int argc, char* argv[]) {
                                           prefix_cache_dir, kv_type, gguf_sampling);
         if (flash_attn && !integration.enable_flash_attn()) return 1;
         if (persistent_graph && !integration.enable_persistent_graph()) return 1;
+        integration.set_multi_speculation(multi_speculation);
+        if (!multi_speculation && !(speculative && speculative_mode == "suffix")) {
+            std::cerr << "--no-multi-speculation: expected --speculative suffix, actual "
+                      << (speculative ? "--speculative " + speculative_mode : std::string("no --speculative"))
+                      << std::endl;
+            return 1;
+        }
         if (speculative && !integration.enable_speculative(
                 speculative_mode, pld_ngram_size, pld_max_draft,
                 suffix_max_match_len, suffix_min_match_len, suffix_max_draft,
