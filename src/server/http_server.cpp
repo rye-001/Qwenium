@@ -44,6 +44,7 @@
 #include "tool_request.h"
 #include "tool_stream.h"
 #include "reply_end.h"
+#include "stream_heartbeat.h"
 #include "loader/tool_format.h"
 // Text prefix cache (server §1 decision A follow-on): the shipped, transparent,
 // content-keyed L2 PrefixLibrary wired into the TEXT prefill path — a recurring
@@ -1830,8 +1831,20 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                     // must not — dump() throws, and uncaught on this HTTP thread
                     // it terminated the server (found 2026-12-06).
                     std::string utf8_carry;
+                    qinf::server::StreamPulse pulse;
+                    const auto pop = [&](std::chrono::milliseconds wait) {
+                        return inf_req->token_queue->pop_for(wait);
+                    };
+                    const auto alive = [&] { return sink.is_writable(); };
+                    const auto beat = [&] {
+                        const std::string s = qinf::server::completion_heartbeat();
+                        return sink.write(s.c_str(), s.size());
+                    };
                     while (true) {
-                        int token_id = inf_req->token_queue->pop_blocking();
+                        const std::optional<int> next =
+                            pulse.next(pop, alive, beat, inf_req->cancelled);
+                        if (!next) return false;   // the client left
+                        const int token_id = *next;
 
                         if (token_id == qinf::TokenQueue::QUEUE_END) {
                             // The reply's size, not its text (it carries the client's content).
@@ -1868,6 +1881,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                             inf_req->cancelled = true;
                             return false;
                         }
+                        pulse.wrote();
                     }
                     return true;
                 },
@@ -2221,10 +2235,24 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                         };
                         return "data: " + chunk.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
                     };
+                    // A heartbeat goes out when nothing else has for a while:
+                    // while queued, prefilling, or a tool call is held back.
+                    qinf::server::StreamPulse pulse;
                     const auto send = [&](const std::string& s) {
-                        if (s.empty() || sink.write(s.c_str(), s.size())) return true;
+                        if (s.empty()) return true;
+                        if (sink.write(s.c_str(), s.size())) {
+                            pulse.wrote();
+                            return true;
+                        }
                         inf_req->cancelled = true;
                         return false;
+                    };
+                    const auto pop = [&](std::chrono::milliseconds wait) {
+                        return inf_req->token_queue->pop_for(wait);
+                    };
+                    const auto alive = [&] { return sink.is_writable(); };
+                    const auto beat = [&] {
+                        return send(qinf::server::chat_heartbeat(model_name, created));
                     };
                     const auto parts = [&](const std::string& reasoning, const std::string& content) {
                         std::string out;
@@ -2237,7 +2265,10 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                     if (!send(sse({{"role", "assistant"}}, nullptr))) return false;
 
                     while (true) {
-                        int token_id = inf_req->token_queue->pop_blocking();
+                        const std::optional<int> next =
+                            pulse.next(pop, alive, beat, inf_req->cancelled);
+                        if (!next) return false;   // the client left
+                        const int token_id = *next;
                         if (token_id == qinf::TokenQueue::QUEUE_END) {
                             std::string payload;
                             if (!inf_req->error_message.empty()) {
@@ -2572,7 +2603,7 @@ int main(int argc, char* argv[]) {
     size_t slot_checkpoints = 8;         // --slot-checkpoints N: recurrent checkpoints kept per slot (1-2 = the legacy pair)
     bool slot_checkpoints_set = false;
     bool prefill_interleave = true;      // --no-prefill-interleave clears it: monolithic text prefill
-    size_t prefill_decode_steps = 4;     // --prefill-decode-steps K: decode steps after each prefill chunk
+    size_t prefill_decode_steps = 0;     // --prefill-decode-steps K: fixed decode steps after each prefill chunk (0 = by time share)
     bool prefill_decode_steps_set = false;
     bool conversational = false;         // text: opt-in warm conversational server (explicit handle)
     std::string token_log_path;          // --token-log: append token ids per completed request (off by default)
@@ -2768,13 +2799,13 @@ int main(int argc, char* argv[]) {
                          "prefilled cold). Default: copy\n"
                       << "  --no-prefill-interleave   Prefill a text prompt in one piece, holding every "
                          "other slot's decode for its whole length. Default: prefill in chunks of "
-                         "<= 2048 tokens, one batched decode step for the other slots between "
+                         "<= 2048 tokens, batched decode steps for the other slots between "
                          "chunks, concurrent prefills taking turns (same numerics; image prefill, "
                          "conversations and --speculative stay in one piece)\n"
-                      << "  --prefill-decode-steps K  While a prefill is in flight: up to K "
-                         "batched decode steps after each prefill chunk (1-64, default 4; "
-                         "fewer when nothing decodes). 1 = one step per chunk. Larger K "
-                         "keeps short answers moving at a small cost to the long prefill\n"
+                      << "  --prefill-decode-steps K  While a prefill is in flight: exactly "
+                         "K batched decode steps after each prefill chunk (1-64; none when "
+                         "nothing decodes). Default: decode steps run until decode has had "
+                         "a quarter of the time since the chunk started\n"
                       << "  --slot-checkpoints N      With --chat-prefix-cache: recurrent-"
                          "state checkpoints kept per slot on a hybrid model "
                          "(Qwen 3.5/3.6/4), 1-64. Default 8: the end of the system "
@@ -2974,7 +3005,7 @@ int main(int argc, char* argv[]) {
         config.slot_fork = slot_fork;                  // on unless --no-slot-fork
         config.slot_checkpoints = slot_checkpoints;    // --slot-checkpoints (default 8)
         config.prefill_interleave = prefill_interleave;  // on unless --no-prefill-interleave
-        config.prefill_decode_steps = prefill_decode_steps;  // --prefill-decode-steps (default 4)
+        config.prefill_decode_steps = prefill_decode_steps;  // --prefill-decode-steps (0 = time share)
         if (!prefill_interleave)
             std::cout << "Prefill interleave OFF (--no-prefill-interleave): a text prefill "
                          "holds every other slot's decode until it ends." << std::endl;
@@ -2984,8 +3015,11 @@ int main(int argc, char* argv[]) {
                          "the system-prefix disk cache always do)." << std::endl;
         else
             std::cout << "Prefill interleave ON: chunks of <= " << ForwardPassBase::kPrefillChunk
-                      << " tokens, shortest remaining prompt first, up to " << prefill_decode_steps
-                      << " decode step(s) after each chunk (--prefill-decode-steps; image prefill, "
+                      << " tokens, shortest remaining prompt first, "
+                      << (prefill_decode_steps
+                              ? std::to_string(prefill_decode_steps) + " decode step(s) after each chunk"
+                              : std::string("decode steps after each chunk for a quarter of the time"))
+                      << " (--prefill-decode-steps; image prefill, "
                          "--conversational and the system-prefix disk cache stay in one piece)."
                       << std::endl;
         config.token_log_path = token_log_path;        // opt-in token-id request log

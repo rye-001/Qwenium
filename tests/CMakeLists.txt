@@ -362,6 +362,21 @@ target_link_libraries(reply-end-tests PRIVATE qinf-server GTest::gtest_main)
 target_compile_features(reply-end-tests PRIVATE cxx_std_17)
 gtest_discover_tests(reply-end-tests)
 
+# The stream heartbeat (server/stream_heartbeat.h), including a client that
+# disconnects from a real socket.
+add_executable(stream-heartbeat-tests
+    unit/test_stream_heartbeat.cpp
+)
+target_link_libraries(stream-heartbeat-tests PRIVATE
+    qinf-server
+    inference_server
+    httplib::httplib
+    GTest::gtest_main
+    Threads::Threads
+)
+target_compile_features(stream-heartbeat-tests PRIVATE cxx_std_17)
+gtest_discover_tests(stream-heartbeat-tests)
+
 # Chat-request tool fields refused by name (docs/plan-tool-calling.md P0).
 add_executable(tool-request-tests
     unit/test_tool_request.cpp

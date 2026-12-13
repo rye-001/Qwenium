@@ -356,7 +356,7 @@ Every directory in `src/` is concept-named; each module's unit test lives at
 | `src/engine/` | The loaded model, and the orchestration of one step over it | `model` (owns weights/backend/scheduler; the load path), `decode_plan`/`decode_step` (batched decode orchestration), `decode_graph_cache` (opt-in persistent decode graph — reuse one built+allocated graph across steps on a dedicated scheduler while {slot set, the recipe's `decode_shape_key`, arena generation} hold, §5), `multimodal_prefill`, `readout` (one prefill or decode step with what a client reads back — taps, logits, MoE routing — every override scoped to the call; the client seam, §6), `worst_case_reserve` (size the scheduler once for the deepest decode batch and the largest prefill — one copy for every server; `reserve_worst_decode` / `reserve_decode_headroom` are its decode half, used for the persistent graph's dedicated scheduler), `embed` (one embedding: frame BOS/EOS, run an `IEmbeddingOutput` recipe, pool, L2-normalise; an `EmbedInput` can carry one image span armed through Seam B — §6), `graph_compute` (the one place a compute status is checked — fail-loud on backend failure) |
 | `src/vision/` | Image → soft tokens (§7) | `i_vision_encoder` (Seam A), `siglip_encoder` (Gemma 3, 27-layer ViT), `gemma4uv_encoder` (Gemma 4, blockless), `qwen3vl_encoder` (Qwen 3.5 family, ViT + 2×2 merger, in-ViT M-RoPE), `gemma4v_encoder` (EmbeddingGemma-2's ViT: Gemma blocks, 2-D learned positions + 2-D RoPE, 3×3 pool), `vision_profile` (projector → encoder+recipe dispatch), `image_preprocess` (preprocessing recipes; a `resample` parameter: align-corners bilinear by default, Pillow bicubic for gemma4v), `vision_loader` (4 projectors: `gemma3`, `gemma4uv`, `gemma4v` — vision tensors only, its audio tower is never loaded — and `qwen3vl_merger`), `vision_model`, `bitmap` |
 | `src/session/` | Persisting and reusing session state | The **format**: `snapshot_io`, `session_manifest`, `compat_header`, `section_ids` — versioned, sectioned, fail-loud on mismatch (built as `qinf-session`, deliberately dependency-free so it unit-tests in isolation). The **services** on top of it: `slot_snapshot` (extract/restore a slot), `prefix_library` (disk warm-KV blobs, hash-keyed, version-gated), `image_embedding_cache` + `persistent_image_embedding_store`. The services that need `models/`/`graph_inputs/` build into `qinf-engine` or `qinf-snapshot` rather than into `qinf-session` — directory is the concept, target is the layering (see `session/CMakeLists.txt`). As of 2026-08-30 every one of them has exactly one home: `image_embedding_cache` is pure std so it joined `qinf-session`; `slot_snapshot` needs the model, so it is `qinf-snapshot`. |
-| `src/server/` | HTTP serving (§6) | `inference_server.h` (slots, queues, batching, warm paths — the engine-agnostic core), `slot_checkpoints.h` (the per-slot recurrent-checkpoint set: placement, cap, eviction — pure, 2026-12-11), `prefill_plan.h` (the engine-call list of one text prefill, for interleaved prefill — pure, 2026-12-11), `http_server.cpp` (endpoints, SSE, OpenAI mapping), `server_vision` (image input on chat; its accessors also serve the lens server's image verdict), `embedding_service` (`/v1/embeddings` under `--embed`, §6), `image_data_uri` and `tool_request` (both in `qinf-server`. `image_data_uri` was the library's only source after the lens and the image verdict moved to qemmi-lens-server on 2026-10-03. `tool_request` holds the chat request's tool contract: tool requests parsed into a `ToolChat`, every unserved field refused by name, the reply message and the tool_choice check, §6; `tool_stream` (2026-12-06) streams a tool reply: reasoning and content live, calls whole after the parse, §6), `reply_end.h` (how an ended reply is told to the client: the `/v1/completions` stream tail and the cut-off note — pure, 2026-12-13) |
+| `src/server/` | HTTP serving (§6) | `inference_server.h` (slots, queues, batching, warm paths — the engine-agnostic core), `slot_checkpoints.h` (the per-slot recurrent-checkpoint set: placement, cap, eviction — pure, 2026-12-11), `prefill_plan.h` (the engine-call list of one text prefill, for interleaved prefill — pure, 2026-12-11), `http_server.cpp` (endpoints, SSE, OpenAI mapping), `server_vision` (image input on chat; its accessors also serve the lens server's image verdict), `embedding_service` (`/v1/embeddings` under `--embed`, §6), `image_data_uri` and `tool_request` (both in `qinf-server`. `image_data_uri` was the library's only source after the lens and the image verdict moved to qemmi-lens-server on 2026-10-03. `tool_request` holds the chat request's tool contract: tool requests parsed into a `ToolChat`, every unserved field refused by name, the reply message and the tool_choice check, §6; `tool_stream` (2026-12-06) streams a tool reply: reasoning and content live, calls whole after the parse, §6), `reply_end.h` (how an ended reply is told to the client: the `/v1/completions` stream tail and the cut-off note — pure, 2026-12-13), `stream_heartbeat.h` (the chunk a silent stream sends and the wait that sends it and notices a departed client, §6 — model-free, 2026-12-13) |
 | `src/image/` | Host-side image pipeline (IO, not encoding) | `image_loader` (decode/resample/normalize → `Bitmap`; the encoder is content-blind, and the preprocessing *recipe* it applies lives in `vision/image_preprocess`), `image_prompt` (token-level marker expansion → the soft-token span). Both front ends consume these, which is why they are not in `cli/`. |
 | `src/cli/` | Terminal front end | `main` (flag parsing, wiring), `chat`/`complete`, `session_mode`, `speculative-bridge` |
 | `src/qinf_error.h` | The fail-loud error contract: errors name the slot/parameter, expected, then actual | `QINF_ASSERT`. The format is the rule, not the macro — most errors are written by hand, e.g. `assign_tensor_pointers`' `require()` |
@@ -746,12 +746,23 @@ The server is two classes of thread with exactly two lock boundaries:
   `RequestQueue`, then block streaming tokens back off a per-request
   `TokenQueue` as SSE. A failed `sink.write` (client disconnect) sets the
   request's atomic `cancelled` flag.
+- **Stream heartbeat (2026-12-13; `server/stream_heartbeat.h`).** A stream that
+  has written nothing for 15 s (queued, prefilling, a tool call held back)
+  writes a chunk that says nothing: `delta: {}` with a null `finish_reason` on
+  chat, `text: ""` on completions. It is a data event because a client's idle
+  timer counts chunks: Qwen Code 0.29.9 aborts after 240 s without one, and its
+  SSE decoder drops comment lines before that timer. It does not extend the
+  client's cap on a whole stream (900 s there). While waiting, the handler also
+  checks the socket every second (`sink.is_writable()`); a client found gone,
+  or a heartbeat that cannot be written, sets `cancelled`, which ends a
+  prefilling request at the next chunk boundary (kept, below) and a queued one
+  when it is popped.
 - **One inference thread**: the only thread that touches the model. It assigns
   queued requests to **slots** (a fixed pool; `slot_id` is both the pool index
   and the KV cache's batch-axis index), prefills them, then loops on
   **batched decode** — one forward pass computes the next token for *all*
   active slots. Concurrency is batching, not threading. A text prefill runs one
-  chunk per turn, alternating with a decode step ("Prefill interleaved with
+  chunk per turn, followed by decode steps ("Prefill interleaved with
   decode" below).
 
 The engine seam is dependency-inverted: `InferenceServer` holds no reference
@@ -837,9 +848,9 @@ and two cold prefills (81 K and 61.5 K tokens) cut two decoding requests at
 - **There is no wall-clock bound.** Every admitted request is cut after 300 s
   of its own steps, so slots turn over and the FIFO queue drains. The one wait
   without a bound is a long prefill behind a continuing stream of shorter ones
-  (shortest-remaining-first, above). And a streaming client that gave up is
-  noticed only at the next write, so a queued or prefilling request can run on
-  for nobody, up to its own 300 s.
+  (shortest-remaining-first, above). A non-streamed client that gave up is
+  noticed only at the reply, so its request can run on for nobody, up to its own
+  300 s.
 - The clock is `Config::awake_clock` (default `awake_clock_now()`:
   `CLOCK_UPTIME_RAW` on macOS, `CLOCK_MONOTONIC` on Linux — both stop while
   asleep). `std::chrono::steady_clock` keeps counting through system sleep on
@@ -1100,9 +1111,12 @@ but never yielded. Now the prefill is a resumable **job**:
   counts it. The loop is: assign queued requests to free slots (tokenize, pick,
   create the job — cheap), run **one chunk** of the prefilling slot with the
   **fewest prompt tokens left** (`InferenceServer::prefill_pick`, pure; the one
-  assigned earlier on a tie), then **up to K batched decode steps** for the
-  decoding slots (`--prefill-decode-steps K`, default 4; fewer when no slot
-  is decoding; K = 1 is one step per chunk). Shortest-remaining-first means a
+  assigned earlier on a tie), then **batched decode steps** for the
+  decoding slots (none when no slot is decoding) until **decode has had a quarter
+  of the time since the chunk started** (`decode_between_chunks`,
+  `Config::prefill_decode_share` = 0.25, on `awake_clock`; at least one step,
+  at most `kMaxSharedDecodeSteps` = 256; 2026-12-13).
+  `--prefill-decode-steps K` (1–64) runs exactly K steps instead. Shortest-remaining-first means a
   small request is never stuck behind a big one and a short prefill ends sooner
   than it would sharing turns. The price is starvation: a long prefill waits
   while shorter ones keep arriving, delayed by the sum of their remaining
@@ -1137,10 +1151,10 @@ but never yielded. Now the prefill is a resumable **job**:
   server checks `get_cache_pos == bos + kept` first and clears the slot with an
   error line if it disagrees. Nothing is kept with the cache off, or from the
   monolithic paths.
-  **In practice** a disconnect is noticed only when a write fails, and a stream
-  has nothing to write during its prefill: a client that leaves mid-prefill is
-  usually found at the first token, with the whole prompt prefilled and retained.
-  So this path serves timeouts, and whatever cancels earlier.
+  A streamed client that leaves mid-prefill is noticed within about a second
+  (the stream heartbeat, below), so its prefill stops at the next chunk boundary
+  and keeps those chunks. A non-streamed one is noticed only when the reply is
+  written.
 - *Scope.* Text prefill on the chat and completions routes: cold, warm
   suffix, rewind to a checkpoint, fork, and the stateless path without
   `--chat-prefix-cache`. **Not interleaved** (one piece, as before): image
@@ -1153,12 +1167,19 @@ but never yielded. Now the prefill is a resumable **job**:
   (`supports_chunked_prefill()` false: the Gemma recipes today) has one step
   per span, so it gains nothing but is served correctly.
 - *Policy.* A chunk of 2048 tokens takes about 2 s on Qwen4 (860 tok/s); a
-  batched decode step for one or two slots takes 20–40 ms. With K decode steps
-  per chunk, each decoding slot gets K tokens per chunk instead of none for the
-  whole prompt, and the long prompt pays K steps (about 0.1 s at K = 4) per
-  chunk. `--prefill-decode-steps K` (1–64, default 4; refused with `--embed`)
-  is the latency/throughput knob: with K = 1 a short request's 16 tokens came
-  one per chunk.
+  batched decode step for one or two slots takes 20–40 ms. The default is a
+  share of time, not a step count: a decoding slot gets about share / step-cost
+  steps a second whatever a chunk or a step costs. Until 2026-12-13 the default
+  was 4 steps a chunk, which left decode about 7 % of the GPU and 1.7 steps/s
+  during a long cold prefill. **Model from the request trace, not measured**
+  (2.22 s chunk, 40 ms step): 6 steps/s per decoding slot (4 at 60 ms), and an
+  80 K cold prefill beside a decoding slot takes about 119 s against 95 s at 4
+  steps and 89 s alone. It costs a prefill nothing when nothing decodes.
+  `--prefill-decode-steps K` (1–64; refused with `--embed`) replaces the rule
+  with a fixed count: with K = 1 a short request's 16 tokens came one per chunk.
+  Under the time rule the number of steps between two chunks varies from run to
+  run, so where a slot joins another's decode batch does too (the batch-width
+  numerics fork, §11); a fixed K keeps it repeatable.
 - *Gate (M5 Pro, `--chat-prefix-cache --slot-checkpoints 8`, explicit
   `temperature: 0`, 300 greedy tokens, A then B so the decode batch is always
   width 1 and only prefill numerics can differ; `--prefill-decode-steps` 4 equals 1
@@ -1178,7 +1199,7 @@ but never yielded. Now the prefill is a resumable **job**:
   delivered while L prefilled, against 1–2). S: queue 35.5 and 35.7 s off, **1.3 and 1.4 s on**; S's total 36.1 / 36.4 s off,
   **29.3 / 29.9 s on**. The gain on S is smaller than the queue suggests: with one decode step per chunk S's 16 tokens come one per
   chunk (~1.8 s each), so a short request that needs many tokens finishes in as many chunks (hence `--prefill-decode-steps`).
-  **K = 4 vs K = 1** (same demo, 3 slots, shortest-remaining-first, two runs each; the machine ran ~10 % slower than in the runs above):
+  **K = 4 vs K = 1** (before the time rule; same demo, 3 slots, shortest-remaining-first, two runs each; the machine ran ~10 % slower than in the runs above):
   L's total 42.4 and 44.3 s at K = 4 against 43.8 and 41.7 s at K = 1 (no difference beyond the ±2 s spread); D's tokens during L 93 and 93
   against 24 and 24, D's longest gap 2.3–2.5 s against 2.3 s (one chunk either way); S's queue 1.5 and 1.5 s against 1.8 and 1.3 s, **S's total
   6.6 and 6.6 s against 29.8 and 28.2 s**. K = 4 equals K = 1 token for token on Qwen 3.5-0.8B, Gemma 3 1B and Qwen4 (same gate as above).

@@ -4,6 +4,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <set>
 #include <unordered_map>
@@ -80,6 +81,18 @@ struct TokenQueue {
     int pop_blocking() {
         std::unique_lock<std::mutex> lock(mutex_);
         cv_.wait(lock, [this] { return !tokens_.empty() || finished_; });
+        if (tokens_.empty()) return QUEUE_END;
+        int token = tokens_.front();
+        tokens_.pop();
+        return token;
+    }
+
+    // pop_blocking that gives up after `wait` (nullopt): a stream has other
+    // things to do while its request is queued or prefilling.
+    std::optional<int> pop_for(std::chrono::milliseconds wait) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!cv_.wait_for(lock, wait, [this] { return !tokens_.empty() || finished_; }))
+            return std::nullopt;
         if (tokens_.empty()) return QUEUE_END;
         int token = tokens_.front();
         tokens_.pop();
@@ -433,7 +446,7 @@ public:
         size_t slot_checkpoints = 8;
         // Prefill interleaved with decode (--no-prefill-interleave clears it).
         // A text prefill runs as one chunk (<= 2048 tokens) per scheduler turn,
-        // each followed by one batched decode step for the decoding slots, and
+        // each followed by batched decode steps for the decoding slots, and
         // concurrent prefills take turns chunk by chunk, so a 60 K cold prompt
         // no longer freezes every other slot's decode and a small request is not
         // stuck behind a big one. Cancel and timeout are checked between chunks.
@@ -443,11 +456,14 @@ public:
         // stay monolithic (copy speculation interleaves).
         bool prefill_interleave = true;
         // Batched decode steps run after each prefill chunk while a prefill is in
-        // flight (--prefill-decode-steps K, 1-64): up to K, fewer when no slot is
-        // decoding. 1 = one step per chunk. A decode step costs tens of ms against
-        // a ~2 s chunk, so a few steps keep short answers moving at a small cost
-        // to the long prefill.
-        size_t prefill_decode_steps = 4;
+        // flight and a slot is decoding. 0 (default) = by time: steps run until
+        // decode has had prefill_decode_share of the time since the chunk
+        // started, so a decoding slot gets about share / step-cost steps a second
+        // (0.25 and a 40 ms step: 6 a second) whatever a chunk costs; at least
+        // one step. 1-64 (--prefill-decode-steps K) = that many steps instead.
+        size_t prefill_decode_steps = 0;
+        // Decode's share of the time under the time rule (in (0, 1)).
+        double prefill_decode_share = 0.25;
         // Opt-in warm conversational server (--conversational). When on, a
         // request may carry a conversation_id: the server retains that
         // conversation's KV + token log across turns and appends only the new
@@ -641,17 +657,23 @@ public:
     using SpeculativeEligibleFunc = std::function<bool(int slot_id)>;
 
     static constexpr size_t kMaxPrefillDecodeSteps = 64;
+    // Stops the time rule's loop if a step costs (or the clock shows) nothing.
+    static constexpr size_t kMaxSharedDecodeSteps = 256;
 
     InferenceServer(const Config& config)
         : config_(config), slots_(config.max_slots),
           slot_resident_tokens_(config.max_slots),
           slot_keep_score_(config.max_slots, 0),
           slot_ckpts_(config.max_slots) {
-        if (config.prefill_decode_steps < 1 || config.prefill_decode_steps > kMaxPrefillDecodeSteps)
+        if (config.prefill_decode_steps > kMaxPrefillDecodeSteps)
             throw std::invalid_argument(
-                "parameter 'prefill_decode_steps': expected an integer in [1, " +
+                "parameter 'prefill_decode_steps': expected 0 (by time share) or an integer in [1, " +
                 std::to_string(kMaxPrefillDecodeSteps) + "], actual " +
                 std::to_string(config.prefill_decode_steps));
+        if (!(config.prefill_decode_share > 0.0 && config.prefill_decode_share < 1.0))
+            throw std::invalid_argument(
+                "parameter 'prefill_decode_share': expected a number in (0, 1), actual " +
+                std::to_string(config.prefill_decode_share));
         if (config.slot_checkpoints < 1 ||
             config.slot_checkpoints > slot_ckpt::Policy::kMaxCap)
             throw std::invalid_argument(
@@ -1250,17 +1272,16 @@ public:
                 continue;
             }
 
-            // 3. One prefill chunk (round-robin over the prefilling slots), then
-            //    one batched decode step: a long prefill no longer holds the
-            //    decoding slots for its whole length.
+            // 3. One prefill chunk (shortest remaining first), then the decoding
+            //    slots' turn: a long prefill no longer holds them for its whole
+            //    length. With nothing prefilling, one batched decode step.
             if (!prefilling_ids_.empty()) {
+                const auto chunk_start = config_.awake_clock();
                 prefill_step();
-                // Up to K decode steps after the chunk, fewer when nothing decodes.
-                for (size_t k = 1; k < config_.prefill_decode_steps && !active_slot_ids_.empty() &&
-                                   !stop_requested_; ++k)
-                    decode_step();
+                decode_between_chunks(config_.awake_clock() - chunk_start);
+            } else if (!active_slot_ids_.empty()) {
+                decode_step();
             }
-            if (!active_slot_ids_.empty()) decode_step();
         }
     }
 
@@ -1273,6 +1294,25 @@ public:
     bool is_running() const { return running_; }
 
 private:
+    // The decode steps that follow a prefill chunk which took `chunk_time`: a
+    // fixed count, or (Config::prefill_decode_steps == 0) until decode has had
+    // prefill_decode_share of chunk plus decode time. None when nothing decodes.
+    void decode_between_chunks(std::chrono::nanoseconds chunk_time) {
+        const size_t fixed = config_.prefill_decode_steps;
+        const double share = config_.prefill_decode_share;
+        const auto due = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            chunk_time * (share / (1.0 - share)));
+        const auto start = config_.awake_clock();
+        size_t steps = 0;
+        while (!active_slot_ids_.empty() && !stop_requested_) {
+            decode_step();
+            ++steps;
+            if (fixed ? steps >= fixed
+                      : steps >= kMaxSharedDecodeSteps || config_.awake_clock() - start >= due)
+                break;
+        }
+    }
+
     void assign_requests_to_slots() {
         std::shared_ptr<InferenceRequest> req;
         while (busy_slot_count() < (size_t)config_.max_slots && request_queue_.try_pop(req)) {

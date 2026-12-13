@@ -2220,6 +2220,75 @@ TEST(PrefillInterleave, KDecodeStepsRunBetweenChunks) {
     }
 }
 
+// Decode steps between L's chunks under the time rule, with a fake clock on
+// which a chunk costs `chunk` and a decode step `step`.
+static std::vector<size_t> shared_decode_steps(double share, std::chrono::milliseconds chunk,
+                                               std::chrono::milliseconds step) {
+    auto now = std::make_shared<std::atomic<long long>>(0);
+    auto c = interleave_config();
+    c.request_timeout = std::chrono::seconds(100000);
+    c.prefill_decode_share = share;
+    c.awake_clock = [now] { return std::chrono::nanoseconds(now->load()); };
+    InferenceServer s(c);
+    InterleaveEngine e;
+    wire_interleave_engine(s, e);
+    const auto ns = [](std::chrono::milliseconds d) {
+        return static_cast<long long>(std::chrono::nanoseconds(d).count());
+    };
+    for (int slot : {0, 1}) e.hooks[slot] = [now, chunk, ns](size_t) { *now += ns(chunk); };
+    s.set_batched_decode([&e, now, step, ns](const std::vector<int32_t>& t, const std::vector<int>&) {
+        *now += ns(step);
+        e.tl.add("D");
+        std::vector<int> out(t.size());
+        for (size_t i = 0; i < t.size(); ++i) out[i] = aperiodic_token(e.n.fetch_add(1));
+        return out;
+    });
+    e.prompts["D"] = seq_from(10, 100);
+    e.prompts["L"] = seq_from(1000, 12288);   // 6 chunks
+    auto d = prompt_request("D", 1 << 30);
+    auto l = prompt_request("L", 1);
+    EXPECT_TRUE(s.submit(d));
+    EXPECT_TRUE(s.submit(l));
+    std::thread loop([&s] { s.run(); });
+    drain(l);
+    s.stop();
+    loop.join();
+    const auto ev = e.tl.snapshot();
+    std::vector<size_t> between;
+    for (size_t i = 1; i < 6; ++i)
+        between.push_back(count_of(ev, "D", index_of(ev, "P1:" + std::to_string(i)),
+                                   index_of(ev, "P1:" + std::to_string(i + 1))));
+    return between;
+}
+
+TEST(PrefillDecodeShare, DecodeRunsUntilItHasHadItsShareOfTheTime) {
+    using ms = std::chrono::milliseconds;
+    const auto all = [](size_t n) { return std::vector<size_t>(5, n); };
+    // share 0.25 of chunk + decode = a third of the chunk: 733 ms after 2.2 s
+    EXPECT_EQ(shared_decode_steps(0.25, ms(2200), ms(40)), all(19));
+    // a slower step, fewer of them; a longer chunk, more
+    EXPECT_EQ(shared_decode_steps(0.25, ms(2200), ms(100)), all(8));
+    EXPECT_EQ(shared_decode_steps(0.25, ms(6000), ms(40)), all(50));
+    EXPECT_EQ(shared_decode_steps(0.5, ms(2200), ms(40)), all(55));
+}
+
+TEST(PrefillDecodeShare, AtLeastOneStepAndNeverEndlessly) {
+    using ms = std::chrono::milliseconds;
+    // a chunk that took no time (a checkpoint save): one step
+    EXPECT_EQ(shared_decode_steps(0.25, ms(0), ms(40)), std::vector<size_t>(5, 1));
+    // steps the clock does not see: the cap
+    EXPECT_EQ(shared_decode_steps(0.25, ms(2200), ms(0)),
+              std::vector<size_t>(5, InferenceServer::kMaxSharedDecodeSteps));
+}
+
+TEST(PrefillDecodeShare, AShareOutsideZeroToOneIsRefused) {
+    for (double bad : {0.0, 1.0, -0.5}) {
+        auto c = interleave_config();
+        c.prefill_decode_share = bad;
+        EXPECT_THROW(InferenceServer s(c), std::invalid_argument) << bad;
+    }
+}
+
 TEST(PrefillInterleave, NoDecodeStepRunsWhenNoSlotIsDecoding) {
     auto c = interleave_config();
     c.prefill_decode_steps = 8;
@@ -2237,7 +2306,7 @@ TEST(PrefillInterleave, NoDecodeStepRunsWhenNoSlotIsDecoding) {
 }
 
 TEST(PrefillInterleave, ABadDecodeStepCountIsRefusedNamingTheParameter) {
-    for (size_t bad : {size_t(0), size_t(65)}) {
+    for (size_t bad : {size_t(65), size_t(1000)}) {
         InferenceServer::Config c;
         c.prefill_decode_steps = bad;
         try {
