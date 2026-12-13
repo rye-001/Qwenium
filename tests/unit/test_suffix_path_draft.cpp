@@ -94,3 +94,73 @@ TEST(SuffixPathDraft, GlobalStoreIsBounded) {
     for (int i = 0; i < 20; ++i) d.add_to_global({1, 2, 3, 4});
     EXPECT_LE(d.global_size(), 16u);
 }
+
+// ── Length by expected value (--suffix-length value, the server's default) ──
+
+namespace {
+
+constexpr int32_t kThink = 900, kThinkEnd = 901, kTool = 902, kToolEnd = 903, kTurn = 904;
+
+qinf::draft_value::AcceptTable flat_table(float p) {
+    qinf::draft_value::AcceptTable t{};
+    for (auto& r : t.p)
+        for (auto& m : r)
+            for (auto& s : m)
+                for (auto& c : s) c = p;
+    return t;
+}
+
+SuffixPathConfig by_value(const qinf::draft_value::AcceptTable& t) {
+    SuffixPathConfig c;
+    c.by_value = true;
+    c.table = &t;
+    c.markers = {kThink, kThinkEnd, kTool, kToolEnd, kTurn};
+    return c;
+}
+
+}  // namespace
+
+TEST(SuffixPathDraft, ByValueDraftsNothingWhenAcceptanceIsTooLow) {
+    const auto table = flat_table(0.2f);
+    SuffixPathDraft d(by_value(table));
+    EXPECT_TRUE(propose(d, {7, 1, 2, 3, 4, 5, 9}, {1, 2, 3}).empty());
+}
+
+TEST(SuffixPathDraft, ByValueDraftsThePathWhenItIsWorthIt) {
+    const auto table = flat_table(0.99f);
+    SuffixPathDraft d(by_value(table));
+    EXPECT_EQ(propose(d, {7, 1, 2, 3, 4, 5, 9}, {1, 2, 3}), (std::vector<int32_t>{4, 5, 9}));
+}
+
+TEST(SuffixPathDraft, ByValueReadsTheRegionFromTheStream) {
+    auto table = flat_table(0.99f);
+    for (auto& m : table.p[static_cast<int>(qinf::draft_value::Region::Thinking)])
+        for (auto& s : m)
+            for (auto& c : s) c = 0.1f;               // thinking: never worth it
+    SuffixPathDraft d(by_value(table));
+    const std::vector<int32_t> history{7, 1, 2, 3, 4, 5, 9};
+    std::vector<int32_t> prompt = history;
+    prompt.push_back(kThink);
+    EXPECT_TRUE(propose(d, prompt, {1, 2, 3}).empty());
+    // The same suffix after the reasoning closed is drafted.
+    EXPECT_EQ(propose(d, prompt, {kThinkEnd, 1, 2, 3}), (std::vector<int32_t>{4, 5, 9}));
+}
+
+TEST(SuffixPathDraft, ByValueNeedsATable) {
+    SuffixPathConfig c;
+    c.by_value = true;
+    EXPECT_THROW(SuffixPathDraft{c}, std::runtime_error);
+}
+
+TEST(SuffixPathDraft, ThePathCarriesItsSharesAndCounts) {
+    SuffixPathDraft d;
+    static const std::vector<float> no_hidden;
+    // Two earlier "1 2", and the token before the last one matches neither.
+    const std::vector<int32_t> prompt{8, 1, 2, 3, 9, 1, 2, 4, 0}, generated{1, 2};
+    const SuffixPathDraft::Path p = d.path({prompt, generated, no_hidden, 0, 0, -1}, false, 0.05);
+    ASSERT_FALSE(p.tokens.empty());
+    ASSERT_EQ(p.steps.size(), p.tokens.size());
+    EXPECT_EQ(p.match, 2);
+    EXPECT_EQ(p.steps[0].count, 2);
+    EXPECT_DOUBLE_EQ(p.steps[0].share, 0.5);
+}

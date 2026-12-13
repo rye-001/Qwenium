@@ -27,3 +27,32 @@ TEST(DraftConfig, GivenFlagsOverride) {
 TEST(DraftConfig, DraftAboveTheVerifyPassFailsLoud) {
     EXPECT_THROW(suffix_path_config_from_flags(-1, -1, 33, SIZE_MAX, 32, {}), std::runtime_error);
 }
+
+TEST(DraftConfig, SuffixLengthDefaultsToExpectedValueAndFindsTheMarkers) {
+    const std::vector<std::string> vocab{"a", "<think>", "</think>", "<tool_call>", "</tool_call>", "<|im_start|>"};
+    for (const char* mode : {"", "value"}) {
+        auto c = suffix_path_config_from_flags(-1, -1, -1, SIZE_MAX, 32, {});
+        set_suffix_length(c, mode, vocab);
+        EXPECT_TRUE(c.by_value) << mode;
+        EXPECT_EQ(c.markers.think_open, 1);
+        EXPECT_EQ(c.markers.think_close, 2);
+        EXPECT_EQ(c.markers.tool_open, 3);
+        EXPECT_EQ(c.markers.tool_close, 4);
+        EXPECT_EQ(c.markers.turn_start, 5);
+        EXPECT_NE(c.table, nullptr);
+    }
+    auto tau = suffix_path_config_from_flags(-1, -1, -1, SIZE_MAX, 32, {});
+    set_suffix_length(tau, "tau", {});          // the earlier rule needs no marker
+    EXPECT_FALSE(tau.by_value);
+}
+
+TEST(DraftConfig, ABadSuffixLengthFailsNamed) {
+    auto c = suffix_path_config_from_flags(-1, -1, -1, SIZE_MAX, 32, {});
+    EXPECT_THROW(set_suffix_length(c, "longest", {}), std::runtime_error);
+    try {
+        set_suffix_length(c, "value", {"<think>"});
+        FAIL() << "expected a throw";
+    } catch (const std::runtime_error& e) {
+        EXPECT_NE(std::string(e.what()).find("'</think>'"), std::string::npos) << e.what();
+    }
+}

@@ -228,8 +228,10 @@ int run_complete(
                 args.suffix_max_match_len, args.suffix_min_match_len, args.suffix_max_draft,
                 args.suffix_max_indexed_tokens, forward_pass->max_verify_tokens() - 1,
                 cmp_meta.stop_token_ids);
+            qinf::set_suffix_length(cfg, args.suffix_length, cmp_meta.id_to_token);
             std::cout << "Copy speculation: suffix match " << cfg.min_match << ".." << cfg.max_match
-                      << ", draft <= " << cfg.max_draft << ", tau " << cfg.tau
+                      << ", draft <= " << cfg.max_draft << ", length "
+                      << (cfg.by_value ? "by expected value" : "by tau")
                       << " (replaces the fixed-width suffix decoder)" << std::endl;
             copy_spec = std::make_unique<qinf::SpeculativeDecoder>(
                 std::make_unique<qinf::SuffixPathDraft>(std::move(cfg)), (int)cmp_meta.vocab_size);

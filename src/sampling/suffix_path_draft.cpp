@@ -27,6 +27,8 @@ SuffixPathDraft::SuffixPathDraft(SuffixPathConfig config) : config_(std::move(co
         "SuffixPathDraft: max_draft expected >= 1, got " + std::to_string(config_.max_draft));
     QINF_ASSERT(config_.max_occurrences >= 1,
         "SuffixPathDraft: max_occurrences expected >= 1, got " + std::to_string(config_.max_occurrences));
+    QINF_ASSERT(!config_.by_value || config_.table != nullptr,
+        "SuffixPathDraft: by_value expected an acceptance table, got none");
 }
 
 void SuffixPathDraft::Corpus::push(int32_t t) {
@@ -73,7 +75,7 @@ void SuffixPathDraft::sync(const std::vector<int32_t>& prompt, const std::vector
     prompt_len_ = prompt.size();
 }
 
-SuffixPathDraft::Draft SuffixPathDraft::draft_from(const Corpus& src, bool is_stream) const {
+SuffixPathDraft::Draft SuffixPathDraft::draft_from(const Corpus& src, bool is_stream, double tau) const {
     Draft r;
     const std::vector<int32_t>& t = stream_.tokens;
     const std::size_t L = t.size();
@@ -106,6 +108,7 @@ SuffixPathDraft::Draft SuffixPathDraft::draft_from(const Corpus& src, bool is_st
     }
     if (paths.empty()) return r;
 
+    r.match = best;
     const int max_len = std::min(config_.max_draft, static_cast<int>(config_.alpha * best));
     double cum = 1.0;
     std::vector<std::pair<int32_t, int>> next;   // token, count, in first-seen order
@@ -124,11 +127,12 @@ SuffixPathDraft::Draft SuffixPathDraft::draft_from(const Corpus& src, bool is_st
         for (auto f = next.begin(); f != next.end(); ++f)
             if (f->second > top->second) top = f;
         const double share = static_cast<double>(top->second) / static_cast<double>(paths.size());
-        if (cum * share < config_.tau) break;
+        if (cum * share < tau) break;
         cum *= share;
         r.score += cum;
         const int32_t tok = top->first;
         r.tokens.push_back(tok);
+        r.steps.push_back({share, static_cast<int>(paths.size())});
         if (std::find(config_.stop_tokens.begin(), config_.stop_tokens.end(), tok) != config_.stop_tokens.end()) break;
         kept.clear();
         for (std::size_t e : paths) {
@@ -140,14 +144,30 @@ SuffixPathDraft::Draft SuffixPathDraft::draft_from(const Corpus& src, bool is_st
     return r;
 }
 
+SuffixPathDraft::Path SuffixPathDraft::path(const DraftContext& ctx, bool global_store, double tau) {
+    sync(ctx.prompt_tokens, ctx.generated_tokens);
+    if (global_store && global_.tokens.empty()) return {};
+    return draft_from(global_store ? global_ : stream_, /*is_stream=*/!global_store, tau);
+}
+
 std::vector<int32_t> SuffixPathDraft::propose(const DraftContext& ctx) {
     sync(ctx.prompt_tokens, ctx.generated_tokens);
-    Draft local = draft_from(stream_, /*is_stream=*/true);
-    if (!global_.tokens.empty()) {
-        Draft global = draft_from(global_, /*is_stream=*/false);
-        if (global.score > local.score) return std::move(global.tokens);
-    }
-    return std::move(local.tokens);
+    const double tau = config_.by_value ? config_.value_path_tau : config_.tau;
+    Draft local = draft_from(stream_, /*is_stream=*/true, tau);
+    Draft global;
+    if (!global_.tokens.empty()) global = draft_from(global_, /*is_stream=*/false, tau);
+    if (!config_.by_value)
+        return std::move(global.score > local.score ? global.tokens : local.tokens);
+
+    const draft_value::Region region =
+        draft_value::region_of(ctx.prompt_tokens, ctx.generated_tokens, config_.markers);
+    const auto choose = [&](const Draft& d) {
+        return draft_value::best_length(*config_.table, region, d.match, d.steps, 1.0);
+    };
+    const draft_value::Choice a = choose(local), b = choose(global);
+    Draft& pick = b.value > a.value ? global : local;   // a tie keeps this stream's
+    pick.tokens.resize(static_cast<std::size_t>(b.value > a.value ? b.length : a.length));
+    return std::move(pick.tokens);
 }
 
 }  // namespace qinf

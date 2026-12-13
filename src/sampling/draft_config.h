@@ -41,4 +41,24 @@ inline SuffixPathConfig suffix_path_config_from_flags(
     return c;
 }
 
+// --suffix-length: how copy speculation sizes a draft. "value" (the default,
+// also when not given) picks the most valuable length per region
+// (draft_value.h); "tau" is the earlier cut on the path probability.
+inline void set_suffix_length(SuffixPathConfig& c, const std::string& mode,
+                              const std::vector<std::string>& id_to_token) {
+    if (mode == "tau") return;
+    if (!mode.empty() && mode != "value")
+        throw std::runtime_error("--suffix-length: expected 'value' or 'tau', actual '" + mode + "'");
+    const auto id_of = [&id_to_token](const char* text) {
+        for (std::size_t i = 0; i < id_to_token.size(); ++i)
+            if (id_to_token[i] == text) return static_cast<int32_t>(i);
+        throw std::runtime_error(std::string("--suffix-length value: expected a marker token '") + text +
+                                 "' in the vocabulary, actual: none");
+    };
+    c.markers = {id_of("<think>"), id_of("</think>"), id_of("<tool_call>"),
+                 id_of("</tool_call>"), id_of("<|im_start|>")};
+    c.table = &draft_value::kQwen4Accept;
+    c.by_value = true;
+}
+
 }  // namespace qinf

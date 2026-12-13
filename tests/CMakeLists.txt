@@ -132,6 +132,17 @@ target_link_libraries(suffix-path-draft-tests PRIVATE
 target_compile_features(suffix-path-draft-tests PRIVATE cxx_std_17)
 gtest_discover_tests(suffix-path-draft-tests)
 
+# Draft length by expected value and the region tracker (sampling/draft_value.h).
+add_executable(draft-value-tests
+    unit/test_draft_value.cpp
+)
+target_link_libraries(draft-value-tests PRIVATE
+    GTest::gtest_main
+    sampling
+)
+target_compile_features(draft-value-tests PRIVATE cxx_std_17)
+gtest_discover_tests(draft-value-tests)
+
 add_executable(draft-config-tests
     unit/test_draft_config.cpp
 )

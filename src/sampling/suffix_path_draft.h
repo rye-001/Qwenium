@@ -24,6 +24,7 @@
 // Unit test: tests/unit/test_suffix_path_draft.cpp
 
 #include "draft_source.h"
+#include "draft_value.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -45,6 +46,14 @@ struct SuffixPathConfig {
     std::size_t max_global_tokens = 1u << 18;
     // A draft ends after one of these (it cannot be followed by more output).
     std::vector<int32_t> stop_tokens;
+
+    // Draft length by expected value per region (draft_value.h) instead of the
+    // tau cut: the path is walked down to `value_path_tau`, then its most
+    // valuable prefix is proposed, or nothing if none beats a plain step.
+    bool by_value = false;
+    draft_value::Markers markers;
+    double value_path_tau = 0.05;
+    const draft_value::AcceptTable* table = nullptr;   // required with by_value
 };
 
 class SuffixPathDraft : public IDraftSource {
@@ -61,6 +70,16 @@ public:
 
     const SuffixPathConfig& config() const { return config_; }
 
+    // One source's path after the current stream, walked until the path
+    // probability drops below `tau`: what propose() chooses from. Public for
+    // the offline replay that measures the acceptance table.
+    struct Path {
+        std::vector<int32_t> tokens;
+        std::vector<draft_value::PathStep> steps;   // one per token
+        int match = 0;                              // suffix tokens matched
+    };
+    Path path(const DraftContext& ctx, bool global_store, double tau);
+
 private:
     // Tokens plus, per bigram, the positions just after each of its occurrences.
     struct Corpus {
@@ -70,13 +89,12 @@ private:
         void truncate(std::size_t n);
         void clear() { tokens.clear(); ends.clear(); }
     };
-    struct Draft {
-        std::vector<int32_t> tokens;
-        double score = 0;   // expected accepted length
+    struct Draft : Path {
+        double score = 0;   // sum of the path probabilities
     };
     // Makes stream_ equal to prompt ++ generated.
     void sync(const std::vector<int32_t>& prompt, const std::vector<int32_t>& generated);
-    Draft draft_from(const Corpus& src, bool is_stream) const;
+    Draft draft_from(const Corpus& src, bool is_stream, double tau) const;
 
     SuffixPathConfig config_;
     Corpus stream_, global_;

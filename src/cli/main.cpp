@@ -69,6 +69,7 @@ void print_usage(const char* program_name) {
     std::cout << "  --suffix-min-match N    Suffix: shortest n-gram tried (default: 2)\n";
     std::cout << "  --suffix-max-draft K    Suffix: draft width B (default: 4; qwen4exp: 15)\n";
     std::cout << "  --suffix-max-indexed N  Suffix: cap on indexed session tokens (default: 8192)\n";
+    std::cout << "  --suffix-length value|tau  qwen4exp copy drafting: length by expected value (default) or probability cut\n";
     std::cout << "  --persistent-graph      Reuse one decode graph across steps (measured 1.32x on Qwen3.6); token-stable, not byte-identical; Qwen3.5/3.6 + Gemma3. Qwen4: exact-width reuse, bit-identical\n";
     std::cout << "  --mmap-weights          Back weights with the GGUF's mmap'd pages instead of copying them in; byte-identical, removes the ~2x load peak\n";
     std::cout << "  --flash-attn            Flash attention on prefill AND decode (one fused kernel per attention layer); token-stable, not byte-identical; no attention receipts; all recipes\n";
@@ -200,6 +201,9 @@ bool parse_args(int argc, char** argv, CliArgs& args) {
         } else if (arg == "--suffix-max-indexed") {
             if (i + 1 >= argc) return missing_value(arg, argv[0]);
             args.suffix_max_indexed_tokens = (size_t)std::stoul(argv[++i]);
+        } else if (arg == "--suffix-length") {
+            if (i + 1 >= argc) return missing_value(arg, argv[0]);
+            args.suffix_length = argv[++i];
         } else if (arg == "--mmap-weights") {
             args.mmap_weights = true;
         } else if (arg == "--persistent-graph") {

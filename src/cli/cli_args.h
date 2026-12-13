@@ -72,6 +72,7 @@ struct CliArgs {
     int suffix_min_match_len = -1;
     int suffix_max_draft = -1;
     size_t suffix_max_indexed_tokens = SIZE_MAX;
+    std::string suffix_length;   // empty = not given (copy speculation: "value")
     // Persistent decode graph (docs/plan-persistent-decode-graph.md). Opt-in:
     // build+alloc the decode graph once per n_kv bucket and reuse it across
     // steps, skipping the per-step galloc replan (measured 1.32× on Qwen 3.6,

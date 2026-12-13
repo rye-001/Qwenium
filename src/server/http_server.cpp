@@ -434,7 +434,7 @@ public:
     bool enable_speculative(const std::string& mode, int pld_ngram, int pld_max_draft,
                             int suffix_max_match, int suffix_min_match,
                             int suffix_max_draft, size_t suffix_max_indexed,
-                            int mtp_max_draft) {
+                            int mtp_max_draft, const std::string& suffix_length) {
         const auto& meta = model_.get_metadata();
         if (forward_pass_->supports_copy_speculation()) {
             if (mode != "suffix") {
@@ -447,9 +447,13 @@ public:
                 qinf::SuffixPathConfig cfg = qinf::suffix_path_config_from_flags(
                     suffix_max_match, suffix_min_match, suffix_max_draft, suffix_max_indexed,
                     forward_pass_->max_verify_tokens() - 1, meta.stop_token_ids);
+                qinf::set_suffix_length(cfg, suffix_length, meta.id_to_token);
+                const std::string length = cfg.by_value
+                    ? std::string(", length by expected value per region (--suffix-length value)")
+                    : ", tau " + std::to_string(cfg.tau) + " (--suffix-length tau)";
                 std::cout << "Copy speculation ON (--speculative suffix): suffix match "
                           << cfg.min_match << ".." << cfg.max_match << ", draft <= " << cfg.max_draft
-                          << ", tau " << cfg.tau << ". One pass per step on a sole decoding slot; "
+                          << length << ". One pass per step on a sole decoding slot; "
                              "batched decode otherwise and on grammar requests. Token-stable, not "
                              "byte-identical, vs speculation off." << std::endl;
                 spec_ = std::make_unique<qinf::SpeculativeDecoder>(
@@ -461,6 +465,11 @@ public:
             copy_speculation_ = true;
             speculative_mode_ = mode;
             return true;
+        }
+        if (!suffix_length.empty()) {
+            std::cerr << "--suffix-length: expected an architecture that speculates by copy drafting, "
+                         "actual '" << meta.architecture << "'" << std::endl;
+            return false;
         }
         if (mode == "pld") {
             qinf::PromptLookupConfig cfg;
@@ -2599,6 +2608,7 @@ int main(int argc, char* argv[]) {
     int suffix_min_match_len = -1;
     int suffix_max_draft = -1;
     size_t suffix_max_indexed_tokens = SIZE_MAX;
+    std::string suffix_length;   // empty = not given (copy speculation: "value")
     bool embed = false;      // --embed: serve /v1/embeddings for an embedding model
     bool slots_set = false;  // --slots given explicitly (refused with --embed)
 
@@ -2723,6 +2733,9 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--suffix-max-indexed") {
             if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
             suffix_max_indexed_tokens = (size_t)std::stoul(argv[++i]);
+        } else if (arg == "--suffix-length") {
+            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
+            suffix_length = argv[++i];
         } else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: " << argv[0] << " [options]\n"
                       << "Options:\n"
@@ -2816,6 +2829,9 @@ int main(int argc, char* argv[]) {
                          "(default: 4; qwen4exp: 15)\n"
                       << "  --suffix-max-indexed N    Suffix: cap on indexed "
                          "session tokens (default: 8192)\n"
+                      << "  --suffix-length value|tau qwen4exp copy drafting: draft length "
+                         "by expected value per region (default) or the earlier probability "
+                         "cut\n"
                       << "  --embed                   Serve an embedding model "
                          "(e.g. EmbeddingGemma-2): POST /v1/embeddings (OpenAI shape, "
                          "float or base64), GET /health, GET /v1/models only. --ctx "
@@ -2945,7 +2961,7 @@ int main(int argc, char* argv[]) {
         if (speculative && !integration.enable_speculative(
                 speculative_mode, pld_ngram_size, pld_max_draft,
                 suffix_max_match_len, suffix_min_match_len, suffix_max_draft,
-                suffix_max_indexed_tokens, mtp_max_draft))
+                suffix_max_indexed_tokens, mtp_max_draft, suffix_length))
             return 1;
 
         // Create inference server
