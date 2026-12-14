@@ -2505,6 +2505,141 @@ TEST(CopySpeculation, TwoSlotsShareOnePassAndEndSeparately) {
     EXPECT_EQ(s.stats().requests_completed.load(), 2u);
 }
 
+// ── --request-trace: the time split and the speculation counts ───────────────
+
+static long long trace_number(const std::string& line, const std::string& key) {
+    const size_t at = line.find("\"" + key + "\":");
+    EXPECT_NE(at, std::string::npos) << key << " missing in " << line;
+    return at == std::string::npos ? -1 : std::atoll(line.c_str() + at + key.size() + 3);
+}
+
+static std::string only_line_of(const std::string& path) {
+    std::ifstream in(path);
+    std::string line, extra;
+    EXPECT_TRUE(std::getline(in, line));
+    EXPECT_FALSE(std::getline(in, extra)) << extra;
+    std::remove(path.c_str());
+    return line;
+}
+
+TEST(RequestTrace, PrefillEndsAtTheFirstTokenAndDecodeIsTheRest) {
+    const std::string path = ::testing::TempDir() + "qwenium_trace_split.jsonl";
+    std::remove(path.c_str());
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    c.request_trace_path = path;
+    InferenceServer s(c);
+    wire_looping_decoder(s);
+    s.set_prefill([](int, const std::vector<int32_t>&, int) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        return looped_token(0);
+    });
+    s.set_batched_decode([](const std::vector<int32_t>& t, const std::vector<int>&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        return std::vector<int>(t.size(), looped_token(1));
+    });
+    auto r = endless_request();
+    r->max_tokens = 6;                       // the first token and five steps
+    testing::internal::CaptureStdout();
+    ASSERT_TRUE(s.submit(r));
+    std::thread loop([&s] { s.run(); });
+    drain(r);
+    s.stop();
+    loop.join();
+    testing::internal::GetCapturedStdout();
+    const std::string line = only_line_of(path);
+    const long long prefill = trace_number(line, "prefill_ms"), decode = trace_number(line, "decode_ms"),
+                    total = trace_number(line, "total_ms");
+    EXPECT_GE(prefill, 60);
+    EXPECT_GE(decode, 150);
+    EXPECT_LE(prefill + decode, total + 1) << line;   // two truncations to ms
+    EXPECT_LT(prefill, total - 140) << line;          // no decode time in it
+    EXPECT_EQ(trace_number(line, "undrafted_steps"), 5);
+    EXPECT_EQ(trace_number(line, "drafted_steps"), 0);
+}
+
+TEST(RequestTrace, EachRequestCarriesItsOwnSpeculationCounts) {
+    const std::string path = ::testing::TempDir() + "qwenium_trace_spec.jsonl";
+    std::remove(path.c_str());
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    c.request_trace_path = path;
+    InferenceServer s(c);
+    wire_looping_decoder(s);
+    s.set_batched_decode([](const std::vector<int32_t>& t, const std::vector<int>&) {
+        return std::vector<int>(t.size(), looped_token(1));
+    });
+    // Passes: draft 4 accept 2, then no draft (the batched path), alternating.
+    auto calls = std::make_shared<int>(0);
+    s.set_copy_speculate([calls](int, const std::vector<int32_t>&, const std::vector<int32_t>&,
+                                 const std::function<bool(int32_t)>& emit) {
+        if ((*calls)++ % 2) return false;
+        for (int i = 0; i < 3; ++i)
+            if (!emit(looped_token(i))) break;
+        return true;
+    });
+    s.set_draft_count([](int) { return InferenceServer::DraftCount{4, 2}; });
+    auto r = endless_request();
+    r->max_tokens = 12;   // 1 + 3 passes of 3 and 2 batched steps between them
+    testing::internal::CaptureStdout();
+    ASSERT_TRUE(s.submit(r));
+    std::thread loop([&s] { s.run(); });
+    drain(r);
+    s.stop();
+    loop.join();
+    testing::internal::GetCapturedStdout();
+    const std::string line = only_line_of(path);
+    EXPECT_EQ(trace_number(line, "drafted_steps"), 3) << line;
+    EXPECT_EQ(trace_number(line, "undrafted_steps"), 2);
+    EXPECT_EQ(trace_number(line, "tokens_drafted"), 12);
+    EXPECT_EQ(trace_number(line, "tokens_accepted"), 6);
+    EXPECT_EQ(trace_number(line, "multi_slot_passes"), 0);
+}
+
+TEST(RequestTrace, ASharedPassCountsForEverySlotInIt) {
+    const std::string path = ::testing::TempDir() + "qwenium_trace_shared.jsonl";
+    std::remove(path.c_str());
+    InferenceServer::Config c;
+    c.max_slots = 2;
+    c.request_trace_path = path;
+    InferenceServer s(c);
+    wire_looping_decoder(s);
+    s.set_copy_speculate([](int, const std::vector<int32_t>&, const std::vector<int32_t>&,
+                            const std::function<bool(int32_t)>&) { return false; });
+    s.set_copy_speculate_batch([](const std::vector<InferenceServer::CopySlot>& slots) {
+        for (const auto& sl : slots)
+            for (int i = 0; i < 3; ++i)
+                if (!sl.emit(looped_token(i))) break;
+        return true;
+    }, 2);
+    s.set_draft_count([](int slot) {   // slot 0 drafts, slot 1 only rides along
+        return slot == 0 ? InferenceServer::DraftCount{5, 2} : InferenceServer::DraftCount{};
+    });
+    auto a = endless_request(), b = endless_request();
+    a->max_tokens = b->max_tokens = 7;   // the first token and two passes
+    testing::internal::CaptureStdout();
+    ASSERT_TRUE(s.submit(a));
+    ASSERT_TRUE(s.submit(b));
+    std::thread loop([&s] { s.run(); });
+    drain(a);
+    drain(b);
+    s.stop();
+    loop.join();
+    testing::internal::GetCapturedStdout();
+    std::ifstream in(path);
+    int lines = 0;
+    for (std::string line; std::getline(in, line); ++lines) {
+        const bool drafts = trace_number(line, "slot") == 0;
+        EXPECT_EQ(trace_number(line, "multi_slot_passes"), 2) << line;
+        EXPECT_EQ(trace_number(line, "drafted_steps"), drafts ? 2 : 0);
+        EXPECT_EQ(trace_number(line, "undrafted_steps"), drafts ? 0 : 2);
+        EXPECT_EQ(trace_number(line, "tokens_drafted"), drafts ? 10 : 0);
+        EXPECT_EQ(trace_number(line, "tokens_accepted"), drafts ? 4 : 0);
+    }
+    EXPECT_EQ(lines, 2);
+    std::remove(path.c_str());
+}
+
 TEST(PrefillInterleave, TheCheckpointSetIsCommittedWhenTheJobEnds) {
     // The same scenario as SlotCheckpoints.ARequestThatDivergesMidPrompt..., with
     // the prefills run as jobs: B rewinds to the 16384 state A's job saved.

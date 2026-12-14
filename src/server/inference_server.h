@@ -224,6 +224,12 @@ struct InferenceRequest {
         size_t closest_matched = 0;       //   ...how many leading tokens it shares
         size_t closest_checkpoint = 0;    //   ...where that slot's last prompt ended
         std::chrono::steady_clock::time_point prefilled_at;  // first token sampled
+        // Decode steps this request was in: with a draft, or without one
+        // (batched steps and plain rows of a shared pass). Copy speculation
+        // only fills the other three; the verify/rewind loop counts nothing.
+        uint32_t drafted_steps = 0, undrafted_steps = 0;
+        uint32_t tokens_drafted = 0, tokens_accepted = 0;
+        uint32_t multi_slot_passes = 0;   // passes shared with another slot
     } trace;
 };
 
@@ -741,6 +747,10 @@ public:
         copy_speculate_batch_ = std::move(fn);
         copy_batch_max_slots_ = max_slots;
     }
+    // For --request-trace: what the last copy-speculation pass did for a slot.
+    struct DraftCount { uint32_t drafted = 0, accepted = 0; };
+    using DraftCountFunc = std::function<DraftCount(int slot_id)>;
+    void set_draft_count(DraftCountFunc fn) { draft_count_ = std::move(fn); }
     void set_speculative_eligible(SpeculativeEligibleFunc fn) { speculative_eligible_ = std::move(fn); }
     void set_clear_slot(ClearSlotFunc fn) { clear_slot_ = std::move(fn); }
     // Required when Config::chat_prefix_cache is on; harmless otherwise.
@@ -1051,7 +1061,11 @@ public:
         int closest_slot = -1;
         size_t closest_matched = 0, closest_checkpoint = 0;
         int max_tokens = 0, generated = 0;
-        long long queue_ms = 0, prefill_ms = 0, total_ms = 0;
+        // total_ms runs from the slot assignment (queue_ms is before it);
+        // prefill_ms ends at the first token, decode_ms is what follows.
+        long long queue_ms = 0, prefill_ms = 0, decode_ms = 0, total_ms = 0;
+        uint32_t drafted_steps = 0, undrafted_steps = 0;
+        uint32_t tokens_drafted = 0, tokens_accepted = 0, multi_slot_passes = 0;
         bool grammar = false;
         // The sampling the request really used (after GGUF defaults).
         float temperature = 0.0f, top_p = 0.95f, min_p = 0.0f;
@@ -1089,7 +1103,13 @@ public:
             ",\"generated\":" + std::to_string(t.generated) +
             ",\"queue_ms\":" + std::to_string(t.queue_ms) +
             ",\"prefill_ms\":" + std::to_string(t.prefill_ms) +
+            ",\"decode_ms\":" + std::to_string(t.decode_ms) +
             ",\"total_ms\":" + std::to_string(t.total_ms) +
+            ",\"drafted_steps\":" + std::to_string(t.drafted_steps) +
+            ",\"undrafted_steps\":" + std::to_string(t.undrafted_steps) +
+            ",\"tokens_drafted\":" + std::to_string(t.tokens_drafted) +
+            ",\"tokens_accepted\":" + std::to_string(t.tokens_accepted) +
+            ",\"multi_slot_passes\":" + std::to_string(t.multi_slot_passes) +
             ",\"grammar\":" + (t.grammar ? "true" : "false") +
             ",\"temperature\":" + trace_float(t.temperature) +
             ",\"top_k\":" + std::to_string(t.top_k) +
@@ -2521,6 +2541,12 @@ private:
         // large negative number.
         const bool prefilled = req->trace.prefilled_at.time_since_epoch().count() != 0;
         t.prefill_ms = (started && prefilled) ? ms(req->trace.prefilled_at - req->started_at) : 0;
+        t.decode_ms = prefilled ? ms(now - req->trace.prefilled_at) : 0;
+        t.drafted_steps = req->trace.drafted_steps;
+        t.undrafted_steps = req->trace.undrafted_steps;
+        t.tokens_drafted = req->trace.tokens_drafted;
+        t.tokens_accepted = req->trace.tokens_accepted;
+        t.multi_slot_passes = req->trace.multi_slot_passes;
         t.grammar = !req->grammar.empty();
         t.temperature = req->temperature;
         t.top_k = req->top_k;
@@ -2667,7 +2693,10 @@ private:
         }
 
         const auto step_time = config_.awake_clock() - step_start;
-        for (int slot_id : batch_slot_ids) slots_[slot_id].request->charged += step_time;
+        for (int slot_id : batch_slot_ids) {
+            slots_[slot_id].request->charged += step_time;
+            slots_[slot_id].request->trace.undrafted_steps++;
+        }
 
         // Process results
         std::vector<int> slots_to_remove;
@@ -2732,6 +2761,16 @@ private:
         spec_fallback_logged_ = true;
     }
 
+    void count_copy_pass(int slot_id, bool shared) {
+        auto& t = slots_[slot_id].request->trace;
+        const DraftCount c = draft_count_ ? draft_count_(slot_id) : DraftCount{};
+        if (c.drafted > 0) t.drafted_steps++;
+        else t.undrafted_steps++;
+        t.tokens_drafted += c.drafted;
+        t.tokens_accepted += c.accepted;
+        if (shared) t.multi_slot_passes++;
+    }
+
     // Copy speculation's step, when exactly one eligible slot is decoding.
     // False => nothing was done and the batched path takes this step (also for
     // a cancelled or timed-out request, so it ends there like any other).
@@ -2775,6 +2814,7 @@ private:
             const bool stepped = copy_speculate_(slot_id, prompt_tokens, generated_tokens, emit);
             charge(*slot.request, step_start);
             if (!stepped) return false;
+            count_copy_pass(slot_id, /*shared=*/false);
         } catch (const std::exception& e) {
             charge(*slot.request, step_start);
             // Same fail-loud contract as the batched path's compute failure.
@@ -2849,7 +2889,10 @@ private:
         }
         spec_fallback_logged_ = false;
         const auto step_time = config_.awake_clock() - step_start;
-        for (int id : ids) slots_[id].request->charged += step_time;
+        for (int id : ids) {
+            slots_[id].request->charged += step_time;
+            count_copy_pass(id, /*shared=*/true);
+        }
         for (size_t i = 0; i < ids.size(); ++i) {
             if (!ended[i]) continue;
             Slot& slot = slots_[ids[i]];
@@ -3001,6 +3044,7 @@ private:
     SpeculativeDecodeFunc speculative_decode_;      // optional; --speculative
     CopySpeculateFunc copy_speculate_;              // optional; --speculative suffix on Qwen4
     CopySpeculateBatchFunc copy_speculate_batch_;   // optional; several slots, one pass
+    DraftCountFunc draft_count_;                    // optional; the trace's per-request counts
     size_t copy_batch_max_slots_ = 0;
     SpeculativeEligibleFunc speculative_eligible_;  // optional; false => grammar active
     // Edge-triggered latch for log_speculative_fallback: true once the

@@ -641,6 +641,11 @@ public:
                            const std::function<bool(int32_t)>& emit) {
                         return run_copy_step(slot_id, prompt_tokens, generated_tokens, emit);
                     });
+                server.set_draft_count([this](int slot_id) {
+                    std::lock_guard<std::mutex> lock(model_mutex_);
+                    const auto d = spec_->last_draft(static_cast<uint32_t>(slot_id));
+                    return qinf::InferenceServer::DraftCount{d.drafted, d.accepted};
+                });
                 if (multi_speculation_)
                     server.set_copy_speculate_batch(
                         [this](const std::vector<qinf::InferenceServer::CopySlot>& slots) {

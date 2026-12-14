@@ -360,7 +360,10 @@ public:
                 "), actual " + std::to_string(logits.size()));
 
         // Rows 0..i were fed up to the last emitted token, which was not.
-        commit(walk(logits, 0, draft, sample, emit));
+        const int64_t accepted_before = stats_.tokens_accepted;
+        const uint32_t keep = walk(logits, 0, draft, sample, emit);
+        note_draft(slot, draft.size(), stats_.tokens_accepted - accepted_before);
+        commit(keep);
         return true;
     }
 
@@ -438,12 +441,21 @@ public:
         std::vector<uint32_t> keep(slots.size());
         std::size_t row0 = 0;
         for (std::size_t s = 0; s < slots.size(); ++s) {
+            const int64_t accepted_before = stats_.tokens_accepted;
             keep[s] = walk(logits, row0, drafts[s].tokens, slots[s].sample, slots[s].emit);
+            note_draft(slots[s].slot, drafts[s].tokens.size(), stats_.tokens_accepted - accepted_before);
             row0 += fed[s].second.size();
         }
         commit(keep);
         batch_passes_++;
         return true;
+    }
+
+    // What the last copy_step / copy_step_batch pass did for `slot`: tokens it
+    // drafted (0 = the slot's row was plain) and how many were accepted.
+    struct SlotDraft { uint32_t drafted = 0, accepted = 0; };
+    SlotDraft last_draft(uint32_t slot) const {
+        return slot < last_draft_.size() ? last_draft_[slot] : SlotDraft{};
     }
 
     int64_t batch_passes() const { return batch_passes_; }
@@ -471,6 +483,12 @@ private:
         return static_cast<uint32_t>(i + 1);
     }
 
+    void note_draft(uint32_t slot, std::size_t drafted, int64_t accepted) {
+        if (slot >= last_draft_.size()) last_draft_.resize(slot + 1);
+        last_draft_[slot] = {static_cast<uint32_t>(drafted), static_cast<uint32_t>(accepted)};
+    }
+
+    std::vector<SlotDraft> last_draft_;
     int64_t batch_passes_ = 0;
 
     static int argmax(const float* data, int size) {

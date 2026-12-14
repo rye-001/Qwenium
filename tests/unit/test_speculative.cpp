@@ -713,6 +713,10 @@ void test_copy_batch_stop_and_finish() {
     assert((a == std::vector<int32_t>{1, 2}));
     assert((b == std::vector<int32_t>{1, 2, 3, 0}));
     assert((keep == std::vector<uint32_t>{2, 4}));
+    // Both drafted all three; slot 0 stopped after two hits.
+    assert(dec.last_draft(0).drafted == 3 && dec.last_draft(0).accepted == 2);
+    assert(dec.last_draft(1).drafted == 3 && dec.last_draft(1).accepted == 3);
+    assert(dec.last_draft(7).drafted == 0);
     PASS();
 }
 

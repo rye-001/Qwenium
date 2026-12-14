@@ -1253,7 +1253,14 @@ worse than no flag.
 JSON line per finished request, without content: how the prompt was served
 (`route`: `warm-hit`, `warm-rewind`, `fork`, `cold`, `cold-superseded`, `stateless`,
 `conversational`, `image`, `system-prefix-cache`), tokens reused, the closest
-cached prefix on a miss, queue / prefill / total milliseconds, finish reason,
+cached prefix on a miss, queue / prefill / decode / total milliseconds
+(`total_ms` starts at the slot assignment, so `queue_ms` is not part of it;
+`prefill_ms` ends at the first token and `decode_ms` is what follows it: decode
+rate = (`generated` − 1) / `decode_ms`), the request's speculation counts
+(`drafted_steps`, `undrafted_steps`, `tokens_drafted`, `tokens_accepted`,
+`multi_slot_passes`; 2026-12-14 — every decode step it was in is one of the
+first two; copy speculation fills the rest through `set_draft_count`, the
+verify/rewind `--speculative` loop counts nothing), finish reason,
 and the prompt as FNV-1a hashes of every 256-token prefix plus the positions
 of stop tokens (message ends), and the sampling the request really used
 (`temperature`, `top_k`, `top_p`, `min_p`, after the GGUF defaults). Equal k-th hashes mean two prompts agree on
