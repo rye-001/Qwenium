@@ -208,3 +208,26 @@ TEST(ToolStream, AnEmojiSplitAcrossPiecesStreamsWhole) {
     ts.finish(reply, rest);
     EXPECT_EQ(content + rest.content, "17 C \xF0\x9F\x8C\xA7 rain");
 }
+
+// A value that carries "</parameter>" (and the call opener) reaches the client
+// whole, however the pieces cut it, and nothing of the call streams as content.
+TEST(ToolStream, AParameterCloserInsideAValueArrivesWhole) {
+    const auto* f = qinf::tools::lookup_tool_format("50383841da44f207");
+    ASSERT_NE(f, nullptr);
+    ToolChat chat = chat_of(cases()["cases"][0]);
+    const std::string name  = chat.tools[0]["function"]["name"].get<std::string>();
+    const std::string key   = chat.tools[0]["function"]["parameters"]["properties"].begin().key();
+    const std::string value = "s = \"</parameter>\"; t = \"<tool_call>\";";
+    const std::string reply = "Writing.</think><tool_call>\n<function=" + name + ">\n<parameter=" + key + ">\n" +
+                              value + "\n</parameter>\n</function>\n</tool_call>";
+    for (size_t step = 1; step <= 8; ++step) {
+        ToolStream ts(*f, chat);
+        std::string content;
+        for (size_t i = 0; i < reply.size(); i += step) content += ts.feed(reply.substr(i, step)).content;
+        StreamDelta rest;
+        const ParsedReply got = ts.finish(reply, rest);
+        EXPECT_EQ(content + rest.content, "") << step;
+        ASSERT_EQ(got.calls.size(), 1u) << step;
+        EXPECT_EQ(got.calls[0].arguments[key].get<std::string>(), value) << step;
+    }
+}

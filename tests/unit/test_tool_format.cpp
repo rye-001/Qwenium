@@ -558,6 +558,29 @@ TEST(ToolFormat, QwenXmlNamesWhatIsMalformed) {
               "tool_calls[0]: expected </tool_call> after </function>, actual: \"\" (offset 121)");
 }
 
+// A value is raw text: a file that handles this format carries "</parameter>"
+// itself. Only a closer the call goes on from ends the value.
+TEST(ToolFormat, QwenXmlKeepsAParameterCloserInsideAValue) {
+    ToolChat chat = case_named("bool_true_arg");
+    chat.messages.resize(1);
+    chat.enable_thinking = false;
+    const std::string value = "const char* kCloser = \"</parameter>\";\n"
+                              "const char* kOpener = \"<parameter=\";\n"
+                              "// </parameter>\n<tool_call>";
+    const std::string head = "<tool_call>\n<function=create_event>\n<parameter=title>\n" + value +
+                             "\n</parameter>\n";
+    for (const std::string& h : {kQwen35, kQwen4}) {
+        const ParsedReply r = parse(h, head + "<parameter=duration_min>\n5\n</parameter>\n</function>\n</tool_call>",
+                                    chat);
+        ASSERT_EQ(r.calls.size(), 1u) << h;
+        EXPECT_EQ(r.calls[0].arguments["title"].get<std::string>(), value) << h;
+        EXPECT_EQ(r.calls[0].arguments["duration_min"], 5) << h;
+    }
+    // A reply that ends inside such a value stays malformed.
+    EXPECT_EQ(parse_error(kQwen35, "<tool_call>\n<function=create_event>\n<parameter=title>\nx = \"</parameter>\";\n", chat),
+              "tool_calls[0]: expected <parameter=...> or </function>, actual: \"\\\";\\n\" (offset 71)");
+}
+
 TEST(ToolFormat, Gemma4ParsesItsNotation) {
     ToolChat chat = case_named("tools_only");
     chat.enable_thinking = true;

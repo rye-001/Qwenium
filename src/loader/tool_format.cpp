@@ -680,6 +680,19 @@ private:
     ToolResponseTest test_;
 };
 
+// A Qwen-XML value is raw text with no escaping, so it may itself contain
+// "</parameter>" (source code that handles this format does). The closer is the
+// first one the call goes on from: "<parameter=" or "</function>" follows. With
+// none, the first occurrence, which the caller then reports as malformed.
+size_t value_end(const std::string& s, size_t v) {
+    const size_t first = s.find("</parameter>", v);
+    for (size_t c = first; c != std::string::npos; c = s.find("</parameter>", c + 1)) {
+        const size_t next = skip_ws(s, c + 12);
+        if (at(s, next, "<parameter=") || at(s, next, "</function>")) return c;
+    }
+    return first;
+}
+
 // ── QwenXml: Qwen3.5 / 3.6 / 3.8 ─────────────────────────────────────────────
 
 const char* kXmlToolsHead = "# Tools\n\nYou have access to the following functions:\n\n<tools>";
@@ -849,7 +862,7 @@ public:
                 const std::string field = where + ".arguments." + key;
                 size_t v = key_end + 1;
                 if (at(s, v, "\n")) ++v;   // the template's newline after the tag
-                const size_t close = s.find("</parameter>", v);
+                const size_t close = value_end(s, v);
                 if (close == std::string::npos)
                     bad_call(field, "a value closed by </parameter>", "unterminated, " + snippet(s, v));
                 std::string raw = s.substr(v, close - v);
