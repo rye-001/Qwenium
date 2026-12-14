@@ -57,4 +57,26 @@ void restore_slot(ForwardPassBase& fp, uint32_t slot,
                   const std::vector<uint8_t>& blob,
                   const qinf::session::CompatHeader& expected);
 
+// ── A span of a slot (the conversation store, session/conv_store.h) ──────────
+// Append-only rows may be moved a range at a time: the rows of BOS-free
+// positions [begin, end) of every cache (KV order), plus the recurrent states
+// as they are NOW, which must be those of `end`. `bos_id` = the leading BOS
+// the prefill adds at row 0, or -1; with one, position p is row p + 1 and the
+// span from begin == 0 holds row 0 too.
+struct SlotSpan {
+    std::vector<uint8_t> rows;
+    std::vector<uint8_t> state;
+};
+
+// Throws unless the slot's KV position is exactly `end`.
+SlotSpan capture_span(ForwardPassBase& fp, uint32_t slot, int32_t bos_id, size_t begin, size_t end);
+
+// Write the rows of [begin, begin + tokens.size()) and the slot's token
+// history for them. With `state`, also install the recurrent states and set the
+// slot's position to the end of the span. Bytes that do not fit throw
+// qinf::session::ConvStoreError.
+void load_span(ForwardPassBase& fp, uint32_t slot, int32_t bos_id, size_t begin,
+               const std::vector<int32_t>& tokens, const std::vector<uint8_t>& rows,
+               const std::vector<uint8_t>* state);
+
 }  // namespace qinf::snapshot

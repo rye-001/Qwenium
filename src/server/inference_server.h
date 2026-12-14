@@ -23,6 +23,7 @@
 #include <cstdio>
 
 #include "slot_checkpoints.h"
+#include "session/conv_store.h"
 
 namespace qinf {
 
@@ -326,6 +327,7 @@ struct PendingPrefill {
     bool observe_bos = false;       // a cold pos-0 prefill: learn the leading-BOS count
     size_t chunks = 0;              // steps run so far
     uint64_t order = 0;             // assignment order: the older job wins a tie
+    size_t last_stored = 0;         // conversation store: the position last saved
 };
 
 // =============================================================================
@@ -393,6 +395,12 @@ struct ServerStats {
     std::atomic<uint64_t> requests_cancelled{0};
     std::atomic<uint64_t> requests_timed_out{0};
     std::atomic<uint64_t> requests_repetition{0};
+    // --conv-store: restores from disk, the tokens they brought back, nodes that
+    // could not be read (dropped) and states that could not be copied.
+    std::atomic<uint64_t> conv_restores{0};
+    std::atomic<uint64_t> conv_restored_tokens{0};
+    std::atomic<uint64_t> conv_load_errors{0};
+    std::atomic<uint64_t> conv_capture_errors{0};
     std::atomic<uint64_t> requests_failed{0};
     std::atomic<uint64_t> tokens_generated{0};
     std::atomic<uint64_t> active_slots{0};
@@ -505,6 +513,13 @@ public:
         // offline (which prefixes repeat, where edits land, what a checkpoint
         // or an SSD cache would have saved) without storing the client's work.
         std::string request_trace_path;
+
+        // Conversation store (--conv-store, set_conv_store): a node is saved
+        // about every conv_store_step prefilled tokens, and a chain from disk
+        // is restored only if it reaches at least conv_store_min_gain tokens
+        // further than what a slot in memory offers.
+        size_t conv_store_step = 4096;
+        size_t conv_store_min_gain = 2048;
     };
 
     // Callback types for integration with your existing code
@@ -755,6 +770,26 @@ public:
     void set_clear_slot(ClearSlotFunc fn) { clear_slot_ = std::move(fn); }
     // Required when Config::chat_prefix_cache is on; harmless otherwise.
     void set_get_cache_pos(GetCachePosFunc fn) { get_cache_pos_ = std::move(fn); }
+    // The conversation store (server/../session/conv_store.h). capture copies a
+    // slot's rows of BOS-free positions [begin, end) and its recurrent state
+    // (which must be that of `end`). load writes the rows of [begin, begin +
+    // tokens.size()) of a cleared slot; with `state` non-null it then installs
+    // the recurrent state and the slot's position at the end of those tokens.
+    // load throws ConvStoreError for bytes that do not fit.
+    struct ConvPieces { std::vector<uint8_t> rows, state; };
+    using ConvCaptureFunc = std::function<ConvPieces(int slot_id, size_t begin, size_t end)>;
+    using ConvLoadFunc = std::function<void(int slot_id, size_t begin,
+                                            const std::vector<int32_t>& tokens,
+                                            const std::vector<uint8_t>& rows,
+                                            const std::vector<uint8_t>* state)>;
+    void set_conv_store(std::shared_ptr<session::ConvStore> store, ConvCaptureFunc capture,
+                        ConvLoadFunc load) {
+        conv_store_ = std::move(store);
+        conv_capture_ = std::move(capture);
+        conv_load_ = std::move(load);
+    }
+    const session::ConvStore* conv_store() const { return conv_store_.get(); }
+
     void set_prompt_checkpoint(CheckpointedPrefillFunc prefill, RewindSlotFunc rewind,
                                DropCheckpointFunc drop = nullptr) {
         checkpointed_prefill_ = std::move(prefill);
@@ -1465,6 +1500,12 @@ private:
                 keep = static_cast<int>(slot.context_tokens.size());
             slot_resident_tokens_[slot_id].assign(
                 slot.context_tokens.begin(), slot.context_tokens.begin() + keep);
+            // The store's node up to here, the reply included. Only when the KV
+            // ends exactly there (the recurrent state is then that of these
+            // tokens), and never after a failed step.
+            if (conv_store_ && get_cache_pos_ && mat - bos == keep && keep > 0 &&
+                slot.request->finish_reason != "error")
+                conv_save(slot_id, slot_resident_tokens_[slot_id], static_cast<size_t>(keep));
         } else if (clear_slot_) {
             clear_slot_(slot_id);
             forget_checkpoints(slot_id);
@@ -1608,7 +1649,156 @@ private:
         Slot& slot = slots_[slot_id];
         slot.pf = std::make_unique<PendingPrefill>();
         slot.pf->job = std::move(job);
+        slot.pf->last_stored = done;
         if (plan) { slot.pf->plan_valid = true; slot.pf->plan = *plan; }
+    }
+
+    // ── Conversation store (--conv-store) ────────────────────────────────────
+    // Save the store's node that ends at `end` of the slot's stream `tokens`;
+    // the slot's state must be exactly that of tokens[0, end). A failure to
+    // copy costs the node, not the request.
+    void conv_save(int slot_id, const std::vector<int32_t>& tokens, size_t end) {
+        bool exists = false;
+        const size_t begin = conv_store_->parent_end(tokens, end, exists);
+        if (exists || begin >= end) return;
+        try {
+            const auto t0 = std::chrono::steady_clock::now();
+            ConvPieces pieces = conv_capture_(slot_id, begin, end);
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            const double mb = static_cast<double>(pieces.rows.size() + pieces.state.size()) / 1e6;
+            if (conv_store_->save(tokens, begin, end, std::move(pieces.rows), std::move(pieces.state)))
+                std::cout << "[conv-store] SAVE slot=" << slot_id << ": [" << begin << ", " << end
+                          << "), " << mb << " MB, copied in " << ms << " ms" << std::endl;
+        } catch (const std::exception& e) {
+            stats_.conv_capture_errors++;
+            std::cerr << "[conv-store] error: slot " << slot_id << ": node at " << end
+                      << ": expected a copy of the slot, actual: " << e.what() << std::endl;
+        }
+    }
+
+    // Between two steps of a prefill job: save where the checkpoint plan saved,
+    // and about every conv_store_step tokens. A store point adds no cut to the
+    // prefill: it only copies the state between two engine calls.
+    void conv_save_point(int slot_id) {
+        Slot& slot = slots_[slot_id];
+        if (!conv_store_ || !is_warm_text_request(*slot.request)) return;
+        const size_t at = slot.pf->job->resident_tokens();
+        if (at == 0 || at <= slot.pf->last_stored || at > slot.context_tokens.size()) return;
+        const auto& save = slot.pf->plan.save;
+        const bool planned = slot.pf->plan_valid && std::find(save.begin(), save.end(), at) != save.end();
+        if (!planned && at < slot.pf->last_stored + config_.conv_store_step) return;
+        conv_save(slot_id, slot.context_tokens, at);
+        slot.pf->last_stored = at;
+    }
+
+    void conv_load_failed(int slot_id, const std::string& why) {
+        stats_.conv_load_errors++;
+        std::cerr << "[conv-store] error: slot " << slot_id << ": restore expected a readable node, actual: "
+                  << why << "; dropped, prefilling instead" << std::endl;
+        if (!conv_failed_.hash && !conv_failed_.end) return;
+        conv_store_->drop(conv_failed_);
+        conv_failed_ = {};
+    }
+
+    // Load node `i` of `chain` into the (cleared) slot; the last one brings the
+    // recurrent state. Names the node in conv_failed_ before anything can throw.
+    void conv_load_node(int slot_id, const std::vector<session::ConvStore::Node>& chain, size_t i,
+                        const std::vector<int32_t>& prompt) {
+        const session::ConvStore::Node& node = chain[i];
+        const bool last = i + 1 == chain.size();
+        conv_failed_ = node.key;
+        const session::ConvStore::Loaded data = conv_store_->load(node, /*want_state=*/last);
+        // The stored ids are compared: a hash collision must not restore.
+        if (node.key.end > prompt.size() ||
+            !std::equal(data.tokens.begin(), data.tokens.end(),
+                        prompt.begin() + static_cast<long>(node.begin)))
+            throw session::ConvStoreError("conv store: node [" + std::to_string(node.begin) + ", " +
+                std::to_string(node.key.end) + "): token ids expected to be the prompt's, actual differ");
+        conv_load_(slot_id, node.begin, data.tokens, data.rows, last ? &data.state : nullptr);
+        conv_failed_ = {};
+    }
+
+    void conv_restored(int slot_id, const std::vector<session::ConvStore::Node>& chain, size_t offered,
+                       double ms) {
+        uint64_t bytes = 0;
+        for (const auto& n : chain) bytes += n.bytes;
+        stats_.conv_restores++;
+        stats_.conv_restored_tokens += chain.back().key.end;
+        std::cout << "[conv-store] RESTORE slot=" << slot_id << ": " << chain.back().key.end
+                  << " tokens from " << chain.size() << " nodes, " << bytes / 1e6 << " MB in " << ms
+                  << " ms (memory offered " << offered << ")" << std::endl;
+    }
+
+    // The interleaved restore: one node per step, then the prompt's suffix as an
+    // ordinary warm prefill job.
+    class RestoreJob final : public PrefillJob {
+    public:
+        RestoreJob(InferenceServer* server, int slot_id, std::vector<session::ConvStore::Node> chain,
+                   std::vector<int32_t> prompt, size_t offered)
+            : server_(server), store_(server->conv_store_), slot_(slot_id), chain_(std::move(chain)),
+              prompt_(std::move(prompt)), offered_(offered) {}
+        ~RestoreJob() override { unpin(); }
+
+        bool step() override {
+            if (suffix_) return suffix_->step();
+            const auto t0 = std::chrono::steady_clock::now();
+            server_->conv_load_node(slot_, chain_, next_, prompt_);
+            ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (++next_ == chain_.size()) {
+                server_->conv_restored(slot_, chain_, offered_, ms_);
+                unpin();
+                suffix_ = server_->conv_start_suffix(slot_, chain_.back().key.end, prompt_);
+            }
+            return false;
+        }
+        int first_token() const override { return suffix_ ? suffix_->first_token() : -1; }
+        std::vector<size_t> saved_at() const override {
+            return suffix_ ? suffix_->saved_at() : std::vector<size_t>{};
+        }
+        size_t remaining_tokens() const override {
+            return suffix_ ? suffix_->remaining_tokens() : prompt_.size() - chain_.back().key.end;
+        }
+        // Nothing is keepable while rows are still being loaded.
+        size_t resident_tokens() const override { return suffix_ ? suffix_->resident_tokens() : 0; }
+
+    private:
+        void unpin() {
+            if (pinned_) store_->unpin(chain_);
+            pinned_ = false;
+        }
+        InferenceServer* server_;
+        std::shared_ptr<session::ConvStore> store_;
+        int slot_;
+        std::vector<session::ConvStore::Node> chain_;
+        std::vector<int32_t> prompt_;
+        size_t offered_;
+        size_t next_ = 0;
+        double ms_ = 0.0;
+        bool pinned_ = true;
+        std::unique_ptr<PrefillJob> suffix_;
+    };
+
+    // The slot now holds tokens[0, at) from disk: from here it is a warm hit of
+    // `at` tokens (reuse-boundary checkpoint, checkpoint plan, suffix job).
+    std::unique_ptr<PrefillJob> conv_start_suffix(int slot_id, size_t at,
+                                                  const std::vector<int32_t>& prompt) {
+        const int pos = get_cache_pos_(slot_id);
+        kv_bos_count_ = pos - static_cast<int>(at);
+        const std::vector<int32_t> suffix(prompt.begin() + static_cast<long>(at), prompt.end());
+        note_reuse_boundary(slot_id, at);
+        slot_ckpt::Plan plan = slot_ckpt::plan_prefill(slot_ckpts_[slot_id], at, prompt.size(),
+                                                       prompt_system_end(prompt), checkpoint_policy());
+        for (size_t p : plan.drop) drop_checkpoint_at(slot_id, p);
+        std::unique_ptr<PrefillJob> job = prefill_begin_(slot_id, suffix, pos, at, plan.save);
+        if (!job)
+            throw std::runtime_error("slot " + std::to_string(slot_id) +
+                ": prefill_begin expected a job, actual: null (server wiring error)");
+        Slot& slot = slots_[slot_id];
+        slot.pf->plan_valid = true;
+        slot.pf->plan = std::move(plan);
+        slot.pf->last_stored = at;
+        return job;
     }
 
     // Remove `role` from every entry of the slot; an entry left with no role is
@@ -1985,6 +2175,7 @@ private:
             drop_checkpoint_at(slot_id, pos);
         slot_resident_tokens_[slot_id].assign(
             slot.context_tokens.begin(), slot.context_tokens.begin() + static_cast<long>(have));
+        if (conv_store_) conv_save(slot_id, slot_resident_tokens_[slot_id], have);
         slot_keep_score_[slot_id] = eviction_clock_ + have;   // as release_slot_kv
         std::cout << "[chat-cache] KEPT slot=" << slot_id << ": " << have << " of "
                   << slot.context_tokens.size() << " prompt tokens after a "
@@ -2059,7 +2250,17 @@ private:
         try {
             done = slot.pf->job->step();
             slot.pf->chunks++;
+            if (!done) conv_save_point(id);
             charge(*slot.request, chunk_start);
+        } catch (const session::ConvStoreError& e) {
+            // A damaged node: drop it and its descendants, and serve the request
+            // again without it.
+            charge(*slot.request, chunk_start);
+            std::shared_ptr<InferenceRequest> req = slot.request;
+            conv_load_failed(id, e.what());
+            abort_prefill(id);
+            assign_to_slot(std::move(req));
+            return;
         } catch (const std::exception& e) {
             charge(*slot.request, chunk_start);
             slot.request->error_message = e.what();
@@ -2143,6 +2344,19 @@ private:
         }
         if (slot_id < 0)
             return fail_request(req, "internal error: no free slot available");
+
+        // Conversation store: a chain on disk that reaches well past what the
+        // slots in memory offer replaces the warm hit, the rewind or the fork.
+        std::vector<session::ConvStore::Node> chain;
+        const size_t offered = fork.src >= 0 ? fork.at : warm_lcp;
+        if (warm_text && conv_store_ && get_cache_pos_ && checkpointed_prefill_ &&
+            !(config_.max_context > 0 && static_cast<int>(warm_tokens.size()) >= config_.max_context)) {
+            chain = conv_store_->lookup(warm_tokens);
+            if (!chain.empty() && chain.back().key.end < offered + config_.conv_store_min_gain) {
+                conv_store_->unpin(chain);
+                chain.clear();
+            }
+        }
         if (config_.chat_prefix_cache && warm_lcp == 0 && !warm_superseded)
             note_cold_eviction(slot_id);
 
@@ -2224,7 +2438,51 @@ private:
                     ": prompt too large; expected: <= " + std::to_string(config_.max_context - 1) +
                     " tokens, actual: " + std::to_string(req->prompt_tokens));  // slot not consumed
             }
-            if (fork.src >= 0) {
+            if (!chain.empty()) {
+                // ── Restore from the conversation store into this slot.
+                clear_retained_if_any(slot_id);
+                const size_t at = chain.back().key.end;
+                req->trace.route = "disk-restore";
+                req->trace.reused = at;
+                try {
+                    if (clear_slot_) clear_slot_(slot_id);
+                    if (interleave_active()) {
+                        Slot& slot = slots_[slot_id];
+                        slot.request = req;   // cancel, timeout and errors find it
+                        slot.pf = std::make_unique<PendingPrefill>();
+                        slot.pf->last_stored = at;
+                        slot.pf->job = std::make_unique<RestoreJob>(this, slot_id, std::move(chain),
+                                                                    tokens, offered);
+                        deferred = true;
+                    } else {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        try {
+                            for (size_t i = 0; i < chain.size(); ++i)
+                                conv_load_node(slot_id, chain, i, tokens);
+                        } catch (...) {
+                            conv_store_->unpin(chain);
+                            throw;
+                        }
+                        conv_restored(slot_id, chain, offered, std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0).count());
+                        conv_store_->unpin(chain);
+                        const int pos = get_cache_pos_(slot_id);
+                        kv_bos_count_ = pos - static_cast<int>(at);
+                        const std::vector<int32_t> suffix(tokens.begin() + static_cast<long>(at), tokens.end());
+                        note_reuse_boundary(slot_id, at);
+                        first_token = warm_prefill(slot_id, suffix, pos, at, prompt_system_end(tokens), &deferred);
+                    }
+                } catch (const session::ConvStoreError& e) {
+                    conv_load_failed(slot_id, e.what());
+                    if (clear_slot_) clear_slot_(slot_id);
+                    forget_checkpoints(slot_id);
+                    return assign_to_slot(std::move(req));
+                } catch (const std::exception& e) {
+                    if (clear_slot_) clear_slot_(slot_id);
+                    forget_checkpoints(slot_id);
+                    return fail_request(req, e.what());
+                }
+            } else if (fork.src >= 0) {
                 // ── Slot fork: the closest prefix is in a slot that is still
                 // decoding. Copy its state up to fork.at into this free slot,
                 // prefill the rest. The source is not touched.
@@ -3040,6 +3298,10 @@ private:
     PrefillBeginFunc prefill_begin_;      // optional: resumable text prefill (interleave)
     std::set<int> prefilling_ids_;        // slots whose prefill job is in flight
     uint64_t prefill_order_ = 0;          // next PendingPrefill::order
+    std::shared_ptr<session::ConvStore> conv_store_;   // --conv-store; null = off
+    ConvCaptureFunc conv_capture_;
+    ConvLoadFunc conv_load_;
+    session::ConvStore::Key conv_failed_;              // the node a failing load was on
     IsStopTokenFunc is_stop_token_;
     SpeculativeDecodeFunc speculative_decode_;      // optional; --speculative
     CopySpeculateFunc copy_speculate_;              // optional; --speculative suffix on Qwen4

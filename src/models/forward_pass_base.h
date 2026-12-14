@@ -375,6 +375,14 @@ public:
     // recipes with more than one state override (Qwen4: DeltaNet + the n-gram
     // conv history). Empty = a KV-only recipe (every Gemma), whose rewind is
     // set_cache_pos alone.
+    // Restore what a slot remembers of its token ids, for rows written from
+    // outside (the conversation store): `tokens` are the ids of KV rows
+    // [first_row, first_row + tokens.size()). No-op for a recipe whose graph
+    // inputs depend on no earlier ids (every recipe but Qwen4, whose n-gram
+    // hash reads the previous ones).
+    virtual void restore_token_history(uint32_t /*slot*/, uint32_t /*first_row*/,
+                                       const std::vector<int32_t>& /*tokens*/) {}
+
     virtual std::vector<DeltaNetState*> recurrent_states() {
         DeltaNetState* one = snapshot_recurrent();
         if (one) return {one};

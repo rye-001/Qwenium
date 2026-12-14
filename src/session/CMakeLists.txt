@@ -10,7 +10,13 @@ add_library(qinf-session STATIC
     # model-free contract. It was compiled directly into cli/, server/ and three
     # test targets until 2026-08-30.
     image_embedding_cache.cpp
+    # The conversation store's disk side (--conv-store): pure std, the server
+    # decides what goes in it.
+    conv_store.cpp
 )
+
+find_package(Threads REQUIRED)
+target_link_libraries(qinf-session PUBLIC Threads::Threads)
 
 target_include_directories(qinf-session PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}

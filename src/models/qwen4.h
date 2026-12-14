@@ -161,6 +161,15 @@ public:
     }
 
     simple_kv_cache* snapshot_kv_cache() override { return kv_cache_.get(); }
+    // Every row store a restore from disk must write: the KV and the indexer cache.
+    std::vector<simple_kv_cache*> snapshot_kv_caches() override {
+        return {kv_cache_.get(), idx_cache_.get()};
+    }
+    void restore_token_history(uint32_t slot, uint32_t first_row,
+                               const std::vector<int32_t>& tokens) override {
+        for (size_t i = 0; i < tokens.size(); ++i)
+            ngram_history_.record(slot, static_cast<int64_t>(first_row + i), tokens[i]);
+    }
     // Both recurrent states. The KV and indexer caches need no copy on a rewind:
     // rows past the cut are rewritten, a block re-pooled when it completes
     // again, and NgramHistory is keyed by row.

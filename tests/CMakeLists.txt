@@ -420,7 +420,9 @@ gtest_discover_tests(server-vision-tests)
 # Session snapshot seams (Phase 0). Model-free — links only qinf-session.
 add_executable(session-tests
     unit/test_session_manifest.cpp
+    unit/test_conv_store.cpp
 )
+target_include_directories(session-tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(session-tests PRIVATE
     GTest::gtest_main
     qinf-session
@@ -463,7 +465,9 @@ add_executable(inference-server-tests
 )
 target_link_libraries(inference-server-tests PRIVATE
     GTest::gtest_main
+    qinf-session
 )
+target_include_directories(inference-server-tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_compile_features(inference-server-tests PRIVATE cxx_std_17)
 gtest_discover_tests(inference-server-tests)
 
@@ -2121,3 +2125,22 @@ add_executable(embed-image-cost
 target_link_libraries(embed-image-cost PRIVATE
     qinf-orchestration qinf-models qinf-engine qinf-vision qinf-image ggml)
 target_compile_features(embed-image-cost PRIVATE cxx_std_17)
+
+# The conversation store's restore gate (--conv-store, Qwen4): a slot restored
+# from disk is bitwise the slot that wrote it. Self-skips without the GGUF.
+add_executable(conv-store-restore-tests
+    integration/test_conv_store_restore.cpp
+)
+
+target_link_libraries(conv-store-restore-tests PRIVATE
+    GTest::gtest_main
+    qinf-models
+    qinf-engine
+    qinf-snapshot
+    ggml
+)
+
+target_include_directories(conv-store-restore-tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_definitions(conv-store-restore-tests PRIVATE
+    QINF_MODELS_DIR="${PROJECT_SOURCE_DIR}/models")
+target_compile_features(conv-store-restore-tests PRIVATE cxx_std_17)

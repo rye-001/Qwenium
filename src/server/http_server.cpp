@@ -51,6 +51,7 @@
 // system-prompt block skips its prefill on a HIT (mirrors the vision V2 move).
 #include "session/prefix_library.h"
 #include "session/slot_snapshot.h"
+#include "session/conv_store.h"
 
 // Speculative decoding (--speculative [pld|mtp|suffix]): reuses the CLI's
 // exact draft-source seam and verify/rewind/checkpoint machinery
@@ -339,6 +340,32 @@ public:
     // scheduler for the NextN head (mirrors cli/complete.cpp's own
     // ggml_backend_sched_free at end of run_complete; the server's instance
     // lives for the process, so this is the equivalent teardown point).
+    // --conv-store: slot state on disk, restored instead of re-prefilled.
+    // Qwen4 only (the one recipe whose restore is gated); refused by name
+    // otherwise. Call before configure_server.
+    bool enable_conv_store(const std::string& dir, uint64_t max_bytes) {
+        const auto& md = model_.get_metadata();
+        if (md.architecture != "qwen4exp") {
+            std::cerr << "--conv-store: expected a qwen4exp model (the one recipe whose restore from "
+                         "disk is gated), actual " << md.architecture << std::endl;
+            return false;
+        }
+        qinf::session::ConvStore::Options opt;
+        opt.dir = dir;
+        opt.max_bytes = max_bytes;
+        opt.identity = qinf::snapshot::make_snapshot_header(md, forward_pass_->snapshot_kv_caches());
+        // A ggml or kernel-patch change can change the rows' bits.
+        opt.identity.qwenium_version = std::hash<std::string>{}(
+            std::string(ggml_version()) + "/" + ggml_commit());
+        conv_store_ = std::make_shared<qinf::session::ConvStore>(opt);
+        const auto st = conv_store_->stats();
+        std::cout << "Conversation store ON (--conv-store " << dir << "): cap "
+                  << (max_bytes >> 30) << " GiB (--conv-store-max-gb), " << st.nodes
+                  << " nodes for this model, " << (st.bytes >> 20) << " MiB on disk in all. Files hold "
+                     "token ids -- treat the directory as sensitive." << std::endl;
+        return true;
+    }
+
     ~QweniumServerIntegration() {
         log_persistent_graph_stats();
         if (mtp_sched_) ggml_backend_sched_free(mtp_sched_);
@@ -755,6 +782,15 @@ public:
         // turn's suffix here, so the leading BOS this integration prepends at
         // pos 0 is accounted for without the (engine-agnostic) server reasoning
         // about it. Wired unconditionally; consulted only when the cache is on.
+        if (conv_store_)
+            server.set_conv_store(
+                conv_store_,
+                [this](int slot_id, size_t begin, size_t end) { return conv_capture(slot_id, begin, end); },
+                [this](int slot_id, size_t begin, const std::vector<int32_t>& tokens,
+                       const std::vector<uint8_t>& rows, const std::vector<uint8_t>* state) {
+                    conv_load(slot_id, begin, tokens, rows, state);
+                });
+
         server.set_get_cache_pos([this](int slot_id) {
             return static_cast<int>(forward_pass_->get_cache_pos(slot_id));
         });
@@ -1515,6 +1551,28 @@ private:
     // callback does not: it runs on the inference thread, the only writer).
     std::vector<std::map<size_t, std::vector<CheckpointId>>> slot_checkpoint_ids_;
 
+    // ── Conversation store (--conv-store) ─────────────────────────────────
+    // The server's two callbacks: session/slot_snapshot moves the bytes.
+    // Inference thread only.
+    int32_t conv_bos_id() const {
+        const auto& md = model_.get_metadata();
+        return md.add_bos_token ? md.bos_token_id : -1;
+    }
+
+    qinf::InferenceServer::ConvPieces conv_capture(int slot_id, size_t begin, size_t end) {
+        std::lock_guard<std::mutex> lock(model_mutex_);
+        qinf::snapshot::SlotSpan span = qinf::snapshot::capture_span(
+            *forward_pass_, static_cast<uint32_t>(slot_id), conv_bos_id(), begin, end);
+        return {std::move(span.rows), std::move(span.state)};
+    }
+
+    void conv_load(int slot_id, size_t begin, const std::vector<int32_t>& tokens,
+                   const std::vector<uint8_t>& rows, const std::vector<uint8_t>* state) {
+        std::lock_guard<std::mutex> lock(model_mutex_);
+        qinf::snapshot::load_span(*forward_pass_, static_cast<uint32_t>(slot_id), conv_bos_id(),
+                                  begin, tokens, rows, state);
+    }
+
     // Save every recurrent state of the slot as its checkpoint at `pos`,
     // replacing one already there.
     void save_checkpoint(int slot_id, size_t pos) {
@@ -1569,6 +1627,7 @@ private:
     // gated, transparent: a recurring system-prompt block skips its prefill on a
     // HIT (content-keyed by the prefix tokens). §1 decision A follow-on.
     std::unique_ptr<PrefixLibrary> text_prefix_lib_;
+    std::shared_ptr<qinf::session::ConvStore> conv_store_;   // --conv-store
 
     ggml_type kv_type_ = GGML_TYPE_F32;  // --kv-type / --kv-f16 select otherwise
 
@@ -1789,6 +1848,17 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
             {"requests_failed", inference.stats().requests_failed.load()},
             {"tokens_generated", inference.stats().tokens_generated.load()}
         };
+        if (const auto* store = inference.conv_store()) {
+            const auto st = store->stats();
+            response["conv_store"] = {
+                {"nodes", st.nodes}, {"bytes", st.bytes}, {"written", st.written},
+                {"written_bytes", st.written_bytes}, {"skipped", st.skipped},
+                {"write_errors", st.write_errors}, {"evicted", st.evicted}, {"dropped", st.dropped},
+                {"restores", inference.stats().conv_restores.load()},
+                {"restored_tokens", inference.stats().conv_restored_tokens.load()},
+                {"load_errors", inference.stats().conv_load_errors.load()},
+                {"capture_errors", inference.stats().conv_capture_errors.load()}};
+        }
         res.set_content(response.dump(), "application/json");
     });
 
@@ -2658,6 +2728,9 @@ int main(int argc, char* argv[]) {
     std::string image_prefix_cache_dir;  // V2: opt-in disk image-prefix KV cache
     std::string prefix_cache_dir;        // text: opt-in disk system-prefix KV cache
     bool chat_prefix_cache = false;      // text: opt-in warm per-slot KV reuse (chat)
+    std::string conv_store_dir;          // --conv-store DIR: slot state on disk (off by default)
+    long conv_store_max_gb = 20;         // --conv-store-max-gb N: its size cap
+    bool conv_store_max_set = false;
     bool slot_fork = true;               // --no-slot-fork clears it: no copy of a decoding slot's prefix
     size_t slot_checkpoints = 8;         // --slot-checkpoints N: recurrent checkpoints kept per slot (1-2 = the legacy pair)
     bool slot_checkpoints_set = false;
@@ -2734,6 +2807,22 @@ int main(int argc, char* argv[]) {
             prefix_cache_dir = argv[++i];
         } else if (arg == "--chat-prefix-cache") {
             chat_prefix_cache = true;
+        } else if (arg == "--conv-store") {
+            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
+            conv_store_dir = argv[++i];
+        } else if (arg == "--conv-store-max-gb") {
+            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
+            const std::string v = argv[++i];
+            char* end = nullptr;
+            errno = 0;
+            const long n = std::strtol(v.c_str(), &end, 10);
+            if (v.empty() || *end != '\0' || errno != 0 || n < 1 || n > 4096) {
+                std::cerr << "--conv-store-max-gb: expected an integer in [1, 4096], actual '" << v
+                          << "'" << std::endl;
+                return 1;
+            }
+            conv_store_max_gb = n;
+            conv_store_max_set = true;
         } else if (arg == "--no-slot-fork") {
             slot_fork = false;
         } else if (arg == "--prefill-decode-steps") {
@@ -2855,6 +2944,11 @@ int main(int argc, char* argv[]) {
                       << "  --chat-prefix-cache       Opt-in: retain each slot's KV "
                          "and prefill only the new turn of a growing conversation "
                          "(transparent, token-identical; text path)\n"
+                      << "  --conv-store DIR          With --chat-prefix-cache (qwen4exp): "
+                         "keep slot state on disk and restore an evicted or finished "
+                         "conversation instead of prefilling it again. Off by default\n"
+                      << "  --conv-store-max-gb N     Size cap of --conv-store, least "
+                         "recently used out first (default: 20)\n"
                       << "  --no-slot-fork            With --chat-prefix-cache: do not "
                          "copy a still-decoding slot's prefix into a free slot for "
                          "a request that forks its conversation (it is then "
@@ -2965,6 +3059,7 @@ int main(int argc, char* argv[]) {
             {!image_prefix_cache_dir.empty(), "--image-prefix-cache"},
             {!prefix_cache_dir.empty(),       "--prefix-cache"},
             {chat_prefix_cache,               "--chat-prefix-cache"},
+            {!conv_store_dir.empty(),         "--conv-store"},
             {conversational,                  "--conversational"},
             {!token_log_path.empty(),         "--token-log"},
             {!request_trace_path.empty(),     "--request-trace"},
@@ -2986,6 +3081,16 @@ int main(int argc, char* argv[]) {
                           << c.flag << " given" << std::endl;
                 return 1;
             }
+    }
+
+    if (!conv_store_dir.empty() && !chat_prefix_cache) {
+        std::cerr << "--conv-store: expected --chat-prefix-cache (the store restores slots of that "
+                     "cache), actual: not given" << std::endl;
+        return 1;
+    }
+    if (conv_store_max_set && conv_store_dir.empty()) {
+        std::cerr << "--conv-store-max-gb: expected --conv-store, actual: not given" << std::endl;
+        return 1;
     }
 
     // Checked before the load: a bad trace path fails in a second, not after it.
@@ -3054,6 +3159,9 @@ int main(int argc, char* argv[]) {
         if (flash_attn && !integration.enable_flash_attn()) return 1;
         if (persistent_graph && !integration.enable_persistent_graph()) return 1;
         integration.set_multi_speculation(multi_speculation);
+        if (!conv_store_dir.empty() &&
+            !integration.enable_conv_store(conv_store_dir, static_cast<uint64_t>(conv_store_max_gb) << 30))
+            return 1;
         if (!multi_speculation && !(speculative && speculative_mode == "suffix")) {
             std::cerr << "--no-multi-speculation: expected --speculative suffix, actual "
                       << (speculative ? "--speculative " + speculative_mode : std::string("no --speculative"))

@@ -32,8 +32,11 @@ add_library(inference_server INTERFACE)
 target_include_directories(inference_server INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
+# inference_server.h holds the conversation store (session/conv_store.h).
+target_include_directories(inference_server INTERFACE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(inference_server INTERFACE
     Threads::Threads
+    qinf-session
 )
 
 # =============================================================================

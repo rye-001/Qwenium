@@ -22,6 +22,8 @@
 //     never evicts the conversation while an older or empty slot is idle.
 //     no free slot ⇒ {-1, 0}.
 
+#include <filesystem>
+#include <unistd.h>
 #include <cstdio>
 #include <fstream>
 #include <map>
@@ -2965,4 +2967,220 @@ TEST(KeptPrefill, AKvPositionThatDisagreesClearsTheSlot) {
     ASSERT_EQ(k.e.prefills.size(), 2u);
     EXPECT_EQ(k.e.prefills[1].start, 0);
     EXPECT_EQ(r.second->finish_reason, "length");
+}
+
+// ── Conversation store (--conv-store): when the server saves a node and when it
+// restores one. The store is the real one on a temporary directory; the engine
+// side is a fake whose "rows" name the positions they cover.
+
+namespace {
+
+struct ConvFake {
+    struct Capture { int slot; size_t begin, end; };
+    struct Load { int slot; size_t begin, n; bool state; };
+    std::vector<Capture> captures;
+    std::vector<Load> loads;
+    std::string dir;
+    std::shared_ptr<qinf::session::ConvStore> store;
+    int fail_loads = 0;
+
+    ConvFake() {
+        static std::atomic<int> serial{0};
+        dir = testing::TempDir() + "conv_server_" + std::to_string(::getpid()) + "_" +
+              std::to_string(serial++);
+        std::filesystem::remove_all(dir);
+        qinf::session::ConvStore::Options o;
+        o.dir = dir;
+        store = std::make_shared<qinf::session::ConvStore>(o);
+    }
+    ~ConvFake() {
+        store->drain();   // the server (destroyed after this) still holds it
+        store.reset();
+        std::filesystem::remove_all(dir);
+    }
+    void wire(InferenceServer& s, std::vector<int>& pos) {
+        s.set_conv_store(
+            store,
+            [this, &pos](int slot, size_t begin, size_t end) {
+                captures.push_back({slot, begin, end});
+                EXPECT_EQ(pos[slot], static_cast<int>(end)) << "the slot's state is not that of " << end;
+                InferenceServer::ConvPieces p;
+                p.rows.assign(end - begin, 1);
+                p.state.assign(8, 2);
+                return p;
+            },
+            [this, &pos](int slot, size_t begin, const Tokens& t, const std::vector<uint8_t>& rows,
+                         const std::vector<uint8_t>* state) {
+                if (fail_loads > 0) {
+                    --fail_loads;
+                    throw qinf::session::ConvStoreError("conv store: fake: rows expected, actual none");
+                }
+                loads.push_back({slot, begin, t.size(), state != nullptr});
+                EXPECT_EQ(rows.size(), t.size());
+                if (state) pos[slot] = static_cast<int>(begin + t.size());
+            });
+    }
+};
+
+InferenceServer::Config conv_config() {
+    InferenceServer::Config c = ckpt_config(8);
+    c.max_slots = 1;   // every other request evicts
+    return c;
+}
+
+// The slot is released (and its node queued) after the reply is complete.
+void settle(InferenceServer& s, ConvFake& f) {
+    while (s.stats().active_slots.load() != 0) std::this_thread::yield();
+    f.store->drain();
+}
+
+void serve_all(InferenceServer& s, const std::vector<std::shared_ptr<qinf::InferenceRequest>>& reqs,
+               ConvFake& f) {
+    std::thread loop([&s] { s.run(); });
+    for (const auto& r : reqs) {
+        EXPECT_TRUE(s.submit(r));
+        drain(r);
+        settle(s, f);
+    }
+    s.stop();
+    loop.join();
+}
+
+std::vector<size_t> ends_of(const ConvFake& f) {
+    std::vector<size_t> out;
+    for (const auto& c : f.captures) out.push_back(c.end);
+    return out;
+}
+
+}  // namespace
+
+TEST(ConvStoreServer, AColdPrefillSavesStorePointsAndTheEndAsAChain) {
+    InferenceServer s(conv_config());
+    KeepEngine k;
+    wire_keep_engine(s, k);
+    ConvFake f;
+    f.wire(s, k.e.pos);
+    k.e.prompts["A"] = long_prompt(10);
+    serve_all(s, {prompt_request("A", 1)}, f);
+
+    std::vector<size_t> want;
+    for (size_t at = 4096; at <= 36864; at += 4096) want.push_back(at);
+    want.push_back(40000);
+    EXPECT_EQ(ends_of(f), want);
+    size_t prev = 0;
+    for (const auto& c : f.captures) {
+        EXPECT_EQ(c.begin, prev);   // each node starts where the last one ended
+        prev = c.end;
+    }
+    EXPECT_EQ(f.store->stats().nodes, want.size());
+}
+
+TEST(ConvStoreServer, AnEvictedConversationIsRestoredAndOnlyTheSuffixPrefilled) {
+    InferenceServer s(conv_config());
+    KeepEngine k;
+    wire_keep_engine(s, k);
+    ConvFake f;
+    f.wire(s, k.e.pos);
+    k.e.prompts["A"] = long_prompt(10);
+    k.e.prompts["B"] = long_prompt(500000, 5000);
+    k.e.prompts["A2"] = concat(long_prompt(10), seq_from(900000, 100));
+    testing::internal::CaptureStdout();
+    serve_all(s, {prompt_request("A", 1), prompt_request("B", 1), prompt_request("A2", 1)}, f);
+    const std::string out = testing::internal::GetCapturedStdout();
+
+    EXPECT_NE(out.find("[conv-store] RESTORE slot=0: 40000 tokens from 10 nodes"), std::string::npos) << out;
+    ASSERT_EQ(f.loads.size(), 10u);
+    for (size_t i = 0; i < f.loads.size(); ++i) EXPECT_EQ(f.loads[i].state, i + 1 == f.loads.size());
+    ASSERT_FALSE(k.e.prefills.empty());
+    EXPECT_EQ(k.e.prefills.back().start, 40000);
+    EXPECT_EQ(k.e.prefills.back().n, 100u);
+    EXPECT_EQ(s.stats().conv_restores.load(), 1u);
+    EXPECT_EQ(s.stats().conv_restored_tokens.load(), 40000u);
+    EXPECT_EQ(s.stats().requests_completed.load(), 3u);
+}
+
+TEST(ConvStoreServer, AWarmSlotThatReachesAsFarIsNotOverwrittenFromDisk) {
+    InferenceServer s(conv_config());
+    KeepEngine k;
+    wire_keep_engine(s, k);
+    ConvFake f;
+    f.wire(s, k.e.pos);
+    k.e.prompts["A"] = long_prompt(10);
+    k.e.prompts["A2"] = concat(long_prompt(10), seq_from(900000, 100));
+    serve_all(s, {prompt_request("A", 1), prompt_request("A2", 1)}, f);
+
+    EXPECT_TRUE(f.loads.empty());
+    EXPECT_EQ(s.stats().conv_restores.load(), 0u);
+    EXPECT_EQ(k.e.prefills.back().start, 40000);
+    // The second turn adds only its own node.
+    EXPECT_EQ(ends_of(f).back(), 40100u);
+    EXPECT_EQ(f.captures.back().begin, 40000u);
+}
+
+TEST(ConvStoreServer, ANodeThatCannotBeReadIsDroppedAndTheRequestPrefilledCold) {
+    InferenceServer s(conv_config());
+    KeepEngine k;
+    wire_keep_engine(s, k);
+    ConvFake f;
+    f.wire(s, k.e.pos);
+    k.e.prompts["A"] = long_prompt(10);
+    k.e.prompts["B"] = long_prompt(500000, 5000);
+    k.e.prompts["A2"] = concat(long_prompt(10), seq_from(900000, 100));
+    std::thread loop([&s] { s.run(); });
+    for (const char* key : {"A", "B"}) {
+        auto r = prompt_request(key, 1);
+        ASSERT_TRUE(s.submit(r));
+        drain(r);
+        settle(s, f);
+    }
+    // Every node of A fails to load, one after the other, until none is left.
+    f.fail_loads = 1;
+    testing::internal::CaptureStderr();
+    auto r = prompt_request("A2", 1);
+    ASSERT_TRUE(s.submit(r));
+    drain(r);
+    s.stop();
+    loop.join();
+    const std::string err = testing::internal::GetCapturedStderr();
+
+    EXPECT_EQ(r->finish_reason, "length");
+    EXPECT_NE(err.find("dropped, prefilling instead"), std::string::npos) << err;
+    EXPECT_EQ(s.stats().conv_load_errors.load(), 1u);
+    EXPECT_EQ(s.stats().requests_failed.load(), 0u);
+    // The first node was the damaged one: it and all its descendants are gone,
+    // so the request was cold.
+    EXPECT_TRUE(f.loads.empty());
+    EXPECT_EQ(f.store->stats().dropped, 10u);
+    EXPECT_EQ(k.e.prefills.back().start, 0);
+    EXPECT_EQ(k.e.prefills.back().n, 40100u);
+}
+
+TEST(ConvStoreServer, TheReplyNodeEndsWhereTheKvDoes) {
+    InferenceServer s(conv_config());
+    KeepEngine k;
+    wire_keep_engine(s, k);
+    ConvFake f;
+    f.wire(s, k.e.pos);
+    k.e.prompts["A"] = long_prompt(10, 3000);
+    serve_all(s, {prompt_request("A", 5)}, f);
+    // 5 tokens generated, the last never fed back: 3004 rows.
+    EXPECT_EQ(ends_of(f).back(), 3004u);
+}
+
+TEST(ConvStoreServer, AMonolithicPrefillRestoresBeforeItsSuffix) {
+    auto c = conv_config();
+    c.prefill_interleave = false;
+    InferenceServer s(c);
+    CkptEngine e;
+    wire_ckpt_engine(s, e, false);
+    ConvFake f;
+    f.wire(s, e.pos);
+    e.prompts["A"] = long_prompt(10, 8000);
+    e.prompts["B"] = long_prompt(500000, 5000);
+    e.prompts["A2"] = concat(long_prompt(10, 8000), seq_from(900000, 100));
+    serve_all(s, {prompt_request("A", 1), prompt_request("B", 1), prompt_request("A2", 1)}, f);
+
+    EXPECT_EQ(s.stats().conv_restores.load(), 1u);
+    EXPECT_EQ(e.prefills.back().start, 8000);
+    EXPECT_EQ(e.prefills.back().n, 100u);
 }

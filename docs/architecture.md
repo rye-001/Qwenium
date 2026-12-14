@@ -257,7 +257,7 @@ Qwen and one Gemma recipe before it counts as done.
   side pipelines:  src/vision/  (image → soft tokens, joins at one seam)
                    src/session/ (portable snapshots, warm-KV caches:
                                 format + slot_snapshot/prefix_library/
-                                image-embedding caches)
+                                conv_store/image-embedding caches)
   foundation:      ggml (pinned, patched via patches/), Metal + CPU backends
 ```
 
@@ -355,7 +355,7 @@ Every directory in `src/` is concept-named; each module's unit test lives at
 | `src/loader/` | GGUF → live model | `gguf_loader` (mmap + metadata; reads **split GGUFs** — a first shard declaring `split.count` N pulls in its `-0000i-of-N` siblings and merges their tensor tables, `TensorMetadata::split_idx` saying which file, 2026-12-05; and the three fail-loud gates: tensor **type** — is every ggml type id one this build knows, checked at parse because `ggml_type_size`'s own bounds check is a plain `assert` that Release removes; **architecture** — is `general.architecture` in the registry allow-list; **inventory** — does the file carry every tensor the recipe needs, correctly shaped), `tokenizer` (a `gemma4` vocabulary merges by **rank** in its merges list, as llama.cpp does — every Gemma 4 score is -1000; until 2026-10-07 it merged by score and mis-split common words, " result" → " re"+"su"+"lt"; a `qwen4` pre-tokenizer is Qwen 3.5 segmentation plus llama.cpp's `ignore_merges` — a pre-token that is already a vocab entry is one id, no BPE), `chat_template` (per-family prompt rendering; Qwen4 has its own, `Qwen4ChatTemplate` — the effort system turn and a generation prompt that opens `<think>`, so `opens_reasoning()` tells the server the reply starts inside its reasoning), `tool_format` (a tool request rendered in the checkpoint's own trained format. There are three dialects: hermes-json for Qwen3, qwen-xml for Qwen3.5/3.6/3.8 and Qwen4, and gemma4. Qwen4 keeps qwen-xml's call body — so its parser and grammar — but not the turn structure, so it is its own renderer, `Qwen4ToolFormat`, 2026-12-06. The format is chosen by the sha256 of the GGUF's chat template; only the 9 measured templates have one, each gated byte for byte against Hugging Face's renderer. It also parses the model's reply back into calls, typing Qwen-XML values by the schema and checking each call against the schema's top level; a failure throws `ToolCallError`. These are P1 and P2 of `docs/plan-tool-calling.md`, and P3 wired both into the chat route, §6. It is the reason `qinf-loader` links nlohmann_json), `channel_filter` (Gemma 4 thought/answer channel split), `multimodal_check`, `gguf_value` (generic GGUF scalar/array KV bag), `platform` (mmap wrapper) |
 | `src/engine/` | The loaded model, and the orchestration of one step over it | `model` (owns weights/backend/scheduler; the load path), `decode_plan`/`decode_step` (batched decode orchestration), `decode_graph_cache` (opt-in persistent decode graph — reuse one built+allocated graph across steps on a dedicated scheduler while {slot set, the recipe's `decode_shape_key`, arena generation} hold, §5), `multimodal_prefill`, `readout` (one prefill or decode step with what a client reads back — taps, logits, MoE routing — every override scoped to the call; the client seam, §6), `worst_case_reserve` (size the scheduler once for the deepest decode batch and the largest prefill — one copy for every server; `reserve_worst_decode` / `reserve_decode_headroom` are its decode half, used for the persistent graph's dedicated scheduler), `embed` (one embedding: frame BOS/EOS, run an `IEmbeddingOutput` recipe, pool, L2-normalise; an `EmbedInput` can carry one image span armed through Seam B — §6), `graph_compute` (the one place a compute status is checked — fail-loud on backend failure) |
 | `src/vision/` | Image → soft tokens (§7) | `i_vision_encoder` (Seam A), `siglip_encoder` (Gemma 3, 27-layer ViT), `gemma4uv_encoder` (Gemma 4, blockless), `qwen3vl_encoder` (Qwen 3.5 family, ViT + 2×2 merger, in-ViT M-RoPE), `gemma4v_encoder` (EmbeddingGemma-2's ViT: Gemma blocks, 2-D learned positions + 2-D RoPE, 3×3 pool), `vision_profile` (projector → encoder+recipe dispatch), `image_preprocess` (preprocessing recipes; a `resample` parameter: align-corners bilinear by default, Pillow bicubic for gemma4v), `vision_loader` (4 projectors: `gemma3`, `gemma4uv`, `gemma4v` — vision tensors only, its audio tower is never loaded — and `qwen3vl_merger`), `vision_model`, `bitmap` |
-| `src/session/` | Persisting and reusing session state | The **format**: `snapshot_io`, `session_manifest`, `compat_header`, `section_ids` — versioned, sectioned, fail-loud on mismatch (built as `qinf-session`, deliberately dependency-free so it unit-tests in isolation). The **services** on top of it: `slot_snapshot` (extract/restore a slot), `prefix_library` (disk warm-KV blobs, hash-keyed, version-gated), `image_embedding_cache` + `persistent_image_embedding_store`. The services that need `models/`/`graph_inputs/` build into `qinf-engine` or `qinf-snapshot` rather than into `qinf-session` — directory is the concept, target is the layering (see `session/CMakeLists.txt`). As of 2026-08-30 every one of them has exactly one home: `image_embedding_cache` is pure std so it joined `qinf-session`; `slot_snapshot` needs the model, so it is `qinf-snapshot`. |
+| `src/session/` | Persisting and reusing session state | The **format**: `snapshot_io`, `session_manifest`, `compat_header`, `section_ids` — versioned, sectioned, fail-loud on mismatch (built as `qinf-session`, deliberately dependency-free so it unit-tests in isolation). The **services** on top of it: `slot_snapshot` (extract/restore a slot, and `capture_span` / `load_span`: the rows of a token range plus the recurrent state), `prefix_library` (disk warm-KV blobs, hash-keyed, version-gated), `conv_store` (the conversation store's tree of nodes on disk, §6; pure std, in `qinf-session`), `image_embedding_cache` + `persistent_image_embedding_store`. The services that need `models/`/`graph_inputs/` build into `qinf-engine` or `qinf-snapshot` rather than into `qinf-session` — directory is the concept, target is the layering (see `session/CMakeLists.txt`). As of 2026-08-30 every one of them has exactly one home: `image_embedding_cache` is pure std so it joined `qinf-session`; `slot_snapshot` needs the model, so it is `qinf-snapshot`. |
 | `src/server/` | HTTP serving (§6) | `inference_server.h` (slots, queues, batching, warm paths — the engine-agnostic core), `slot_checkpoints.h` (the per-slot recurrent-checkpoint set: placement, cap, eviction — pure, 2026-12-11), `prefill_plan.h` (the engine-call list of one text prefill, for interleaved prefill — pure, 2026-12-11), `http_server.cpp` (endpoints, SSE, OpenAI mapping), `server_vision` (image input on chat; its accessors also serve the lens server's image verdict), `embedding_service` (`/v1/embeddings` under `--embed`, §6), `image_data_uri` and `tool_request` (both in `qinf-server`. `image_data_uri` was the library's only source after the lens and the image verdict moved to qemmi-lens-server on 2026-10-03. `tool_request` holds the chat request's tool contract: tool requests parsed into a `ToolChat`, every unserved field refused by name, the reply message and the tool_choice check, §6; `tool_stream` (2026-12-06) streams a tool reply: reasoning and content live, calls whole after the parse, §6), `reply_end.h` (how an ended reply is told to the client: the `/v1/completions` stream tail and the cut-off note — pure, 2026-12-13), `stream_heartbeat.h` (the chunk a silent stream sends and the wait that sends it and notices a departed client, §6 — model-free, 2026-12-13) |
 | `src/image/` | Host-side image pipeline (IO, not encoding) | `image_loader` (decode/resample/normalize → `Bitmap`; the encoder is content-blind, and the preprocessing *recipe* it applies lives in `vision/image_preprocess`), `image_prompt` (token-level marker expansion → the soft-token span). Both front ends consume these, which is why they are not in `cli/`. |
 | `src/cli/` | Terminal front end | `main` (flag parsing, wiring), `chat`/`complete`, `session_mode`, `speculative-bridge` |
@@ -1229,6 +1229,71 @@ but never yielded. Now the prefill is a resumable **job**:
   against 24 and 24, D's longest gap 2.3–2.5 s against 2.3 s (one chunk either way); S's queue 1.5 and 1.5 s against 1.8 and 1.3 s, **S's total
   6.6 and 6.6 s against 29.8 and 28.2 s**. K = 4 equals K = 1 token for token on Qwen 3.5-0.8B, Gemma 3 1B and Qwen4 (same gate as above).
 
+**Conversation store (`--conv-store <dir>`, `--conv-store-max-gb N`, default 20;
+off by default; needs `--chat-prefix-cache`; Qwen4 only; 2026-12-14).** A disk
+*source* under the chat cache, not a second mechanism: with 3 slots shared by the
+main chat, background jobs and new conversations, a slot is often overwritten,
+and a 50–80 K conversation then re-prefilled cold (50–80 s). The store keeps
+slot state on disk and reads it back.
+- *Nodes* (`session/conv_store`, pure std; test `tests/unit/test_conv_store.cpp`).
+  A tree. A node covers BOS-free positions `[begin, end)`: token ids, the KV rows
+  and QSA indexer rows written there (~31 KB per token on Qwen4), and the whole
+  recurrent state at `end` (DeltaNet + n-gram conv, 66 MB). Its parent is the
+  node ending at `begin`; its key is (FNV-1a of `tokens[0, end)`, `end`). The
+  n-gram token history is rebuilt from the ids
+  (`ForwardPassBase::restore_token_history`, a no-op elsewhere), and
+  `Qwen4ForwardPass::snapshot_kv_caches()` returns KV **and** indexer caches.
+- *When a node is written.* Between two steps of a prefill job: where the
+  checkpoint plan saved, and about every 4096 tokens (`conv_store_step`); at
+  request release and for a kept prefill, up to the resident length (the reply
+  included, only if the KV ends exactly there, never after a failed step). A
+  store point adds **no cut**: it copies the state between two engine calls, so
+  prefill output with the store on is that of the store off. Monolithic paths
+  (`--no-prefill-interleave`, verify/rewind speculation) write the release node
+  only.
+- *Lookup and restore.* One hash pass over the prompt finds the deepest complete
+  chain that leaves a token to prefill; it is used only if it reaches at least
+  2048 tokens (`conv_store_min_gain`) past what a slot in memory offers (hit,
+  rewind or fork). The chain is loaded into the slot the pick chose (one node per
+  prefill-job step, so other slots decode between them; `RestoreJob`), token ids
+  compared node by node, and from there the request is an ordinary warm hit:
+  reuse-boundary checkpoint, checkpoint plan, suffix prefill. Trace route
+  `disk-restore`; log `[conv-store] RESTORE`; `/health` `conv_store` counters.
+- *Seam.* `InferenceServer::set_conv_store(store, ConvCaptureFunc,
+  ConvLoadFunc)`; the integration implements both with
+  `qinf::snapshot::capture_span` / `load_span`, under the model lock.
+- *Disk.* `<dir>/<identity>/<hash>-<end>.node`, identity = `CompatHeader` (arch,
+  shape, weights hash, KV path tag incl. `-c` and dtype) plus the ggml version
+  and commit: another model or build never reads a node. One writer thread,
+  temp + rename, parents first, `F_NOCACHE`, directory 0700 (token ids are the
+  client's text). The size cap evicts least recently used **leaves**, across all
+  identities; a chain being restored is pinned; a full write queue (512 MB)
+  skips the node and says so. A damaged node (header, size, checksum, ids) is
+  logged, dropped with its descendants, and the request prefills instead; a
+  failed copy costs the node only.
+- *Correctness.* A restored slot is bitwise the state of the slot that wrote the
+  nodes. A node on a cold prefill's 2048-token chunk grid is bitwise that cold
+  prefill too. A node from a warm turn, or a reply node (rows from decode steps),
+  equals the live warm slot, not an uncut cold prefill (different chunk offsets,
+  the Metal split effect above; "transparent" is a dense result). Nodes are
+  content-addressed: a chain can mix writers that share a token prefix.
+- *Gates (M5 Pro, Qwen4-35B-A3B UD-Q2_K_XL, one process).*
+  `conv-store-restore-tests` (32 K, writer slot 0, reader slot 1): restored ==
+  writer == cold uncut prefill at 12 288; a warm-turn node == writer and == cold
+  with the same cuts (vs uncut cold: same argmax, the logits differ); a reply
+  node with decode rows == writer over 6 further steps; one flipped state byte or
+  row byte changes the logits. Server replay (`-s 2`, `--speculative suffix`,
+  `--persistent-graph`, temperature 0, 4 conversations, follow-ups, a restart):
+  with a system prompt per conversation, so an 8-slot RAM run keeps every writer,
+  all 5 restored follow-ups that run served as warm hits gave the same reply
+  bytes. With a shared system prompt, store on prefilled
+  34 K of 132 K prompt tokens against 95 K (31 s against 85 s).
+- *Cost.* Copying a node takes 4–27 ms (66–192 MB, between prefill steps or at
+  release); a restore of 11.7 K tokens 0.11 s, of 25.6 K 0.18–0.23 s, against 25 s
+  of prefill. Disk: every turn writes about two states (prompt end and reply) of
+  66 MB each besides its rows; in the replay ~240 MB per request, so the states
+  are most of the disk. Host RAM: the write queue; no new GPU memory.
+
 **Future: pinned shared prefix.** If a workload appears where many requests
 share one long prompt, it is not a new server or scheduler. It is a new prefix
 source (a pinned prefix that eviction never touches: a reserved slot or a saved
@@ -1602,6 +1667,7 @@ what stays here as client-facing primitives, each with its engine test:
 | per-phase attention (`prefill_attn_impl`) | `models/decode_policy` | `ForwardPassTapTest` FlashPrefillUnderMaterializedDecodeKeepsTheTap, FlashDecodeWithATapFailsLoud (5 recipes) |
 | MoE routing capture / replay | `layers/routing_trace`, `graph_inputs/routing_replay_input`, `layers/moe` | RoutingTrace ×17, RoutingReplayInput ×7, RoutingCaptureAfterSameShapePass…, `ForwardPassRoutingReplayTest` ×4 (Qwen3.6-35B-A3B, Gemma 4-26B-A4B; see §12) |
 | slot snapshots incl. RPOS | `session/slot_snapshot` | rope-divergence tests, `test-image-prefix-roundtrip` |
+| span capture / load (the conversation store) | `session/slot_snapshot`, `session/conv_store` | `ConvStore` ×9, `ConvStoreServer` ×6, `conv-store-restore-tests` ×3 (Qwen4) |
 | `Bitmap` content rect | `vision/bitmap`, `image/image_loader` | image-loader tests |
 | `ServerVision` accessors (`prepare_image`, `encoder()`, marker ids, `projector_tag`, `projection_dim`) | `server/server_vision` | `server-vision-tests` ×3 (qwen3vl, gemma3, gemma4uv) |
 
@@ -2353,7 +2419,15 @@ Current, verified against the tree at time of writing:
   decode row (llama.cpp refuses it up front); `snapshot_kv_cache` returns the KV
   cache but not the indexer cache, so `--prefix-cache` (disk) is not usable
   with Qwen4 — it fails at the first snapshot (`snapshot_recurrent` throws)
-  rather than at startup.
+  rather than at startup. The conversation store (§6) reads both caches and both
+  recurrent states itself.
+
+- **Conversation store (§6, 2026-12-14).** Qwen4 only: Qwen 3.5/3.6 fit the
+  seams but have no restore gate run; Gemma (KV only, no chunked prefill) the
+  same; M-RoPE image slots are not stored. Two states per turn dominate its disk
+  use. A warm rewind to a shared system prompt takes the other conversation's
+  slot even when free slots exist, which the store then has to undo from disk
+  (`warm_prefix_pick_set`, seen in the replay).
 
 - **`qwen35moe` aborts at B=16 on a node-count assert.**
   `GGML_ASSERT(cgraph->n_nodes < cgraph->size)` fires in `build_deltanet_layer`,

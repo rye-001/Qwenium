@@ -357,6 +357,52 @@ void simple_kv_cache::serialize_slot(qinf::session::SnapshotWriter& w,
     }
 }
 
+size_t simple_kv_cache::row_bytes() const {
+    size_t n = 0;
+    for (uint32_t il = 0; il < n_layers; ++il)
+        if (!is_reference_layer(il)) n += k_cache[il]->nb[1] + v_cache[il]->nb[1];
+    return n;
+}
+
+namespace {
+void check_row_range(uint32_t slot, uint32_t n_slots, uint32_t r0, uint32_t r1, uint32_t n_ctx) {
+    if (slot >= n_slots)
+        throw std::runtime_error("kv_cache: rows slot expected < " + std::to_string(n_slots) +
+                                 ", got " + std::to_string(slot));
+    if (r0 > r1 || r1 > n_ctx)
+        throw std::runtime_error("kv_cache: rows range expected r0 <= r1 <= " + std::to_string(n_ctx) +
+                                 ", got [" + std::to_string(r0) + ", " + std::to_string(r1) + ")");
+}
+}  // namespace
+
+void simple_kv_cache::read_rows(uint32_t slot, uint32_t r0, uint32_t r1, uint8_t* out) const {
+    check_row_range(slot, n_batch_max, r0, r1, n_ctx_max);
+    const size_t n = r1 - r0;
+    if (n == 0) return;
+    for (uint32_t il = 0; il < n_layers; ++il) {
+        if (is_reference_layer(il)) continue;
+        for (ggml_tensor* t : {k_cache[il], v_cache[il]}) {
+            const size_t bytes = n * t->nb[1];
+            ggml_backend_tensor_get(t, out, static_cast<size_t>(slot) * t->nb[2] + r0 * t->nb[1], bytes);
+            out += bytes;
+        }
+    }
+}
+
+void simple_kv_cache::write_rows(uint32_t slot, uint32_t r0, uint32_t r1, const uint8_t* in) {
+    check_row_range(slot, n_batch_max, r0, r1, n_ctx_max);
+    const size_t n = r1 - r0;
+    if (n == 0) return;
+    for (uint32_t il = 0; il < n_layers; ++il) {
+        if (is_reference_layer(il)) continue;
+        for (ggml_tensor* t : {k_cache[il], v_cache[il]}) {
+            const size_t bytes = n * t->nb[1];
+            ggml_backend_tensor_set(t, in, static_cast<size_t>(slot) * t->nb[2] + r0 * t->nb[1], bytes);
+            in += bytes;
+        }
+    }
+}
+
 void simple_kv_cache::deserialize_slot(qinf::session::SnapshotReader& r,
                                        uint32_t slot) {
     if (slot >= n_batch_max) {
