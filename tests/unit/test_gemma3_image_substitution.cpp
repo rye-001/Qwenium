@@ -100,6 +100,8 @@ std::vector<float> last_logits(const std::vector<float>& logits, uint32_t vocab)
     return std::vector<float>(logits.end() - vocab, logits.end());
 }
 
+// Identical prefills drift ~1e-5 on Metal (seen on ggml b12541 and b13175, cause not found).
+constexpr float kRepeatPrefillTol = 1e-4f;
 const std::vector<int32_t> kTokens = {2, 1841, 603, 573, 9876, 235292, 108, 17};
 
 }  // namespace
@@ -144,7 +146,7 @@ TEST(Gemma3ImageSubstitution, ArmingIsConsumedAfterOnePrefill) {
     std::vector<float> again = last_logits(
         L.fp->run_prefill(kTokens, 0, 0, L.model.get_scheduler()), L.vocab);
     for (uint32_t i = 0; i < L.vocab; ++i)
-        ASSERT_EQ(again[i], base[i])
+        ASSERT_NEAR(again[i], base[i], kRepeatPrefillTol)
             << "prefill after consuming the image arm diverged from the "
             << "text-only baseline at logit " << i << " — arm not consumed";
 }

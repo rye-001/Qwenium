@@ -33,6 +33,7 @@
 //
 // Unit test: tests/unit/test_tool_request.cpp
 
+#include <cstdint>
 #include <functional>
 #include <string>
 
@@ -82,6 +83,12 @@ nlohmann::json tool_reply_message(const qinf::tools::ParsedReply& reply,
 // arguments a compact JSON string — tool_reply_message's element, and (with an
 // "index") a streamed tool_calls delta.
 nlohmann::json tool_call_json(const qinf::tools::ParsedCall& call, const std::string& id);
+
+// Logs one warning line per call the model made to a tool the request did not
+// declare (ParsedCall::undeclared, passed through under tool_choice auto) and
+// counts it; the count is /health's tool_calls_unknown.
+void note_undeclared_calls(const qinf::tools::ParsedReply& reply, const ToolRequest& req);
+uint64_t undeclared_call_count();
 
 // Why a parsed reply breaks the request's tool_choice ("" = it does not):
 // required / named with no call, the wrong function, a call under "none".

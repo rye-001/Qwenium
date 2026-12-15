@@ -21,6 +21,7 @@
 #include "../loader/tokenizer.h"
 #include "../sampling/sampling.h"
 #include "../sampling/speculative.h"
+#include "../sampling/draft_config.h"
 #include "../sampling/vocab_utils.h"
 #include "../sampling/grammar_vocab.h"
 #include "../state/kv_cache_simple.h"
@@ -60,14 +61,16 @@ void print_usage(const char* program_name) {
     std::cout << "  --speculative [pld|mtp|suffix] Speculative decoding; bare/pld = Prompt Lookup,\n";
     std::cout << "                          mtp = trained NextN head (MTP GGUFs only),\n";
     std::cout << "                          suffix = session-scoped adaptive-length lookup\n";
+    std::cout << "                          (qwen4exp: suffix only, as copy speculation)\n";
     std::cout << "  --pld-ngram N           PLD n-gram match size (default: 3)\n";
     std::cout << "  --pld-max-draft K       PLD max draft tokens (default: 5)\n";
     std::cout << "  --mtp-max-draft K       MTP head draft depth per step (default: 1; deeper measured worse)\n";
     std::cout << "  --suffix-max-match N    Suffix: longest n-gram tried first (default: 12)\n";
     std::cout << "  --suffix-min-match N    Suffix: shortest n-gram tried (default: 2)\n";
-    std::cout << "  --suffix-max-draft K    Suffix: draft width B (default: 4; wider measured worse)\n";
+    std::cout << "  --suffix-max-draft K    Suffix: draft width B (default: 4; qwen4exp: 15)\n";
     std::cout << "  --suffix-max-indexed N  Suffix: cap on indexed session tokens (default: 8192)\n";
-    std::cout << "  --persistent-graph      Reuse one decode graph across steps (measured 1.32x on Qwen3.6); token-stable, not byte-identical; Qwen3.5/3.6 + Gemma3\n";
+    std::cout << "  --suffix-length value|tau  qwen4exp copy drafting: length by expected value (default) or probability cut\n";
+    std::cout << "  --persistent-graph      Reuse one decode graph across steps (measured 1.32x on Qwen3.6); token-stable, not byte-identical; Qwen3.5/3.6 + Gemma3. Qwen4: exact-width reuse, bit-identical\n";
     std::cout << "  --mmap-weights          Back weights with the GGUF's mmap'd pages instead of copying them in; byte-identical, removes the ~2x load peak\n";
     std::cout << "  --flash-attn            Flash attention on prefill AND decode (one fused kernel per attention layer); token-stable, not byte-identical; no attention receipts; all recipes\n";
     std::cout << "  --kv-type <t>           Attention KV cache element type: f32|f16|q8_0|q4_0 (default f32); token-stable, not byte-identical. q8_0/q4_0 REQUIRE --flash-attn\n";
@@ -198,6 +201,9 @@ bool parse_args(int argc, char** argv, CliArgs& args) {
         } else if (arg == "--suffix-max-indexed") {
             if (i + 1 >= argc) return missing_value(arg, argv[0]);
             args.suffix_max_indexed_tokens = (size_t)std::stoul(argv[++i]);
+        } else if (arg == "--suffix-length") {
+            if (i + 1 >= argc) return missing_value(arg, argv[0]);
+            args.suffix_length = argv[++i];
         } else if (arg == "--mmap-weights") {
             args.mmap_weights = true;
         } else if (arg == "--persistent-graph") {
@@ -439,11 +445,9 @@ int main(int argc, char** argv) {
     // its construction lives inside run_complete's try block.
     if (use_speculative && args.speculative_mode == "suffix") {
         try {
-            qinf::SuffixDecodingConfig suffix_config;
-            suffix_config.max_match_len = args.suffix_max_match_len;
-            suffix_config.min_match_len = args.suffix_min_match_len;
-            suffix_config.max_draft = args.suffix_max_draft;
-            suffix_config.max_indexed_tokens = args.suffix_max_indexed_tokens;
+            const qinf::SuffixDecodingConfig suffix_config = qinf::suffix_decoding_config_from_flags(
+                args.suffix_max_match_len, args.suffix_min_match_len, args.suffix_max_draft,
+                args.suffix_max_indexed_tokens);
             spec = std::make_unique<qinf::SpeculativeDecoder>(
                 std::make_unique<qinf::SuffixDecodingDraft>(suffix_config),
                 (int)model.get_metadata().vocab_size);

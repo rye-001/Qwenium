@@ -25,9 +25,14 @@
 //   flash_attn_ext_rows from an F16 KV cache. Context up to 128 K per slot.
 //
 // Not yet supported, fail-loud: images, the NextN/MTP head (held out of the
-//   stack), speculative rollback and slot snapshots (snapshot_recurrent throws:
-//   the n-gram conv history is a second recurrent state the single-DeltaNetState
-//   rollback paths would not restore), the persistent decode graph, flash attention.
+//   stack), slot snapshots and the checkpoint-style speculative rollback
+//   (snapshot_recurrent throws: the n-gram conv history is a second recurrent
+//   state the single-DeltaNetState paths would not restore), flash attention.
+//   Copy speculation is supported by deferred commit (verify_tokens /
+//   commit_verified): the verify pass stages the recurrence inputs and conv
+//   histories and writes neither state; the commit runs the recurrence over the
+//   accepted prefix. The persistent decode graph
+//   is supported at exact width (supports_persistent_decode).
 //   The --chat-prefix-cache prompt-end rewind is supported: it goes through
 //   recurrent_states(), which names both states (P5, 2026-12-06).
 //
@@ -54,6 +59,7 @@
 #include "../state/deltanet_state.h"
 #include "../graph_inputs/ngram_rows_input.h"
 #include "../graph_inputs/mrope_positions_input.h"
+#include "../graph_inputs/qsa_plan_input.h"
 
 #include <cstdint>
 #include <memory>
@@ -99,13 +105,41 @@ public:
                                       const std::vector<int32_t>&  positions) override;
 
     bool feed_tokens_supported() const override { return true; }
+
+    // Persistent decode graph at EXACT width (no padding, so bit-identical to
+    // the per-step rebuild): every per-step quantity is a graph-input value
+    // refilled each step — tokens, positions, n-gram rows, and the QSA plan
+    // (QsaPlanInput recomputes it from the StepContext). What changes the graph
+    // itself is the QSA plan's SIZES, which decode_shape_key returns.
+    bool supports_persistent_decode() const override { return true; }
+    DecodeShapeKey decode_shape_key(const std::vector<uint32_t>& slots,
+                                    const std::vector<int32_t>& positions) override;
+    void verify_decode_graph_shape(ggml_cgraph* gf, const DecodeShapeKey& key) override;
     // Text-only, so no image span can straddle a chunk (E2).
     bool supports_chunked_prefill() const override { return true; }
+
+    bool supports_copy_speculation() const override { return true; }
+    uint32_t max_verify_tokens() const override { return kMaxVerify; }
+    std::vector<float> verify_tokens(const std::vector<int32_t>& tokens, uint32_t slot,
+                                     ggml_backend_sched_t scheduler) override;
+    void commit_verified(uint32_t keep, uint32_t slot, ggml_backend_sched_t scheduler) override;
+
+    uint32_t max_verify_slots() const override { return kMaxVerifySlots; }
+    std::vector<float> verify_batch(const std::vector<VerifyRequest>& requests,
+                                    ggml_backend_sched_t scheduler) override;
+    void commit_batch(const std::vector<uint32_t>& keep, ggml_backend_sched_t scheduler) override;
 
     void advance_cache(uint32_t n_tokens, uint32_t slot_idx) override {
         kv_cache_->advance(n_tokens, slot_idx);
     }
     void clear_slot(uint32_t slot_idx) override {
+        // A cleared slot's pending verify is moot; the others stay pending.
+        bool all_cleared = true;
+        for (Staged& s : staged_) {
+            if (s.slot == slot_idx) s.cleared = true;
+            all_cleared = all_cleared && s.cleared;
+        }
+        if (all_cleared) staged_.clear();
         kv_cache_->clear_slot(slot_idx);
         idx_cache_->clear_slot(slot_idx);
         dn_state_->clear_slot(slot_idx);
@@ -127,6 +161,15 @@ public:
     }
 
     simple_kv_cache* snapshot_kv_cache() override { return kv_cache_.get(); }
+    // Every row store a restore from disk must write: the KV and the indexer cache.
+    std::vector<simple_kv_cache*> snapshot_kv_caches() override {
+        return {kv_cache_.get(), idx_cache_.get()};
+    }
+    void restore_token_history(uint32_t slot, uint32_t first_row,
+                               const std::vector<int32_t>& tokens) override {
+        for (size_t i = 0; i < tokens.size(); ++i)
+            ngram_history_.record(slot, static_cast<int64_t>(first_row + i), tokens[i]);
+    }
     // Both recurrent states. The KV and indexer caches need no copy on a rewind:
     // rows past the cut are rewritten, a block re-pooled when it completes
     // again, and NgramHistory is keyed by row.
@@ -164,6 +207,11 @@ private:
                               const std::vector<int32_t>& positions,
                               const QsaPlanTensors& qsa);
     QsaAttnParams qsa_params() const;
+    QsaPlanParams qsa_plan_params() const;
+    // One KV row per decode token: the cache position of its slot. The step's
+    // `positions` must equal it (text only: rope position == KV row).
+    std::vector<uint32_t> decode_kv_rows(const std::vector<uint32_t>& slots,
+                                         const std::vector<int32_t>& positions) const;
 
     Qwen4Config cfg_;
     uint32_t    n_main_layers_ = 0;
@@ -176,6 +224,24 @@ private:
     NgramWeights ngram_w_;
 
     static constexpr uint32_t kMaxContext = 131072;   // E1: 128 K per slot
+    // The pending token plus up to 15 drafted. Above 16 rows ggml-metal runs
+    // the dense weights through mul_mm, whose results differ from the narrower
+    // kernels' by whole logit units on some positions (measured, K = 17).
+    static constexpr uint32_t kMaxVerify = 16;
+
+    static constexpr uint32_t kMaxVerifySlots = 3;   // the cost table's reach
+
+    // The requests of the verify pass awaiting its commit, in request order;
+    // empty when none. row0: the request's first row in the pass. A one-token
+    // request of a batch pass is not staged (the pass wrote its state).
+    struct Staged { uint32_t slot = 0, base = 0, n = 0, row0 = 0; bool staged = true, cleared = false; };
+    std::vector<Staged> staged_;
+    bool   staging_ = false;   // set while the single-slot verify graph is built
+    // The multi-slot pass under construction (verify_batch); null otherwise.
+    const std::vector<Staged>* batch_ = nullptr;
+    void commit_staged(const std::vector<uint32_t>& keep, ggml_backend_sched_t scheduler);
+    // Fail-loud: no pass may touch a slot whose verify is uncommitted.
+    void require_committed(const std::vector<uint32_t>& slots, const char* what) const;
 
     std::unique_ptr<simple_kv_cache> kv_cache_;
     std::unique_ptr<simple_kv_cache> idx_cache_;      // QSA indexer cache (E3)

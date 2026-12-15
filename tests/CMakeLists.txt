@@ -121,6 +121,38 @@ target_link_libraries(suffix-decoding-tests PRIVATE
 target_compile_features(suffix-decoding-tests PRIVATE cxx_std_17)
 add_test(NAME suffix-decoding-tests COMMAND suffix-decoding-tests)
 
+# SuffixPathDraft — Qwen4's copy drafter. Model-free: pure token-vector tests.
+add_executable(suffix-path-draft-tests
+    unit/test_suffix_path_draft.cpp
+)
+target_link_libraries(suffix-path-draft-tests PRIVATE
+    GTest::gtest_main
+    sampling
+)
+target_compile_features(suffix-path-draft-tests PRIVATE cxx_std_17)
+gtest_discover_tests(suffix-path-draft-tests)
+
+# Draft length by expected value and the region tracker (sampling/draft_value.h).
+add_executable(draft-value-tests
+    unit/test_draft_value.cpp
+)
+target_link_libraries(draft-value-tests PRIVATE
+    GTest::gtest_main
+    sampling
+)
+target_compile_features(draft-value-tests PRIVATE cxx_std_17)
+gtest_discover_tests(draft-value-tests)
+
+add_executable(draft-config-tests
+    unit/test_draft_config.cpp
+)
+target_link_libraries(draft-config-tests PRIVATE
+    GTest::gtest_main
+    sampling
+)
+target_compile_features(draft-config-tests PRIVATE cxx_std_17)
+gtest_discover_tests(draft-config-tests)
+
 # Sampler semantics, co-located with src/sampling/sampling.cpp. Pins "greedy
 # means argmax" -- see the comment at the top of the test file.
 add_executable(sampling-tests
@@ -321,6 +353,30 @@ target_link_libraries(tool-stream-tests PRIVATE qinf-server GTest::gtest_main)
 target_compile_features(tool-stream-tests PRIVATE cxx_std_17)
 gtest_discover_tests(tool-stream-tests)
 
+# How an ended reply reaches the client (server/reply_end.h): the
+# /v1/completions stream's finish_reason, the cut-off note.
+add_executable(reply-end-tests
+    unit/test_reply_end.cpp
+)
+target_link_libraries(reply-end-tests PRIVATE qinf-server GTest::gtest_main)
+target_compile_features(reply-end-tests PRIVATE cxx_std_17)
+gtest_discover_tests(reply-end-tests)
+
+# The stream heartbeat (server/stream_heartbeat.h), including a client that
+# disconnects from a real socket.
+add_executable(stream-heartbeat-tests
+    unit/test_stream_heartbeat.cpp
+)
+target_link_libraries(stream-heartbeat-tests PRIVATE
+    qinf-server
+    inference_server
+    httplib::httplib
+    GTest::gtest_main
+    Threads::Threads
+)
+target_compile_features(stream-heartbeat-tests PRIVATE cxx_std_17)
+gtest_discover_tests(stream-heartbeat-tests)
+
 # Chat-request tool fields refused by name (docs/plan-tool-calling.md P0).
 add_executable(tool-request-tests
     unit/test_tool_request.cpp
@@ -364,7 +420,9 @@ gtest_discover_tests(server-vision-tests)
 # Session snapshot seams (Phase 0). Model-free — links only qinf-session.
 add_executable(session-tests
     unit/test_session_manifest.cpp
+    unit/test_conv_store.cpp
 )
+target_include_directories(session-tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(session-tests PRIVATE
     GTest::gtest_main
     qinf-session
@@ -407,7 +465,9 @@ add_executable(inference-server-tests
 )
 target_link_libraries(inference-server-tests PRIVATE
     GTest::gtest_main
+    qinf-session
 )
+target_include_directories(inference-server-tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_compile_features(inference-server-tests PRIVATE cxx_std_17)
 gtest_discover_tests(inference-server-tests)
 
@@ -586,6 +646,24 @@ endif()
 
 target_compile_features(deltanet-post-state-tests PRIVATE cxx_std_17)
 gtest_discover_tests(deltanet-post-state-tests)
+
+# ggml_deltanet_gates and the sigmoid post-state op (patches 0007/0008): bitwise
+# against the plain chain on Metal, tolerance on CPU. No model file needed.
+add_executable(deltanet-gates-tests
+    unit/test_deltanet_gates.cpp
+)
+
+target_link_libraries(deltanet-gates-tests PRIVATE
+    GTest::gtest_main
+    ggml
+)
+
+if(GGML_USE_METAL)
+    target_link_libraries(deltanet-gates-tests PRIVATE ggml-metal)
+endif()
+
+target_compile_features(deltanet-gates-tests PRIVATE cxx_std_17)
+gtest_discover_tests(deltanet-gates-tests)
 
 # PR 4.2.B — equivalence test for ggml_deltanet_pre_state (qinf-patched ggml op).
 # Exercises the fused op against the chained 4-op reference (l2_norm × 2 +
@@ -828,6 +906,62 @@ target_link_libraries(decode-graph-cache-tests PRIVATE
 target_compile_features(decode-graph-cache-tests PRIVATE cxx_std_17)
 gtest_discover_tests(decode-graph-cache-tests)
 
+# Qwen4 persistent decode graph at exact width: reuse vs per-step rebuild, bitwise,
+# >= 240 steps, short/long context, 1-2 slots, invalidation. Self-skips without the GGUF.
+add_executable(qwen4-decode-graph-reuse-tests
+    unit/test_qwen4_decode_graph_reuse.cpp
+)
+
+target_link_libraries(qwen4-decode-graph-reuse-tests PRIVATE
+    GTest::gtest_main
+    qinf-models
+    qinf-engine
+    ggml
+)
+
+target_compile_definitions(qwen4-decode-graph-reuse-tests PRIVATE
+    QINF_MODELS_DIR="${PROJECT_SOURCE_DIR}/models")
+target_compile_features(qwen4-decode-graph-reuse-tests PRIVATE cxx_std_17)
+gtest_discover_tests(qwen4-decode-graph-reuse-tests)
+
+# Qwen4's fused DeltaNet gates: plain ops for passes that read intermediates,
+# bitwise the same logits either way. Self-skips without the GGUF.
+add_executable(qwen4-fused-gates-tests
+    unit/test_qwen4_fused_gates.cpp
+)
+
+target_link_libraries(qwen4-fused-gates-tests PRIVATE
+    GTest::gtest_main
+    qinf-models
+    qinf-engine
+    ggml
+)
+
+target_compile_definitions(qwen4-fused-gates-tests PRIVATE
+    QINF_MODELS_DIR="${PROJECT_SOURCE_DIR}/models")
+target_compile_features(qwen4-fused-gates-tests PRIVATE cxx_std_17)
+gtest_discover_tests(qwen4-fused-gates-tests)
+
+# Qwen4 copy speculation: deferred commit equals plain decode of the accepted
+# tokens. Self-skips without the GGUF.
+add_executable(qwen4-copy-speculation-tests
+    unit/test_qwen4_copy_speculation.cpp
+)
+
+target_link_libraries(qwen4-copy-speculation-tests PRIVATE
+    GTest::gtest_main
+    qinf-models
+    qinf-engine
+    qinf-loader
+    ggml
+)
+
+target_compile_definitions(qwen4-copy-speculation-tests PRIVATE
+    QINF_MODELS_DIR="${PROJECT_SOURCE_DIR}/models"
+    QINF_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_compile_features(qwen4-copy-speculation-tests PRIVATE cxx_std_17)
+gtest_discover_tests(qwen4-copy-speculation-tests)
+
 # Prefill output-ID slice (last-token LM-head elision). No-model fail-loud
 # unit tests run unconditionally; the qwen35 + gemma1 bit-identical /
 # composition differentials self-skip when their model is absent.
@@ -997,6 +1131,18 @@ target_link_libraries(qwen35-family-tests PRIVATE
 
 target_compile_features(qwen35-family-tests PRIVATE cxx_std_17)
 gtest_discover_tests(qwen35-family-tests)
+
+# DecodeShapeKey — the recipe-supplied persistent-decode shape key (no model).
+add_executable(decode-shape-key-tests
+    unit/test_decode_shape_key.cpp
+)
+
+target_link_libraries(decode-shape-key-tests PRIVATE
+    GTest::gtest_main
+)
+
+target_compile_features(decode-shape-key-tests PRIVATE cxx_std_17)
+gtest_discover_tests(decode-shape-key-tests)
 
 # GraphArena — context lifetime, testable without a model or a backend.
 add_executable(graph-arena-tests
@@ -1979,3 +2125,22 @@ add_executable(embed-image-cost
 target_link_libraries(embed-image-cost PRIVATE
     qinf-orchestration qinf-models qinf-engine qinf-vision qinf-image ggml)
 target_compile_features(embed-image-cost PRIVATE cxx_std_17)
+
+# The conversation store's restore gate (--conv-store, Qwen4): a slot restored
+# from disk is bitwise the slot that wrote it. Self-skips without the GGUF.
+add_executable(conv-store-restore-tests
+    integration/test_conv_store_restore.cpp
+)
+
+target_link_libraries(conv-store-restore-tests PRIVATE
+    GTest::gtest_main
+    qinf-models
+    qinf-engine
+    qinf-snapshot
+    ggml
+)
+
+target_include_directories(conv-store-restore-tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_definitions(conv-store-restore-tests PRIVATE
+    QINF_MODELS_DIR="${PROJECT_SOURCE_DIR}/models")
+target_compile_features(conv-store-restore-tests PRIVATE cxx_std_17)

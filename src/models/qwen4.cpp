@@ -4,6 +4,7 @@
 #include "../engine/model.h"
 #include "../graph_inputs/qsa_plan_input.h"
 #include "../qinf_error.h"
+#include "../engine/graph_compute.h"
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -403,12 +404,43 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
     const Qwen35LayerCommon lc{
         ctx, gf, &cfg_.base, &meta_, kv_cache_.get(), dn_state_.get(),
         &moe_hp_, /*use_flash=*/false, policy_.routing_source(), DeltaNetOutGate::Sigmoid,
-        /*prefill_mask=*/nullptr};
+        /*prefill_mask=*/nullptr, /*dn_fused_gates=*/!reads_intermediates(),
+        /*dn_staged=*/staging_};
     const NgramShape sh = ngram_shape();
     const int64_t hc_dim = static_cast<int64_t>(cfg_.hc) * meta_.embedding_length;
 
     for (uint32_t il = 0; il < n_main_layers_; ++il) {
-        if (il == cfg_.ngram_layer) {
+        if (il == cfg_.ngram_layer && batch_) {
+            // A multi-slot pass: one conv sequence per request, ragged.
+            ggml_tensor* conv_all = ngram_state_->conv_tensor(0);
+            ggml_tensor* out = nullptr;
+            for (size_t g = 0; g < batch_->size(); ++g) {
+                const Staged& rq = (*batch_)[g];
+                ggml_tensor* row = ggml_reshape_3d(ctx, ggml_view_1d(ctx, conv_all, sh.history() * hc_dim,
+                                                   static_cast<size_t>(rq.slot) * conv_all->nb[1]), hc_dim, sh.history(), 1);
+                ggml_tensor* e = ggml_view_2d(ctx, ngram_emb, ngram_emb->ne[0], rq.n, ngram_emb->nb[1],
+                                              rq.row0 * ngram_emb->nb[1]);
+                ggml_tensor* r = ggml_view_3d(ctx, res, res->ne[0], res->ne[1], rq.n, res->nb[1], res->nb[2],
+                                              rq.row0 * res->nb[2]);
+                ggml_tensor* new_state = nullptr;
+                ggml_tensor* history_and_new = nullptr;
+                ggml_tensor* o = build_ngram_inject(ctx, ngram_view(), e, r, row, sh, rq.n, 1, eps, static_cast<int>(il),
+                                                    &new_state, rq.staged ? &history_and_new : nullptr);
+                if (rq.staged) {
+                    const DeltaNetStage st = ngram_state_->stage(0, static_cast<uint32_t>(g), rq.row0);
+                    ggml_tensor* dst = ggml_view_3d(ctx, st.conv, hc_dim, history_and_new->ne[1], 1,
+                                                    hc_dim * ggml_element_size(st.conv),
+                                                    hc_dim * history_and_new->ne[1] * ggml_element_size(st.conv),
+                                                    st.conv0 * ggml_element_size(st.conv));
+                    ggml_build_forward_expand(gf, ggml_cpy(ctx, history_and_new, dst));
+                } else {
+                    ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_view_3d(ctx, new_state, hc_dim, sh.history(), 1,
+                                                           new_state->nb[1], new_state->nb[2], 0), row));
+                }
+                out = out ? ggml_concat(ctx, out, o, 2) : o;
+            }
+            res = out;
+        } else if (il == cfg_.ngram_layer) {
             // The conv history rows of the slot(s) this step writes.
             ggml_tensor* conv_all = ngram_state_->conv_tensor(0);       // [hist·hc_dim, n_slots]
             const std::vector<uint32_t> step_slots = decode ? slots : std::vector<uint32_t>{slot_idx};
@@ -424,8 +456,18 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
                 state_in = ggml_concat(ctx, state_in, row_of(step_slots[b]), 2);
 
             ggml_tensor* new_state = nullptr;
+            ggml_tensor* history_and_new = nullptr;
             res = build_ngram_inject(ctx, ngram_view(), ngram_emb, res, state_in, sh,
-                                     n_seq_tokens, n_seqs, eps, static_cast<int>(il), &new_state);
+                                     n_seq_tokens, n_seqs, eps, static_cast<int>(il), &new_state,
+                                     staging_ ? &history_and_new : nullptr);
+            if (staging_) {
+                // Deferred write: the commit windows this.
+                ggml_tensor* staged = ngram_state_->stage(0).conv;
+                ggml_tensor* dst = ggml_view_3d(ctx, staged, hc_dim, history_and_new->ne[1], 1,
+                                                hc_dim * ggml_element_size(staged),
+                                                hc_dim * history_and_new->ne[1] * ggml_element_size(staged), 0);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx, history_and_new, dst));
+            } else
             for (size_t b = 0; b < step_slots.size(); ++b) {
                 ggml_tensor* src = ggml_view_3d(ctx, new_state, hc_dim, sh.history(), 1,
                                                 new_state->nb[1], new_state->nb[2], b * new_state->nb[2]);
@@ -446,6 +488,20 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
                                       kv_cache_->get_k_cache_tensor(kv_idx), kv_cache_->get_v_cache_tensor(kv_idx),
                                       idx_cache_->get_k_cache_tensor(kv_idx), idx_cache_->get_v_cache_tensor(kv_idx),
                                       qsa, inp_pos, static_cast<int>(il));
+        } else if (batch_) {
+            // One DeltaNet chain per request, over its rows.
+            ggml_tensor* out = nullptr;
+            for (size_t g = 0; g < batch_->size(); ++g) {
+                const Staged& rq = (*batch_)[g];
+                Qwen35LayerCommon one = lc;
+                one.dn_staged      = rq.staged;
+                one.dn_stage_group = static_cast<uint32_t>(g);
+                one.dn_stage_row0  = rq.row0;
+                ggml_tensor* in = ggml_view_2d(ctx, a.mixed, a.mixed->ne[0], rq.n, a.mixed->nb[1], rq.row0 * a.mixed->nb[1]);
+                ggml_tensor* o = build_qwen35_mixer_prefill(one, in, blk, inp_pos, rq.n, rq.slot, dn_idx, kv_idx, il);
+                out = out ? ggml_concat(ctx, out, o, 1) : o;
+            }
+            cur = out;
         } else if (decode) {
             cur = build_qwen35_mixer_decode(lc, a.mixed, blk, inp_pos, /*kq_mask=*/nullptr, /*gather=*/nullptr,
                                             /*kv_write_idx=*/nullptr, slots, positions, dn_idx, kv_idx, il);
@@ -473,6 +529,7 @@ ggml_cgraph* Qwen4ForwardPass::build_prefill_graph(const std::vector<int32_t>& t
     const int64_t n_embd = meta_.embedding_length;
     const int64_t hc     = cfg_.hc;
     (void)pos;
+    require_committed({slot_idx}, "prefill");
 
     register_qwen35_common_inputs(graph_inputs_, cfg_.base);
     add_routing_replay_input();
@@ -530,6 +587,7 @@ ggml_cgraph* Qwen4ForwardPass::build_decoding_graph(const std::vector<int32_t>& 
     ggml_cgraph* gf = new_graph();
     ggml_context* ctx = arena_.ctx();
     const uint32_t n_batch = static_cast<uint32_t>(tokens.size());
+    require_committed(slots, "decode");
 
     ggml_tensor* inpL = embedding(gf, tokens);
     set_tensor_name(gf, inpL, "inpL");
@@ -540,12 +598,13 @@ ggml_cgraph* Qwen4ForwardPass::build_decoding_graph(const std::vector<int32_t>& 
     ggml_build_forward_expand(gf, inp_pos);
 
     register_qwen35_common_inputs(graph_inputs_, cfg_.base);
-    std::vector<uint32_t> kv_rows(n_batch);
-    for (uint32_t b = 0; b < n_batch; ++b) kv_rows[b] = get_cache_pos(slots[b]);
-    QsaStepPlan plan = make_qsa_plan(slots, kv_rows, kv_cache_->get_n_ctx_max(), cfg_.kpool,
-                                     cfg_.indexer_top_k / cfg_.kpool, static_cast<uint32_t>(n_pos_per_token()));
+    const QsaPlanParams plan_params = qsa_plan_params();
+    const QsaStepPlan plan = make_qsa_plan(slots, decode_kv_rows(slots, positions), plan_params.n_ctx_max,
+                                           plan_params.kpool, plan_params.top_blocks, plan_params.n_pos);
     const QsaPlanTensors qsa = build_qsa_plan_tensors(ctx, gf, plan);
-    graph_inputs_.add(std::make_unique<QsaPlanInput>(std::move(plan)));
+    // The plan is RECOMPUTED from each step's slots and rows (not carried from
+    // this build), so a retained graph is refilled with the current step's rows.
+    graph_inputs_.add(std::make_unique<QsaPlanInput>(plan_params));
     add_routing_replay_input();
     graph_inputs_.add(std::make_unique<NgramRowsInput>(cfg_.hash, ngram_history_, /*prefill_slot=*/0u));
 
@@ -562,4 +621,279 @@ ggml_cgraph* Qwen4ForwardPass::build_decoding_graph(const std::vector<int32_t>& 
     HcMix head = build_hc_mix(ctx, res, hc_view(hc_head_), meta_.rms_norm_eps, -1);
     build_output_head_prenormed(gf, head.mixed);
     return gf;
+}
+
+// ── Copy speculation: verify, then commit ────────────────────────────────────
+
+void Qwen4ForwardPass::require_committed(const std::vector<uint32_t>& slots, const char* what) const {
+    for (const Staged& p : staged_) {
+        if (p.cleared || !p.staged) continue;
+        for (uint32_t s : slots)
+            if (s == p.slot)
+                throw std::runtime_error(std::string("qwen4exp ") + what + ": slot " + std::to_string(s) +
+                                         " expected no uncommitted verify, actual " + std::to_string(p.n) +
+                                         " tokens awaiting commit");
+    }
+}
+
+std::vector<float> Qwen4ForwardPass::verify_tokens(const std::vector<int32_t>& tokens, uint32_t slot,
+                                                   ggml_backend_sched_t scheduler)
+{
+    const uint32_t n = static_cast<uint32_t>(tokens.size());
+    if (n < 1 || n > kMaxVerify)
+        throw std::runtime_error("qwen4exp verify: slot 'tokens' expected 1.." + std::to_string(kMaxVerify) +
+                                 ", actual " + std::to_string(n));
+    if (!staged_.empty())
+        throw std::runtime_error("qwen4exp verify: slot " + std::to_string(slot) +
+                                 " expected no uncommitted verify, actual one of slot " +
+                                 std::to_string(staged_.front().slot));
+    dn_state_->enable_staging(kMaxVerify, kMaxVerifySlots);
+    ngram_state_->enable_staging(kMaxVerify, kMaxVerifySlots);
+
+    const uint32_t base = get_cache_pos(slot);
+    const bool slice = slice_prefill_head();
+    set_slice_prefill_head(false);   // every row of the verify is read
+    staging_ = true;
+    std::vector<float> logits;
+    try {
+        logits = run_prefill(tokens, get_rope_pos(slot), slot, scheduler);
+    } catch (...) {
+        staging_ = false;
+        set_slice_prefill_head(slice);
+        throw;
+    }
+    staging_ = false;
+    set_slice_prefill_head(slice);
+    staged_ = {{slot, base, n, 0}};
+    return logits;
+}
+
+// Several slots' rows in one decode-style graph: one token/position/slot row per
+// token (QSA, the n-gram rows and the positions are per row already), and one
+// DeltaNet and n-gram conv chain per slot (batch_).
+std::vector<float> Qwen4ForwardPass::verify_batch(const std::vector<VerifyRequest>& requests,
+                                                  ggml_backend_sched_t scheduler)
+{
+    if (!staged_.empty())
+        throw std::runtime_error("qwen4exp verify_batch: expected no uncommitted verify, actual one of slot " +
+                                 std::to_string(staged_.front().slot));
+    if (requests.empty() || requests.size() > kMaxVerifySlots)
+        throw std::runtime_error("qwen4exp verify_batch: slot 'requests' expected 1.." +
+                                 std::to_string(kMaxVerifySlots) + ", actual " + std::to_string(requests.size()));
+    std::vector<int32_t>  tokens, positions;
+    std::vector<uint32_t> slots;
+    std::vector<Staged>   plan_rows;
+    for (const VerifyRequest& rq : requests) {
+        if (rq.tokens.empty())
+            throw std::runtime_error("qwen4exp verify_batch: slot " + std::to_string(rq.slot) +
+                                     " expected at least one token, actual none");
+        for (const Staged& p : plan_rows)
+            if (p.slot == rq.slot)
+                throw std::runtime_error("qwen4exp verify_batch: slot " + std::to_string(rq.slot) +
+                                         " expected once, actual twice");
+        const uint32_t base = get_cache_pos(rq.slot);
+        const uint32_t n = static_cast<uint32_t>(rq.tokens.size());
+        plan_rows.push_back({rq.slot, base, n, static_cast<uint32_t>(tokens.size()), /*staged=*/n > 1});
+        for (uint32_t i = 0; i < n; ++i) {
+            tokens.push_back(rq.tokens[i]);
+            slots.push_back(rq.slot);
+            positions.push_back(static_cast<int32_t>(base + i));
+        }
+    }
+    if (tokens.size() > kMaxVerify)
+        throw std::runtime_error("qwen4exp verify_batch: total tokens expected <= " + std::to_string(kMaxVerify) +
+                                 ", actual " + std::to_string(tokens.size()));
+    dn_state_->enable_staging(kMaxVerify, kMaxVerifySlots);
+    ngram_state_->enable_staging(kMaxVerify, kMaxVerifySlots);
+
+    reset_context();
+    ggml_cgraph* gf = new_graph();
+    ggml_context* ctx = arena_.ctx();
+    const uint32_t n_batch = static_cast<uint32_t>(tokens.size());
+    ggml_tensor* inpL = embedding(gf, tokens);
+    ggml_tensor* inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_batch * n_pos_per_token());
+    ggml_set_input(inp_pos);
+    set_tensor_name(gf, inp_pos, "inp_pos");
+    ggml_build_forward_expand(gf, inp_pos);
+    register_qwen35_common_inputs(graph_inputs_, cfg_.base);
+    const QsaPlanParams pp = qsa_plan_params();
+    const QsaStepPlan plan = make_qsa_plan(slots, std::vector<uint32_t>(positions.begin(), positions.end()),
+                                           pp.n_ctx_max, pp.kpool, pp.top_blocks, pp.n_pos);
+    const QsaPlanTensors qsa = build_qsa_plan_tensors(ctx, gf, plan);
+    graph_inputs_.add(std::make_unique<QsaPlanInput>(pp));
+    add_routing_replay_input();
+    graph_inputs_.add(std::make_unique<NgramRowsInput>(cfg_.hash, ngram_history_, /*prefill_slot=*/0u));
+    const NgramShape sh = ngram_shape();
+    ggml_tensor* rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, sh.n_heads * n_batch);
+    ggml_set_input(rows);
+    set_tensor_name(gf, rows, NgramRowsInput::slot_);
+    ggml_build_forward_expand(gf, rows);
+    ggml_tensor* emb = build_ngram_gather(ctx, ngram_w_, rows, sh, n_batch);
+    ggml_tensor* res = build_hc_expand(ctx, inpL, cfg_.hc);
+    batch_ = &plan_rows;
+    try {
+        res = build_layers(gf, res, inp_pos, emb, /*decode=*/false, n_batch, 0, slots, positions, qsa);
+    } catch (...) {
+        batch_ = nullptr;
+        throw;
+    }
+    batch_ = nullptr;
+    HcMix head = build_hc_mix(ctx, res, hc_view(hc_head_), meta_.rms_norm_eps, -1);
+    build_output_head_prenormed(gf, head.mixed);
+
+    ggml_backend_sched_reset(scheduler);
+    ggml_backend_sched_alloc_graph(scheduler, gf);
+    set_decode_inputs(gf, tokens, slots, positions);
+    qinf::engine::require_compute_success(ggml_backend_sched_graph_compute(scheduler, gf), "verify_batch");
+    std::vector<float> logits = get_output_logits(gf);
+    for (const Staged& p : plan_rows) advance_cache(p.n, p.slot);
+    staged_ = std::move(plan_rows);
+    return logits;
+}
+
+void Qwen4ForwardPass::commit_verified(uint32_t keep, uint32_t slot, ggml_backend_sched_t scheduler)
+{
+    if (staged_.size() != 1 || staged_.front().slot != slot)
+        throw std::runtime_error("qwen4exp commit: slot " + std::to_string(slot) +
+                                 " expected a verify awaiting commit, actual none");
+    commit_staged({keep}, scheduler);
+}
+
+void Qwen4ForwardPass::commit_batch(const std::vector<uint32_t>& keep, ggml_backend_sched_t scheduler)
+{
+    if (staged_.empty())
+        throw std::runtime_error("qwen4exp commit_batch: expected a verify awaiting commit, actual none");
+    commit_staged(keep, scheduler);
+}
+
+void Qwen4ForwardPass::commit_staged(const std::vector<uint32_t>& keep, ggml_backend_sched_t scheduler)
+{
+    if (keep.size() != staged_.size())
+        throw std::runtime_error("qwen4exp commit: slot 'keep' expected " + std::to_string(staged_.size()) +
+                                 " entries, actual " + std::to_string(keep.size()));
+    for (size_t g = 0; g < staged_.size(); ++g)
+        if (!staged_[g].cleared && (keep[g] < 1 || keep[g] > staged_[g].n))
+            throw std::runtime_error("qwen4exp commit: slot 'keep' expected 1.." + std::to_string(staged_[g].n) +
+                                     " (slot " + std::to_string(staged_[g].slot) + "), actual " +
+                                     std::to_string(keep[g]));
+    reset_context();
+    ggml_cgraph* gf = new_graph();
+    ggml_context* ctx = arena_.ctx();
+    const uint32_t n_dn = dn_state_->n_dn_layers();
+    const NgramShape sh = ngram_shape();
+    const int64_t hc_dim = static_cast<int64_t>(cfg_.hc) * meta_.embedding_length;
+    ggml_tensor* conv_all = ngram_state_->conv_tensor(0);
+    bool any = false;
+    for (size_t g = 0; g < staged_.size(); ++g) {
+        const Staged& p = staged_[g];
+        if (p.cleared || !p.staged) continue;
+        any = true;
+        const uint32_t group = static_cast<uint32_t>(g);
+        for (uint32_t i = 0; i < n_dn; ++i)
+            build_deltanet_commit(ctx, gf, dn_state_.get(), i, p.slot, p.n, keep[g], group, p.row0);
+        const DeltaNetStage st = ngram_state_->stage(0, group, p.row0);
+        ggml_tensor* staged = ggml_view_1d(ctx, st.conv, (sh.history() + p.n) * hc_dim,
+                                           st.conv0 * ggml_element_size(st.conv));
+        ggml_tensor* dst = ggml_view_2d(ctx, conv_all, hc_dim, sh.history(), hc_dim * ggml_element_size(conv_all),
+                                        static_cast<size_t>(p.slot) * conv_all->nb[1]);
+        build_ngram_history_commit(ctx, gf, staged, dst, sh, p.n, keep[g]);
+    }
+    if (any) {
+        ggml_backend_sched_reset(scheduler);
+        ggml_backend_sched_alloc_graph(scheduler, gf);
+        qinf::engine::require_compute_success(
+            ggml_backend_sched_graph_compute(scheduler, gf), "commit_verified");
+    }
+    for (size_t g = 0; g < staged_.size(); ++g)
+        if (!staged_[g].cleared) set_cache_pos(staged_[g].base + keep[g], staged_[g].slot);
+    staged_.clear();
+}
+
+// ── Persistent decode graph (exact width) ────────────────────────────────────
+
+QsaPlanParams Qwen4ForwardPass::qsa_plan_params() const
+{
+    QsaPlanParams p;
+    p.n_ctx_max  = kv_cache_->get_n_ctx_max();
+    p.kpool      = cfg_.kpool;
+    p.top_blocks = cfg_.indexer_top_k / cfg_.kpool;
+    p.n_pos      = static_cast<uint32_t>(n_pos_per_token());
+    return p;
+}
+
+std::vector<uint32_t> Qwen4ForwardPass::decode_kv_rows(const std::vector<uint32_t>& slots,
+                                                       const std::vector<int32_t>& positions) const
+{
+    if (positions.size() != slots.size())
+        throw std::runtime_error("qwen4exp decode: slot 'positions' expected one per slot (" +
+                                 std::to_string(slots.size()) + "), actual " + std::to_string(positions.size()));
+    std::vector<uint32_t> rows(slots.size());
+    for (size_t b = 0; b < slots.size(); ++b) {
+        rows[b] = get_cache_pos(slots[b]);
+        if (positions[b] != static_cast<int32_t>(rows[b]))
+            throw std::runtime_error("qwen4exp decode: slot " + std::to_string(slots[b]) +
+                                     " position expected the KV row " + std::to_string(rows[b]) +
+                                     " (text only: rope position == KV row), actual " + std::to_string(positions[b]));
+    }
+    return rows;
+}
+
+// Everything that fixes the decode graph's topology or tensor shapes besides the
+// active-slot set (which the cache keys separately: it selects the DeltaNet and
+// n-gram state rows baked into the graph):
+//   n_tokens  tokens / positions / n-gram rows / logits widths
+//   n_new     blocks completed this step: the pooling subgraph exists iff > 0,
+//             and new_members / new_rep / new_pos are sized by it
+//   n_pool    pool_rep / pool_members / pool_mask and the indexer's score width
+//   n_top     top_k width (min(n_pool, 512)), hence the gathered row list
+//   tail_len  the padded tail of the row list
+//   n_sel     n_top·kpool + tail_len: the flash_attn_ext_rows row-list width
+//   kpool, n_pos  constant per model; listed so a key is self-describing
+// Every other per-step quantity (tokens, positions, KV rows, QSA row lists and
+// masks) is an input VALUE refilled by set_decode_inputs.
+DecodeShapeKey Qwen4ForwardPass::decode_shape_key(const std::vector<uint32_t>& slots,
+                                                  const std::vector<int32_t>& positions)
+{
+    const QsaPlanParams pp = qsa_plan_params();
+    const QsaPlanShape sh = make_qsa_plan_shape(slots, decode_kv_rows(slots, positions), pp.n_ctx_max,
+                                                pp.kpool, pp.top_blocks, pp.n_pos);
+    // The last entry is the fused-gates choice: a graph built with it is not the graph a readout needs.
+    return DecodeShapeKey{{sh.n_tokens, sh.n_new, sh.n_pool, sh.n_top, sh.tail_len, sh.n_sel(), sh.n_pos, sh.kpool,
+                           reads_intermediates() ? 0 : 1}};
+}
+
+void Qwen4ForwardPass::verify_decode_graph_shape(ggml_cgraph* gf, const DecodeShapeKey& key)
+{
+    if (key.v.size() != 9)
+        throw std::runtime_error("qwen4exp: decode shape key expected 9 entries, actual " + key.describe());
+    const int64_t n_tokens = key.v[0], n_new = key.v[1], n_pool = key.v[2], tail_len = key.v[4];
+
+    auto need = [&](const char* name, int dim, int64_t want) {
+        ggml_tensor* t = ggml_graph_get_tensor(gf, name);
+        if (!t)
+            throw std::runtime_error(std::string("qwen4exp: retained decode graph tensor '") + name +
+                                     "' expected present for key " + key.describe() + ", actual absent");
+        if (t->ne[dim] != want)
+            throw std::runtime_error(std::string("qwen4exp: retained decode graph tensor '") + name + "' dim " +
+                                     std::to_string(dim) + " expected " + std::to_string(want) + " for key " +
+                                     key.describe() + ", actual " + std::to_string(t->ne[dim]));
+    };
+    need("tokens", 0, n_tokens);
+    need("qsa_step_rows", 0, n_tokens);
+    need("qsa_tail_rows", 0, tail_len);
+    need("qsa_tail_rows", 1, n_tokens);
+    if (n_pool > 0) {
+        need("qsa_pool_rep", 0, n_pool);
+        need("qsa_pool_members", 1, n_pool);
+        need("qsa_pool_mask", 0, n_pool);
+        need("qsa_pool_mask", 1, n_tokens);
+    }
+    // n_new: present (and sized) iff the key says a block completes this step.
+    if (n_new > 0) {
+        need("qsa_new_rep", 0, n_new);
+        need("qsa_new_members", 0, n_new * key.v[7]);
+    } else if (ggml_graph_get_tensor(gf, "qsa_new_rep")) {
+        throw std::runtime_error("qwen4exp: retained decode graph has a pooling subgraph (qsa_new_rep) but key " +
+                                 key.describe() + " expected n_new 0");
+    }
 }

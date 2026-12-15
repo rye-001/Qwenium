@@ -73,6 +73,15 @@ struct Qwen35LayerCommon {
     // is for callers that never reach one (decode; Qwen4, whose attention is
     // QSA).
     ggml_tensor*             prefill_mask = nullptr;
+    // DeltaNetShape::fused_gates. Qwen4 sets it unless the pass reads
+    // intermediate values; false for every other recipe.
+    bool                     dn_fused_gates = false;
+    // Prefill only: DeltaNet layers write their state to DeltaNetState::stage
+    // instead of the state (a copy-speculation verify pass). Qwen4 sets it.
+    bool                     dn_staged = false;
+    // Which part of the staging this call's slot uses (a multi-slot pass).
+    uint32_t                 dn_stage_group = 0;
+    uint32_t                 dn_stage_row0  = 0;
 };
 
 // ── Typed graph inputs ──────────────────────────────────────────────────────

@@ -259,10 +259,10 @@ static BuiltGraph build_subgraph(
         rec_slot_floats, static_cast<size_t>(slot_idx) * rec_all->nb[1]);
     S = ggml_reshape_4d(ctx, S, head_v_dim, head_k_dim, num_v_heads, n_seqs);
 
-    // K = 1 state snapshot, matching src/layers/deltanet.cpp — see the comment
-    // there for why. ggml b10582 made K explicit; K=1 is the pre-b10582 layout.
-    ggml_tensor* result = ggml_gated_delta_net(ctx,
-        q_conv, k_conv, v_conv, decay_gate, beta, S, /*K=*/1);
+    // No replay, one final state — matching src/layers/deltanet.cpp.
+    ggml_tensor* result = ggml_gated_delta_net_ext(ctx,
+        q_conv, k_conv, v_conv, decay_gate, beta, S,
+        nullptr, nullptr, nullptr, nullptr, /*keep=*/false);
 
     ggml_tensor* output = ggml_view_4d(ctx, result,
         head_v_dim, num_v_heads, n_seq_tokens, n_seqs,

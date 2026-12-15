@@ -67,6 +67,11 @@ struct ToolChat {
     // array either way; parse and grammar still read it.
     bool                       declare_tools = true;
     bool                       add_generation_prompt = true;
+    // true (tool_choice auto): parse passes a call to a tool the request did
+    // not declare through as a call (ParsedCall::undeclared), unchecked against
+    // any schema. Agent clients defer tools and recover from such a call
+    // themselves. false: the call is a ToolCallError.
+    bool                       allow_undeclared_calls = false;
     std::optional<bool>        enable_thinking;    // absent = the template's default
     std::optional<bool>        preserve_thinking;  // only where the template has it
     std::optional<std::string> reasoning_effort;   // only where the template has it
@@ -80,6 +85,7 @@ const char* to_string(ToolDialect d);
 struct ParsedCall {
     std::string name;
     ojson       arguments;   // a JSON object, in the order the model wrote it
+    bool        undeclared = false;   // name is not among the request's tools
 };
 
 // What the model generated after the generation prompt, split up.

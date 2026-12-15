@@ -369,3 +369,42 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<ggml_type>& i) {
         return std::string(ggml_type_name(i.param));
     });
+
+// ── Row ranges (the conversation store) ───────────────────────────────────────
+
+TEST_F(KVCacheTest, ARowRangeReadFromOneSlotWritesIntoAnotherBitForBit) {
+    const size_t row = cache_->row_bytes();
+    EXPECT_EQ(row, N_LAYERS * 2 * N_EMBD_KV * sizeof(float));
+    std::vector<uint8_t> in(row * N_CTX);
+    for (size_t i = 0; i < in.size(); ++i) in[i] = static_cast<uint8_t>(i * 31 + 7);
+    cache_->write_rows(0, 0, N_CTX, in.data());
+
+    // Rows [5, 9) and [9, 12) of slot 0 into the same rows of slot 1: each
+    // range's buffer is laid out layer by layer, so a range is moved whole.
+    std::vector<uint8_t> first(row * 4), second(row * 3);
+    cache_->read_rows(0, 5, 9, first.data());
+    cache_->read_rows(0, 9, 12, second.data());
+    cache_->write_rows(1, 5, 9, first.data());
+    cache_->write_rows(1, 9, 12, second.data());
+    std::vector<uint8_t> a(row * 7);
+    cache_->read_rows(0, 5, 12, a.data());
+    std::vector<uint8_t> out(row * 7);
+    cache_->read_rows(1, 5, 12, out.data());
+    EXPECT_EQ(out, a);
+    EXPECT_EQ(cache_->get_pos(1), 0u);   // writing rows does not move the slot
+
+    // K of layer 1, row 6, is where the gather would read it.
+    ggml_tensor* k = cache_->get_k_cache_tensor(1);
+    std::vector<uint8_t> direct(k->nb[1]);
+    ggml_backend_tensor_get(k, direct.data(), 1 * k->nb[2] + 6 * k->nb[1], k->nb[1]);
+    std::vector<uint8_t> direct0(k->nb[1]);
+    ggml_backend_tensor_get(k, direct0.data(), 6 * k->nb[1], k->nb[1]);
+    EXPECT_EQ(direct, direct0);
+}
+
+TEST_F(KVCacheTest, ARowRangeOutsideTheCacheIsRefused) {
+    std::vector<uint8_t> buf(cache_->row_bytes() * N_CTX);
+    EXPECT_THROW(cache_->read_rows(N_BATCH, 0, 1, buf.data()), std::runtime_error);
+    EXPECT_THROW(cache_->write_rows(0, 4, 2, buf.data()), std::runtime_error);
+    EXPECT_THROW(cache_->write_rows(0, 0, N_CTX + 1, buf.data()), std::runtime_error);
+}

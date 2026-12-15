@@ -605,3 +605,39 @@ std::vector<float> ForwardPassBase::get_output_logits_for_slot(ggml_cgraph* gf, 
     
     return logits;
 }
+// ── Persistent-decode shape key: default = bucketed n_kv ─────────────────────
+
+DecodeShapeKey ForwardPassBase::decode_shape_key(const std::vector<uint32_t>& slots,
+                                                 const std::vector<int32_t>& /*positions*/) {
+    // Bucketed KV width for the deepest slot — mirrors the recipe's own
+    // decode_kv_len(); a divergence would mis-key the cache, so
+    // verify_decode_graph_shape checks it against the built mask.
+    uint32_t max_pos = 0;
+    for (uint32_t s : slots) {
+        const uint32_t p = get_cache_pos(s);
+        if (p > max_pos) max_pos = p;
+    }
+    // The bucket is the pass's own (single source of truth). Bucket 0 (exact)
+    // degrades to rebuild-per-step.
+    const uint32_t bucket = decode_kv_bucket();
+    uint32_t want_nkv = (bucket == 0)
+        ? (max_pos + 1)
+        : ((max_pos + 1 + bucket - 1) / bucket) * bucket;
+    // Match decode_kv_len's cap so the key equals the recipe's built width even
+    // near context-full.
+    if (simple_kv_cache* kv = snapshot_kv_cache()) {
+        const uint32_t n_ctx_max = kv->get_n_ctx_max();
+        if (want_nkv > n_ctx_max) want_nkv = n_ctx_max;
+    }
+    return DecodeShapeKey{{static_cast<int64_t>(want_nkv)}};
+}
+
+void ForwardPassBase::verify_decode_graph_shape(ggml_cgraph* gf, const DecodeShapeKey& key) {
+    ggml_tensor* mask = ggml_graph_get_tensor(gf, "kq_mask_b");
+    if (!mask) mask = ggml_graph_get_tensor(gf, "kq_mask.w0");   // Gemma names masks per window
+    if (mask && (key.v.size() != 1 || mask->ne[0] != key.v[0]))
+        throw std::runtime_error(
+            "DecodeGraphCache: keyed n_kv bucket expected " + key.describe() +
+            ", recipe built mask width " + std::to_string(mask->ne[0]) +
+            " — bucket seam disagreement");
+}

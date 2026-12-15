@@ -14,6 +14,7 @@
 #include "../engine/graph_compute.h"
 #include "graph_arena.h"
 #include "decode_policy.h"
+#include "decode_shape_key.h"
 #include "ggml-backend.h"
 
 struct ggml_context;
@@ -298,6 +299,47 @@ public:
     // head (wasteful) or shipping an unverified state-advance path.
     virtual bool feed_tokens_supported() const { return false; }
 
+    // ── Copy speculation: verify, then commit what was accepted ─────────────
+    // verify_tokens runs tokens of one slot in one pass and returns the logits
+    // of EVERY position ([n·vocab]), leaving the recurrent state as it was;
+    // the KV position moves by n. commit_verified(keep) then makes the slot's
+    // state that of having fed only the first `keep` of them (1..n). Exactly
+    // one commit per verify, before any other pass on the slot (fail-loud).
+    // Family-neutral: a pure-attention recipe would commit by moving the KV
+    // position, a checkpoint hybrid by restore + feed. Only Qwen4 implements it.
+    virtual bool supports_copy_speculation() const { return false; }
+    // The largest n verify_tokens takes.
+    virtual uint32_t max_verify_tokens() const { return 0; }
+    virtual std::vector<float> verify_tokens(const std::vector<int32_t>& /*tokens*/, uint32_t /*slot*/,
+                                             ggml_backend_sched_t /*scheduler*/) {
+        throw std::runtime_error(
+            "verify_tokens: supports_copy_speculation expected=true actual=false");
+    }
+    virtual void commit_verified(uint32_t /*keep*/, uint32_t /*slot*/,
+                                 ggml_backend_sched_t /*scheduler*/) {
+        throw std::runtime_error(
+            "commit_verified: supports_copy_speculation expected=true actual=false");
+    }
+
+    // The same, for several slots in ONE pass (distinct slots, at most
+    // max_verify_slots(), at most max_verify_tokens() rows IN TOTAL — above
+    // that the backend's kernels change and results stop being token-stable).
+    // verify_batch returns every row's logits, in request order. commit_batch
+    // takes one keep per request, in the same order; a request of one token
+    // cannot be rejected and is settled by the pass itself (keep 1).
+    struct VerifyRequest {
+        uint32_t             slot = 0;
+        std::vector<int32_t> tokens;
+    };
+    virtual uint32_t max_verify_slots() const { return 1; }
+    virtual std::vector<float> verify_batch(const std::vector<VerifyRequest>& /*requests*/,
+                                            ggml_backend_sched_t /*scheduler*/) {
+        throw std::runtime_error("verify_batch: max_verify_slots expected > 1, actual 1");
+    }
+    virtual void commit_batch(const std::vector<uint32_t>& /*keep*/, ggml_backend_sched_t /*scheduler*/) {
+        throw std::runtime_error("commit_batch: max_verify_slots expected > 1, actual 1");
+    }
+
     // ── L2 session snapshot reach-through ────────────────────────────────────
     // Accessors (not logic) exposing the per-sequence state an L2 snapshot
     // serializes: the AppendKV cache and the OverwriteRecurrent state. A recipe
@@ -333,6 +375,14 @@ public:
     // recipes with more than one state override (Qwen4: DeltaNet + the n-gram
     // conv history). Empty = a KV-only recipe (every Gemma), whose rewind is
     // set_cache_pos alone.
+    // Restore what a slot remembers of its token ids, for rows written from
+    // outside (the conversation store): `tokens` are the ids of KV rows
+    // [first_row, first_row + tokens.size()). No-op for a recipe whose graph
+    // inputs depend on no earlier ids (every recipe but Qwen4, whose n-gram
+    // hash reads the previous ones).
+    virtual void restore_token_history(uint32_t /*slot*/, uint32_t /*first_row*/,
+                                       const std::vector<int32_t>& /*tokens*/) {}
+
     virtual std::vector<DeltaNetState*> recurrent_states() {
         DeltaNetState* one = snapshot_recurrent();
         if (one) return {one};
@@ -437,6 +487,12 @@ public:
     // needs_hidden_state(). A no-op on recipes that don't read it (Gemma), so
     // their byte gate is unaffected. Honoured by qwen36's prefill AND decode
     // graphs (the Phase-3 "prefill + batched decode" scope decision).
+    // True when the caller reads values from inside the graph: hidden state,
+    // attention taps or an MoE routing capture. A recipe then builds the plain
+    // ops, not the fused ones, so every intermediate tensor exists.
+    bool reads_intermediates() const {
+        return policy_.output_hidden || !policy_.attention_taps.empty() || routing_capture_ != nullptr;
+    }
     void set_output_hidden(bool on) { policy_.output_hidden = on; }
     bool output_hidden() const { return policy_.output_hidden; }
     std::vector<float> get_output_hidden(ggml_cgraph* gf);
@@ -865,6 +921,29 @@ public:
     // can be recomputed across steps without rebuild. Consumed by the P3
     // DecodeGraphCache; false keeps the recipe on the rebuild-per-step path.
     virtual bool supports_persistent_decode() const { return false; }
+
+    // ── Persistent-decode shape key (the DecodeGraphCache seam) ──────────────
+    // The cache reuses a built+allocated decode graph while {active slot set,
+    // decode_shape_key()} is unchanged and the arena has not been reset since.
+    // The recipe says what makes ITS graph's topology or tensor shapes change:
+    //   default (Qwen 3.5/3.6, Gemma 3): {bucketed n_kv of the deepest slot} —
+    //     the n_kv bucket the recipe sizes its mask/gather with.
+    //   Qwen4: the QSA plan's sizes, exact (no bucket, so bit-identical).
+    // Must be cheap (called every step) and must NOT build graph nodes.
+    // Only meaningful when supports_persistent_decode().
+    virtual DecodeShapeKey decode_shape_key(const std::vector<uint32_t>& slots,
+                                            const std::vector<int32_t>& positions);
+
+    // Fail-loud: the graph the recipe built (or the cache retained) must have
+    // the shapes `key` promises. Called after a build AND on every hit, so a
+    // recipe that mis-keys throws naming expected and actual rather than
+    // computing into a mis-sized graph. Default: the decode mask's width equals
+    // key.v[0] (the n_kv bucket); a graph with no mask is not checked.
+    virtual void verify_decode_graph_shape(ggml_cgraph* gf, const DecodeShapeKey& key);
+
+    // Number of arena resets so far (every build_* resets it). A graph retained
+    // across a changed value is dangling. DecodeGraphCache compares it per step.
+    uint64_t graph_generation() const { return arena_.generation(); }
 
     // True ⇒ this recipe threads use_flash into its decode attention builder
     // AND casts its kq_mask to F16 (ggml_flash_attn_ext hard-asserts an F16

@@ -215,7 +215,7 @@ ggml_tensor* build_attn_mha(
                                                kq_scale, 0.0f /* max_bias */,
                                                softcap);
         GGML_ASSERT(ggml_prec_set_acc(cur, GGML_PREC_F32));  // false = op cannot take it; fail loud
-        if (sinks) ggml_flash_attn_ext_add_sinks(cur, sinks);
+        if (sinks) ggml_flash_attn_ext_set_sinks(cur, sinks);
         set_name(cur, "kqv_flash", il);
 
         // FA already emits [d, n_head, n_q, n_stream] — the layout the

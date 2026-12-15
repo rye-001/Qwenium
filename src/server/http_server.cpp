@@ -24,6 +24,7 @@
 #include "engine/model.h"
 #include "engine/worst_case_reserve.h"
 #include "engine/graph_compute.h"
+#include "engine/decode_graph_cache.h"
 #include "models/model_registry.h"
 #include "loader/tokenizer.h"
 #include "loader/chat_template.h"
@@ -42,12 +43,15 @@
 #include "embedding_service.h"
 #include "tool_request.h"
 #include "tool_stream.h"
+#include "reply_end.h"
+#include "stream_heartbeat.h"
 #include "loader/tool_format.h"
 // Text prefix cache (server §1 decision A follow-on): the shipped, transparent,
 // content-keyed L2 PrefixLibrary wired into the TEXT prefill path — a recurring
 // system-prompt block skips its prefill on a HIT (mirrors the vision V2 move).
 #include "session/prefix_library.h"
 #include "session/slot_snapshot.h"
+#include "session/conv_store.h"
 
 // Speculative decoding (--speculative [pld|mtp|suffix]): reuses the CLI's
 // exact draft-source seam and verify/rewind/checkpoint machinery
@@ -59,6 +63,8 @@
 // flagged in the task report as a smell worth a real home (sampling/ or
 // models/) if a third front end ever needs it too.
 #include "sampling/speculative.h"
+#include "sampling/suffix_path_draft.h"
+#include "sampling/draft_config.h"
 #include "sampling/draft_source.h"
 #include "models/i_mtp_draftable.h"
 #include "models/graph_arena.h"     // FP_GRAPH_SIZE (MTP head's dedicated scheduler)
@@ -334,7 +340,36 @@ public:
     // scheduler for the NextN head (mirrors cli/complete.cpp's own
     // ggml_backend_sched_free at end of run_complete; the server's instance
     // lives for the process, so this is the equivalent teardown point).
+    // --conv-store: slot state on disk, restored instead of re-prefilled.
+    // Qwen4 only (the one recipe whose restore is gated); refused by name
+    // otherwise. Call before configure_server.
+    bool enable_conv_store(const std::string& dir, uint64_t max_bytes, uint32_t max_age_days) {
+        const auto& md = model_.get_metadata();
+        if (md.architecture != "qwen4exp") {
+            std::cerr << "--conv-store: expected a qwen4exp model (the one recipe whose restore from "
+                         "disk is gated), actual " << md.architecture << std::endl;
+            return false;
+        }
+        qinf::session::ConvStore::Options opt;
+        opt.dir = dir;
+        opt.max_bytes = max_bytes;
+        opt.max_age_days = max_age_days;
+        opt.identity = qinf::snapshot::make_snapshot_header(md, forward_pass_->snapshot_kv_caches());
+        // A ggml or kernel-patch change can change the rows' bits.
+        opt.identity.qwenium_version = std::hash<std::string>{}(
+            std::string(ggml_version()) + "/" + ggml_commit());
+        conv_store_ = std::make_shared<qinf::session::ConvStore>(opt);
+        const auto st = conv_store_->stats();
+        std::cout << "Conversation store ON (--conv-store " << dir << "): cap "
+                  << (max_bytes >> 30) << " GiB (--conv-store-max-gb), " << max_age_days
+                  << " days (--conv-store-max-age-days), " << st.nodes
+                  << " nodes for this model, " << (st.bytes >> 20) << " MiB on disk in all. Files hold "
+                     "token ids -- treat the directory as sensitive." << std::endl;
+        return true;
+    }
+
     ~QweniumServerIntegration() {
+        log_persistent_graph_stats();
         if (mtp_sched_) ggml_backend_sched_free(mtp_sched_);
     }
 
@@ -365,6 +400,54 @@ public:
         return true;
     }
 
+    // ── Persistent decode graph (--persistent-graph) ─────────────────────────
+    // Reuses one built+allocated batched decode graph across steps on a
+    // dedicated scheduler (engine/decode_graph_cache). Qwen4 reuses at exact
+    // width, so its output is bit-identical to the per-step rebuild; Qwen
+    // 3.5/3.6 and Gemma 3 pad n_kv to a bucket (token-stable only). Refused
+    // fail-loud on a recipe without a value-driven decode graph. Anything else
+    // that builds a graph on the forward pass (prefill chunks, feed_tokens,
+    // speculative verify) resets its arena; the cache sees that through the
+    // arena generation and rebuilds, so nothing here has to invalidate by hand.
+    bool enable_persistent_graph() {
+        if (!forward_pass_->supports_persistent_decode()) {
+            std::cerr << "--persistent-graph: architecture '"
+                      << model_.get_metadata().architecture
+                      << "' is not persistent-capable (supported: qwen35/qwen36/qwen4exp/gemma3)"
+                      << std::endl;
+            return false;
+        }
+        enable_persistent_decode(forward_pass_.get());
+        graph_cache_ = std::make_unique<DecodeGraphCache>(model_, forward_pass_.get());
+        // Size its scheduler for the deepest batched decode now, like the main
+        // one, plus headroom for the plans of near-worst graphs: a miss then never
+        // reallocates the buffer mid-request (it did on ~half of them without).
+        qinf::engine::reserve_decode_headroom(*forward_pass_, graph_cache_->scheduler(),
+                                           static_cast<int>(max_slots_), static_cast<int>(max_ctx_per_slot_));
+        graph_cache_->invalidate();   // the reserve built a graph on the forward pass
+        std::cout << "Persistent decode graph: dedicated scheduler reserved, "
+                  << graph_cache_->compute_buffer_bytes() / (1024.0 * 1024.0) << " MiB compute buffer" << std::endl;
+        std::cout << "Persistent decode graph ON (--persistent-graph): one batched decode graph "
+                     "reused while the slot set and its shape key hold; rebuilt after any prefill "
+                     "chunk or feed_tokens."
+                  << (forward_pass_->decode_kv_bucket() != 0 &&
+                      model_.get_metadata().architecture != "qwen4exp"
+                          ? " n_kv padded to a bucket: token-stable, NOT byte-identical."
+                          : " Exact width: bit-identical to the per-step rebuild.")
+                  << std::endl;
+        return true;
+    }
+
+    // Reuse counters for the server log (0/0 when the flag is off).
+    void log_persistent_graph_stats() const {
+        if (!graph_cache_) return;
+        const uint64_t hits = graph_cache_->reuses(), misses = graph_cache_->rebuilds();
+        std::cout << "[persistent-graph] rebuilds=" << misses << " reuses=" << hits
+                  << " hit_rate=" << (hits + misses ? 100.0 * hits / (hits + misses) : 0.0)
+                  << "% compute_buffer_MiB=" << graph_cache_->compute_buffer_bytes() / (1024.0 * 1024.0)
+                  << std::endl;
+    }
+
     // ── Speculative decoding (--speculative [pld|mtp|suffix]) ───────────────
     // Builds the CLI's own draft source + SpeculativeDecoder (sampling/
     // speculative.h, sampling/draft_source.h) — same construction as
@@ -374,11 +457,60 @@ public:
     // decode path byte-identical. Returns false with a printed reason on any
     // failure (bad --suffix-* value, or an MTP GGUF/recipe mismatch) — same
     // shape as enable_flash_attn, so main() can just `return 1`.
+    // True when --speculative runs as copy speculation (a recipe with
+    // verify/commit): interleaved prefill stays on for it.
+    bool copy_speculation() const { return copy_speculation_; }
+    // --no-multi-speculation: copy speculation on a sole decoding slot only.
+    void set_multi_speculation(bool on) { multi_speculation_ = on; }
+
     bool enable_speculative(const std::string& mode, int pld_ngram, int pld_max_draft,
                             int suffix_max_match, int suffix_min_match,
                             int suffix_max_draft, size_t suffix_max_indexed,
-                            int mtp_max_draft) {
+                            int mtp_max_draft, const std::string& suffix_length) {
         const auto& meta = model_.get_metadata();
+        if (forward_pass_->supports_copy_speculation()) {
+            if (mode != "suffix") {
+                std::cerr << "--speculative: architecture '" << meta.architecture
+                          << "' speculates by copy drafting only: expected 'suffix', actual '"
+                          << mode << "'" << std::endl;
+                return false;
+            }
+            try {
+                qinf::SuffixPathConfig cfg = qinf::suffix_path_config_from_flags(
+                    suffix_max_match, suffix_min_match, suffix_max_draft, suffix_max_indexed,
+                    forward_pass_->max_verify_tokens() - 1, meta.stop_token_ids);
+                qinf::set_suffix_length(cfg, suffix_length, meta.id_to_token);
+                const std::string length = cfg.by_value
+                    ? std::string(", length by expected value per region (--suffix-length value)")
+                    : ", tau " + std::to_string(cfg.tau) + " (--suffix-length tau)";
+                std::cout << "Copy speculation ON (--speculative suffix): suffix match "
+                          << cfg.min_match << ".." << cfg.max_match << ", draft <= " << cfg.max_draft
+                          << length << ". One pass per step; batched decode when no draft is "
+                             "worth verifying. Token-stable, not byte-identical, vs speculation off."
+                          << std::endl;
+                // Several slots need lengths chosen by value (--suffix-length value).
+                multi_speculation_ = multi_speculation_ && cfg.by_value &&
+                                     forward_pass_->max_verify_slots() > 1;
+                std::cout << "Copy speculation over several decoding slots: "
+                          << (multi_speculation_
+                                  ? "ON, one pass for 2.." + std::to_string(forward_pass_->max_verify_slots()) +
+                                    " slots (--no-multi-speculation turns it off)"
+                                  : std::string("OFF, a sole decoding slot only")) << std::endl;
+                spec_ = std::make_unique<qinf::SpeculativeDecoder>(
+                    std::make_unique<qinf::SuffixPathDraft>(std::move(cfg)), (int)meta.vocab_size);
+            } catch (const std::exception& e) {
+                std::cerr << "--speculative suffix: " << e.what() << std::endl;
+                return false;
+            }
+            copy_speculation_ = true;
+            speculative_mode_ = mode;
+            return true;
+        }
+        if (!suffix_length.empty()) {
+            std::cerr << "--suffix-length: expected an architecture that speculates by copy drafting, "
+                         "actual '" << meta.architecture << "'" << std::endl;
+            return false;
+        }
         if (mode == "pld") {
             qinf::PromptLookupConfig cfg;
             cfg.ngram_size = pld_ngram;
@@ -386,11 +518,8 @@ public:
             spec_ = std::make_unique<qinf::SpeculativeDecoder>(cfg, (int)meta.vocab_size);
         } else if (mode == "suffix") {
             try {
-                qinf::SuffixDecodingConfig cfg;
-                cfg.max_match_len = suffix_max_match;
-                cfg.min_match_len = suffix_min_match;
-                cfg.max_draft = suffix_max_draft;
-                cfg.max_indexed_tokens = suffix_max_indexed;
+                qinf::SuffixDecodingConfig cfg = qinf::suffix_decoding_config_from_flags(
+                    suffix_max_match, suffix_min_match, suffix_max_draft, suffix_max_indexed);
                 spec_ = std::make_unique<qinf::SpeculativeDecoder>(
                     std::make_unique<qinf::SuffixDecodingDraft>(cfg), (int)meta.vocab_size);
             } catch (const std::exception& e) {
@@ -490,6 +619,7 @@ public:
         // Build this slot's sampler (+ grammar) from the request before prefill.
         server.set_prepare_slot([this](int slot_id, const qinf::InferenceRequest& req) {
             prepare_slot(slot_id, req);
+            if (copy_speculation_) log_speculative_stats();
         });
 
         // A slot with a constrained-output grammar is done once that grammar
@@ -533,6 +663,25 @@ public:
         // the flag leaves both callbacks unset — decode_step() never takes
         // the speculative branch and the batched path above is untouched.
         if (spec_) {
+            if (copy_speculation_) {
+                server.set_copy_speculate(
+                    [this](int slot_id, const std::vector<int32_t>& prompt_tokens,
+                           const std::vector<int32_t>& generated_tokens,
+                           const std::function<bool(int32_t)>& emit) {
+                        return run_copy_step(slot_id, prompt_tokens, generated_tokens, emit);
+                    });
+                server.set_draft_count([this](int slot_id) {
+                    std::lock_guard<std::mutex> lock(model_mutex_);
+                    const auto d = spec_->last_draft(static_cast<uint32_t>(slot_id));
+                    return qinf::InferenceServer::DraftCount{d.drafted, d.accepted};
+                });
+                if (multi_speculation_)
+                    server.set_copy_speculate_batch(
+                        [this](const std::vector<qinf::InferenceServer::CopySlot>& slots) {
+                            return run_copy_step_batch(slots);
+                        },
+                        forward_pass_->max_verify_slots());
+            } else
             server.set_speculative_decode(
                 [this](int slot_id, int32_t last_token,
                        const std::vector<int32_t>& prompt_tokens,
@@ -635,6 +784,15 @@ public:
         // turn's suffix here, so the leading BOS this integration prepends at
         // pos 0 is accounted for without the (engine-agnostic) server reasoning
         // about it. Wired unconditionally; consulted only when the cache is on.
+        if (conv_store_)
+            server.set_conv_store(
+                conv_store_,
+                [this](int slot_id, size_t begin, size_t end) { return conv_capture(slot_id, begin, end); },
+                [this](int slot_id, size_t begin, const std::vector<int32_t>& tokens,
+                       const std::vector<uint8_t>& rows, const std::vector<uint8_t>* state) {
+                    conv_load(slot_id, begin, tokens, rows, state);
+                });
+
         server.set_get_cache_pos([this](int slot_id) {
             return static_cast<int>(forward_pass_->get_cache_pos(slot_id));
         });
@@ -845,10 +1003,13 @@ private:
     // can decode other slots, or run another request's chunk, in between.
     class ChunkedPrefill final : public qinf::PrefillJob {
     public:
+        // `base` is the BOS-free position of the first prompt token in `seq`,
+        // `shift` the leading BOS tokens in it (as in prefill_plan::Inputs).
         ChunkedPrefill(QweniumServerIntegration* owner, int slot_id, std::vector<int32_t> seq,
-                       int start_pos, std::vector<qinf::prefill_plan::Action> plan)
+                       int start_pos, size_t base, size_t shift,
+                       std::vector<qinf::prefill_plan::Action> plan)
             : owner_(owner), slot_(slot_id), seq_(std::move(seq)), start_pos_(start_pos),
-              plan_(std::move(plan)) {}
+              base_(base), shift_(shift), plan_(std::move(plan)) {}
 
         bool step() override {
             namespace pp = qinf::prefill_plan;
@@ -875,6 +1036,12 @@ private:
         }
         int first_token() const override { return first_; }
         std::vector<size_t> saved_at() const override { return saved_; }
+        size_t resident_tokens() const override {
+            size_t fed = 0;   // seq_ index just past the last span run
+            for (size_t i = 0; i < next_; ++i)
+                if (plan_[i].kind != qinf::prefill_plan::Kind::Save) fed = plan_[i].end;
+            return fed > shift_ ? base_ + fed - shift_ : base_;
+        }
         size_t remaining_tokens() const override {
             size_t n = 0;
             for (size_t i = next_; i < plan_.size(); ++i)
@@ -894,6 +1061,7 @@ private:
         int slot_;
         std::vector<int32_t> seq_;
         int start_pos_;
+        size_t base_, shift_;
         std::vector<qinf::prefill_plan::Action> plan_;
         size_t next_ = 0;
         int first_ = -1;
@@ -929,8 +1097,8 @@ private:
         in.feed_chunk = forward_pass_->feed_chunk_size();
         in.head_chunk = forward_pass_->head_chunk_size();
         in.feed_supported = forward_pass_->feed_tokens_supported();
-        return std::make_unique<ChunkedPrefill>(this, slot_id, std::move(seq), start_pos,
-                                                qinf::prefill_plan::make_plan(in));
+        return std::make_unique<ChunkedPrefill>(this, slot_id, std::move(seq), start_pos, base,
+                                                in.shift, qinf::prefill_plan::make_plan(in));
     }
 
     // cuts != nullptr (the --chat-prefix-cache checkpoints, P5 and the set):
@@ -1111,7 +1279,9 @@ private:
                                         const std::vector<int>& slot_ids) {
         std::lock_guard<std::mutex> lock(model_mutex_);
 
-        ggml_backend_sched_reset(scheduler_);
+        // With --persistent-graph the decode graph lives on its own scheduler;
+        // the main one is left alone (prefill resets it itself).
+        if (!graph_cache_) ggml_backend_sched_reset(scheduler_);
         
         size_t n_batch = slot_ids.size();
         std::vector<uint32_t> slot_ids_u32;
@@ -1125,11 +1295,20 @@ private:
             positions.push_back(forward_pass_->get_rope_pos(slot_id));
         }
 
-        ggml_cgraph* gf = forward_pass_->build_decoding_graph(tokens, slot_ids_u32, positions);
-        ggml_backend_sched_alloc_graph(scheduler_, gf);
-        forward_pass_->set_decode_inputs(gf, tokens, slot_ids_u32, positions);
-        qinf::engine::require_compute_success(
-            ggml_backend_sched_graph_compute(scheduler_, gf), "server_decode");
+        ggml_cgraph* gf = nullptr;
+        if (graph_cache_) {
+            // Hit: refill inputs + recompute. Miss (new slot set, new shape key,
+            // or any other graph built on the forward pass since): rebuild.
+            gf = graph_cache_->step(tokens, slot_ids_u32, positions);
+            if (((graph_cache_->rebuilds() + graph_cache_->reuses()) & 0x3FF) == 0)
+                log_persistent_graph_stats();
+        } else {
+            gf = forward_pass_->build_decoding_graph(tokens, slot_ids_u32, positions);
+            ggml_backend_sched_alloc_graph(scheduler_, gf);
+            forward_pass_->set_decode_inputs(gf, tokens, slot_ids_u32, positions);
+            qinf::engine::require_compute_success(
+                ggml_backend_sched_graph_compute(scheduler_, gf), "server_decode");
+        }
 
         std::vector<int> next_tokens;
         next_tokens.reserve(n_batch);
@@ -1176,6 +1355,79 @@ private:
         return [this, slot](int /*slot_id*/, int new_pos) {
             forward_pass_->set_cache_pos(static_cast<uint32_t>(new_pos), slot);
         };
+    }
+
+    // One copy-speculation step for slot_id (the CopySpeculateFunc body).
+    bool run_copy_step(int slot_id, const std::vector<int32_t>& prompt_tokens,
+                       const std::vector<int32_t>& generated_tokens,
+                       const std::function<bool(int32_t)>& emit) {
+        std::lock_guard<std::mutex> lock(model_mutex_);
+        const uint32_t slot = static_cast<uint32_t>(slot_id);
+        const uint32_t rows = forward_pass_->get_cache_pos(slot);
+        const uint32_t ctx  = static_cast<uint32_t>(max_ctx_per_slot_);
+        if (rows + 1 >= ctx) return false;   // no room for a draft
+        auto& sampler = slot_samplers_[slot_id];
+        return spec_->copy_step(
+            prompt_tokens, generated_tokens, std::min(forward_pass_->max_verify_tokens(), ctx - rows) - 1,
+            [&](const std::vector<int32_t>& tokens) {
+                return forward_pass_->verify_tokens(tokens, slot, scheduler_);
+            },
+            [&](uint32_t keep) { forward_pass_->commit_verified(keep, slot, scheduler_); },
+            [&](std::vector<float>& row) {
+                const int32_t t = sampler->sample(row, {}, vocab_);   // as run_batched_decode
+                sampler->accept_token(t);
+                return t;
+            },
+            emit, slot);
+    }
+
+    // One copy-speculation pass over several slots (the CopySpeculateBatchFunc
+    // body). The rows of the pass are bounded in total, not per slot.
+    bool run_copy_step_batch(const std::vector<qinf::InferenceServer::CopySlot>& slots) {
+        std::lock_guard<std::mutex> lock(model_mutex_);
+        const uint32_t ctx = static_cast<uint32_t>(max_ctx_per_slot_);
+        const uint32_t max_rows = forward_pass_->max_verify_tokens();
+        std::vector<qinf::SpeculativeDecoder::BatchSlot> batch;
+        batch.reserve(slots.size());
+        for (const auto& s : slots) {
+            const uint32_t slot = static_cast<uint32_t>(s.slot_id);
+            const uint32_t rows = forward_pass_->get_cache_pos(slot);
+            if (rows >= ctx) return false;   // the batched step reports it
+            auto* sampler = slot_samplers_[s.slot_id].get();
+            qinf::SpeculativeDecoder::BatchSlot b;
+            b.slot      = slot;
+            b.prompt    = &s.prompt_tokens;
+            b.generated = &s.generated_tokens;
+            b.max_draft = s.draft ? std::min(max_rows, ctx - rows) - 1 : 0;
+            b.sample    = [this, sampler](std::vector<float>& row) {
+                const int32_t t = sampler->sample(row, {}, vocab_);   // as run_batched_decode
+                sampler->accept_token(t);
+                return t;
+            };
+            b.emit      = s.emit;
+            batch.push_back(std::move(b));
+        }
+        return spec_->copy_step_batch(
+            batch, max_rows,
+            [&](const std::vector<qinf::SpeculativeDecoder::Rows>& rows) {
+                std::vector<ForwardPassBase::VerifyRequest> requests;
+                for (const auto& [slot, tokens] : rows) requests.push_back({slot, tokens});
+                return forward_pass_->verify_batch(requests, scheduler_);
+            },
+            [&](const std::vector<uint32_t>& keep) { forward_pass_->commit_batch(keep, scheduler_); });
+    }
+
+    // Totals since the server started; printed when the next request arrives.
+    void log_speculative_stats() {
+        std::lock_guard<std::mutex> lock(model_mutex_);
+        const auto& s = spec_->stats();
+        std::cout << "[speculative] drafted_steps=" << s.drafts_found
+                  << " undrafted_steps=" << s.normal_decodes
+                  << " tokens_drafted=" << s.tokens_drafted
+                  << " tokens_accepted=" << s.tokens_accepted
+                  << " wasted=" << (s.tokens_drafted - s.tokens_accepted)
+                  << " tokens_per_step=" << s.tokens_per_step()
+                  << " multi_slot_passes=" << spec_->batch_passes() << std::endl;
     }
 
     // One speculative decode step for slot_id (the SpeculativeDecodeFunc body
@@ -1289,6 +1541,9 @@ private:
     std::vector<std::string> vocab_;
     ggml_backend_sched_t scheduler_;
     std::mutex model_mutex_;  // Protects all model operations
+    // --persistent-graph: the retained batched decode graph (null = per-step rebuild).
+    // Declared after forward_pass_ and model_, destroyed before them.
+    std::unique_ptr<DecodeGraphCache> graph_cache_;
 
     // Per slot: the saved recurrent checkpoints, by BOS-free position (the
     // server's slot_checkpoints.h set names the same positions). Each holds one
@@ -1297,6 +1552,28 @@ private:
     // checkpoint_bytes() per checkpoint. Caller holds model_mutex_ (the clear-slot
     // callback does not: it runs on the inference thread, the only writer).
     std::vector<std::map<size_t, std::vector<CheckpointId>>> slot_checkpoint_ids_;
+
+    // ── Conversation store (--conv-store) ─────────────────────────────────
+    // The server's two callbacks: session/slot_snapshot moves the bytes.
+    // Inference thread only.
+    int32_t conv_bos_id() const {
+        const auto& md = model_.get_metadata();
+        return md.add_bos_token ? md.bos_token_id : -1;
+    }
+
+    qinf::InferenceServer::ConvPieces conv_capture(int slot_id, size_t begin, size_t end) {
+        std::lock_guard<std::mutex> lock(model_mutex_);
+        qinf::snapshot::SlotSpan span = qinf::snapshot::capture_span(
+            *forward_pass_, static_cast<uint32_t>(slot_id), conv_bos_id(), begin, end);
+        return {std::move(span.rows), std::move(span.state)};
+    }
+
+    void conv_load(int slot_id, size_t begin, const std::vector<int32_t>& tokens,
+                   const std::vector<uint8_t>& rows, const std::vector<uint8_t>* state) {
+        std::lock_guard<std::mutex> lock(model_mutex_);
+        qinf::snapshot::load_span(*forward_pass_, static_cast<uint32_t>(slot_id), conv_bos_id(),
+                                  begin, tokens, rows, state);
+    }
 
     // Save every recurrent state of the slot as its checkpoint at `pos`,
     // replacing one already there.
@@ -1352,6 +1629,7 @@ private:
     // gated, transparent: a recurring system-prompt block skips its prefill on a
     // HIT (content-keyed by the prefix tokens). §1 decision A follow-on.
     std::unique_ptr<PrefixLibrary> text_prefix_lib_;
+    std::shared_ptr<qinf::session::ConvStore> conv_store_;   // --conv-store
 
     ggml_type kv_type_ = GGML_TYPE_F32;  // --kv-type / --kv-f16 select otherwise
 
@@ -1360,6 +1638,8 @@ private:
     // decode_step() never leaves the batched path — the byte-identical gate.
     std::unique_ptr<qinf::SpeculativeDecoder> spec_;
     std::string speculative_mode_;  // "pld" | "mtp" | "suffix"; empty if off
+    bool copy_speculation_ = false; // recipe verify/commit (Qwen4): spec_ drives copy_step
+    bool multi_speculation_ = true; // one pass over several slots (--no-multi-speculation)
     // MTP's dedicated scheduler (--speculative mtp only); freed in ~QweniumServerIntegration.
     ggml_backend_sched_t mtp_sched_ = nullptr;
 };
@@ -1568,8 +1848,21 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
             {"requests_timed_out", inference.stats().requests_timed_out.load()},
             {"requests_repetition", inference.stats().requests_repetition.load()},
             {"requests_failed", inference.stats().requests_failed.load()},
-            {"tokens_generated", inference.stats().tokens_generated.load()}
+            {"tokens_generated", inference.stats().tokens_generated.load()},
+            {"tool_calls_unknown", qinf::server::undeclared_call_count()}
         };
+        if (const auto* store = inference.conv_store()) {
+            const auto st = store->stats();
+            response["conv_store"] = {
+                {"nodes", st.nodes}, {"bytes", st.bytes}, {"written", st.written},
+                {"written_bytes", st.written_bytes}, {"skipped", st.skipped},
+                {"write_errors", st.write_errors}, {"evicted", st.evicted}, {"dropped", st.dropped}, {"expired", st.expired},
+                {"restores", inference.stats().conv_restores.load()},
+                {"restored_tokens", inference.stats().conv_restored_tokens.load()},
+                {"load_errors", inference.stats().conv_load_errors.load()},
+                {"capture_errors", inference.stats().conv_capture_errors.load()},
+                {"skipped_small", inference.stats().conv_skipped_small.load()}};
+        }
         res.set_content(response.dump(), "application/json");
     });
 
@@ -1671,16 +1964,30 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                     // must not — dump() throws, and uncaught on this HTTP thread
                     // it terminated the server (found 2026-12-06).
                     std::string utf8_carry;
+                    qinf::server::StreamPulse pulse;
+                    const auto pop = [&](std::chrono::milliseconds wait) {
+                        return inf_req->token_queue->pop_for(wait);
+                    };
+                    const auto alive = [&] { return sink.is_writable(); };
+                    const auto beat = [&] {
+                        const std::string s = qinf::server::completion_heartbeat();
+                        return sink.write(s.c_str(), s.size());
+                    };
                     while (true) {
-                        int token_id = inf_req->token_queue->pop_blocking();
+                        const std::optional<int> next =
+                            pulse.next(pop, alive, beat, inf_req->cancelled);
+                        if (!next) return false;   // the client left
+                        const int token_id = *next;
 
                         if (token_id == qinf::TokenQueue::QUEUE_END) {
                             // The reply's size, not its text (it carries the client's content).
                             std::cout << "[server-response] completion_tokens=" << inf_req->completion_tokens
                                       << " chars=" << inf_req->output_text.size() << std::endl;
-                            // Send final event
-                            std::string done_event = "data: [DONE]\n\n";
-                            sink.write(done_event.c_str(), done_event.size());
+                            // finish_reason (or the named error), then [DONE]
+                            const std::string tail = qinf::server::completion_stream_tail(
+                                qinf::client_finish_reason(inf_req->finish_reason),
+                                inf_req->error_message, inf_req->error_status);
+                            sink.write(tail.c_str(), tail.size());
                             sink.done();
                             return false;  // Stop
                         }
@@ -1707,6 +2014,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                             inf_req->cancelled = true;
                             return false;
                         }
+                        pulse.wrote();
                     }
                     return true;
                 },
@@ -2060,10 +2368,24 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                         };
                         return "data: " + chunk.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
                     };
+                    // A heartbeat goes out when nothing else has for a while:
+                    // while queued, prefilling, or a tool call is held back.
+                    qinf::server::StreamPulse pulse;
                     const auto send = [&](const std::string& s) {
-                        if (s.empty() || sink.write(s.c_str(), s.size())) return true;
+                        if (s.empty()) return true;
+                        if (sink.write(s.c_str(), s.size())) {
+                            pulse.wrote();
+                            return true;
+                        }
                         inf_req->cancelled = true;
                         return false;
+                    };
+                    const auto pop = [&](std::chrono::milliseconds wait) {
+                        return inf_req->token_queue->pop_for(wait);
+                    };
+                    const auto alive = [&] { return sink.is_writable(); };
+                    const auto beat = [&] {
+                        return send(qinf::server::chat_heartbeat(model_name, created));
                     };
                     const auto parts = [&](const std::string& reasoning, const std::string& content) {
                         std::string out;
@@ -2076,7 +2398,10 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                     if (!send(sse({{"role", "assistant"}}, nullptr))) return false;
 
                     while (true) {
-                        int token_id = inf_req->token_queue->pop_blocking();
+                        const std::optional<int> next =
+                            pulse.next(pop, alive, beat, inf_req->cancelled);
+                        if (!next) return false;   // the client left
+                        const int token_id = *next;
                         if (token_id == qinf::TokenQueue::QUEUE_END) {
                             std::string payload;
                             if (!inf_req->error_message.empty()) {
@@ -2108,11 +2433,12 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                                 try {
                                     reply = tool_stream->finish(inf_req->output_text, rest);
                                 } catch (const qinf::tools::ToolCallError& e) {
-                                    why = e.what();
+                                    why = e.what() + qinf::server::cut_reply_note(inf_req->finish_reason);
                                 }
                                 if (why.empty())
                                     why = qinf::server::tool_choice_violation(reply, *stream_tools,
-                                                                              qinf::client_finish_reason(inf_req->finish_reason));
+                                                                              inf_req->finish_reason);
+                                if (why.empty()) qinf::server::note_undeclared_calls(reply, *stream_tools);
                                 if (!why.empty()) {
                                     json err = {{"error", {
                                         {"message", "tool call: " + why},
@@ -2234,16 +2560,17 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                 try {
                     reply = integration.tool_format()->parse(inf_req->output_text, tool_req->chat);
                 } catch (const qinf::tools::ToolCallError& e) {
-                    bad_gateway(std::string("tool call: ") + e.what());
+                    bad_gateway(std::string("tool call: ") + e.what() +
+                                qinf::server::cut_reply_note(inf_req->finish_reason));
                     return;
                 }
                 const std::string violation =
-                    qinf::server::tool_choice_violation(reply, *tool_req,
-                                                        qinf::client_finish_reason(inf_req->finish_reason));
+                    qinf::server::tool_choice_violation(reply, *tool_req, inf_req->finish_reason);
                 if (!violation.empty()) {
                     bad_gateway("tool call: " + violation);
                     return;
                 }
+                qinf::server::note_undeclared_calls(reply, *tool_req);
                 json response = {
                     {"object", "chat.completion"},
                     {"created", created},
@@ -2407,11 +2734,16 @@ int main(int argc, char* argv[]) {
     std::string image_prefix_cache_dir;  // V2: opt-in disk image-prefix KV cache
     std::string prefix_cache_dir;        // text: opt-in disk system-prefix KV cache
     bool chat_prefix_cache = false;      // text: opt-in warm per-slot KV reuse (chat)
+    std::string conv_store_dir;          // --conv-store DIR: slot state on disk (off by default)
+    long conv_store_max_gb = 20;         // --conv-store-max-gb N: its size cap
+    bool conv_store_max_set = false;
+    long conv_store_max_age_days = 3;    // --conv-store-max-age-days N: unused nodes older than this go
+    bool conv_store_age_set = false;
     bool slot_fork = true;               // --no-slot-fork clears it: no copy of a decoding slot's prefix
     size_t slot_checkpoints = 8;         // --slot-checkpoints N: recurrent checkpoints kept per slot (1-2 = the legacy pair)
     bool slot_checkpoints_set = false;
     bool prefill_interleave = true;      // --no-prefill-interleave clears it: monolithic text prefill
-    size_t prefill_decode_steps = 4;     // --prefill-decode-steps K: decode steps after each prefill chunk
+    size_t prefill_decode_steps = 0;     // --prefill-decode-steps K: fixed decode steps after each prefill chunk (0 = by time share)
     bool prefill_decode_steps_set = false;
     bool conversational = false;         // text: opt-in warm conversational server (explicit handle)
     std::string token_log_path;          // --token-log: append token ids per completed request (off by default)
@@ -2419,6 +2751,7 @@ int main(int argc, char* argv[]) {
     bool repetition_guard = true;        // --no-repetition-guard clears it: end verbatim-loop generations early
     bool gguf_sampling = true;           // --no-gguf-sampling clears it: ignore the GGUF's general.sampling.* defaults
     bool flash_attn = false;             // opt-in: flash attention on prefill and decode
+    bool persistent_graph = false;       // opt-in: reuse one batched decode graph across steps
     // --kv-type <f32|f16|q8_0|q4_0> (--kv-f16 is the kept alias). Quantized
     // types are flash-only; see state/kv_cache_simple.h.
     ggml_type kv_type = GGML_TYPE_F32;
@@ -2441,10 +2774,13 @@ int main(int argc, char* argv[]) {
     // reject re-feeds the accepted prefix) fires on 28%/61%/95% of
     // rounds. Measured end-to-end: 28 / 23 / 18 tok/s.
     int mtp_max_draft = 1;
-    int suffix_max_match_len = 12;
-    int suffix_min_match_len = 2;
-    int suffix_max_draft = 4;
-    size_t suffix_max_indexed_tokens = 8192;
+    // -1 / SIZE_MAX = not given: the draft source's own default.
+    int suffix_max_match_len = -1;
+    int suffix_min_match_len = -1;
+    int suffix_max_draft = -1;
+    size_t suffix_max_indexed_tokens = SIZE_MAX;
+    std::string suffix_length;   // empty = not given (copy speculation: "value")
+    bool multi_speculation = true;
     bool embed = false;      // --embed: serve /v1/embeddings for an embedding model
     bool slots_set = false;  // --slots given explicitly (refused with --embed)
 
@@ -2479,6 +2815,35 @@ int main(int argc, char* argv[]) {
             prefix_cache_dir = argv[++i];
         } else if (arg == "--chat-prefix-cache") {
             chat_prefix_cache = true;
+        } else if (arg == "--conv-store") {
+            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
+            conv_store_dir = argv[++i];
+        } else if (arg == "--conv-store-max-gb") {
+            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
+            const std::string v = argv[++i];
+            char* end = nullptr;
+            errno = 0;
+            const long n = std::strtol(v.c_str(), &end, 10);
+            if (v.empty() || *end != '\0' || errno != 0 || n < 1 || n > 4096) {
+                std::cerr << "--conv-store-max-gb: expected an integer in [1, 4096], actual '" << v
+                          << "'" << std::endl;
+                return 1;
+            }
+            conv_store_max_gb = n;
+            conv_store_max_set = true;
+        } else if (arg == "--conv-store-max-age-days") {
+            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
+            const std::string v = argv[++i];
+            char* end = nullptr;
+            errno = 0;
+            const long n = std::strtol(v.c_str(), &end, 10);
+            if (v.empty() || *end != '\0' || errno != 0 || n < 1 || n > 3650) {
+                std::cerr << "--conv-store-max-age-days: expected an integer in [1, 3650], actual '" << v
+                          << "'" << std::endl;
+                return 1;
+            }
+            conv_store_max_age_days = n;
+            conv_store_age_set = true;
         } else if (arg == "--no-slot-fork") {
             slot_fork = false;
         } else if (arg == "--prefill-decode-steps") {
@@ -2527,6 +2892,8 @@ int main(int argc, char* argv[]) {
             conversational = true;
         } else if (arg == "--flash-attn") {
             flash_attn = true;
+        } else if (arg == "--persistent-graph") {
+            persistent_graph = true;
         } else if (arg == "--kv-f16") {
             kv_type = GGML_TYPE_F16;   // alias, kept so existing invocations work
         } else if (arg == "--kv-type") {
@@ -2567,6 +2934,11 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--suffix-max-indexed") {
             if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
             suffix_max_indexed_tokens = (size_t)std::stoul(argv[++i]);
+        } else if (arg == "--suffix-length") {
+            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
+            suffix_length = argv[++i];
+        } else if (arg == "--no-multi-speculation") {
+            multi_speculation = false;
         } else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: " << argv[0] << " [options]\n"
                       << "Options:\n"
@@ -2593,19 +2965,26 @@ int main(int argc, char* argv[]) {
                       << "  --chat-prefix-cache       Opt-in: retain each slot's KV "
                          "and prefill only the new turn of a growing conversation "
                          "(transparent, token-identical; text path)\n"
+                      << "  --conv-store DIR          With --chat-prefix-cache (qwen4exp): "
+                         "keep slot state on disk and restore an evicted or finished "
+                         "conversation instead of prefilling it again. Off by default\n"
+                      << "  --conv-store-max-gb N     Size cap of --conv-store, least "
+                         "recently used out first (default: 20)\n"
+                      << "  --conv-store-max-age-days N  A node not used for N days is "
+                         "removed with its descendants (default: 3)\n"
                       << "  --no-slot-fork            With --chat-prefix-cache: do not "
                          "copy a still-decoding slot's prefix into a free slot for "
                          "a request that forks its conversation (it is then "
                          "prefilled cold). Default: copy\n"
                       << "  --no-prefill-interleave   Prefill a text prompt in one piece, holding every "
                          "other slot's decode for its whole length. Default: prefill in chunks of "
-                         "<= 2048 tokens, one batched decode step for the other slots between "
+                         "<= 2048 tokens, batched decode steps for the other slots between "
                          "chunks, concurrent prefills taking turns (same numerics; image prefill, "
                          "conversations and --speculative stay in one piece)\n"
-                      << "  --prefill-decode-steps K  While a prefill is in flight: up to K "
-                         "batched decode steps after each prefill chunk (1-64, default 4; "
-                         "fewer when nothing decodes). 1 = one step per chunk. Larger K "
-                         "keeps short answers moving at a small cost to the long prefill\n"
+                      << "  --prefill-decode-steps K  While a prefill is in flight: exactly "
+                         "K batched decode steps after each prefill chunk (1-64; none when "
+                         "nothing decodes). Default: decode steps run until decode has had "
+                         "a quarter of the time since the chunk started\n"
                       << "  --slot-checkpoints N      With --chat-prefix-cache: recurrent-"
                          "state checkpoints kept per slot on a hybrid model "
                          "(Qwen 3.5/3.6/4), 1-64. Default 8: the end of the system "
@@ -2633,10 +3012,16 @@ int main(int argc, char* argv[]) {
                       << "  --flash-attn              Opt-in: flash attention "
                          "(one fused kernel per attention layer) on prefill and "
                          "decode. Token-stable, not byte-identical. Every recipe.\n"
+                      << "  --persistent-graph        Opt-in: reuse one batched decode graph "
+                         "across steps (rebuilt when the slot set or its shape changes, "
+                         "and after any prefill chunk). Qwen4: exact width, bit-identical "
+                         "to the default; Qwen3.5/3.6 + Gemma3: n_kv bucketed, token-"
+                         "stable. Costs one extra decode compute buffer on the GPU\n"
                       << "  --speculative [pld|mtp|suffix]  Opt-in: speculative "
                          "decoding; bare/pld = Prompt Lookup, mtp = trained "
                          "NextN head (MTP GGUFs only), suffix = session-scoped "
-                         "adaptive-length lookup. Engages only when exactly one "
+                         "adaptive-length lookup (qwen4exp: suffix only, run as copy speculation: "
+                         "one pass per step, exact at any temperature). Engages only when exactly one "
                          "slot is active (falls back to batched decode otherwise, "
                          "logged once) and never on a slot running a per-request "
                          "grammar. Token-stable, not byte-identical.\n"
@@ -2651,9 +3036,14 @@ int main(int argc, char* argv[]) {
                       << "  --suffix-min-match N      Suffix: shortest n-gram "
                          "tried (default: 2)\n"
                       << "  --suffix-max-draft K      Suffix: draft width B "
-                         "(default: 4; wider measured worse)\n"
+                         "(default: 4; qwen4exp: 15)\n"
                       << "  --suffix-max-indexed N    Suffix: cap on indexed "
                          "session tokens (default: 8192)\n"
+                      << "  --suffix-length value|tau qwen4exp copy drafting: draft length "
+                         "by expected value per region (default) or the earlier probability "
+                         "cut\n"
+                      << "  --no-multi-speculation    qwen4exp copy drafting on a sole decoding "
+                         "slot only; by default 2-3 decoding slots are verified in one pass\n"
                       << "  --embed                   Serve an embedding model "
                          "(e.g. EmbeddingGemma-2): POST /v1/embeddings (OpenAI shape, "
                          "float or base64), GET /health, GET /v1/models only. --ctx "
@@ -2692,6 +3082,7 @@ int main(int argc, char* argv[]) {
             {!image_prefix_cache_dir.empty(), "--image-prefix-cache"},
             {!prefix_cache_dir.empty(),       "--prefix-cache"},
             {chat_prefix_cache,               "--chat-prefix-cache"},
+            {!conv_store_dir.empty(),         "--conv-store"},
             {conversational,                  "--conversational"},
             {!token_log_path.empty(),         "--token-log"},
             {!request_trace_path.empty(),     "--request-trace"},
@@ -2704,6 +3095,7 @@ int main(int argc, char* argv[]) {
             {speculative,                     "--speculative"},
             {kv_type != GGML_TYPE_F32,        "--kv-type / --kv-f16"},
             {slots_set,                       "--slots"},
+            {persistent_graph,                "--persistent-graph"},
         };
         for (const Conflict& c : conflicts)
             if (c.set) {
@@ -2712,6 +3104,20 @@ int main(int argc, char* argv[]) {
                           << c.flag << " given" << std::endl;
                 return 1;
             }
+    }
+
+    if (!conv_store_dir.empty() && !chat_prefix_cache) {
+        std::cerr << "--conv-store: expected --chat-prefix-cache (the store restores slots of that "
+                     "cache), actual: not given" << std::endl;
+        return 1;
+    }
+    if (conv_store_max_set && conv_store_dir.empty()) {
+        std::cerr << "--conv-store-max-gb: expected --conv-store, actual: not given" << std::endl;
+        return 1;
+    }
+    if (conv_store_age_set && conv_store_dir.empty()) {
+        std::cerr << "--conv-store-max-age-days: expected --conv-store, actual: not given" << std::endl;
+        return 1;
     }
 
     // Checked before the load: a bad trace path fails in a second, not after it.
@@ -2778,10 +3184,22 @@ int main(int argc, char* argv[]) {
                                           image_embed_cache_dir, image_prefix_cache_dir,
                                           prefix_cache_dir, kv_type, gguf_sampling);
         if (flash_attn && !integration.enable_flash_attn()) return 1;
+        if (persistent_graph && !integration.enable_persistent_graph()) return 1;
+        integration.set_multi_speculation(multi_speculation);
+        if (!conv_store_dir.empty() &&
+            !integration.enable_conv_store(conv_store_dir, static_cast<uint64_t>(conv_store_max_gb) << 30,
+                                         static_cast<uint32_t>(conv_store_max_age_days)))
+            return 1;
+        if (!multi_speculation && !(speculative && speculative_mode == "suffix")) {
+            std::cerr << "--no-multi-speculation: expected --speculative suffix, actual "
+                      << (speculative ? "--speculative " + speculative_mode : std::string("no --speculative"))
+                      << std::endl;
+            return 1;
+        }
         if (speculative && !integration.enable_speculative(
                 speculative_mode, pld_ngram_size, pld_max_draft,
                 suffix_max_match_len, suffix_min_match_len, suffix_max_draft,
-                suffix_max_indexed_tokens, mtp_max_draft))
+                suffix_max_indexed_tokens, mtp_max_draft, suffix_length))
             return 1;
 
         // Create inference server
@@ -2794,18 +3212,21 @@ int main(int argc, char* argv[]) {
         config.slot_fork = slot_fork;                  // on unless --no-slot-fork
         config.slot_checkpoints = slot_checkpoints;    // --slot-checkpoints (default 8)
         config.prefill_interleave = prefill_interleave;  // on unless --no-prefill-interleave
-        config.prefill_decode_steps = prefill_decode_steps;  // --prefill-decode-steps (default 4)
+        config.prefill_decode_steps = prefill_decode_steps;  // --prefill-decode-steps (0 = time share)
         if (!prefill_interleave)
             std::cout << "Prefill interleave OFF (--no-prefill-interleave): a text prefill "
                          "holds every other slot's decode until it ends." << std::endl;
-        else if (speculative)
+        else if (speculative && !integration.copy_speculation())
             std::cout << "Prefill interleave OFF: --speculative drives its own engine calls; "
                          "text prefill stays in one piece (image prefill, --conversational and "
                          "the system-prefix disk cache always do)." << std::endl;
         else
             std::cout << "Prefill interleave ON: chunks of <= " << ForwardPassBase::kPrefillChunk
-                      << " tokens, shortest remaining prompt first, up to " << prefill_decode_steps
-                      << " decode step(s) after each chunk (--prefill-decode-steps; image prefill, "
+                      << " tokens, shortest remaining prompt first, "
+                      << (prefill_decode_steps
+                              ? std::to_string(prefill_decode_steps) + " decode step(s) after each chunk"
+                              : std::string("decode steps after each chunk for a quarter of the time"))
+                      << " (--prefill-decode-steps; image prefill, "
                          "--conversational and the system-prefix disk cache stay in one piece)."
                       << std::endl;
         config.token_log_path = token_log_path;        // opt-in token-id request log

@@ -6,8 +6,9 @@
 //   S = S * decay + k * beta * (v - S*k), with 1D causal conv on Q/K/V.
 // Public surface (free function):
 //     build_deltanet_layer — full pipeline: projections → conv → L2-norm →
-//         ggml_gated_delta_net → state write-back → gated RMSNorm → out-proj.
+//         ggml_gated_delta_net_ext → state write-back → gated RMSNorm → out-proj.
 // Public surface (class):
+//     build_deltanet_commit — the second half of a deferred-write pass.
 //     DeltaNetLayer::build() — unified entry point dispatching on Phase enum.
 //       Prefill: processes n_tokens tokens from a single slot.
 //       Decode:  processes one token per entry in the slots vector.
@@ -37,8 +38,8 @@ struct ggml_cgraph;
 // Output gate on the gated RMSNorm: out = rms_norm(o) * w_norm * act(z).
 //   Silu    — Qwen 3.5 / 3.6 (fused ggml_deltanet_post_state, patches 0002/0003).
 //   Sigmoid — Qwen4 (qwen4exp): llama.cpp's "one numerical difference from
-//             Qwen3.5's GDN". Built from plain ops: the fused kernel has silu
-//             baked in.
+//             Qwen3.5's GDN". Plain ops, or ggml_deltanet_post_state_sigmoid
+//             with DeltaNetShape::fused_gates.
 enum class DeltaNetOutGate { Silu, Sigmoid };
 
 // Merged projection tensors, present when the GGUF stores each pair as one
@@ -55,13 +56,19 @@ enum class DeltaNetOutGate { Silu, Sigmoid };
 struct DeltaNetShape {
     ggml_tensor* w_qkvz = nullptr;
     ggml_tensor* w_ba   = nullptr;
+    // Build the decay and beta gates as one op, and the Sigmoid output gate
+    // with its norm as another (patches 0007/0008), to cut serial steps out of
+    // a one-token pass. On Metal the numbers are those of the chain of plain
+    // ops. A recipe leaves it off when the pass reads intermediate values, and
+    // only Qwen4 sets it.
+    bool         fused_gates = false;
 };
 
 // ── Free function (internal / legacy call sites) ──────────────────────────────
 
 // Build the full GatedDeltaNet subgraph for one layer, single-slot prefill.
 // Performs: QKV proj → Z-gate proj → beta/alpha proj → conv1d → L2-norm →
-//   ggml_gated_delta_net (fused) → state write-back → gated RMSNorm → out-proj.
+//   ggml_gated_delta_net_ext (fused) → state write-back → gated RMSNorm → out-proj.
 // Returns output tensor [n_embd, n_tokens].
 ggml_tensor* build_deltanet_layer(
     ggml_context*   ctx,
@@ -91,7 +98,19 @@ ggml_tensor* build_deltanet_layer(
     float           rms_norm_eps,
     int             il,           // physical layer index (for tensor naming)
     DeltaNetOutGate out_gate = DeltaNetOutGate::Silu,
-    const DeltaNetShape& shape = DeltaNetShape{});
+    const DeltaNetShape& shape = DeltaNetShape{},
+    // Non-null: deferred write. The pass computes its outputs as usual but
+    // writes NEITHER state; the recurrence inputs and the conv history with the
+    // new columns go to `stage` (n_tokens <= stage->max_tokens).
+    const DeltaNetStage* stage = nullptr);
+
+// Commits a deferred write: the state becomes what a pass over the first
+// `keep` of the `n_staged` staged tokens would have left. Runs the recurrence
+// alone (no projections) from the unwritten state and moves the conv window.
+void build_deltanet_commit(
+    ggml_context* ctx, ggml_cgraph* gf, DeltaNetState* dn_state,
+    uint32_t dn_idx, uint32_t slot_idx, uint32_t n_staged, uint32_t keep,
+    uint32_t group = 0, uint32_t row0 = 0);   // the pass's slot number and first row
 
 // ── DeltaNetLayer class (canonical Phase 3 interface) ────────────────────────
 

@@ -226,6 +226,14 @@ public:
     ggml_tensor* get_k_cache_tensor(int layer) { return k_cache[layer]; }
     ggml_tensor* get_v_cache_tensor(int layer) { return v_cache[layer]; }
 
+    // --- Row ranges (the conversation store) ---
+    // Rows [r0, r1) of one slot, every owning layer's K then V, as raw bytes:
+    // (r1 - r0) * row_bytes() of them. write_rows does not move the slot's
+    // position (set_pos does). Fail-loud on a bad slot or range.
+    size_t row_bytes() const;
+    void read_rows(uint32_t slot, uint32_t r0, uint32_t r1, uint8_t* out) const;
+    void write_rows(uint32_t slot, uint32_t r0, uint32_t r1, const uint8_t* in);
+
     // --- L2 session snapshot (AppendKV lane) ---
     // Serialize / restore the [0, positions[slot]) K/V span for one slot. The
     // span is a contiguous block per layer (slot rows are contiguous), so this

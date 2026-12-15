@@ -49,6 +49,19 @@ struct QsaStepPlan {
     uint32_t n_sel() const { return n_top * kpool + tail_len; }
 };
 
+// The sizes of a plan — every quantity that fixes a QSA graph's topology and
+// tensor shapes — without building its row lists. Same arguments as
+// make_qsa_plan and the same answers (test_qsa_plan_input checks they agree);
+// cheap enough to call every decode step as a graph shape key.
+struct QsaPlanShape {
+    uint32_t kpool = 0, n_tokens = 0, n_new = 0, n_pool = 0, n_top = 0, tail_len = 0, n_pos = 1;
+    uint32_t n_sel() const { return n_top * kpool + tail_len; }
+};
+QsaPlanShape make_qsa_plan_shape(const std::vector<uint32_t>& slot_of,
+                                 const std::vector<uint32_t>& row_of,
+                                 uint32_t n_ctx_max, uint32_t kpool,
+                                 uint32_t top_blocks, uint32_t n_pos);
+
 // slot_of[t], row_of[t]: each token's slot and KV row this step. Rows of one
 // slot must be consecutive and ascending (a prefill run, or one decode token).
 QsaStepPlan make_qsa_plan(const std::vector<uint32_t>& slot_of,
@@ -56,15 +69,33 @@ QsaStepPlan make_qsa_plan(const std::vector<uint32_t>& slot_of,
                           uint32_t n_ctx_max, uint32_t kpool,
                           uint32_t top_blocks, uint32_t n_pos);
 
-// Uploads a plan into the "qsa_*" slots the graph declared. The plan is
-// built when the graph is (its sizes are the graph's shapes), so this input
-// carries it rather than recomputing from StepContext.
+// What make_qsa_plan needs besides the step itself.
+struct QsaPlanParams {
+    uint32_t n_ctx_max   = 0;
+    uint32_t kpool       = 0;
+    uint32_t top_blocks  = 0;
+    uint32_t n_pos       = 1;
+};
+
+// Uploads a plan into the "qsa_*" slots the graph declared. Two modes:
+//  - fixed plan (prefill): the plan is built when the graph is and carried
+//    here; a prefill graph is never reused, so it never goes stale.
+//  - recompute (decode): the plan is rebuilt from the StepContext (its slots
+//    and KV rows) on every set_input, so a RETAINED graph (the persistent
+//    decode graph) is refilled with this step's rows, not the build step's.
+//    The recomputed plan must have the sizes the graph was built for; a
+//    mismatch throws naming the slot, expected and actual bytes.
 class QsaPlanInput : public GraphInput {
 public:
     explicit QsaPlanInput(QsaStepPlan plan) : plan_(std::move(plan)) {}
+    explicit QsaPlanInput(QsaPlanParams params) : params_(params), recompute_(true) {}
     void set_input(const StepContext& step) override;
     const char* slot_name() const override { return "qsa_step_rows"; }
+    // The plan uploaded last (the build-time plan in fixed mode).
     const QsaStepPlan& plan() const { return plan_; }
+    bool recomputes() const { return recompute_; }
 private:
-    QsaStepPlan plan_;
+    QsaStepPlan   plan_;
+    QsaPlanParams params_;
+    bool          recompute_ = false;
 };

@@ -139,3 +139,47 @@ TEST(PrefillPlan, TheFinalActionIsAlwaysTheLastComputeAndComesOnce) {
     EXPECT_EQ(plan.back().end, in.n);
     EXPECT_LE(plan.back().end - plan.back().begin, 2048u);
 }
+
+// A stopped prefill keeps what its chunks fed, and the resend prefills from
+// there (server: InferenceServer::end_prefill_early). From any chunk boundary
+// the resumed plan must be exactly the actions the stopped one had left, so the
+// chunk offsets, and with them the numerics, are those of one uninterrupted run.
+TEST(PrefillPlan, ResumingAtAChunkBoundaryPlansTheRemainingActions) {
+    namespace pp = qinf::prefill_plan;
+    pp::Inputs full;
+    full.n = 40000;
+    full.cuts = {3000, 16384, 32768, 39996};
+    full.feed_chunk = 2048;
+    full.head_chunk = 2048;
+    const std::vector<pp::Action> plan = pp::make_plan(full);
+
+    size_t boundaries = 0;
+    for (size_t i = 0; i < plan.size(); ++i) {
+        if (plan[i].kind != pp::Kind::Feed) continue;
+        const size_t at = plan[i].end;
+        pp::Inputs rest = full;
+        rest.n = full.n - at;
+        rest.base = at;
+        rest.cuts.clear();
+        for (size_t c : full.cuts)
+            if (c > at) rest.cuts.push_back(c);
+        const std::vector<pp::Action> resumed = pp::make_plan(rest);
+
+        size_t j = i + 1;
+        // A save at `at` itself was still pending when the prefill stopped.
+        while (j < plan.size() && plan[j].kind == pp::Kind::Save && plan[j].pos == at) ++j;
+        ASSERT_EQ(resumed.size(), plan.size() - j) << "resume at " << at;
+        for (size_t k = 0; k < resumed.size(); ++k) {
+            const pp::Action& a = plan[j + k];
+            EXPECT_EQ(resumed[k].kind, a.kind) << "resume at " << at << ", action " << k;
+            if (a.kind == pp::Kind::Save) {
+                EXPECT_EQ(resumed[k].pos, a.pos);
+            } else {
+                EXPECT_EQ(resumed[k].begin + at, a.begin) << "resume at " << at << ", action " << k;
+                EXPECT_EQ(resumed[k].end + at, a.end) << "resume at " << at << ", action " << k;
+            }
+        }
+        ++boundaries;
+    }
+    EXPECT_GT(boundaries, 20u);
+}

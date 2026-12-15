@@ -69,7 +69,8 @@ endif()
 FetchContent_Declare(
   ggml
   GIT_REPOSITORY https://github.com/ggerganov/llama.cpp.git
-  GIT_TAG        b12541
+  # b13175. Upstream has no tag for this build number, so the pin is the SHA.
+  GIT_TAG        757b728aa93d7d14052e14abc0d2badb9f4ff380
   SOURCE_SUBDIR  ggml
   PATCH_COMMAND  bash "${PROJECT_SOURCE_DIR}/patches/apply-all.sh" "${PROJECT_SOURCE_DIR}/patches"
 )

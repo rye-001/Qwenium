@@ -125,6 +125,8 @@ TEST(ToolRequest, NamesAToolChoiceViolation) {
     req.choice = ToolChoice::Required;
     EXPECT_EQ(tool_choice_violation(none_called, req, "length"),
               "tool_calls: expected a call (tool_choice is \"required\"), actual: none (the reply hit max_tokens)");
+    EXPECT_EQ(tool_choice_violation(none_called, req, "timeout"),
+              "tool_calls: expected a call (tool_choice is \"required\"), actual: none (the reply hit the request timeout)");
     req.choice = ToolChoice::Named;
     req.named = "get_time";
     EXPECT_EQ(tool_choice_violation(called, req, "stop"),
@@ -267,4 +269,15 @@ TEST(ToolRequest, CallIdsAreUniqueAndOpenAIShaped) {
         ids.insert(id);
     }
     EXPECT_EQ(ids.size(), 1000u);
+}
+
+// Only auto lets a call to an undeclared tool through; required / named are held
+// to the grammar's names and none takes no call.
+TEST(ToolRequest, OnlyAutoAllowsUndeclaredCalls) {
+    EXPECT_TRUE(parse_tool_request(body(kUser)).chat.allow_undeclared_calls);
+    EXPECT_TRUE(parse_tool_request(body(kUser, R"("tool_choice":"auto")")).chat.allow_undeclared_calls);
+    EXPECT_FALSE(parse_tool_request(body(kUser, R"("tool_choice":"required")")).chat.allow_undeclared_calls);
+    EXPECT_FALSE(parse_tool_request(body(kUser, R"("tool_choice":"none")")).chat.allow_undeclared_calls);
+    EXPECT_FALSE(parse_tool_request(body(kUser, R"("tool_choice":{"type":"function","function":{"name":"get_weather"}})"))
+                     .chat.allow_undeclared_calls);
 }

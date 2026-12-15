@@ -4,6 +4,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <set>
 #include <unordered_map>
@@ -22,6 +23,7 @@
 #include <cstdio>
 
 #include "slot_checkpoints.h"
+#include "session/conv_store.h"
 
 namespace qinf {
 
@@ -40,13 +42,15 @@ inline std::chrono::nanoseconds awake_clock_now() {
 #endif
 }
 
-// The finish reason a client sees. "repetition" is the scheduler's own
-// outcome (a generation that fell into a verbatim loop, see
-// InferenceServer::tail_is_verbatim_loop); to a client the answer was cut off,
-// which OpenAI calls "length". Every other reason passes through unchanged
-// ("timeout" stays outside OpenAI's enum on purpose).
+// The finish reason a client sees. "repetition" (a generation that fell into a
+// verbatim loop, see InferenceServer::tail_is_verbatim_loop) and "timeout" both
+// mean the answer was cut off, which OpenAI calls "length". Every other reason
+// passes through unchanged. A client must know the word: Qwen Code 0.29.9 maps
+// an unknown reason to UNSPECIFIED and takes the cut reply as complete, while on
+// "length" it says the reply was truncated and continues it. The log, the trace
+// and the stats keep the internal reason.
 inline std::string client_finish_reason(const std::string& internal) {
-    return internal == "repetition" ? std::string("length") : internal;
+    return internal == "repetition" || internal == "timeout" ? std::string("length") : internal;
 }
 
 // Forward declarations - these come from your existing codebase
@@ -78,6 +82,18 @@ struct TokenQueue {
     int pop_blocking() {
         std::unique_lock<std::mutex> lock(mutex_);
         cv_.wait(lock, [this] { return !tokens_.empty() || finished_; });
+        if (tokens_.empty()) return QUEUE_END;
+        int token = tokens_.front();
+        tokens_.pop();
+        return token;
+    }
+
+    // pop_blocking that gives up after `wait` (nullopt): a stream has other
+    // things to do while its request is queued or prefilling.
+    std::optional<int> pop_for(std::chrono::milliseconds wait) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!cv_.wait_for(lock, wait, [this] { return !tokens_.empty() || finished_; }))
+            return std::nullopt;
         if (tokens_.empty()) return QUEUE_END;
         int token = tokens_.front();
         tokens_.pop();
@@ -192,9 +208,13 @@ struct InferenceRequest {
     // Timing info (set by server)
     std::chrono::steady_clock::time_point submitted_at;
     std::chrono::steady_clock::time_point started_at;
-    // started_at on the awake clock (awake_clock_now): what the request
-    // timeout measures from. steady_clock above stays for the trace and logs.
+    // started_at on the awake clock (awake_clock_now), for the [server-stop]
+    // line's awake= figure. steady_clock above stays for the trace and logs.
     std::chrono::nanoseconds started_awake{0};
+    // Time of the scheduler steps this request took part in, on the awake
+    // clock: what the request timeout measures (request_timed_out). Written by
+    // the inference thread only.
+    std::chrono::nanoseconds charged{0};
 
     // --request-trace bookkeeping, written by the inference thread. Counts and
     // routing only, never content: how the prompt was served and when.
@@ -205,6 +225,12 @@ struct InferenceRequest {
         size_t closest_matched = 0;       //   ...how many leading tokens it shares
         size_t closest_checkpoint = 0;    //   ...where that slot's last prompt ended
         std::chrono::steady_clock::time_point prefilled_at;  // first token sampled
+        // Decode steps this request was in: with a draft, or without one
+        // (batched steps and plain rows of a shared pass). Copy speculation
+        // only fills the other three; the verify/rewind loop counts nothing.
+        uint32_t drafted_steps = 0, undrafted_steps = 0;
+        uint32_t tokens_drafted = 0, tokens_accepted = 0;
+        uint32_t multi_slot_passes = 0;   // passes shared with another slot
     } trace;
 };
 
@@ -286,6 +312,11 @@ struct PrefillJob {
     // Prompt tokens the remaining steps still feed (the scheduler runs the job
     // with the fewest left first).
     virtual size_t remaining_tokens() const = 0;
+    // BOS-free prompt tokens the slot's state holds after the steps run so far,
+    // the reused prefix it started from included. Between two steps every state
+    // of the slot (KV, recurrent, host-side) is that of exactly these tokens:
+    // the next step continues from them, so a later request can too.
+    virtual size_t resident_tokens() const = 0;
 };
 
 // What a slot remembers while its prefill is in flight.
@@ -296,6 +327,7 @@ struct PendingPrefill {
     bool observe_bos = false;       // a cold pos-0 prefill: learn the leading-BOS count
     size_t chunks = 0;              // steps run so far
     uint64_t order = 0;             // assignment order: the older job wins a tie
+    size_t last_stored = 0;         // conversation store: the position last saved
 };
 
 // =============================================================================
@@ -363,6 +395,13 @@ struct ServerStats {
     std::atomic<uint64_t> requests_cancelled{0};
     std::atomic<uint64_t> requests_timed_out{0};
     std::atomic<uint64_t> requests_repetition{0};
+    // --conv-store: restores from disk, the tokens they brought back, nodes that
+    // could not be read (dropped) and states that could not be copied.
+    std::atomic<uint64_t> conv_restores{0};
+    std::atomic<uint64_t> conv_restored_tokens{0};
+    std::atomic<uint64_t> conv_load_errors{0};
+    std::atomic<uint64_t> conv_capture_errors{0};
+    std::atomic<uint64_t> conv_skipped_small{0};   // saves not made: see conv_save
     std::atomic<uint64_t> requests_failed{0};
     std::atomic<uint64_t> tokens_generated{0};
     std::atomic<uint64_t> active_slots{0};
@@ -381,8 +420,13 @@ public:
         int max_queue_depth = 100;  // 0 = unlimited
         int max_context = 0;        // Per-slot prompt-token ceiling; 0 = no limit (fail-loud guard)
         std::chrono::seconds request_timeout{60};
-        // The clock the request timeout reads, replaceable so a test can make
-        // the machine "sleep" without sleeping it. Default: time awake only.
+        // request_timeout bounds the time a request is CHARGED, not its age:
+        // the work of placing it on a slot (a whole monolithic prefill), its own
+        // prefill chunks, and the decode steps it is in. Waiting in the queue
+        // and waiting while another slot's prefill runs are free.
+        //
+        // The clock it reads, replaceable so a test can make the machine
+        // "sleep" without sleeping it. Default: time awake only.
         std::function<std::chrono::nanoseconds()> awake_clock = awake_clock_now;
         // Runaway guard (--no-repetition-guard turns it off). A slot whose most
         // recent generated tokens are one block of 1..512 tokens repeated at
@@ -417,20 +461,24 @@ public:
         size_t slot_checkpoints = 8;
         // Prefill interleaved with decode (--no-prefill-interleave clears it).
         // A text prefill runs as one chunk (<= 2048 tokens) per scheduler turn,
-        // each followed by one batched decode step for the decoding slots, and
+        // each followed by batched decode steps for the decoding slots, and
         // concurrent prefills take turns chunk by chunk, so a 60 K cold prompt
         // no longer freezes every other slot's decode and a small request is not
         // stuck behind a big one. Cancel and timeout are checked between chunks.
         // The chunk offsets are the monolithic ones (prefill_plan.h): same
         // numerics. Needs set_prefill_interleave; image prefill, conversations,
-        // the system-prefix disk cache and --speculative stay monolithic.
+        // the system-prefix disk cache and the verify/rewind --speculative loop
+        // stay monolithic (copy speculation interleaves).
         bool prefill_interleave = true;
         // Batched decode steps run after each prefill chunk while a prefill is in
-        // flight (--prefill-decode-steps K, 1-64): up to K, fewer when no slot is
-        // decoding. 1 = one step per chunk. A decode step costs tens of ms against
-        // a ~2 s chunk, so a few steps keep short answers moving at a small cost
-        // to the long prefill.
-        size_t prefill_decode_steps = 4;
+        // flight and a slot is decoding. 0 (default) = by time: steps run until
+        // decode has had prefill_decode_share of the time since the chunk
+        // started, so a decoding slot gets about share / step-cost steps a second
+        // (0.25 and a 40 ms step: 6 a second) whatever a chunk costs; at least
+        // one step. 1-64 (--prefill-decode-steps K) = that many steps instead.
+        size_t prefill_decode_steps = 0;
+        // Decode's share of the time under the time rule (in (0, 1)).
+        double prefill_decode_share = 0.25;
         // Opt-in warm conversational server (--conversational). When on, a
         // request may carry a conversation_id: the server retains that
         // conversation's KV + token log across turns and appends only the new
@@ -466,6 +514,16 @@ public:
         // offline (which prefixes repeat, where edits land, what a checkpoint
         // or an SSD cache would have saved) without storing the client's work.
         std::string request_trace_path;
+
+        // Conversation store (--conv-store, set_conv_store): a node is saved
+        // about every conv_store_step prefilled tokens, and a chain from disk
+        // is restored only if it reaches at least conv_store_min_gain tokens
+        // further than what a slot in memory offers.
+        size_t conv_store_step = 4096;
+        size_t conv_store_min_gain = 2048;
+        // A save that is not a request end and adds fewer tokens than this over
+        // the chain's last node waits for the next one (it adds one 66 MB state).
+        size_t conv_store_min_new = 256;
     };
 
     // Callback types for integration with your existing code
@@ -624,17 +682,24 @@ public:
     using SpeculativeEligibleFunc = std::function<bool(int slot_id)>;
 
     static constexpr size_t kMaxPrefillDecodeSteps = 64;
+    // Stops the time rule's loop if a step costs (or the clock shows) nothing.
+    static constexpr size_t kMaxSharedDecodeSteps = 256;
 
     InferenceServer(const Config& config)
         : config_(config), slots_(config.max_slots),
           slot_resident_tokens_(config.max_slots),
           slot_keep_score_(config.max_slots, 0),
+          slot_released_at_(config.max_slots, std::chrono::steady_clock::now()),
           slot_ckpts_(config.max_slots) {
-        if (config.prefill_decode_steps < 1 || config.prefill_decode_steps > kMaxPrefillDecodeSteps)
+        if (config.prefill_decode_steps > kMaxPrefillDecodeSteps)
             throw std::invalid_argument(
-                "parameter 'prefill_decode_steps': expected an integer in [1, " +
+                "parameter 'prefill_decode_steps': expected 0 (by time share) or an integer in [1, " +
                 std::to_string(kMaxPrefillDecodeSteps) + "], actual " +
                 std::to_string(config.prefill_decode_steps));
+        if (!(config.prefill_decode_share > 0.0 && config.prefill_decode_share < 1.0))
+            throw std::invalid_argument(
+                "parameter 'prefill_decode_share': expected a number in (0, 1), actual " +
+                std::to_string(config.prefill_decode_share));
         if (config.slot_checkpoints < 1 ||
             config.slot_checkpoints > slot_ckpt::Policy::kMaxCap)
             throw std::invalid_argument(
@@ -669,10 +734,67 @@ public:
     // gate depends on that. Set together; speculative_eligible_ alone with no
     // decode fn is a no-op (decode_step() only branches on the decode fn).
     void set_speculative_decode(SpeculativeDecodeFunc fn) { speculative_decode_ = std::move(fn); }
+
+    // Copy speculation (--speculative suffix on a recipe with verify/commit,
+    // Qwen4): one forward pass per step, every token decided by the slot's own
+    // sampler and handed to `emit` as it is (false = the generation ended).
+    // `generated` ends with the token sampled but not yet fed. Returns false,
+    // having done nothing, when there is no draft: the batched path takes the
+    // step. The slot's state is settled when it returns, so interleaved prefill
+    // stays on. Same eligibility as the legacy path (one active slot,
+    // speculative_eligible). Mutually exclusive with set_speculative_decode.
+    using CopySpeculateFunc = std::function<bool(
+        int slot_id,
+        const std::vector<int32_t>& prompt_tokens,
+        const std::vector<int32_t>& generated_tokens,
+        const std::function<bool(int32_t)>& emit)>;
+    void set_copy_speculate(CopySpeculateFunc fn) { copy_speculate_ = std::move(fn); }
+
+    // Copy speculation over SEVERAL decoding slots in one pass. Same contract as
+    // CopySpeculateFunc for each entry (`draft` false = the slot advances one
+    // token and drafts nothing: a per-request grammar or bans), and false =
+    // nothing done, the batched path takes the step. Consulted when 2..max_slots
+    // slots are decoding; unset, or max_slots < 2, keeps the batched path.
+    struct CopySlot {
+        int                          slot_id = 0;
+        std::vector<int32_t>         prompt_tokens;
+        std::vector<int32_t>         generated_tokens;   // ends with the unfed token
+        bool                         draft = true;
+        std::function<bool(int32_t)> emit;
+    };
+    using CopySpeculateBatchFunc = std::function<bool(const std::vector<CopySlot>& slots)>;
+    void set_copy_speculate_batch(CopySpeculateBatchFunc fn, size_t max_slots) {
+        copy_speculate_batch_ = std::move(fn);
+        copy_batch_max_slots_ = max_slots;
+    }
+    // For --request-trace: what the last copy-speculation pass did for a slot.
+    struct DraftCount { uint32_t drafted = 0, accepted = 0; };
+    using DraftCountFunc = std::function<DraftCount(int slot_id)>;
+    void set_draft_count(DraftCountFunc fn) { draft_count_ = std::move(fn); }
     void set_speculative_eligible(SpeculativeEligibleFunc fn) { speculative_eligible_ = std::move(fn); }
     void set_clear_slot(ClearSlotFunc fn) { clear_slot_ = std::move(fn); }
     // Required when Config::chat_prefix_cache is on; harmless otherwise.
     void set_get_cache_pos(GetCachePosFunc fn) { get_cache_pos_ = std::move(fn); }
+    // The conversation store (server/../session/conv_store.h). capture copies a
+    // slot's rows of BOS-free positions [begin, end) and its recurrent state
+    // (which must be that of `end`). load writes the rows of [begin, begin +
+    // tokens.size()) of a cleared slot; with `state` non-null it then installs
+    // the recurrent state and the slot's position at the end of those tokens.
+    // load throws ConvStoreError for bytes that do not fit.
+    struct ConvPieces { std::vector<uint8_t> rows, state; };
+    using ConvCaptureFunc = std::function<ConvPieces(int slot_id, size_t begin, size_t end)>;
+    using ConvLoadFunc = std::function<void(int slot_id, size_t begin,
+                                            const std::vector<int32_t>& tokens,
+                                            const std::vector<uint8_t>& rows,
+                                            const std::vector<uint8_t>* state)>;
+    void set_conv_store(std::shared_ptr<session::ConvStore> store, ConvCaptureFunc capture,
+                        ConvLoadFunc load) {
+        conv_store_ = std::move(store);
+        conv_capture_ = std::move(capture);
+        conv_load_ = std::move(load);
+    }
+    const session::ConvStore* conv_store() const { return conv_store_.get(); }
+
     void set_prompt_checkpoint(CheckpointedPrefillFunc prefill, RewindSlotFunc rewind,
                                DropCheckpointFunc drop = nullptr) {
         checkpointed_prefill_ = std::move(prefill);
@@ -696,6 +818,9 @@ public:
     // rewind ⇒ the hit is the slot's prompt-end checkpoint, not its whole
     // retained stream: restore it and cut the KV back to lcp before appending.
     struct WarmPick { int slot_id; size_t lcp; bool rewind = false; bool superseded = false; };
+    // Loss weights of warm_prefix_pick_set, out of kLossScale.
+    static constexpr long long kLossScale = 60, kLossLive = 20, kLossDead = 3;
+    static constexpr double kLiveWithinS = 120.0;
 
     // Prefix-aware slot routing (pure; unit-tested in test_inference_server.cpp).
     // Among the FREE slots (active[i] == 0), pick the one whose retained token
@@ -740,10 +865,32 @@ public:
             const std::vector<int32_t>& tokens,
             const std::vector<std::vector<size_t>>& sets,
             const std::vector<size_t>& prompt_ends = {},
-            const std::vector<uint64_t>& keep_score = {}) {
+            const std::vector<uint64_t>& keep_score = {},
+            const std::vector<double>& idle_s = {}) {
+        // Each option is scored by what it gains now minus what it destroys, in
+        // tokens, the loss weighted by how likely the destroyed stream is to
+        // come back. In the 2026-12-11..15 traces, 102 streams of 8 K or more
+        // were overwritten: of those idle up to 30 s 13 of 34 returned within
+        // 4 h, up to 120 s 3 of 13, longer 0 of 55. So a stream idle up to
+        // kLiveWithinS weighs kLossLive/kLossScale (1/3) and an older one
+        // kLossDead/kLossScale (1/20, the rule-of-three bound on 0 of 55).
+        // Scores are multiplied by kLossScale to stay in integers:
+        //   whole-stream hit  S*R                  (nothing destroyed)
+        //   rewind to c       S*c - w_i*(R - c)    (the stream past c is gone)
+        //   cold into slot j  -w_j*R_j             (a superseded near-copy: 0)
+        // A request matching only the system head used to rewind a slot holding
+        // a 30 K conversation while another slot was empty or dead (2026-12-15).
+        // Reuse wins only if it scores at least the cold option; a tie keeps
+        // the reuse. `idle_s[i]` = seconds since slot i was released; empty =
+        // unknown, every stream counts as live and the cold slot is
+        // cold_slot_pick's.
+        auto weight = [&](size_t i) -> long long {
+            return (i < idle_s.size() && idle_s[i] > kLiveWithinS) ? kLossDead : kLossLive;
+        };
         int best = -1;
         size_t best_lcp = 0;
         bool best_rewind = false;
+        long long best_score = 0;
         for (size_t i = 0; i < residents.size(); ++i) {
             if (active[i]) continue;
             const auto& res = residents[i];
@@ -751,26 +898,54 @@ public:
             const size_t n = std::min(res.size(), tokens.size());
             size_t l = 0;
             while (l < n && res[l] == tokens[l]) ++l;
-            if (l == res.size() && res.size() < tokens.size() && res.size() > best_lcp) {
+            const long long r = static_cast<long long>(res.size());
+            if (l == res.size() && res.size() < tokens.size() && kLossScale * r > best_score) {
                 best = static_cast<int>(i);
                 best_lcp = res.size();
                 best_rewind = false;
+                best_score = kLossScale * r;
             }
             if (i < sets.size() && !sets[i].empty()) {
                 // at most l, below the request's length and below the stream's own
                 const size_t limit = std::min({l, tokens.size() - 1, res.size() - 1});
                 const size_t c = slot_ckpt::deepest_at_or_below(sets[i], limit);
-                if (c > best_lcp) {
+                const long long cc = static_cast<long long>(c);
+                const long long score = kLossScale * cc - weight(i) * (r - cc);
+                if (c > 0 && (best < 0 || score > best_score)) {
                     best = static_cast<int>(i);
                     best_lcp = c;
                     best_rewind = true;
+                    best_score = score;
                 }
             }
         }
-        if (best >= 0) return {best, best_lcp, best_rewind};
         const int stale = superseded_slot_pick(residents, active, tokens, prompt_ends);
+        int cold = stale;
+        long long cold_score = 0;
+        if (cold < 0) {
+            if (idle_s.empty()) {
+                cold = cold_slot_pick(residents, active, keep_score);
+                if (cold >= 0)
+                    cold_score = -weight(static_cast<size_t>(cold)) *
+                                 static_cast<long long>(residents[static_cast<size_t>(cold)].size());
+            } else {
+                // The cheapest to lose: empty first, else the least expected loss,
+                // ties to the lower keep score, then the lower index.
+                long long cheapest = 0;
+                for (size_t i = 0; i < residents.size(); ++i) {
+                    if (active[i]) continue;
+                    const long long loss = weight(i) * static_cast<long long>(residents[i].size());
+                    const bool better = cold < 0 || loss < cheapest ||
+                        (loss == cheapest && i < keep_score.size() &&
+                         keep_score[i] < keep_score[static_cast<size_t>(cold)]);
+                    if (better) { cold = static_cast<int>(i); cheapest = loss; }
+                }
+                cold_score = -cheapest;
+            }
+        }
+        if (best >= 0 && best_score >= cold_score) return {best, best_lcp, best_rewind};
         if (stale >= 0) return {stale, 0, false, true};
-        return {cold_slot_pick(residents, active, keep_score), 0, false};
+        return {cold, 0, false};
     }
 
     // Which prefilling slot runs the next chunk (pure; unit-tested): the one with
@@ -780,7 +955,8 @@ public:
     // a long prefill waits while shorter ones keep arriving. That is bounded in
     // practice by the slot count (at most max_slots - 1 others can be ahead of it
     // at once, and each ends within its own few chunks); a stream of short
-    // requests can still delay it by their sum.
+    // requests can still delay it by their sum. The wait is not charged to the
+    // request timeout, so such a delay never cuts it.
     struct PrefillCandidate { int slot_id; size_t remaining; uint64_t order; };
     static int prefill_pick(const std::vector<PrefillCandidate>& c) {
         int best = -1;
@@ -978,7 +1154,11 @@ public:
         int closest_slot = -1;
         size_t closest_matched = 0, closest_checkpoint = 0;
         int max_tokens = 0, generated = 0;
-        long long queue_ms = 0, prefill_ms = 0, total_ms = 0;
+        // total_ms runs from the slot assignment (queue_ms is before it);
+        // prefill_ms ends at the first token, decode_ms is what follows.
+        long long queue_ms = 0, prefill_ms = 0, decode_ms = 0, total_ms = 0;
+        uint32_t drafted_steps = 0, undrafted_steps = 0;
+        uint32_t tokens_drafted = 0, tokens_accepted = 0, multi_slot_passes = 0;
         bool grammar = false;
         // The sampling the request really used (after GGUF defaults).
         float temperature = 0.0f, top_p = 0.95f, min_p = 0.0f;
@@ -1016,7 +1196,13 @@ public:
             ",\"generated\":" + std::to_string(t.generated) +
             ",\"queue_ms\":" + std::to_string(t.queue_ms) +
             ",\"prefill_ms\":" + std::to_string(t.prefill_ms) +
+            ",\"decode_ms\":" + std::to_string(t.decode_ms) +
             ",\"total_ms\":" + std::to_string(t.total_ms) +
+            ",\"drafted_steps\":" + std::to_string(t.drafted_steps) +
+            ",\"undrafted_steps\":" + std::to_string(t.undrafted_steps) +
+            ",\"tokens_drafted\":" + std::to_string(t.tokens_drafted) +
+            ",\"tokens_accepted\":" + std::to_string(t.tokens_accepted) +
+            ",\"multi_slot_passes\":" + std::to_string(t.multi_slot_passes) +
             ",\"grammar\":" + (t.grammar ? "true" : "false") +
             ",\"temperature\":" + trace_float(t.temperature) +
             ",\"top_k\":" + std::to_string(t.top_k) +
@@ -1217,17 +1403,16 @@ public:
                 continue;
             }
 
-            // 3. One prefill chunk (round-robin over the prefilling slots), then
-            //    one batched decode step: a long prefill no longer holds the
-            //    decoding slots for its whole length.
+            // 3. One prefill chunk (shortest remaining first), then the decoding
+            //    slots' turn: a long prefill no longer holds them for its whole
+            //    length. With nothing prefilling, one batched decode step.
             if (!prefilling_ids_.empty()) {
+                const auto chunk_start = config_.awake_clock();
                 prefill_step();
-                // Up to K decode steps after the chunk, fewer when nothing decodes.
-                for (size_t k = 1; k < config_.prefill_decode_steps && !active_slot_ids_.empty() &&
-                                   !stop_requested_; ++k)
-                    decode_step();
+                decode_between_chunks(config_.awake_clock() - chunk_start);
+            } else if (!active_slot_ids_.empty()) {
+                decode_step();
             }
-            if (!active_slot_ids_.empty()) decode_step();
         }
     }
 
@@ -1240,6 +1425,25 @@ public:
     bool is_running() const { return running_; }
 
 private:
+    // The decode steps that follow a prefill chunk which took `chunk_time`: a
+    // fixed count, or (Config::prefill_decode_steps == 0) until decode has had
+    // prefill_decode_share of chunk plus decode time. None when nothing decodes.
+    void decode_between_chunks(std::chrono::nanoseconds chunk_time) {
+        const size_t fixed = config_.prefill_decode_steps;
+        const double share = config_.prefill_decode_share;
+        const auto due = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            chunk_time * (share / (1.0 - share)));
+        const auto start = config_.awake_clock();
+        size_t steps = 0;
+        while (!active_slot_ids_.empty() && !stop_requested_) {
+            decode_step();
+            ++steps;
+            if (fixed ? steps >= fixed
+                      : steps >= kMaxSharedDecodeSteps || config_.awake_clock() - start >= due)
+                break;
+        }
+    }
+
     void assign_requests_to_slots() {
         std::shared_ptr<InferenceRequest> req;
         while (busy_slot_count() < (size_t)config_.max_slots && request_queue_.try_pop(req)) {
@@ -1329,6 +1533,7 @@ private:
         // GreedyDual-Size keep score: the eviction clock plus this slot's
         // rebuild cost, the tokens it holds (see cold_slot_pick).
         slot_keep_score_[slot_id] = eviction_clock_ + slot.context_tokens.size();
+        slot_released_at_[slot_id] = std::chrono::steady_clock::now();
         // Conversational slot (--conversational): snapshot the turn into the
         // conversation log + closer and KEEP the KV live + bound (warm for the
         // next turn) instead of the transparent retain/clear below.
@@ -1354,6 +1559,12 @@ private:
                 keep = static_cast<int>(slot.context_tokens.size());
             slot_resident_tokens_[slot_id].assign(
                 slot.context_tokens.begin(), slot.context_tokens.begin() + keep);
+            // The store's node up to here, the reply included. Only when the KV
+            // ends exactly there (the recurrent state is then that of these
+            // tokens), and never after a failed step.
+            if (conv_store_ && get_cache_pos_ && mat - bos == keep && keep > 0 &&
+                slot.request->finish_reason != "error")
+                conv_save(slot_id, slot_resident_tokens_[slot_id], static_cast<size_t>(keep), /*request_end=*/true);
         } else if (clear_slot_) {
             clear_slot_(slot_id);
             forget_checkpoints(slot_id);
@@ -1408,14 +1619,16 @@ private:
             ? slot_ckpt::newest_with_role(slot_ckpts_[slot_id], slot_ckpt::kPromptEnd) : 0;
     }
 
-    // The end of the system prompt in `tokens` (just past the first stop token at
-    // least system_min tokens in), or 0: none, or the set is off.
-    size_t prompt_system_end(const std::vector<int32_t>& tokens) const {
+    // Where the prompt's structure puts checkpoints (system end, opening end,
+    // last-message start; each 0 = none, or the set is off). Read from the
+    // message-end stop tokens, never from a fixed count.
+    slot_ckpt::Marks prompt_marks(const std::vector<int32_t>& tokens) const {
         const slot_ckpt::Policy pol = checkpoint_policy();
-        if (pol.legacy() || !is_stop_token_) return 0;
+        if (pol.legacy() || !is_stop_token_) return {};
+        std::vector<size_t> stops;
         for (size_t i = 0; i < tokens.size(); ++i)
-            if (is_stop_token_(tokens[i]) && i + 1 >= pol.system_min) return i + 1;
-        return 0;
+            if (is_stop_token_(tokens[i])) stops.push_back(i);
+        return slot_ckpt::marks_from_stops(stops, pol);
     }
 
     // A warm-text prefill of `part` (= the prompt's tokens[done, n)) at
@@ -1423,11 +1636,12 @@ private:
     // conversation re-sends the reply as text, which rarely re-tokenizes to the
     // generated ids, but this prompt — up to its last kCheckpointTail tokens —
     // stays its prefix, so the slot can rewind here. With --slot-checkpoints >= 3
-    // the prefill also saves the end of the system prompt (`system_end`, 0 =
-    // none) and every 16384th token. slot_ckpt::plan_prefill decides which;
+    // the prefill also saves the end of the system prompt, the opening end, the
+    // start of the last message (`marks`, 0 = none) and every 16384th token.
+    // slot_ckpt::plan_prefill decides which;
     // nothing is placed before `done` (the part already in KV).
     int warm_prefill(int slot_id, const std::vector<int32_t>& part, int start_pos,
-                     size_t done, size_t system_end = 0, bool* deferred = nullptr) {
+                     size_t done, const slot_ckpt::Marks& marks = {}, bool* deferred = nullptr) {
         const slot_ckpt::Policy pol = checkpoint_policy();
         auto& ents = slot_ckpts_[slot_id];
         const size_t n = done + part.size();
@@ -1443,7 +1657,8 @@ private:
             }
             return prefill_(slot_id, part, start_pos);
         }
-        slot_ckpt::Plan plan = slot_ckpt::plan_prefill(ents, done, n, system_end, pol);
+        slot_ckpt::Plan plan = slot_ckpt::plan_prefill(ents, done, n, marks.system_end, pol,
+                                                       marks.opening_end, marks.last_msg);
         for (size_t pos : plan.drop) drop_checkpoint_at(slot_id, pos);
         if (interleave) {
             begin_deferred(slot_id, part, start_pos, done, plan.save, &plan);
@@ -1497,7 +1712,177 @@ private:
         Slot& slot = slots_[slot_id];
         slot.pf = std::make_unique<PendingPrefill>();
         slot.pf->job = std::move(job);
+        slot.pf->last_stored = done;
         if (plan) { slot.pf->plan_valid = true; slot.pf->plan = *plan; }
+    }
+
+    // ── Conversation store (--conv-store) ────────────────────────────────────
+    // Save the store's node that ends at `end` of the slot's stream `tokens`;
+    // the slot's state must be exactly that of tokens[0, end). A failure to
+    // copy costs the node, not the request. Two saves are not made, and a
+    // restart restores nothing less for it:
+    //  - end < conv_store_min_gain: a restore needs a chain that reaches that
+    //    far, and a later node on this slot copies these rows again;
+    //  - not a request end, and fewer than conv_store_min_new tokens over the
+    //    chain's last node: the next save covers them (at most that many tokens
+    //    are lost when a request fails before its end).
+    void conv_save(int slot_id, const std::vector<int32_t>& tokens, size_t end, bool request_end) {
+        if (end < config_.conv_store_min_gain) {
+            stats_.conv_skipped_small++;
+            return;
+        }
+        bool exists = false;
+        const size_t begin = conv_store_->parent_end(tokens, end, exists);
+        if (exists || begin >= end) return;
+        if (!request_end && end - begin < config_.conv_store_min_new) {
+            stats_.conv_skipped_small++;
+            return;
+        }
+        try {
+            const auto t0 = std::chrono::steady_clock::now();
+            ConvPieces pieces = conv_capture_(slot_id, begin, end);
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            const double mb = static_cast<double>(pieces.rows.size() + pieces.state.size()) / 1e6;
+            if (conv_store_->save(tokens, begin, end, std::move(pieces.rows), std::move(pieces.state)))
+                std::cout << "[conv-store] SAVE slot=" << slot_id << ": [" << begin << ", " << end
+                          << "), " << mb << " MB, copied in " << ms << " ms" << std::endl;
+        } catch (const std::exception& e) {
+            stats_.conv_capture_errors++;
+            std::cerr << "[conv-store] error: slot " << slot_id << ": node at " << end
+                      << ": expected a copy of the slot, actual: " << e.what() << std::endl;
+        }
+    }
+
+    // Between two steps of a prefill job: save where the checkpoint plan saved,
+    // and about every conv_store_step tokens. A store point adds no cut to the
+    // prefill: it only copies the state between two engine calls.
+    void conv_save_point(int slot_id) {
+        Slot& slot = slots_[slot_id];
+        if (!conv_store_ || !is_warm_text_request(*slot.request)) return;
+        const size_t at = slot.pf->job->resident_tokens();
+        if (at == 0 || at <= slot.pf->last_stored || at > slot.context_tokens.size()) return;
+        const auto& save = slot.pf->plan.save;
+        bool planned = slot.pf->plan_valid && std::find(save.begin(), save.end(), at) != save.end();
+        // A last-message point is a RAM point for the next side request or retry;
+        // a node on disk for it would add a 66 MB state per prompt for nothing.
+        if (planned)
+            for (const slot_ckpt::Entry& e : slot.pf->plan.entries)
+                if (e.pos == at && e.roles == slot_ckpt::kLastMsg) planned = false;
+        if (!planned && at < slot.pf->last_stored + config_.conv_store_step) return;
+        conv_save(slot_id, slot.context_tokens, at, /*request_end=*/false);
+        slot.pf->last_stored = at;
+    }
+
+    void conv_load_failed(int slot_id, const std::string& why) {
+        stats_.conv_load_errors++;
+        std::cerr << "[conv-store] error: slot " << slot_id << ": restore expected a readable node, actual: "
+                  << why << "; dropped, prefilling instead" << std::endl;
+        if (!conv_failed_.hash && !conv_failed_.end) return;
+        conv_store_->drop(conv_failed_);
+        conv_failed_ = {};
+    }
+
+    // Load node `i` of `chain` into the (cleared) slot; the last one brings the
+    // recurrent state. Names the node in conv_failed_ before anything can throw.
+    void conv_load_node(int slot_id, const std::vector<session::ConvStore::Node>& chain, size_t i,
+                        const std::vector<int32_t>& prompt) {
+        const session::ConvStore::Node& node = chain[i];
+        const bool last = i + 1 == chain.size();
+        conv_failed_ = node.key;
+        const session::ConvStore::Loaded data = conv_store_->load(node, /*want_state=*/last);
+        // The stored ids are compared: a hash collision must not restore.
+        if (node.key.end > prompt.size() ||
+            !std::equal(data.tokens.begin(), data.tokens.end(),
+                        prompt.begin() + static_cast<long>(node.begin)))
+            throw session::ConvStoreError("conv store: node [" + std::to_string(node.begin) + ", " +
+                std::to_string(node.key.end) + "): token ids expected to be the prompt's, actual differ");
+        conv_load_(slot_id, node.begin, data.tokens, data.rows, last ? &data.state : nullptr);
+        conv_failed_ = {};
+    }
+
+    void conv_restored(int slot_id, const std::vector<session::ConvStore::Node>& chain, size_t offered,
+                       double ms) {
+        uint64_t bytes = 0;
+        for (const auto& n : chain) bytes += n.bytes;
+        stats_.conv_restores++;
+        stats_.conv_restored_tokens += chain.back().key.end;
+        std::cout << "[conv-store] RESTORE slot=" << slot_id << ": " << chain.back().key.end
+                  << " tokens from " << chain.size() << " nodes, " << bytes / 1e6 << " MB in " << ms
+                  << " ms (memory offered " << offered << ")" << std::endl;
+    }
+
+    // The interleaved restore: one node per step, then the prompt's suffix as an
+    // ordinary warm prefill job.
+    class RestoreJob final : public PrefillJob {
+    public:
+        RestoreJob(InferenceServer* server, int slot_id, std::vector<session::ConvStore::Node> chain,
+                   std::vector<int32_t> prompt, size_t offered)
+            : server_(server), store_(server->conv_store_), slot_(slot_id), chain_(std::move(chain)),
+              prompt_(std::move(prompt)), offered_(offered) {}
+        ~RestoreJob() override { unpin(); }
+
+        bool step() override {
+            if (suffix_) return suffix_->step();
+            const auto t0 = std::chrono::steady_clock::now();
+            server_->conv_load_node(slot_, chain_, next_, prompt_);
+            ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (++next_ == chain_.size()) {
+                server_->conv_restored(slot_, chain_, offered_, ms_);
+                unpin();
+                suffix_ = server_->conv_start_suffix(slot_, chain_.back().key.end, prompt_);
+            }
+            return false;
+        }
+        int first_token() const override { return suffix_ ? suffix_->first_token() : -1; }
+        std::vector<size_t> saved_at() const override {
+            return suffix_ ? suffix_->saved_at() : std::vector<size_t>{};
+        }
+        size_t remaining_tokens() const override {
+            return suffix_ ? suffix_->remaining_tokens() : prompt_.size() - chain_.back().key.end;
+        }
+        // Nothing is keepable while rows are still being loaded.
+        size_t resident_tokens() const override { return suffix_ ? suffix_->resident_tokens() : 0; }
+
+    private:
+        void unpin() {
+            if (pinned_) store_->unpin(chain_);
+            pinned_ = false;
+        }
+        InferenceServer* server_;
+        std::shared_ptr<session::ConvStore> store_;
+        int slot_;
+        std::vector<session::ConvStore::Node> chain_;
+        std::vector<int32_t> prompt_;
+        size_t offered_;
+        size_t next_ = 0;
+        double ms_ = 0.0;
+        bool pinned_ = true;
+        std::unique_ptr<PrefillJob> suffix_;
+    };
+
+    // The slot now holds tokens[0, at) from disk: from here it is a warm hit of
+    // `at` tokens (reuse-boundary checkpoint, checkpoint plan, suffix job).
+    std::unique_ptr<PrefillJob> conv_start_suffix(int slot_id, size_t at,
+                                                  const std::vector<int32_t>& prompt) {
+        const int pos = get_cache_pos_(slot_id);
+        kv_bos_count_ = pos - static_cast<int>(at);
+        const std::vector<int32_t> suffix(prompt.begin() + static_cast<long>(at), prompt.end());
+        note_reuse_boundary(slot_id, at);
+        const slot_ckpt::Marks marks = prompt_marks(prompt);
+        slot_ckpt::Plan plan = slot_ckpt::plan_prefill(slot_ckpts_[slot_id], at, prompt.size(),
+                                                       marks.system_end, checkpoint_policy(),
+                                                       marks.opening_end, marks.last_msg);
+        for (size_t p : plan.drop) drop_checkpoint_at(slot_id, p);
+        std::unique_ptr<PrefillJob> job = prefill_begin_(slot_id, suffix, pos, at, plan.save);
+        if (!job)
+            throw std::runtime_error("slot " + std::to_string(slot_id) +
+                ": prefill_begin expected a job, actual: null (server wiring error)");
+        Slot& slot = slots_[slot_id];
+        slot.pf->plan_valid = true;
+        slot.pf->plan = std::move(plan);
+        slot.pf->last_stored = at;
+        return job;
     }
 
     // Remove `role` from every entry of the slot; an entry left with no role is
@@ -1837,6 +2222,7 @@ private:
 
         req->trace.route = "conversational";
         req->trace.reused = tokens.size() - prefill_tokens.size();
+        charge(*req, req->started_awake);
         activate_slot(slot_id, req, std::move(tokens), first_token);
     }
 
@@ -1857,9 +2243,57 @@ private:
         refresh_active_stat();
     }
 
-    // Release a slot whose prefill ended without a first token (cancelled, timed
-    // out, failed): its KV is half-written and its checkpoints describe a stream
-    // that is gone, so it is cleared like a failed prefill's.
+    // End a cancelled or timed-out prefill. A warm-text request keeps what its
+    // finished steps fed: the slot becomes an idle warm slot holding that part
+    // of the prompt and the checkpoints saved inside it, so a resend prefills
+    // only the rest. Everything else (cache off, or nothing fed) is cleared.
+    void end_prefill_early(int slot_id) {
+        Slot& slot = slots_[slot_id];
+        const size_t have = keepable_prefill_tokens(slot_id);
+        if (have == 0) {
+            abort_prefill(slot_id);
+            return;
+        }
+        if (slot.pf->plan_valid) commit_plan(slot_id, slot.pf->plan, slot.pf->job->saved_at());
+        for (size_t pos : slot_ckpt::trim_above(slot_ckpts_[slot_id], have))
+            drop_checkpoint_at(slot_id, pos);
+        slot_resident_tokens_[slot_id].assign(
+            slot.context_tokens.begin(), slot.context_tokens.begin() + static_cast<long>(have));
+        if (conv_store_) conv_save(slot_id, slot_resident_tokens_[slot_id], have, /*request_end=*/true);
+        slot_keep_score_[slot_id] = eviction_clock_ + have;   // as release_slot_kv
+        slot_released_at_[slot_id] = std::chrono::steady_clock::now();
+        std::cout << "[chat-cache] KEPT slot=" << slot_id << ": " << have << " of "
+                  << slot.context_tokens.size() << " prompt tokens after a "
+                  << slot.request->finish_reason << " prefill" << std::endl;
+        prefilling_ids_.erase(slot_id);
+        slot.reset();
+        refresh_active_stat();
+    }
+
+    // How many prompt tokens a stopped prefill may leave resident; 0 = none,
+    // clear the slot.
+    size_t keepable_prefill_tokens(int slot_id) {
+        const Slot& slot = slots_[slot_id];
+        if (!is_warm_text_request(*slot.request) || !get_cache_pos_) return 0;
+        const size_t have = slot.pf->job->resident_tokens();
+        if (have == 0 || have > slot.context_tokens.size()) return 0;
+        // The warm path appends at get_cache_pos == bos + resident: check it
+        // here, a slot off by one would corrupt the next reply.
+        const int pos = get_cache_pos_(slot_id);
+        const int bos = kv_bos_count_ >= 0 ? kv_bos_count_
+                                           : (slot.pf->observe_bos ? pos - static_cast<int>(have) : 0);
+        if (bos < 0 || bos > 1 || pos != bos + static_cast<int>(have)) {
+            std::cerr << "[chat-cache] error: slot " << slot_id
+                      << ": kept prefill: KV position expected " << std::max(bos, 0) + static_cast<int>(have)
+                      << ", actual " << pos << "; slot cleared" << std::endl;
+            return 0;
+        }
+        kv_bos_count_ = bos;
+        return have;
+    }
+
+    // Release a slot whose prefill FAILED: the engine stopped mid-compute, so
+    // nothing in it can be trusted. Also the path for a stop that keeps nothing.
     void abort_prefill(int slot_id) {
         if (clear_slot_) clear_slot_(slot_id);
         slot_resident_tokens_[slot_id].clear();
@@ -1881,13 +2315,13 @@ private:
                 log_slot_end(slot, "cancelled-prefill");
                 slot.request->token_queue->finish();
                 stats_.requests_cancelled++;
-                abort_prefill(id);
+                end_prefill_early(id);
             } else if (request_timed_out(*slot.request)) {
                 slot.request->finish_reason = "timeout";
                 log_slot_end(slot, "timeout-prefill");
                 slot.request->token_queue->finish();
                 stats_.requests_timed_out++;
-                abort_prefill(id);
+                end_prefill_early(id);
             }
         }
         if (prefilling_ids_.empty()) return;
@@ -1897,10 +2331,23 @@ private:
         const int id = prefill_pick(cands);
         Slot& slot = slots_[id];
         bool done = false;
+        const auto chunk_start = config_.awake_clock();
         try {
             done = slot.pf->job->step();
             slot.pf->chunks++;
+            if (!done) conv_save_point(id);
+            charge(*slot.request, chunk_start);
+        } catch (const session::ConvStoreError& e) {
+            // A damaged node: drop it and its descendants, and serve the request
+            // again without it.
+            charge(*slot.request, chunk_start);
+            std::shared_ptr<InferenceRequest> req = slot.request;
+            conv_load_failed(id, e.what());
+            abort_prefill(id);
+            assign_to_slot(std::move(req));
+            return;
         } catch (const std::exception& e) {
+            charge(*slot.request, chunk_start);
             slot.request->error_message = e.what();
             slot.request->finish_reason = "error";
             log_slot_end(slot, "prefill-error");
@@ -1961,9 +2408,13 @@ private:
                 ckpt_sets[i] = slot_ckpt::restorable_positions(slot_ckpts_[i], ckpt_policy);
                 prompt_ends[i] = prompt_end_len(i);
             }
+            std::vector<double> idle_s(slots_.size());
+            const auto now = std::chrono::steady_clock::now();
+            for (size_t i = 0; i < slots_.size(); ++i)
+                idle_s[i] = std::chrono::duration<double>(now - slot_released_at_[i]).count();
             const WarmPick pick = warm_prefix_pick_set(
                 slot_resident_tokens_, slot_active_flags(), warm_tokens,
-                ckpt_sets, prompt_ends, slot_keep_score_);
+                ckpt_sets, prompt_ends, slot_keep_score_, idle_s);
             slot_id = pick.slot_id;
             warm_lcp = pick.lcp;
             warm_rewind = pick.rewind;
@@ -1982,6 +2433,19 @@ private:
         }
         if (slot_id < 0)
             return fail_request(req, "internal error: no free slot available");
+
+        // Conversation store: a chain on disk that reaches well past what the
+        // slots in memory offer replaces the warm hit, the rewind or the fork.
+        std::vector<session::ConvStore::Node> chain;
+        const size_t offered = fork.src >= 0 ? fork.at : warm_lcp;
+        if (warm_text && conv_store_ && get_cache_pos_ && checkpointed_prefill_ &&
+            !(config_.max_context > 0 && static_cast<int>(warm_tokens.size()) >= config_.max_context)) {
+            chain = conv_store_->lookup(warm_tokens);
+            if (!chain.empty() && chain.back().key.end < offered + config_.conv_store_min_gain) {
+                conv_store_->unpin(chain);
+                chain.clear();
+            }
+        }
         if (config_.chat_prefix_cache && warm_lcp == 0 && !warm_superseded)
             note_cold_eviction(slot_id);
 
@@ -2063,7 +2527,51 @@ private:
                     ": prompt too large; expected: <= " + std::to_string(config_.max_context - 1) +
                     " tokens, actual: " + std::to_string(req->prompt_tokens));  // slot not consumed
             }
-            if (fork.src >= 0) {
+            if (!chain.empty()) {
+                // ── Restore from the conversation store into this slot.
+                clear_retained_if_any(slot_id);
+                const size_t at = chain.back().key.end;
+                req->trace.route = "disk-restore";
+                req->trace.reused = at;
+                try {
+                    if (clear_slot_) clear_slot_(slot_id);
+                    if (interleave_active()) {
+                        Slot& slot = slots_[slot_id];
+                        slot.request = req;   // cancel, timeout and errors find it
+                        slot.pf = std::make_unique<PendingPrefill>();
+                        slot.pf->last_stored = at;
+                        slot.pf->job = std::make_unique<RestoreJob>(this, slot_id, std::move(chain),
+                                                                    tokens, offered);
+                        deferred = true;
+                    } else {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        try {
+                            for (size_t i = 0; i < chain.size(); ++i)
+                                conv_load_node(slot_id, chain, i, tokens);
+                        } catch (...) {
+                            conv_store_->unpin(chain);
+                            throw;
+                        }
+                        conv_restored(slot_id, chain, offered, std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0).count());
+                        conv_store_->unpin(chain);
+                        const int pos = get_cache_pos_(slot_id);
+                        kv_bos_count_ = pos - static_cast<int>(at);
+                        const std::vector<int32_t> suffix(tokens.begin() + static_cast<long>(at), tokens.end());
+                        note_reuse_boundary(slot_id, at);
+                        first_token = warm_prefill(slot_id, suffix, pos, at, prompt_marks(tokens), &deferred);
+                    }
+                } catch (const session::ConvStoreError& e) {
+                    conv_load_failed(slot_id, e.what());
+                    if (clear_slot_) clear_slot_(slot_id);
+                    forget_checkpoints(slot_id);
+                    return assign_to_slot(std::move(req));
+                } catch (const std::exception& e) {
+                    if (clear_slot_) clear_slot_(slot_id);
+                    forget_checkpoints(slot_id);
+                    return fail_request(req, e.what());
+                }
+            } else if (fork.src >= 0) {
                 // ── Slot fork: the closest prefix is in a slot that is still
                 // decoding. Copy its state up to fork.at into this free slot,
                 // prefill the rest. The source is not touched.
@@ -2076,7 +2584,7 @@ private:
                         tokens.begin() + static_cast<long>(fork.at), tokens.end());
                     note_reuse_boundary(slot_id, fork.at);
                     first_token = warm_prefill(slot_id, suffix, pos, fork.at,
-                                               prompt_system_end(tokens), &deferred);
+                                               prompt_marks(tokens), &deferred);
                     std::cout << "[chat-cache] FORK slot=" << slot_id << " from slot="
                               << fork.src << " at pos=" << fork.at << ", prefilled "
                               << suffix.size() << " suffix (matched " << fork.matched
@@ -2126,7 +2634,7 @@ private:
                     tokens.begin() + static_cast<long>(warm_lcp), tokens.end());
                 note_reuse_boundary(slot_id, warm_lcp);
                 first_token = warm_prefill(slot_id, suffix, pos, warm_lcp,
-                                           prompt_system_end(tokens), &deferred);
+                                           prompt_marks(tokens), &deferred);
                 req->trace.route = warm_rewind ? "warm-rewind" : "warm-hit";
                 req->trace.reused = warm_lcp;
                 std::cout << "[chat-cache] HIT slot=" << slot_id << ": reused "
@@ -2138,7 +2646,7 @@ private:
             } else {
                 clear_retained_if_any(slot_id);  // drop stale KV; prefill at 0
                 first_token = warm_prefill(slot_id, tokens, /*start_pos=*/0, 0,
-                                           prompt_system_end(tokens), &deferred);
+                                           prompt_marks(tokens), &deferred);
                 // Observe the model's leading-BOS count once: after a pos-0
                 // prefill of N tokens the KV is at bos + N (the callback prepends
                 // BOS for Gemma -it). Needed to retain exactly the materialized KV.
@@ -2213,6 +2721,7 @@ private:
             }
         }
 
+        charge(*req, req->started_awake);   // placement, and a monolithic prefill
         if (deferred) {
             park_prefilling(slot_id, std::move(req), std::move(tokens),
                             /*observe_bos=*/warm_text && fork.src < 0 && warm_lcp == 0);
@@ -2291,23 +2800,33 @@ private:
         else stats_.requests_completed++;
     }
 
-    // The request timeout, on the awake clock (see Config::awake_clock).
+    // Charge a request for the scheduler step that began at `since`.
+    void charge(InferenceRequest& req, std::chrono::nanoseconds since) const {
+        req.charged += config_.awake_clock() - since;
+    }
+
+    // The request timeout, over charged time (see Config::request_timeout).
     bool request_timed_out(const InferenceRequest& req) const {
-        return config_.awake_clock() - req.started_awake > config_.request_timeout;
+        return req.charged > config_.request_timeout;
     }
 
     // DEBUG: one line at every generation-end boundary, naming the reason and
-    // the numbers that tell them apart — awake≈timeout ⇒ timed out (elapsed
-    // is wall time and runs past awake by however long the machine slept);
+    // the numbers that tell them apart — charged≈timeout ⇒ timed out (awake is
+    // the time on a slot and runs past charged by the time spent waiting on
+    // other slots; elapsed is wall time and runs past awake by however long the
+    // machine slept);
     // gen==max_tokens ⇒ length; reason="stop" mid-sentence ⇒ an EOS/stop-seq
     // hit. If the server dies WITHOUT printing this first, the decode path threw.
     void log_slot_end(const Slot& slot, const char* where) {
         const auto& req = *slot.request;
         const double elapsed_s = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - req.started_at).count();
-        // The timeout's own measure: elapsed minus any time the machine slept.
+        // elapsed minus any time the machine slept.
         const double awake_s = std::chrono::duration<double>(
             config_.awake_clock() - req.started_awake).count();
+        // The timeout's own measure.
+        const double charged_s =
+            std::chrono::duration<double>(req.charged).count();
         std::cout << "[server-stop] slot=" << slot.slot_id
                   << " reason=" << req.finish_reason
                   << " where=" << where
@@ -2315,6 +2834,7 @@ private:
                   << " max_tokens=" << req.max_tokens
                   << " elapsed=" << elapsed_s << "s"
                   << " awake=" << awake_s << "s"
+                  << " charged=" << charged_s << "s"
                   << " timeout=" << config_.request_timeout.count() << "s"
                   << std::endl;
         write_token_log(slot);
@@ -2368,6 +2888,12 @@ private:
         // large negative number.
         const bool prefilled = req->trace.prefilled_at.time_since_epoch().count() != 0;
         t.prefill_ms = (started && prefilled) ? ms(req->trace.prefilled_at - req->started_at) : 0;
+        t.decode_ms = prefilled ? ms(now - req->trace.prefilled_at) : 0;
+        t.drafted_steps = req->trace.drafted_steps;
+        t.undrafted_steps = req->trace.undrafted_steps;
+        t.tokens_drafted = req->trace.tokens_drafted;
+        t.tokens_accepted = req->trace.tokens_accepted;
+        t.multi_slot_passes = req->trace.multi_slot_passes;
         t.grammar = !req->grammar.empty();
         t.temperature = req->temperature;
         t.top_k = req->top_k;
@@ -2463,6 +2989,9 @@ private:
             }
         }
 
+        if (copy_speculate_ && active_slot_ids_.size() > 1 && copy_speculate_batch_step()) return;
+        if (copy_speculate_ && copy_speculate_step()) return;
+
         // Gather tokens from all active slots
         std::vector<int32_t> batch_tokens;
         std::vector<int> batch_slot_ids;
@@ -2485,12 +3014,16 @@ private:
         // That is deliberate and honest: every client gets a clear error until the
         // process is restarted, instead of one wrong answer followed by more.
         std::vector<int> next_tokens;
+        // Every slot of the batch takes part in the step and is charged all of
+        // it (not 1/n): a request's budget does not grow with its neighbours.
+        const auto step_start = config_.awake_clock();
         try {
             next_tokens = batched_decode_(batch_tokens, batch_slot_ids);
         } catch (const std::exception& e) {
             for (int slot_id : batch_slot_ids) {
                 auto& slot = slots_[slot_id];
                 if (slot.request) {
+                    charge(*slot.request, step_start);
                     slot.request->error_message = e.what();
                     slot.request->finish_reason = "error";
                     log_slot_end(slot, "decode-error");
@@ -2504,6 +3037,12 @@ private:
             }
             refresh_active_stat();
             return;
+        }
+
+        const auto step_time = config_.awake_clock() - step_start;
+        for (int slot_id : batch_slot_ids) {
+            slots_[slot_id].request->charged += step_time;
+            slots_[slot_id].request->trace.undrafted_steps++;
         }
 
         // Process results
@@ -2569,6 +3108,149 @@ private:
         spec_fallback_logged_ = true;
     }
 
+    void count_copy_pass(int slot_id, bool shared) {
+        auto& t = slots_[slot_id].request->trace;
+        const DraftCount c = draft_count_ ? draft_count_(slot_id) : DraftCount{};
+        if (c.drafted > 0) t.drafted_steps++;
+        else t.undrafted_steps++;
+        t.tokens_drafted += c.drafted;
+        t.tokens_accepted += c.accepted;
+        if (shared) t.multi_slot_passes++;
+    }
+
+    // Copy speculation's step, when exactly one eligible slot is decoding.
+    // False => nothing was done and the batched path takes this step (also for
+    // a cancelled or timed-out request, so it ends there like any other).
+    bool copy_speculate_step() {
+        if (active_slot_ids_.size() != 1) {
+            if (!copy_speculate_batch_)
+                log_speculative_fallback(std::to_string(active_slot_ids_.size()) +
+                                         " active slots (>1) — one pass per step verifies one slot's draft");
+            else if (active_slot_ids_.size() > copy_batch_max_slots_)
+                log_speculative_fallback(std::to_string(active_slot_ids_.size()) +
+                                         " active slots, one pass takes " + std::to_string(copy_batch_max_slots_));
+            return false;
+        }
+        const int slot_id = *active_slot_ids_.begin();
+        if (speculative_eligible_ && !speculative_eligible_(slot_id)) {
+            log_speculative_fallback("grammar or banned tokens on slot " + std::to_string(slot_id));
+            return false;
+        }
+        spec_fallback_logged_ = false;
+        Slot& slot = slots_[slot_id];
+        if (slot.request->cancelled || request_timed_out(*slot.request)) return false;
+
+        const std::vector<int32_t> prompt_tokens(
+            slot.context_tokens.begin(), slot.context_tokens.begin() + slot.request->prompt_tokens);
+        const std::vector<int32_t> generated_tokens(
+            slot.context_tokens.begin() + slot.request->prompt_tokens, slot.context_tokens.end());
+        bool ended = false;
+        auto emit = [&](int32_t tok) {
+            slot.tokens_generated++;
+            ended = deliver_token(slot, tok);
+            return !ended;
+        };
+        auto teardown = [this, slot_id]() {
+            release_slot_kv(slot_id);
+            slots_[slot_id].reset();
+            active_slot_ids_.erase(slot_id);
+            refresh_active_stat();
+        };
+        const auto step_start = config_.awake_clock();
+        try {
+            const bool stepped = copy_speculate_(slot_id, prompt_tokens, generated_tokens, emit);
+            charge(*slot.request, step_start);
+            if (!stepped) return false;
+            count_copy_pass(slot_id, /*shared=*/false);
+        } catch (const std::exception& e) {
+            charge(*slot.request, step_start);
+            // Same fail-loud contract as the batched path's compute failure.
+            slot.request->error_message = e.what();
+            slot.request->finish_reason = "error";
+            log_slot_end(slot, "decode-error");
+            slot.request->token_queue->finish();
+            stats_.requests_failed++;
+            teardown();
+            return true;
+        }
+        if (ended) {
+            log_slot_end(slot, "deliver-speculative");
+            slot.request->token_queue->finish();
+            count_delivered_end(*slot.request);
+            teardown();
+        }
+        return true;
+    }
+
+    // Copy speculation's step for every decoding slot at once. False => nothing
+    // was done (too many slots, a cancelled or timed-out one, or no draft worth
+    // verifying) and the batched path takes the step.
+    bool copy_speculate_batch_step() {
+        if (!copy_speculate_batch_ || active_slot_ids_.size() < 2 ||
+            active_slot_ids_.size() > copy_batch_max_slots_)
+            return false;
+        const std::vector<int> ids(active_slot_ids_.begin(), active_slot_ids_.end());
+        for (int id : ids)
+            if (slots_[id].request->cancelled || request_timed_out(*slots_[id].request)) return false;
+
+        std::vector<char> ended(ids.size(), 0);
+        std::vector<CopySlot> batch(ids.size());
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const int id = ids[i];
+            Slot& slot = slots_[id];
+            const auto split = slot.context_tokens.begin() + slot.request->prompt_tokens;
+            batch[i].slot_id = id;
+            batch[i].prompt_tokens.assign(slot.context_tokens.begin(), split);
+            batch[i].generated_tokens.assign(split, slot.context_tokens.end());
+            batch[i].draft = !speculative_eligible_ || speculative_eligible_(id);
+            batch[i].emit = [this, id, i, &ended](int32_t tok) {
+                Slot& s = slots_[id];
+                s.tokens_generated++;
+                ended[i] = deliver_token(s, tok);
+                return !ended[i];
+            };
+        }
+        auto teardown = [this](int id) {
+            release_slot_kv(id);
+            slots_[id].reset();
+            active_slot_ids_.erase(id);
+            refresh_active_stat();
+        };
+        // As the batched step: every slot takes part and is charged all of it.
+        const auto step_start = config_.awake_clock();
+        try {
+            if (!copy_speculate_batch_(batch)) return false;
+        } catch (const std::exception& e) {
+            // The pass computes for every slot at once: all of them fail.
+            for (int id : ids) {
+                Slot& slot = slots_[id];
+                charge(*slot.request, step_start);
+                slot.request->error_message = e.what();
+                slot.request->finish_reason = "error";
+                log_slot_end(slot, "decode-error");
+                slot.request->token_queue->finish();
+                stats_.requests_failed++;
+                teardown(id);
+            }
+            return true;
+        }
+        spec_fallback_logged_ = false;
+        const auto step_time = config_.awake_clock() - step_start;
+        for (int id : ids) {
+            slots_[id].request->charged += step_time;
+            count_copy_pass(id, /*shared=*/true);
+        }
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (!ended[i]) continue;
+            Slot& slot = slots_[ids[i]];
+            log_slot_end(slot, "deliver-speculative");
+            slot.request->token_queue->finish();
+            count_delivered_end(*slot.request);
+            teardown(ids[i]);
+        }
+        return true;
+    }
+
     // One speculative decode step for the single active slot (decode_step()
     // has already confirmed eligibility). Delivers 0..K+1 tokens through the
     // same deliver_token() every other path uses, so termination (stop token,
@@ -2612,10 +3294,13 @@ private:
             slot.context_tokens.end());
 
         SpeculativeStepResult result;
+        const auto step_start = config_.awake_clock();
         try {
             result = speculative_decode_(slot_id, slot.last_token,
                                          prompt_tokens, generated_tokens);
+            charge(*slot.request, step_start);
         } catch (const std::exception& e) {
+            charge(*slot.request, step_start);
             // Same fail-loud contract as the batched path's compute failure:
             // this slot's request gets a named error, the slot is released.
             slot.request->error_message = e.what();
@@ -2702,8 +3387,16 @@ private:
     PrefillBeginFunc prefill_begin_;      // optional: resumable text prefill (interleave)
     std::set<int> prefilling_ids_;        // slots whose prefill job is in flight
     uint64_t prefill_order_ = 0;          // next PendingPrefill::order
+    std::shared_ptr<session::ConvStore> conv_store_;   // --conv-store; null = off
+    ConvCaptureFunc conv_capture_;
+    ConvLoadFunc conv_load_;
+    session::ConvStore::Key conv_failed_;              // the node a failing load was on
     IsStopTokenFunc is_stop_token_;
     SpeculativeDecodeFunc speculative_decode_;      // optional; --speculative
+    CopySpeculateFunc copy_speculate_;              // optional; --speculative suffix on Qwen4
+    CopySpeculateBatchFunc copy_speculate_batch_;   // optional; several slots, one pass
+    DraftCountFunc draft_count_;                    // optional; the trace's per-request counts
+    size_t copy_batch_max_slots_ = 0;
     SpeculativeEligibleFunc speculative_eligible_;  // optional; false => grammar active
     // Edge-triggered latch for log_speculative_fallback: true once the
     // operator has been told about the CURRENT fallback stretch, reset the
@@ -2721,6 +3414,9 @@ private:
     // its last release_slot_kv): which idle warm slot a cold request evicts —
     // the lowest (cold_slot_pick). The clock rises to each evicted score.
     std::vector<uint64_t> slot_keep_score_;
+    // When each slot was last released (its idleness weighs how likely its
+    // stream is to return; see warm_prefix_pick_set).
+    std::vector<std::chrono::steady_clock::time_point> slot_released_at_;
     uint64_t eviction_clock_ = 0;
     // Per slot: the recurrent-state checkpoints saved for it (positions and
     // roles; the states live in the integration, keyed by the same positions).

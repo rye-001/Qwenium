@@ -6,6 +6,7 @@ add_library(sampling STATIC
     token_trie.cpp
     sampling_snapshot.cpp
     suffix_decoding.cpp
+    suffix_path_draft.cpp
 )
 
 target_include_directories(sampling PUBLIC

@@ -1,5 +1,7 @@
 #include "tool_request.h"
 
+#include "reply_end.h"
+
 #include <atomic>
 #include <cstdio>
 #include <random>
@@ -188,6 +190,10 @@ ToolRequest parse_tool_request(const std::string& request_body) {
     // makes anyway is a 502.
     if (history_only) out.choice = ToolChoice::None;
     chat.declare_tools = out.choice != ToolChoice::None;
+    // Under auto a call to a tool the request did not declare is passed to the
+    // client (it may have deferred that tool); required / named are held to the
+    // grammar's names, and none takes no call.
+    chat.allow_undeclared_calls = out.choice == ToolChoice::Auto;
     if (present(body, "parallel_tool_calls") && body["parallel_tool_calls"] != true)
         refuse("parallel_tool_calls", "true or absent (false is not enforced in v1)",
                describe(body["parallel_tool_calls"]));
@@ -327,12 +333,27 @@ json tool_call_json(const qinf::tools::ParsedCall& call, const std::string& id) 
             {"function", {{"name", call.name}, {"arguments", call.arguments.dump()}}}};
 }
 
+static std::atomic<uint64_t> g_undeclared_calls{0};
+
+void note_undeclared_calls(const qinf::tools::ParsedReply& reply, const ToolRequest& req) {
+    for (const auto& c : reply.calls) {
+        if (!c.undeclared) continue;
+        std::string names;
+        for (const auto& t : req.chat.tools) names += (names.empty() ? "" : ", ") + t["function"]["name"].get<std::string>();
+        ++g_undeclared_calls;
+        std::fprintf(stderr, "[tool-call] warning: call to \"%s\", not among the request's tools (%s); passed through\n",
+                     c.name.c_str(), names.c_str());
+    }
+}
+
+uint64_t undeclared_call_count() { return g_undeclared_calls.load(); }
+
 std::string tool_choice_violation(const qinf::tools::ParsedReply& reply, const ToolRequest& req,
                                   const std::string& finish_reason) {
     if ((req.choice == ToolChoice::Required || req.choice == ToolChoice::Named) && reply.calls.empty())
         return std::string("tool_calls: expected a call (tool_choice is ") +
                (req.choice == ToolChoice::Named ? "\"" + req.named + "\"" : "\"required\"") +
-               "), actual: none" + (finish_reason == "length" ? " (the reply hit max_tokens)" : "");
+               "), actual: none" + cut_reply_note(finish_reason);
     if (req.choice == ToolChoice::Named && reply.calls[0].name != req.named)
         return "tool_calls[0].name: expected \"" + req.named + "\", actual: \"" + reply.calls[0].name + "\"";
     if (req.choice == ToolChoice::None && !reply.calls.empty())

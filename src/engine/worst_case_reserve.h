@@ -25,6 +25,22 @@
 
 namespace qinf::engine {
 
+// Part (1) alone: reserve `sched` for `max_slots` slots decoding at depth
+// `max_ctx_per_slot - 1`, and leave every slot empty. For a scheduler that only
+// ever runs decode graphs (DecodeGraphCache's dedicated one), where reserving a
+// 2048-token prefill would hold a buffer it never uses. A failed reserve prints
+// a WARNING and does not throw.
+void reserve_worst_decode(ForwardPassBase& fp, ggml_backend_sched_t sched,
+                          int max_slots, int max_ctx_per_slot);
+
+// reserve_worst_decode, then the same reserve at a sweep of depths just below the
+// maximum (aligned and staggered across slots), so the allocator's buffer ends at
+// the largest plan any decode graph needs and never reallocates on a later one.
+// For DecodeGraphCache's dedicated scheduler, whose graph shape changes every few
+// tokens (Qwen4) and so replans — and, without this, reallocates — on every miss.
+void reserve_decode_headroom(ForwardPassBase& fp, ggml_backend_sched_t sched,
+                             int max_slots, int max_ctx_per_slot);
+
 // Reserve for `max_slots` slots decoding at depth `max_ctx_per_slot - 1`, and for
 // a prefill of min(max_ctx_per_slot, 2048) tokens. Every slot is cleared before
 // return. A failed reserve prints a WARNING (as both servers always did) and

@@ -343,7 +343,7 @@ for (size_t i = 0; i < raw_vocab.size(); ++i) {
             if (!forward_pass->supports_persistent_decode()) {
                 std::cerr << "--persistent-graph: architecture '"
                           << model.get_metadata().architecture << "' is not "
-                          << "persistent-capable (supported: qwen2/qwen3/qwen35/qwen36/gemma1/gemma2/gemma3/gemma4)\n";
+                          << "persistent-capable (supported: qwen35/qwen36/qwen4exp/gemma3)\n";
                 return 1;
             }
             enable_persistent_decode(forward_pass.get());

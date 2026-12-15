@@ -1,10 +1,18 @@
+// This harness checks with assert(), so it must stay on in Release builds.
+#undef NDEBUG
 #include <iostream>
 #include <vector>
 #include <cassert>
 #include <cstring>
 
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <random>
+
 #include "prompt_lookup.h"
 #include "speculative.h"
+#include "sampling.h"
 
 using namespace qinf;
 
@@ -411,6 +419,325 @@ void test_speculative_stats() {
 // Main
 // ============================================================================
 
+// ============================================================================
+// copy_step (single pass, verify/commit). A toy first-order Markov model: the
+// logits after a stream are a function of its last token only, so "state" is the
+// list of fed tokens and the exact next-token law is known.
+// ============================================================================
+
+static constexpr int kV = 4;
+static const float kP[kV][kV] = {
+    {0.60f, 0.25f, 0.10f, 0.05f},
+    {0.10f, 0.55f, 0.30f, 0.05f},
+    {0.05f, 0.10f, 0.45f, 0.40f},
+    {0.70f, 0.10f, 0.10f, 0.10f},
+};
+
+static std::vector<float> toy_row(int32_t last) {
+    std::vector<float> r(kV);
+    for (int i = 0; i < kV; ++i) r[i] = std::log(kP[last][i]);
+    return r;
+}
+
+// Proposes a random draft of random length, good or bad.
+struct RandomDraft : IDraftSource {
+    std::mt19937 rng{7};
+    std::vector<int32_t> propose(const DraftContext&) override {
+        std::vector<int32_t> d(rng() % 6);
+        for (int32_t& t : d) t = static_cast<int32_t>(rng() % kV);
+        return d;
+    }
+    bool needs_hidden_state() const override { return false; }
+};
+
+struct ToyRun {
+    std::vector<int32_t> out;    // every emitted token, the first one included
+    std::vector<int32_t> fed;    // what the model has ingested
+    int draft_steps = 0;
+};
+
+static ToyRun toy_generate(Sampler& sampler, int n, bool copy) {
+    ToyRun r;
+    SpeculativeDecoder dec(std::make_unique<RandomDraft>(), kV);
+    r.out = {0};
+    auto emit = [&](int32_t t) { r.out.push_back(t); return (int)r.out.size() <= n; };
+    auto sample = [&](const std::vector<float>& row) {
+        std::vector<float> l = row;
+        return (int32_t)sampler.sample(l, {}, {});
+    };
+    std::vector<int32_t> prompt;
+    while ((int)r.out.size() <= n) {
+        std::vector<int32_t> pending;
+        auto verify = [&](const std::vector<int32_t>& toks) {
+            pending = toks;
+            std::vector<float> logits;
+            for (int32_t t : toks) { auto row = toy_row(t); logits.insert(logits.end(), row.begin(), row.end()); }
+            return logits;
+        };
+        auto commit = [&](uint32_t keep) {
+            assert(keep >= 1 && keep <= pending.size());
+            r.fed.insert(r.fed.end(), pending.begin(), pending.begin() + keep);
+        };
+        if (copy && dec.copy_step(prompt, r.out, 16, verify, commit, sample, emit)) { r.draft_steps++; continue; }
+        const int32_t last = r.out.back();
+        r.fed.push_back(last);
+        if (!emit(sample(toy_row(last)))) break;
+    }
+    return r;
+}
+
+void test_copy_step_same_stream_as_plain() {
+    TEST("copy_step: greedy and T=1 output identical to plain decode, fed rows too");
+    for (float temp : {0.0f, 1.0f}) {
+        auto make = [&]() -> std::unique_ptr<Sampler> {
+            if (temp == 0.0f) return std::make_unique<GreedySampler>();
+            auto s = std::make_unique<TemperatureSampler>(temp, /*rep_penalty=*/1.0f, 64, /*top_k=*/0, /*top_p=*/1.0f);
+            s->seed(1234);
+            return s;
+        };
+        auto a = make(), b = make();
+        const ToyRun plain = toy_generate(*a, 4000, false);
+        const ToyRun spec  = toy_generate(*b, 4000, true);
+        assert(spec.draft_steps > 100);
+        assert(plain.out == spec.out);
+        // Fed = every emitted token but the last (as plain decode leaves it).
+        assert(spec.fed == plain.fed);
+        assert(std::vector<int32_t>(spec.out.begin(), spec.out.end() - 1) == spec.fed);
+    }
+    PASS();
+}
+
+void test_copy_step_sampling_law() {
+    TEST("copy_step: T=1 transition frequencies match the model (chi-square)");
+    auto s = std::make_unique<TemperatureSampler>(1.0f, /*rep_penalty=*/1.0f, 64, /*top_k=*/0, /*top_p=*/1.0f);
+    s->seed(99);
+    const ToyRun r = toy_generate(*s, 200000, true);
+    assert(r.draft_steps > 10000);
+    double count[kV][kV] = {}, total[kV] = {};
+    for (size_t i = 1; i < r.out.size(); ++i) { count[r.out[i - 1]][r.out[i]]++; total[r.out[i - 1]]++; }
+    double chi2 = 0;
+    for (int a = 0; a < kV; ++a)
+        for (int b = 0; b < kV; ++b) {
+            const double e = total[a] * kP[a][b];
+            chi2 += (count[a][b] - e) * (count[a][b] - e) / e;
+        }
+    // 12 degrees of freedom; 32.9 is the 0.001 critical value.
+    std::cout << "chi2=" << chi2 << " ";
+    assert(chi2 < 32.9);
+    PASS();
+}
+
+void test_copy_step_stop_inside_draft() {
+    TEST("copy_step: a stop inside the draft commits up to, not including, it");
+    struct Fixed : IDraftSource {
+        std::vector<int32_t> propose(const DraftContext&) override { return {1, 2, 3}; }
+        bool needs_hidden_state() const override { return false; }
+    };
+    SpeculativeDecoder dec(std::make_unique<Fixed>(), 4);
+    uint32_t keep = 0;
+    std::vector<int32_t> emitted, generated{0};
+    auto verify = [](const std::vector<int32_t>& t) {
+        std::vector<float> l(t.size() * 4, 0.0f);
+        for (size_t i = 0; i < t.size(); ++i) l[i * 4 + (i + 1) % 4] = 10.0f;   // predicts 1,2,3,0
+        return l;
+    };
+    auto sample = [](const std::vector<float>& row) {
+        return (int32_t)(std::max_element(row.begin(), row.end()) - row.begin());
+    };
+    const bool did = dec.copy_step({}, generated, 16, verify, [&](uint32_t k) { keep = k; }, sample,
+                                   [&](int32_t t) { emitted.push_back(t); return t != 2; });
+    assert(did);
+    assert((emitted == std::vector<int32_t>{1, 2}));
+    assert(keep == 2);   // the unfed token and draft[0]; the stop token 2 is not fed
+    PASS();
+}
+
+// ── copy_step_batch: several slots in one pass, the same toy model ──────────
+// A source that values random drafts with random probabilities, per slot.
+struct RandomValuedDraft : IDraftSource {
+    std::mt19937 rng{11};
+    std::vector<int32_t> propose(const DraftContext&) override { return {}; }
+    bool needs_hidden_state() const override { return false; }
+    bool values_drafts() const override { return true; }
+    ValuedDraft propose_valued(const DraftContext&) override {
+        ValuedDraft d;
+        const size_t n = rng() % 7;
+        double p = 1.0;
+        for (size_t i = 0; i < n; ++i) {
+            d.tokens.push_back(static_cast<int32_t>(rng() % kV));
+            p *= (rng() % 4 == 0) ? 0.2 : 0.97;
+            d.accept.push_back(p);
+        }
+        return d;
+    }
+};
+
+struct ToyBatch {
+    std::vector<ToyRun> slots;
+    int passes = 0;
+};
+
+// Every slot generates n tokens; each step tries one shared pass and otherwise
+// decodes each slot alone. Slot s's sampler is seeded with seed + s.
+static ToyBatch toy_batch(int n_slots, float temp, uint32_t seed, int n, bool copy) {
+    ToyBatch r;
+    r.slots.resize(n_slots);
+    SpeculativeDecoder dec(std::make_unique<RandomValuedDraft>(), kV);
+    std::vector<std::unique_ptr<Sampler>> samplers;
+    for (int s = 0; s < n_slots; ++s) {
+        if (temp == 0.0f) samplers.push_back(std::make_unique<GreedySampler>());
+        else {
+            auto t = std::make_unique<TemperatureSampler>(temp, /*rep_penalty=*/1.0f, 64, /*top_k=*/0, /*top_p=*/1.0f);
+            t->seed(seed + s);
+            samplers.push_back(std::move(t));
+        }
+        r.slots[s].out = {static_cast<int32_t>(s % kV)};
+    }
+    const std::vector<int32_t> prompt;
+    auto live = [&](int s) { return (int)r.slots[s].out.size() <= n; };
+    for (;;) {
+        std::vector<int> ids;
+        for (int s = 0; s < n_slots; ++s) if (live(s)) ids.push_back(s);
+        if (ids.empty()) break;
+        std::vector<SpeculativeDecoder::BatchSlot> batch;
+        for (int s : ids) {
+            SpeculativeDecoder::BatchSlot b;
+            b.slot = s;
+            b.prompt = &prompt;
+            b.generated = &r.slots[s].out;
+            b.max_draft = 15;
+            b.sample = [&, s](std::vector<float>& row) { return (int32_t)samplers[s]->sample(row, {}, {}); };
+            b.emit = [&, s](int32_t t) { r.slots[s].out.push_back(t); return live(s); };
+            batch.push_back(std::move(b));
+        }
+        // The vectors `generated` points to grow inside emit: copy them first.
+        std::vector<std::vector<int32_t>> gen;
+        for (int s : ids) gen.push_back(r.slots[s].out);
+        for (size_t i = 0; i < batch.size(); ++i) batch[i].generated = &gen[i];
+        std::vector<SpeculativeDecoder::Rows> pending;
+        auto verify = [&](const std::vector<SpeculativeDecoder::Rows>& rows) {
+            pending = rows;
+            size_t total = 0;
+            std::vector<float> logits;
+            for (const auto& [slot, toks] : rows) {
+                total += toks.size();
+                for (int32_t t : toks) { auto row = toy_row(t); logits.insert(logits.end(), row.begin(), row.end()); }
+            }
+            assert(total <= 16);
+            return logits;
+        };
+        auto commit = [&](const std::vector<uint32_t>& keep) {
+            assert(keep.size() == pending.size());
+            for (size_t i = 0; i < keep.size(); ++i) {
+                assert(keep[i] >= 1 && keep[i] <= pending[i].second.size());
+                auto& fed = r.slots[pending[i].first].fed;
+                fed.insert(fed.end(), pending[i].second.begin(), pending[i].second.begin() + keep[i]);
+            }
+        };
+        if (copy && batch.size() >= 2 && dec.copy_step_batch(batch, 16, verify, commit)) { r.passes++; continue; }
+        for (int s : ids) {
+            const int32_t last = r.slots[s].out.back();
+            r.slots[s].fed.push_back(last);
+            auto row = toy_row(last);
+            r.slots[s].out.push_back((int32_t)samplers[s]->sample(row, {}, {}));
+        }
+    }
+    return r;
+}
+
+void test_copy_batch_same_streams_as_plain() {
+    TEST("copy_step_batch: every slot's stream and fed rows equal plain decode (2 and 3 slots)");
+    for (int n_slots : {2, 3})
+        for (float temp : {0.0f, 1.0f}) {
+            const ToyBatch plain = toy_batch(n_slots, temp, 5, 3000, false);
+            const ToyBatch spec  = toy_batch(n_slots, temp, 5, 3000, true);
+            assert(spec.passes > 100);
+            for (int s = 0; s < n_slots; ++s) {
+                assert(plain.slots[s].out == spec.slots[s].out);
+                assert(plain.slots[s].fed == spec.slots[s].fed);
+            }
+        }
+    PASS();
+}
+
+void test_copy_batch_sampling_law() {
+    TEST("copy_step_batch: T=1 transition frequencies per slot (chi-square)");
+    const ToyBatch r = toy_batch(2, 1.0f, 77, 150000, true);
+    assert(r.passes > 5000);
+    for (const ToyRun& run : r.slots) {
+        double count[kV][kV] = {}, total[kV] = {};
+        for (size_t i = 1; i < run.out.size(); ++i) { count[run.out[i - 1]][run.out[i]]++; total[run.out[i - 1]]++; }
+        double chi2 = 0;
+        for (int a = 0; a < kV; ++a)
+            for (int b = 0; b < kV; ++b) {
+                const double e = total[a] * kP[a][b];
+                chi2 += (count[a][b] - e) * (count[a][b] - e) / e;
+            }
+        std::cout << "chi2=" << chi2 << " ";
+        assert(chi2 < 32.9);   // 12 dof, 0.001
+    }
+    PASS();
+}
+
+void test_copy_batch_stop_and_finish() {
+    TEST("copy_step_batch: one slot stops inside its draft, the other keeps its own rows");
+    struct Fixed : IDraftSource {
+        std::vector<int32_t> propose(const DraftContext&) override { return {}; }
+        bool needs_hidden_state() const override { return false; }
+        bool values_drafts() const override { return true; }
+        ValuedDraft propose_valued(const DraftContext&) override { return {{1, 2, 3}, {0.99, 0.98, 0.97}}; }
+    };
+    SpeculativeDecoder dec(std::make_unique<Fixed>(), 4);
+    const std::vector<int32_t> prompt, gen{0};
+    std::vector<int32_t> a, b;
+    std::vector<uint32_t> keep;
+    auto sample = [](std::vector<float>& row) {
+        return (int32_t)(std::max_element(row.begin(), row.end()) - row.begin());
+    };
+    std::vector<SpeculativeDecoder::BatchSlot> slots(2);
+    slots[0] = {0, &prompt, &gen, 15, sample, [&](int32_t t) { a.push_back(t); return t != 2; }};
+    slots[1] = {1, &prompt, &gen, 15, sample, [&](int32_t t) { b.push_back(t); return true; }};
+    const bool did = dec.copy_step_batch(slots, 16,
+        [](const std::vector<SpeculativeDecoder::Rows>& rows) {
+            std::vector<float> l;
+            for (const auto& [slot, t] : rows)
+                for (size_t i = 0; i < t.size(); ++i) {
+                    std::vector<float> row(4, 0.0f);
+                    row[(i + 1) % 4] = 10.0f;   // predicts 1,2,3,0
+                    l.insert(l.end(), row.begin(), row.end());
+                }
+            return l;
+        },
+        [&](const std::vector<uint32_t>& k) { keep = k; });
+    assert(did);
+    assert((a == std::vector<int32_t>{1, 2}));
+    assert((b == std::vector<int32_t>{1, 2, 3, 0}));
+    assert((keep == std::vector<uint32_t>{2, 4}));
+    // Both drafted all three; slot 0 stopped after two hits.
+    assert(dec.last_draft(0).drafted == 3 && dec.last_draft(0).accepted == 2);
+    assert(dec.last_draft(1).drafted == 3 && dec.last_draft(1).accepted == 3);
+    assert(dec.last_draft(7).drafted == 0);
+    PASS();
+}
+
+void test_copy_batch_declines_without_a_draft() {
+    TEST("copy_step_batch: no draft worth it, nothing is run");
+    struct None : IDraftSource {
+        std::vector<int32_t> propose(const DraftContext&) override { return {}; }
+        bool needs_hidden_state() const override { return false; }
+        bool values_drafts() const override { return true; }
+    };
+    SpeculativeDecoder dec(std::make_unique<None>(), 4);
+    const std::vector<int32_t> prompt, gen{0};
+    std::vector<SpeculativeDecoder::BatchSlot> slots(2);
+    for (auto& s : slots) s = {0, &prompt, &gen, 15, nullptr, nullptr};
+    const bool did = dec.copy_step_batch(slots, 16,
+        [](const std::vector<SpeculativeDecoder::Rows>&) -> std::vector<float> { assert(false); return {}; },
+        [](const std::vector<uint32_t>&) { assert(false); });
+    assert(!did);
+    PASS();
+}
+
 int main() {
     std::cout << "\n=== PromptLookup Tests ===\n" << std::endl;
     test_lookup_basic_match();
@@ -428,6 +755,15 @@ int main() {
     test_speculative_eos_in_draft();
     test_speculative_first_token_guard();
     test_speculative_stats();
+
+    std::cout << "\n=== copy_step Tests ===\n" << std::endl;
+    test_copy_step_same_stream_as_plain();
+    test_copy_step_sampling_law();
+    test_copy_step_stop_inside_draft();
+    test_copy_batch_same_streams_as_plain();
+    test_copy_batch_sampling_law();
+    test_copy_batch_stop_and_finish();
+    test_copy_batch_declines_without_a_draft();
 
     std::cout << "\n=== Results: " << tests_passed << "/" << tests_total
               << " passed ===" << std::endl;

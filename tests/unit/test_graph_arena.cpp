@@ -57,3 +57,15 @@ TEST(GraphArena, IsNeitherCopyableNorMovable) {
     EXPECT_FALSE(std::is_copy_assignable<GraphArena>::value);
     EXPECT_FALSE(std::is_move_assignable<GraphArena>::value);
 }
+
+TEST(GraphArenaGeneration, EveryResetAdvancesIt) {
+    GraphArena arena;
+    const uint64_t g0 = arena.generation();
+    arena.reset();
+    EXPECT_EQ(arena.generation(), g0 + 1);
+    arena.new_graph();                       // building does not
+    EXPECT_EQ(arena.generation(), g0 + 1);
+    arena.reset();
+    arena.reset();
+    EXPECT_EQ(arena.generation(), g0 + 3);
+}

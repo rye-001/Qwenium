@@ -9,7 +9,7 @@ accreted three unrelated jobs; the GGUF value bag and the mmap wrapper went to
 | `model.{h,cpp}` | The load path and its product: metadata, tokenizer vocabulary, weights bound per layer, the backend buffer. Releases the file mapping after the weight copy — load-bearing for steady-state RSS, see the header. |
 | `decode_plan.{h,cpp}` | The resolved, immutable decision for ONE decode step. Pure logic, no ggml, so its truth table is enumerable in a unit test. |
 | `decode_step.{h,cpp}` | Executes one decode step for one slot: grammar peek → forward pass → sample → accept, plus forced-token elision. |
-| `decode_graph_cache.{h,cpp}` | The opt-in persistent decode graph (`--persistent-graph`): build+allocate once per KV-width bucket on a dedicated scheduler, reuse across steps. |
+| `decode_graph_cache.{h,cpp}` | The opt-in persistent decode graph (`--persistent-graph`): build+allocate once per recipe-supplied shape key (bucketed n_kv, or Qwen4's exact QSA plan sizes) on a dedicated scheduler, reuse across steps. |
 | `multimodal_prefill.{h,cpp}` | The single call site bridging the vision subsystem and a text recipe. |
 
 Two of these (`decode_step`, `multimodal_prefill`) are compiled directly into

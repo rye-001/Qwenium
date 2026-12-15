@@ -66,10 +66,13 @@ struct CliArgs {
     int mtp_max_draft = 1;
     // SuffixDecoding config (docs/architecture.md §5). Defaults match the
     // offline replay's measured settings — see suffix_decoding.h for why.
-    int suffix_max_match_len = 12;
-    int suffix_min_match_len = 2;
-    int suffix_max_draft = 4;              // draft width B; do not default to 8
-    size_t suffix_max_indexed_tokens = 8192;
+    // -1 / SIZE_MAX = not given: the draft source's own default
+    // (sampling/draft_config.h).
+    int suffix_max_match_len = -1;
+    int suffix_min_match_len = -1;
+    int suffix_max_draft = -1;
+    size_t suffix_max_indexed_tokens = SIZE_MAX;
+    std::string suffix_length;   // empty = not given (copy speculation: "value")
     // Persistent decode graph (docs/plan-persistent-decode-graph.md). Opt-in:
     // build+alloc the decode graph once per n_kv bucket and reuse it across
     // steps, skipping the per-step galloc replan (measured 1.32× on Qwen 3.6,

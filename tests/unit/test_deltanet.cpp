@@ -585,3 +585,128 @@ TEST_F(DeltaNetLayerTest, MergedProjectionWithWrongRowsFailsLoud) {
         EXPECT_NE(m.find("actual " + std::to_string(CONV_CHANNELS + D_INNER - 1)), std::string::npos) << m;
     }
 }
+
+// ── Deferred write + commit (copy speculation) ────────────────────────────────
+
+namespace {
+
+struct DeferRig {
+    Weights w = make_weights(0.01f);
+    ggml_backend_t be;
+    DeltaNetState state;
+    explicit DeferRig(ggml_backend_t backend) : be(backend), state(make_dn_state(backend)) {
+        state.enable_staging(8, 3);
+        // A non-zero start, so a commit that started from zeros would show.
+        std::vector<float> rec(state.rec_slot_floats()), conv(state.conv_slot_floats());
+        for (size_t i = 0; i < rec.size(); ++i) rec[i] = 0.001f * static_cast<float>(i % 17);
+        for (size_t i = 0; i < conv.size(); ++i) conv[i] = 0.01f * static_cast<float>(i % 5);
+        state.set_recurrent(0, 0, rec.data());
+        state.set_conv(0, 0, conv.data());
+    }
+    ~DeferRig() { ggml_free(w.ctx); }
+
+    static std::vector<float> token(int t) {
+        std::vector<float> x(N_EMBD);
+        for (int i = 0; i < N_EMBD; ++i) x[i] = 0.05f * static_cast<float>((i * 7 + t * 13) % 11) - 0.2f;
+        return x;
+    }
+
+    // One pass over tokens [0, n); staged or writing. Returns the output.
+    std::vector<float> pass(int n, bool staged, uint32_t group = 0, uint32_t row0 = 0) {
+        ggml_init_params gp{4096 * ggml_tensor_overhead() + 32 * 1024 * 1024, nullptr, false};
+        ggml_context* ctx = ggml_init(gp);
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 8192, false);
+        ggml_tensor* inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N_EMBD, n);
+        for (int t = 0; t < n; ++t) {
+            const std::vector<float> x = token(t);
+            std::memcpy(static_cast<float*>(inp->data) + t * N_EMBD, x.data(), N_EMBD * sizeof(float));
+        }
+        const DeltaNetStage st = state.stage(0, group, row0);
+        ggml_tensor* out = build_deltanet_layer(ctx, gf, inp, &state, 0, 0, n,
+            w.qkv, w.gate, w.beta, w.a, w.dt_bias, w.a_log, w.conv, w.norm, w.out,
+            N_EMBD, D_INNER, HEAD_K_DIM, NUM_K_HEADS, NUM_V_HEADS, HEAD_V_DIM,
+            CONV_CHANNELS, CONV_KERNEL, 1e-6f, 0, DeltaNetOutGate::Silu, DeltaNetShape{},
+            staged ? &st : nullptr);
+        ggml_build_forward_expand(gf, out);
+        compute(gf);
+        std::vector<float> r(ggml_nelements(out));
+        std::memcpy(r.data(), out->data, r.size() * sizeof(float));
+        ggml_free(ctx);
+        return r;
+    }
+
+    void commit(int n_staged, int keep, uint32_t group = 0, uint32_t row0 = 0) {
+        ggml_init_params gp{4096 * ggml_tensor_overhead() + 32 * 1024 * 1024, nullptr, false};
+        ggml_context* ctx = ggml_init(gp);
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 8192, false);
+        build_deltanet_commit(ctx, gf, &state, 0, 0, n_staged, keep, group, row0);
+        compute(gf);
+        ggml_free(ctx);
+    }
+
+    void compute(ggml_cgraph* gf) {
+        ggml_gallocr_t alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
+        ggml_gallocr_alloc_graph(alloc, gf);
+        ggml_backend_graph_compute(be, gf);
+        ggml_gallocr_free(alloc);
+    }
+
+    std::pair<std::vector<float>, std::vector<float>> read() const {
+        std::vector<float> rec(state.rec_slot_floats()), conv(state.conv_slot_floats());
+        state.get_recurrent(0, 0, rec.data());
+        state.get_conv(0, 0, conv.data());
+        return {rec, conv};
+    }
+};
+
+}  // namespace
+
+TEST_F(DeltaNetLayerTest, CommitEqualsAPassOverTheKeptTokens) {
+    for (const int n : {1, 2, 5, 8}) {
+        for (int keep = 1; keep <= n; ++keep) {
+            SCOPED_TRACE("n=" + std::to_string(n) + " keep=" + std::to_string(keep));
+            DeferRig plain(backend_), deferred(backend_);
+            const auto start = deferred.read();
+            const std::vector<float> want_out = plain.pass(keep, false);
+            const std::vector<float> got_out  = deferred.pass(n, true);
+            EXPECT_EQ(deferred.read(), start) << "a staged pass wrote the state";
+            // The outputs of the first `keep` tokens do not depend on later ones.
+            for (size_t i = 0; i < want_out.size(); ++i) ASSERT_NEAR(got_out[i], want_out[i], 1e-5f) << i;
+            deferred.commit(n, keep);
+            const auto a = plain.read(), b = deferred.read();
+            for (size_t i = 0; i < a.first.size(); ++i) ASSERT_NEAR(b.first[i], a.first[i], 1e-5f) << "rec " << i;
+            for (size_t i = 0; i < a.second.size(); ++i) ASSERT_EQ(b.second[i], a.second[i]) << "conv " << i;
+        }
+    }
+}
+
+// A multi-slot pass stages each slot at its own row and conv offset.
+TEST_F(DeltaNetLayerTest, CommitAtARowOffsetEqualsAPassOverTheKeptTokens) {
+    for (const uint32_t group : {0u, 1u, 2u}) {
+        for (const uint32_t row0 : {0u, 3u}) {
+            for (int keep = 1; keep <= 5; ++keep) {
+                SCOPED_TRACE("group=" + std::to_string(group) + " row0=" + std::to_string(row0) + " keep=" + std::to_string(keep));
+                DeferRig plain(backend_), deferred(backend_);
+                plain.pass(keep, false);
+                deferred.pass(5, true, group, row0);
+                deferred.commit(5, keep, group, row0);
+                const auto a = plain.read(), b = deferred.read();
+                for (size_t i = 0; i < a.first.size(); ++i) ASSERT_NEAR(b.first[i], a.first[i], 1e-5f) << "rec " << i;
+                for (size_t i = 0; i < a.second.size(); ++i) ASSERT_EQ(b.second[i], a.second[i]) << "conv " << i;
+            }
+        }
+    }
+}
+
+TEST_F(DeltaNetLayerTest, DeferredWriteFailsLoud) {
+    DeferRig rig(backend_);
+    ggml_init_params gp{1024 * 1024, nullptr, false};
+    ggml_context* ctx = ggml_init(gp);
+    ggml_cgraph* gf = ggml_new_graph(ctx);
+    EXPECT_THROW(build_deltanet_commit(ctx, gf, &rig.state, 0, 0, 4, 5), std::runtime_error);
+    EXPECT_THROW(build_deltanet_commit(ctx, gf, &rig.state, 0, 0, 9, 2), std::runtime_error);
+    EXPECT_THROW(rig.pass(9, true), std::runtime_error);
+    ggml_free(ctx);
+    DeltaNetState fresh = make_dn_state(backend_);
+    EXPECT_THROW(fresh.stage(0), std::runtime_error);
+}

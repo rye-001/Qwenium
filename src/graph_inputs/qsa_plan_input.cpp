@@ -3,10 +3,56 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <stdexcept>
 #include <string>
+
+QsaPlanShape make_qsa_plan_shape(const std::vector<uint32_t>& slot_of,
+                                 const std::vector<uint32_t>& row_of,
+                                 uint32_t n_ctx_max, uint32_t kpool,
+                                 uint32_t top_blocks, uint32_t n_pos)
+{
+    if (slot_of.size() != row_of.size() || slot_of.empty())
+        throw std::runtime_error("make_qsa_plan_shape: slot_of/row_of expected equal, non-zero sizes, actual " +
+                                 std::to_string(slot_of.size()) + "/" + std::to_string(row_of.size()));
+    if (kpool < 2) throw std::runtime_error("make_qsa_plan_shape: kpool expected >= 2, actual " + std::to_string(kpool));
+
+    QsaPlanShape p;
+    p.kpool    = kpool;
+    p.n_tokens = static_cast<uint32_t>(slot_of.size());
+    p.n_pos    = n_pos;
+
+    // Per slot (first-seen order): this step's first and last row. The same
+    // validation as make_qsa_plan, so a bad step fails the same way here.
+    std::vector<uint32_t> slots;
+    std::map<uint32_t, std::pair<uint32_t, uint32_t>> span;
+    for (uint32_t t = 0; t < p.n_tokens; ++t) {
+        const uint32_t s = slot_of[t], r = row_of[t];
+        if (r >= n_ctx_max)
+            throw std::runtime_error("make_qsa_plan_shape: row expected < n_ctx_max (" + std::to_string(n_ctx_max) +
+                                     "), actual " + std::to_string(r) + " (slot " + std::to_string(s) + ")");
+        auto it = span.find(s);
+        if (it == span.end()) { span[s] = {r, r}; slots.push_back(s); continue; }
+        if (r != it->second.second + 1)
+            throw std::runtime_error("make_qsa_plan_shape: rows of slot " + std::to_string(s) +
+                                     " expected consecutive, actual " + std::to_string(it->second.second) +
+                                     " then " + std::to_string(r));
+        it->second.second = r;
+    }
+    for (uint32_t s : slots) {
+        const auto [first, last] = span[s];
+        const uint32_t n_blocks = (last + 1) / kpool;
+        for (uint32_t b = first / kpool; b < n_blocks; ++b)
+            if ((b + 1) * kpool - 1 >= first) ++p.n_new;
+        p.n_pool += n_blocks;
+    }
+    p.n_top = std::min(p.n_pool, top_blocks);
+    const uint32_t base = p.n_top * kpool + (kpool - 1);
+    p.tail_len = (kpool - 1) + (QsaStepPlan::kRowPad - base % QsaStepPlan::kRowPad) % QsaStepPlan::kRowPad;
+    return p;
+}
 
 QsaStepPlan make_qsa_plan(const std::vector<uint32_t>& slot_of,
                           const std::vector<uint32_t>& row_of,
@@ -99,6 +145,14 @@ QsaStepPlan make_qsa_plan(const std::vector<uint32_t>& slot_of,
 
 void QsaPlanInput::set_input(const StepContext& step)
 {
+    if (recompute_) {
+        if (!step.slots || !step.tokens)
+            throw std::runtime_error("QsaPlanInput: slot 'qsa_step_rows' expected a decode StepContext with slots, "
+                                     "actual " + std::string(step.slots ? "no tokens" : "no slots"));
+        std::vector<uint32_t> row_of(step.slots->size());
+        for (size_t r = 0; r < row_of.size(); ++r) row_of[r] = static_cast<uint32_t>(step.row_kv(r));
+        plan_ = make_qsa_plan(*step.slots, row_of, params_.n_ctx_max, params_.kpool, params_.top_blocks, params_.n_pos);
+    }
     auto put = [&](const char* slot, int type, const void* data, size_t bytes) {
         if (bytes == 0) return;
         ggml_tensor* t = require_tensor(step, slot, type);

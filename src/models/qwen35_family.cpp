@@ -74,8 +74,8 @@ int effective_n_rot(const Qwen35LayerCommon& c) {
         : static_cast<int>(c.meta->attention_key_length);
 }
 
-DeltaNetShape deltanet_shape(const TransformerBlock& blk) {
-    return DeltaNetShape{blk.attn_qkv_gate_merged, blk.ssm_beta_alpha_merged};
+DeltaNetShape deltanet_shape(const Qwen35LayerCommon& c, const TransformerBlock& blk) {
+    return DeltaNetShape{blk.attn_qkv_gate_merged, blk.ssm_beta_alpha_merged, c.dn_fused_gates};
 }
 
 DeltaNetLayer::Hparams deltanet_hparams(const Qwen35LayerCommon& c) {
@@ -168,6 +168,8 @@ ggml_tensor* build_qwen35_mixer_prefill(
     const ModelMetadata& m   = *c.meta;
 
     if (cfg.is_ssm_layer(il)) {
+        DeltaNetStage stage;
+        if (c.dn_staged) stage = c.dn_state->stage(dn_idx, c.dn_stage_group, c.dn_stage_row0);
         cur = build_deltanet_layer(
             c.ctx, c.gf, cur, c.dn_state, dn_idx, slot_idx, n_tokens,
             blk.attn_qkv_weight, blk.attn_gate_weight,
@@ -186,7 +188,8 @@ ggml_tensor* build_qwen35_mixer_prefill(
             m.rms_norm_eps,
             static_cast<int>(il),
             c.dn_out_gate,
-            deltanet_shape(blk));
+            deltanet_shape(c, blk),
+            c.dn_staged ? &stage : nullptr);
     } else {
         // Without it build_gated_attention would make a per-layer mask that no
         // recipe of this family registers an input for: never filled.
@@ -280,7 +283,7 @@ ggml_tensor* build_qwen35_mixer_decode(
             blk.ssm_norm_weight, blk.ssm_out_weight,
             c.dn_state,
             deltanet_hparams(c),
-            deltanet_shape(blk));
+            deltanet_shape(c, blk));
         cur = dn_layer.build(c.ctx, c.gf, cur, dn_idx, Phase::Decode,
                              pa_unused, &da);
     } else {
