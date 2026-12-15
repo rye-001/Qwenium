@@ -7,9 +7,12 @@
 
 #include <atomic>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <utime.h>
 
 using qinf::session::ConvStore;
 using qinf::session::ConvStoreError;
@@ -229,4 +232,124 @@ TEST(ConvStore, AFullWriteQueueSkipsTheNodeAndSaysSo) {
     EXPECT_EQ(s.stats().written, taken);
     EXPECT_EQ(s.stats().skipped, 20u - taken);
     if (taken < 20) EXPECT_NE(err.find("write queue full"), std::string::npos) << err;
+}
+
+// ── Age limit (max_age_days) ─────────────────────────────────────────────
+
+namespace {
+
+constexpr int64_t kDay = 86400;
+
+int64_t file_mtime(const std::string& path) {
+    struct stat st{};
+    return ::stat(path.c_str(), &st) == 0 ? static_cast<int64_t>(st.st_mtime) : -1;
+}
+
+void set_age(const ConvStore& s, const std::vector<int32_t>& t, size_t end, int64_t days) {
+    const ConvStore::Key k{ConvStore::prefix_hash(t, end), end};
+    const time_t when = std::time(nullptr) - days * kDay;
+    struct utimbuf u{when, when};
+    ASSERT_EQ(::utime(s.path_of(k).c_str(), &u), 0) << s.path_of(k);
+}
+
+ConvStore::Options aged(const std::string& dir, uint32_t days) {
+    auto o = options(dir);
+    o.max_age_days = days;
+    return o;
+}
+
+}  // namespace
+
+TEST(ConvStoreAge, ANodeOlderThanTheLimitIsRemovedAtStartupWithItsDescendants) {
+    TempDir d;
+    const auto a = tokens(100, 3000);
+    const auto b = tokens(900000, 3000);
+    std::string old_path;
+    {
+        ConvStore s(aged(d.path, 3));
+        put(s, a, 1000);
+        put(s, a, 2000);
+        put(s, a, 3000 - 1);
+        put(s, b, 1000);
+        s.drain();
+        old_path = s.path_of({ConvStore::prefix_hash(a, 1000), 1000});
+        // Only the root of a's chain is old: its children are fresh, and go with it.
+        set_age(s, a, 1000, 4);
+        set_age(s, b, 1000, 2);
+    }
+    ConvStore s(aged(d.path, 3));
+    EXPECT_EQ(s.stats().expired, 3u);
+    EXPECT_EQ(s.stats().nodes, 1u);
+    EXPECT_TRUE(s.lookup(a).empty());
+    EXPECT_EQ(ends(s.lookup(b)), (std::vector<uint64_t>{1000}));
+    EXPECT_EQ(file_mtime(old_path), -1);
+}
+
+TEST(ConvStoreAge, LastUsedSurvivesARestartAndAUseKeepsAChainAlive) {
+    TempDir d;
+    const auto a = tokens(100, 3000);
+    const auto b = tokens(900000, 3000);
+    {
+        ConvStore s(aged(d.path, 3));
+        put(s, a, 1000);
+        put(s, a, 2000);
+        put(s, b, 1000);
+        s.drain();
+        set_age(s, a, 1000, 2);
+        set_age(s, a, 2000, 2);
+        set_age(s, b, 1000, 2);
+    }
+    {
+        ConvStore s(aged(d.path, 3));
+        EXPECT_EQ(s.stats().expired, 0u);
+        auto chain = s.lookup(a);   // used now: both of its nodes are touched
+        EXPECT_EQ(ends(chain), (std::vector<uint64_t>{1000, 2000}));
+        s.unpin(chain);
+    }
+    // 2.5 days on: a is 2.5 days old, b is 4.5.
+    ConvStore s(aged(d.path, 3));
+    EXPECT_EQ(s.expire(std::time(nullptr) + kDay * 5 / 2), 1u);
+    EXPECT_EQ(s.stats().expired, 1u);
+    EXPECT_EQ(ends(s.lookup(a)), (std::vector<uint64_t>{1000, 2000}));
+    EXPECT_TRUE(s.lookup(b).empty());
+}
+
+TEST(ConvStoreAge, APinnedChainIsKeptUntilItIsReleased) {
+    TempDir d;
+    const auto a = tokens(100, 3000);
+    ConvStore s(aged(d.path, 3));
+    put(s, a, 1000);
+    put(s, a, 2000);
+    s.drain();
+    auto chain = s.lookup(a);
+    ASSERT_EQ(chain.size(), 2u);
+    const int64_t later = std::time(nullptr) + 10 * kDay;
+    EXPECT_EQ(s.expire(later), 0u);
+    s.unpin(chain);
+    EXPECT_EQ(s.expire(later), 2u);
+    EXPECT_EQ(s.stats().nodes, 0u);
+    EXPECT_EQ(s.stats().expired, 2u);
+}
+
+TEST(ConvStoreAge, NoLimitKeepsEverythingAndAnotherIdentitysNodeAgesToo) {
+    TempDir d;
+    const auto a = tokens(100, 3000);
+    {
+        ConvStore s(options(d.path));
+        put(s, a, 1000);
+        s.drain();
+        set_age(s, a, 1000, 30);
+    }
+    {
+        ConvStore s(options(d.path));   // no limit
+        EXPECT_EQ(s.stats().nodes, 1u);
+        EXPECT_EQ(s.expire(std::time(nullptr) + 100 * kDay), 0u);
+    }
+    // Another identity (another model) reads the directory: the file is foreign
+    // to it, and still goes by age.
+    auto other = aged(d.path, 3);
+    other.identity.weights_hash = 43;
+    ConvStore s(other);
+    EXPECT_EQ(s.stats().expired, 1u);
+    EXPECT_EQ(s.stats().bytes, 0u);
 }

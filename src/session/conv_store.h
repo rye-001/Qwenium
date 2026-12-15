@@ -22,6 +22,10 @@
 // Fail-loud: a node whose header, size or checksum is wrong makes load() throw,
 // naming the file, expected and actual. The caller drops it and prefills.
 //
+// Age: a node not used (saved, looked up or pinned) for max_age_days is removed
+// with its descendants, at startup and about once an hour. "Last used" is the
+// file's mtime, touched on every use, so it survives a restart.
+//
 // Unit test: tests/unit/test_conv_store.cpp
 
 #include <condition_variable>
@@ -72,6 +76,7 @@ public:
         CompatHeader identity;
         uint64_t max_bytes = 20ull << 30;
         uint64_t max_queue_bytes = 512ull << 20;   // pieces waiting for the writer
+        uint32_t max_age_days = 0;                 // 0 = no age limit
     };
 
     struct Stats {
@@ -83,6 +88,7 @@ public:
         uint64_t write_errors = 0;
         uint64_t evicted = 0;
         uint64_t dropped = 0;        // removed as damaged (and their descendants)
+        uint64_t expired = 0;        // removed as older than max_age_days
     };
 
     // Creates the directory (0700), removes leftover temp files and indexes the
@@ -121,6 +127,12 @@ public:
     // Remove a node and every descendant (a damaged node).
     void drop(const Key& key);
 
+    // Remove every node not used since `now_s` - max_age_days (seconds since
+    // the epoch), descendants with it; a pinned or queued node is kept. Returns
+    // the number removed. Runs by itself at startup and about hourly; public so
+    // a test can pass a time.
+    uint64_t expire(int64_t now_s);
+
     void drain();   // wait until the queue is written
     Stats stats() const;
     const std::string& namespace_dir() const { return ns_dir_; }
@@ -132,6 +144,7 @@ private:
         uint64_t begin = 0;
         uint64_t bytes = 0;
         uint64_t use = 0;        // larger = used later
+        int64_t used_at = 0;     // seconds since the epoch, as the file's mtime
         uint32_t pins = 0;
         uint32_t children = 0;
         bool ready = false;      // written
@@ -139,6 +152,7 @@ private:
     struct Foreign {             // a node of another identity: only its size and age
         uint64_t bytes = 0;
         uint64_t use = 0;
+        int64_t used_at = 0;
     };
     struct Pending {
         Key key, parent;
@@ -155,6 +169,8 @@ private:
     void erase_locked(const Key& key);
     void evict_locked();
     void touch_locked(const Key& key);
+    uint64_t expire_locked(int64_t now_s);
+    void maybe_expire_locked();
 
     Options opt_;
     std::string ns_dir_;
@@ -168,6 +184,7 @@ private:
     std::deque<std::unique_ptr<Pending>> queue_;
     uint64_t queue_bytes_ = 0;
     uint64_t clock_ = 0;
+    int64_t last_expire_s_ = 0;
     bool writing_ = false;
     bool stop_ = false;
     Stats stats_;

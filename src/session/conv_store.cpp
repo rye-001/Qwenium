@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <iostream>
 
@@ -219,7 +220,7 @@ void ConvStore::scan() {
     });
     for (const Found& f : found) {
         stats_.bytes += f.bytes;
-        if (!f.ours) { foreign_[f.path] = Foreign{f.bytes, ++clock_}; continue; }
+        if (!f.ours) { foreign_[f.path] = Foreign{f.bytes, ++clock_, f.mtime}; continue; }
         const int fd = ::open(f.path.c_str(), O_RDONLY);
         File file(fd);
         Header h;
@@ -240,6 +241,7 @@ void ConvStore::scan() {
         en.begin = h.begin;
         en.bytes = f.bytes;
         en.use = ++clock_;
+        en.used_at = f.mtime;
         en.ready = true;
         index_[h.key] = en;
         stats_.nodes++;
@@ -250,6 +252,8 @@ void ConvStore::scan() {
         if (p != index_.end()) p->second.children++;
     }
     std::lock_guard<std::mutex> lock(mu_);
+    last_expire_s_ = static_cast<int64_t>(std::time(nullptr));
+    expire_locked(last_expire_s_);
     evict_locked();
 }
 
@@ -266,11 +270,13 @@ bool ConvStore::chain_complete(const Key& key, bool allow_pending) const {
 
 void ConvStore::touch_locked(const Key& key) {
     const uint64_t now = ++clock_;
+    const int64_t now_s = static_cast<int64_t>(std::time(nullptr));
     Key k = key;
     for (;;) {
         auto it = index_.find(k);
         if (it == index_.end()) return;
         it->second.use = now;
+        it->second.used_at = now_s;
         if (it->second.ready) ::utimes(path_of(k).c_str(), nullptr);
         if (it->second.parent.end == 0) return;
         k = it->second.parent;
@@ -279,6 +285,7 @@ void ConvStore::touch_locked(const Key& key) {
 
 std::vector<ConvStore::Node> ConvStore::lookup(const std::vector<int32_t>& tokens) {
     std::lock_guard<std::mutex> lock(mu_);
+    maybe_expire_locked();
     std::vector<Node> chain;
     if (index_.empty()) return chain;
     Key best;
@@ -344,6 +351,7 @@ bool ConvStore::save(const std::vector<int32_t>& tokens, uint64_t begin, uint64_
     const uint64_t bytes = p->tokens.size() * 4 + p->rows.size() + p->state.size();
     {
         std::lock_guard<std::mutex> lock(mu_);
+        maybe_expire_locked();
         if (index_.count(p->key)) return false;
         auto parent = index_.find(p->parent);
         if (begin > 0 && parent == index_.end()) return false;   // evicted meanwhile
@@ -360,6 +368,7 @@ bool ConvStore::save(const std::vector<int32_t>& tokens, uint64_t begin, uint64_
         en.begin = begin;
         en.bytes = bytes;
         en.use = ++clock_;
+        en.used_at = static_cast<int64_t>(std::time(nullptr));
         index_[p->key] = en;
         if (begin > 0) {
             index_[p->parent].children++;
@@ -469,6 +478,63 @@ void ConvStore::erase_locked(const Key& key) {
         stats_.nodes--;
     }
     index_.erase(it);
+}
+
+void ConvStore::maybe_expire_locked() {
+    if (opt_.max_age_days == 0) return;
+    const int64_t now_s = static_cast<int64_t>(std::time(nullptr));
+    if (now_s - last_expire_s_ < 3600) return;
+    last_expire_s_ = now_s;
+    expire_locked(now_s);
+}
+
+uint64_t ConvStore::expire(int64_t now_s) {
+    std::lock_guard<std::mutex> lock(mu_);
+    return expire_locked(now_s);
+}
+
+uint64_t ConvStore::expire_locked(int64_t now_s) {
+    if (opt_.max_age_days == 0) return 0;
+    const int64_t cutoff = now_s - static_cast<int64_t>(opt_.max_age_days) * 86400;
+    uint64_t removed = 0;
+    // A use touches the whole chain, so a parent is never older than its
+    // children; the descendants are collected anyway.
+    std::map<Key, std::vector<Key>> kids;
+    for (const auto& kv : index_)
+        if (kv.second.parent.end != 0) kids[kv.second.parent].push_back(kv.first);
+    std::vector<Key> roots;
+    for (const auto& kv : index_) {
+        if (!kv.second.ready || kv.second.used_at >= cutoff) continue;
+        auto p = index_.find(kv.second.parent);
+        if (kv.second.parent.end != 0 && p != index_.end() && p->second.ready && p->second.used_at < cutoff)
+            continue;   // its parent goes first and takes it along
+        roots.push_back(kv.first);
+    }
+    for (const Key& root : roots) {
+        std::vector<Key> doomed{root};
+        bool keep = false;
+        for (size_t i = 0; i < doomed.size(); ++i) {
+            const Entry& e = index_.at(doomed[i]);
+            if (e.pins > 0 || !e.ready) keep = true;
+            auto k = kids.find(doomed[i]);
+            if (k != kids.end()) doomed.insert(doomed.end(), k->second.begin(), k->second.end());
+        }
+        if (keep) continue;
+        for (auto it = doomed.rbegin(); it != doomed.rend(); ++it) {
+            erase_locked(*it);
+            stats_.expired++;
+            removed++;
+        }
+    }
+    for (auto it = foreign_.begin(); it != foreign_.end();) {
+        if (it->second.used_at >= cutoff) { ++it; continue; }
+        stats_.bytes -= it->second.bytes;
+        ::unlink(it->first.c_str());
+        it = foreign_.erase(it);
+        stats_.expired++;
+        removed++;
+    }
+    return removed;
 }
 
 void ConvStore::evict_locked() {

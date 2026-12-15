@@ -401,6 +401,7 @@ struct ServerStats {
     std::atomic<uint64_t> conv_restored_tokens{0};
     std::atomic<uint64_t> conv_load_errors{0};
     std::atomic<uint64_t> conv_capture_errors{0};
+    std::atomic<uint64_t> conv_skipped_small{0};   // saves not made: see conv_save
     std::atomic<uint64_t> requests_failed{0};
     std::atomic<uint64_t> tokens_generated{0};
     std::atomic<uint64_t> active_slots{0};
@@ -520,6 +521,9 @@ public:
         // further than what a slot in memory offers.
         size_t conv_store_step = 4096;
         size_t conv_store_min_gain = 2048;
+        // A save that is not a request end and adds fewer tokens than this over
+        // the chain's last node waits for the next one (it adds one 66 MB state).
+        size_t conv_store_min_new = 256;
     };
 
     // Callback types for integration with your existing code
@@ -1505,7 +1509,7 @@ private:
             // tokens), and never after a failed step.
             if (conv_store_ && get_cache_pos_ && mat - bos == keep && keep > 0 &&
                 slot.request->finish_reason != "error")
-                conv_save(slot_id, slot_resident_tokens_[slot_id], static_cast<size_t>(keep));
+                conv_save(slot_id, slot_resident_tokens_[slot_id], static_cast<size_t>(keep), /*request_end=*/true);
         } else if (clear_slot_) {
             clear_slot_(slot_id);
             forget_checkpoints(slot_id);
@@ -1656,11 +1660,25 @@ private:
     // ── Conversation store (--conv-store) ────────────────────────────────────
     // Save the store's node that ends at `end` of the slot's stream `tokens`;
     // the slot's state must be exactly that of tokens[0, end). A failure to
-    // copy costs the node, not the request.
-    void conv_save(int slot_id, const std::vector<int32_t>& tokens, size_t end) {
+    // copy costs the node, not the request. Two saves are not made, and a
+    // restart restores nothing less for it:
+    //  - end < conv_store_min_gain: a restore needs a chain that reaches that
+    //    far, and a later node on this slot copies these rows again;
+    //  - not a request end, and fewer than conv_store_min_new tokens over the
+    //    chain's last node: the next save covers them (at most that many tokens
+    //    are lost when a request fails before its end).
+    void conv_save(int slot_id, const std::vector<int32_t>& tokens, size_t end, bool request_end) {
+        if (end < config_.conv_store_min_gain) {
+            stats_.conv_skipped_small++;
+            return;
+        }
         bool exists = false;
         const size_t begin = conv_store_->parent_end(tokens, end, exists);
         if (exists || begin >= end) return;
+        if (!request_end && end - begin < config_.conv_store_min_new) {
+            stats_.conv_skipped_small++;
+            return;
+        }
         try {
             const auto t0 = std::chrono::steady_clock::now();
             ConvPieces pieces = conv_capture_(slot_id, begin, end);
@@ -1688,7 +1706,7 @@ private:
         const auto& save = slot.pf->plan.save;
         const bool planned = slot.pf->plan_valid && std::find(save.begin(), save.end(), at) != save.end();
         if (!planned && at < slot.pf->last_stored + config_.conv_store_step) return;
-        conv_save(slot_id, slot.context_tokens, at);
+        conv_save(slot_id, slot.context_tokens, at, /*request_end=*/false);
         slot.pf->last_stored = at;
     }
 
@@ -2175,7 +2193,7 @@ private:
             drop_checkpoint_at(slot_id, pos);
         slot_resident_tokens_[slot_id].assign(
             slot.context_tokens.begin(), slot.context_tokens.begin() + static_cast<long>(have));
-        if (conv_store_) conv_save(slot_id, slot_resident_tokens_[slot_id], have);
+        if (conv_store_) conv_save(slot_id, slot_resident_tokens_[slot_id], have, /*request_end=*/true);
         slot_keep_score_[slot_id] = eviction_clock_ + have;   // as release_slot_kv
         std::cout << "[chat-cache] KEPT slot=" << slot_id << ": " << have << " of "
                   << slot.context_tokens.size() << " prompt tokens after a "

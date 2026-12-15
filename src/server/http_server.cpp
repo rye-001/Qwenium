@@ -343,7 +343,7 @@ public:
     // --conv-store: slot state on disk, restored instead of re-prefilled.
     // Qwen4 only (the one recipe whose restore is gated); refused by name
     // otherwise. Call before configure_server.
-    bool enable_conv_store(const std::string& dir, uint64_t max_bytes) {
+    bool enable_conv_store(const std::string& dir, uint64_t max_bytes, uint32_t max_age_days) {
         const auto& md = model_.get_metadata();
         if (md.architecture != "qwen4exp") {
             std::cerr << "--conv-store: expected a qwen4exp model (the one recipe whose restore from "
@@ -353,6 +353,7 @@ public:
         qinf::session::ConvStore::Options opt;
         opt.dir = dir;
         opt.max_bytes = max_bytes;
+        opt.max_age_days = max_age_days;
         opt.identity = qinf::snapshot::make_snapshot_header(md, forward_pass_->snapshot_kv_caches());
         // A ggml or kernel-patch change can change the rows' bits.
         opt.identity.qwenium_version = std::hash<std::string>{}(
@@ -360,7 +361,8 @@ public:
         conv_store_ = std::make_shared<qinf::session::ConvStore>(opt);
         const auto st = conv_store_->stats();
         std::cout << "Conversation store ON (--conv-store " << dir << "): cap "
-                  << (max_bytes >> 30) << " GiB (--conv-store-max-gb), " << st.nodes
+                  << (max_bytes >> 30) << " GiB (--conv-store-max-gb), " << max_age_days
+                  << " days (--conv-store-max-age-days), " << st.nodes
                   << " nodes for this model, " << (st.bytes >> 20) << " MiB on disk in all. Files hold "
                      "token ids -- treat the directory as sensitive." << std::endl;
         return true;
@@ -1853,11 +1855,12 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
             response["conv_store"] = {
                 {"nodes", st.nodes}, {"bytes", st.bytes}, {"written", st.written},
                 {"written_bytes", st.written_bytes}, {"skipped", st.skipped},
-                {"write_errors", st.write_errors}, {"evicted", st.evicted}, {"dropped", st.dropped},
+                {"write_errors", st.write_errors}, {"evicted", st.evicted}, {"dropped", st.dropped}, {"expired", st.expired},
                 {"restores", inference.stats().conv_restores.load()},
                 {"restored_tokens", inference.stats().conv_restored_tokens.load()},
                 {"load_errors", inference.stats().conv_load_errors.load()},
-                {"capture_errors", inference.stats().conv_capture_errors.load()}};
+                {"capture_errors", inference.stats().conv_capture_errors.load()},
+                {"skipped_small", inference.stats().conv_skipped_small.load()}};
         }
         res.set_content(response.dump(), "application/json");
     });
@@ -2731,6 +2734,8 @@ int main(int argc, char* argv[]) {
     std::string conv_store_dir;          // --conv-store DIR: slot state on disk (off by default)
     long conv_store_max_gb = 20;         // --conv-store-max-gb N: its size cap
     bool conv_store_max_set = false;
+    long conv_store_max_age_days = 3;    // --conv-store-max-age-days N: unused nodes older than this go
+    bool conv_store_age_set = false;
     bool slot_fork = true;               // --no-slot-fork clears it: no copy of a decoding slot's prefix
     size_t slot_checkpoints = 8;         // --slot-checkpoints N: recurrent checkpoints kept per slot (1-2 = the legacy pair)
     bool slot_checkpoints_set = false;
@@ -2823,6 +2828,19 @@ int main(int argc, char* argv[]) {
             }
             conv_store_max_gb = n;
             conv_store_max_set = true;
+        } else if (arg == "--conv-store-max-age-days") {
+            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
+            const std::string v = argv[++i];
+            char* end = nullptr;
+            errno = 0;
+            const long n = std::strtol(v.c_str(), &end, 10);
+            if (v.empty() || *end != '\0' || errno != 0 || n < 1 || n > 3650) {
+                std::cerr << "--conv-store-max-age-days: expected an integer in [1, 3650], actual '" << v
+                          << "'" << std::endl;
+                return 1;
+            }
+            conv_store_max_age_days = n;
+            conv_store_age_set = true;
         } else if (arg == "--no-slot-fork") {
             slot_fork = false;
         } else if (arg == "--prefill-decode-steps") {
@@ -2949,6 +2967,8 @@ int main(int argc, char* argv[]) {
                          "conversation instead of prefilling it again. Off by default\n"
                       << "  --conv-store-max-gb N     Size cap of --conv-store, least "
                          "recently used out first (default: 20)\n"
+                      << "  --conv-store-max-age-days N  A node not used for N days is "
+                         "removed with its descendants (default: 3)\n"
                       << "  --no-slot-fork            With --chat-prefix-cache: do not "
                          "copy a still-decoding slot's prefix into a free slot for "
                          "a request that forks its conversation (it is then "
@@ -3092,6 +3112,10 @@ int main(int argc, char* argv[]) {
         std::cerr << "--conv-store-max-gb: expected --conv-store, actual: not given" << std::endl;
         return 1;
     }
+    if (conv_store_age_set && conv_store_dir.empty()) {
+        std::cerr << "--conv-store-max-age-days: expected --conv-store, actual: not given" << std::endl;
+        return 1;
+    }
 
     // Checked before the load: a bad trace path fails in a second, not after it.
     if (!request_trace_path.empty()) {
@@ -3160,7 +3184,8 @@ int main(int argc, char* argv[]) {
         if (persistent_graph && !integration.enable_persistent_graph()) return 1;
         integration.set_multi_speculation(multi_speculation);
         if (!conv_store_dir.empty() &&
-            !integration.enable_conv_store(conv_store_dir, static_cast<uint64_t>(conv_store_max_gb) << 30))
+            !integration.enable_conv_store(conv_store_dir, static_cast<uint64_t>(conv_store_max_gb) << 30,
+                                         static_cast<uint32_t>(conv_store_max_age_days)))
             return 1;
         if (!multi_speculation && !(speculative && speculative_mode == "suffix")) {
             std::cerr << "--no-multi-speculation: expected --speculative suffix, actual "

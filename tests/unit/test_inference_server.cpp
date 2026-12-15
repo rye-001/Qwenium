@@ -3184,3 +3184,36 @@ TEST(ConvStoreServer, AMonolithicPrefillRestoresBeforeItsSuffix) {
     EXPECT_EQ(e.prefills.back().start, 8000);
     EXPECT_EQ(e.prefills.back().n, 100u);
 }
+
+// A save that no restore could use, or that adds a few tokens over the chain's
+// last node without ending a request, is not made.
+TEST(ConvStoreServer, ANodeShorterThanTheRestoreMinimumIsNotSaved) {
+    InferenceServer s(conv_config());
+    KeepEngine k;
+    wire_keep_engine(s, k);
+    ConvFake f;
+    f.wire(s, k.e.pos);
+    k.e.prompts["A"] = long_prompt(10, 1000);
+    serve_all(s, {prompt_request("A", 3)}, f);
+    EXPECT_TRUE(f.captures.empty());
+    EXPECT_EQ(f.store->stats().nodes, 0u);
+    EXPECT_GE(s.stats().conv_skipped_small.load(), 1u);
+}
+
+TEST(ConvStoreServer, ASaveThatAddsFewTokensWithoutEndingARequestWaitsForTheEnd) {
+    auto c = conv_config();
+    c.conv_store_min_new = 100000;   // every store point of the prefill is "a few tokens"
+    InferenceServer s(c);
+    KeepEngine k;
+    wire_keep_engine(s, k);
+    ConvFake f;
+    f.wire(s, k.e.pos);
+    k.e.prompts["A"] = long_prompt(10);
+    serve_all(s, {prompt_request("A", 1)}, f);
+    // The 9 grid points and the plan's saves are skipped; the request end covers
+    // everything from 0.
+    ASSERT_EQ(f.captures.size(), 1u);
+    EXPECT_EQ(f.captures[0].begin, 0u);
+    EXPECT_EQ(f.captures[0].end, 40000u);
+    EXPECT_GE(s.stats().conv_skipped_small.load(), 9u);
+}

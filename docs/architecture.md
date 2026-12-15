@@ -1230,7 +1230,7 @@ but never yielded. Now the prefill is a resumable **job**:
   6.6 and 6.6 s against 29.8 and 28.2 s**. K = 4 equals K = 1 token for token on Qwen 3.5-0.8B, Gemma 3 1B and Qwen4 (same gate as above).
 
 **Conversation store (`--conv-store <dir>`, `--conv-store-max-gb N`, default 20;
-off by default; needs `--chat-prefix-cache`; Qwen4 only; 2026-12-14).** A disk
+`--conv-store-max-age-days N`, default 3; off by default; needs `--chat-prefix-cache`; Qwen4 only; 2026-12-14).** A disk
 *source* under the chat cache, not a second mechanism: with 3 slots shared by the
 main chat, background jobs and new conversations, a slot is often overwritten,
 and a 50–80 K conversation then re-prefilled cold (50–80 s). The store keeps
@@ -1270,7 +1270,20 @@ slot state on disk and reads it back.
   identities; a chain being restored is pinned; a full write queue (512 MB)
   skips the node and says so. A damaged node (header, size, checksum, ids) is
   logged, dropped with its descendants, and the request prefills instead; a
-  failed copy costs the node only.
+  failed copy costs the node only. **Age** (`--conv-store-max-age-days N`, 1–3650,
+  default 3): a node not used (saved, looked up or pinned) for N days is removed
+  with its descendants, at startup and about hourly on a save or lookup; a pinned
+  or queued node stays. "Last used" is the file's mtime, touched on every use, so
+  it survives a restart; another identity's files age the same way. `/health`
+  `conv_store.expired` counts removals.
+- *What is not written (2026-12-15; the writes were ~20 GB/hour, restores rare).*
+  `InferenceServer::conv_save` skips (counted in `conv_store.skipped_small`):
+  a node that ends below `conv_store_min_gain` (2048; no restore can use a chain
+  that short, and a later node of the slot copies those rows again), and a save
+  that is not a request end and adds fewer than `conv_store_min_new` (256)
+  tokens over the chain's last node (each save carries a 66 MB state). Request
+  ends are always saved, so a graceful restart restores what it restored
+  before; after a request that fails before its end, up to 255 tokens fewer.
 - *Correctness.* A restored slot is bitwise the state of the slot that wrote the
   nodes. A node on a cold prefill's 2048-token chunk grid is bitwise that cold
   prefill too. A node from a warm turn, or a reply node (rows from decode steps),
