@@ -809,3 +809,44 @@ TEST(ToolFormat, RequiredGrammarRefusesATextTokenAtTheStart) {
             << h << ": the opener is not valid at the start";
     }
 }
+
+// A call to a tool the request did not declare: passed through under auto
+// (allow_undeclared_calls), refused otherwise; a malformed one is refused either way.
+TEST(ToolFormat, UndeclaredCallPassesThroughUnderAutoInEveryDialect) {
+    const std::string hermes = "<tool_call>\n{\"name\": \"agent\", \"arguments\": {\"prompt\": \"hi\", \"n\": 2}}\n</tool_call>";
+    const std::string xml = "<tool_call>\n<function=agent>\n<parameter=prompt>\nhi\n</parameter>\n</function>\n</tool_call>";
+    const std::string gemma = "<|tool_call>call:agent{prompt:<|\"|>hi<|\"|>}<tool_call|>";
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {kQwen3, hermes}, {kQwen35, xml}, {kQwen4, xml}, {kGemma12, gemma}};
+    for (const auto& [sha, text] : cases) {
+        ToolChat chat = case_named("tools_only");
+        EXPECT_NE(parse_error(sha, text, chat).find("tool_calls[0].name: expected one of the request's tools"),
+                  std::string::npos) << sha;
+        chat.allow_undeclared_calls = true;
+        const ParsedReply r = parse(sha, text, chat);
+        ASSERT_EQ(r.calls.size(), 1u) << sha;
+        EXPECT_EQ(r.calls[0].name, "agent") << sha;
+        EXPECT_TRUE(r.calls[0].undeclared) << sha;
+        EXPECT_EQ(r.calls[0].arguments["prompt"].get<std::string>(), "hi") << sha;
+    }
+}
+
+TEST(ToolFormat, UndeclaredCallStillNeedsWellFormedArguments) {
+    ToolChat chat = case_named("tools_only");
+    chat.allow_undeclared_calls = true;
+    EXPECT_EQ(parse_error(kQwen3, "<tool_call>\n{\"name\": \"agent\", \"arguments\": \"{}\"}\n</tool_call>", chat),
+              "tool_calls[0].arguments: expected a JSON object, actual: \"{}\"");
+    EXPECT_NE(parse_error(kQwen35, "<tool_call>\n<function=agent>\n<parameter=p>\nx\n", chat).find("tool_calls[0]"),
+              std::string::npos);
+}
+
+TEST(ToolFormat, DeclaredCallsKeepTheirValidationWhenUndeclaredAreAllowed) {
+    ToolChat chat = case_named("tools_only");
+    chat.allow_undeclared_calls = true;
+    const ParsedReply r = parse(kQwen3,
+        "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>", chat);
+    ASSERT_EQ(r.calls.size(), 1u);
+    EXPECT_FALSE(r.calls[0].undeclared);
+    EXPECT_NE(parse_error(kQwen3, "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {}}\n</tool_call>", chat)
+                  .find("tool_calls[0].arguments.city: expected present (required)"), std::string::npos);
+}

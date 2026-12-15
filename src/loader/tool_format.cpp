@@ -442,12 +442,14 @@ void parse_calls(const std::string& text, size_t pos, const std::string& opener,
         ParsedCall c;
         const size_t end = parse_one(text, pos, where, c);
         const ojson* tool = tool_named(chat.tools, c.name);
-        if (!tool) {
+        if (!tool && chat.allow_undeclared_calls) {
+            c.undeclared = true;   // passed through; no schema to check
+        } else if (!tool) {
             std::string names;
             for (const ojson& t : chat.tools) names += (names.empty() ? "" : ", ") + t["function"]["name"].get<std::string>();
             bad_call(where + ".name", "one of the request's tools (" + names + ")", "\"" + c.name + "\"");
         }
-        check_arguments(c, where, *tool);
+        if (tool) check_arguments(c, where, *tool);
         r.calls.push_back(std::move(c));
         pos = skip_ws(text, end);
         if (pos == text.size()) break;

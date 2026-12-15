@@ -1500,6 +1500,18 @@ since 2026-12-06, below).
     `{error, raw_output, finish_reason, usage}`. It is never returned as an
     answer. On a cut reply `error` says so ("hit max_tokens" / "hit the
     request timeout" / "stopped for repeating itself").
+  - **A call to a tool the request did not declare (2026-12-15).** Under
+    `tool_choice` auto or absent (`ToolChat::allow_undeclared_calls`) it is
+    passed to the client as a normal call (`ParsedCall::undeclared`): same id
+    and `arguments` shape, no schema check. Qwen Code defers some tools behind
+    its `tool_search` / `tool_call` bridge and, on finding a direct call to one
+    in the history, re-declares it; a 502 would stop that recovery.
+    `arguments` must still be a JSON object — a malformed call is a 502. The
+    server logs one `[tool-call] warning:` line per such call (the tool and the
+    request's tool names) and counts it in `/health` `tool_calls_unknown`.
+    Required / a named function keep the 502 (the grammar fixes the names, so an
+    unknown one would be our bug), as does `none`. Streamed and non-streamed
+    share `ToolFormat::parse`, so both behave alike; every dialect.
 - **Gates:**
   - `tool-request-tests`;
   - `tool-format-tests`: G1 render, G2 parse round trip, and G4 grammar

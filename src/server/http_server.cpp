@@ -1848,7 +1848,8 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
             {"requests_timed_out", inference.stats().requests_timed_out.load()},
             {"requests_repetition", inference.stats().requests_repetition.load()},
             {"requests_failed", inference.stats().requests_failed.load()},
-            {"tokens_generated", inference.stats().tokens_generated.load()}
+            {"tokens_generated", inference.stats().tokens_generated.load()},
+            {"tool_calls_unknown", qinf::server::undeclared_call_count()}
         };
         if (const auto* store = inference.conv_store()) {
             const auto st = store->stats();
@@ -2437,6 +2438,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                                 if (why.empty())
                                     why = qinf::server::tool_choice_violation(reply, *stream_tools,
                                                                               inf_req->finish_reason);
+                                if (why.empty()) qinf::server::note_undeclared_calls(reply, *stream_tools);
                                 if (!why.empty()) {
                                     json err = {{"error", {
                                         {"message", "tool call: " + why},
@@ -2568,6 +2570,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                     bad_gateway("tool call: " + violation);
                     return;
                 }
+                qinf::server::note_undeclared_calls(reply, *tool_req);
                 json response = {
                     {"object", "chat.completion"},
                     {"created", created},

@@ -231,3 +231,33 @@ TEST(ToolStream, AParameterCloserInsideAValueArrivesWhole) {
         EXPECT_EQ(got.calls[0].arguments[key].get<std::string>(), value) << step;
     }
 }
+
+// An undeclared call under auto streams as one whole call, equal to the
+// non-streamed parse; without the flag the stream ends in the same error.
+TEST(ToolStream, AnUndeclaredCallPassesThroughStreamedLikeNonStreamed) {
+    const auto* f = qinf::tools::lookup_tool_format("50383841da44f207");
+    ASSERT_NE(f, nullptr);
+    ToolChat chat = chat_of(cases()["cases"][0]);
+    const std::string reply = "Delegating.</think><tool_call>\n<function=agent>\n<parameter=prompt>\nhi\n"
+                              "</parameter>\n</function>\n</tool_call>";
+    {
+        ToolStream ts(*f, chat);
+        for (size_t i = 0; i < reply.size(); i += 3) ts.feed(reply.substr(i, 3));
+        StreamDelta rest;
+        EXPECT_THROW(ts.finish(reply, rest), qinf::tools::ToolCallError);
+    }
+    chat.allow_undeclared_calls = true;
+    for (size_t step = 1; step <= 8; ++step) {
+        ToolStream ts(*f, chat);
+        std::string content;
+        for (size_t i = 0; i < reply.size(); i += step) content += ts.feed(reply.substr(i, step)).content;
+        StreamDelta rest;
+        const ParsedReply got = ts.finish(reply, rest);
+        const ParsedReply direct = f->parse(reply, chat);
+        ASSERT_EQ(got.calls.size(), 1u) << step;
+        EXPECT_TRUE(got.calls[0].undeclared) << step;
+        EXPECT_EQ(got.calls[0].name, "agent") << step;
+        EXPECT_EQ(got.calls[0].arguments.dump(), direct.calls[0].arguments.dump()) << step;
+        EXPECT_EQ(content + rest.content, "") << step;   // "Delegating." is reasoning
+    }
+}

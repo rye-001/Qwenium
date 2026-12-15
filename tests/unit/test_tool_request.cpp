@@ -270,3 +270,14 @@ TEST(ToolRequest, CallIdsAreUniqueAndOpenAIShaped) {
     }
     EXPECT_EQ(ids.size(), 1000u);
 }
+
+// Only auto lets a call to an undeclared tool through; required / named are held
+// to the grammar's names and none takes no call.
+TEST(ToolRequest, OnlyAutoAllowsUndeclaredCalls) {
+    EXPECT_TRUE(parse_tool_request(body(kUser)).chat.allow_undeclared_calls);
+    EXPECT_TRUE(parse_tool_request(body(kUser, R"("tool_choice":"auto")")).chat.allow_undeclared_calls);
+    EXPECT_FALSE(parse_tool_request(body(kUser, R"("tool_choice":"required")")).chat.allow_undeclared_calls);
+    EXPECT_FALSE(parse_tool_request(body(kUser, R"("tool_choice":"none")")).chat.allow_undeclared_calls);
+    EXPECT_FALSE(parse_tool_request(body(kUser, R"("tool_choice":{"type":"function","function":{"name":"get_weather"}})"))
+                     .chat.allow_undeclared_calls);
+}
