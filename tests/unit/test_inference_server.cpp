@@ -26,7 +26,9 @@
 #include <unistd.h>
 #include <cstdio>
 #include <fstream>
+#include <algorithm>
 #include <map>
+#include <set>
 #include <thread>
 #include <tuple>
 #include <vector>
@@ -1676,6 +1678,179 @@ TEST(WarmPickSet, TheLegacySignatureIsTheSetWithOneEntryPerSlot) {
     EXPECT_EQ(legacy.lcp, 3996u);
 }
 
+// ── Slot choice on a shared head only (2026-12-15) ───────────────────────────
+// A request whose best match with a slot is the system head must not take a
+// slot that holds a conversation while another slot is cheaper to lose.
+
+TEST(WarmPickSet, AHeadOnlyMatchDoesNotRewindALongConversationWhileASlotIsEmpty) {
+    const Tokens conv = seq_from(10, 30000);
+    const Tokens req = concat(seq_from(10, 1890), seq_from(900000, 4000));
+    const std::vector<Tokens> residents{conv, {}};
+    const std::vector<std::vector<size_t>> sets{{1890, 29996}, {}};
+    const auto p = InferenceServer::warm_prefix_pick_set(residents, {0, 0}, req, sets);
+    EXPECT_EQ(p.slot_id, 1);
+    EXPECT_EQ(p.lcp, 0u);
+    EXPECT_FALSE(p.rewind);
+}
+
+TEST(WarmPickSet, AHeadOnlyMatchStillRewindsASmallSlotOverEvictingABigOne) {
+    // Both slots are worth something: the small side stream is the cheaper to lose.
+    const Tokens big = seq_from(10, 30000);
+    const Tokens small = concat(seq_from(10, 1890), seq_from(500000, 1100));
+    const Tokens req = concat(seq_from(10, 1890), seq_from(900000, 4000));
+    const std::vector<Tokens> residents{big, small};
+    const std::vector<std::vector<size_t>> sets{{1890}, {1890}};
+    const auto p = InferenceServer::warm_prefix_pick_set(residents, {0, 0}, req, sets, {}, {30000, 2990});
+    EXPECT_EQ(p.slot_id, 1);
+    EXPECT_EQ(p.lcp, 1890u);
+    EXPECT_TRUE(p.rewind);
+}
+
+TEST(WarmPickSet, ADeepCheckpointOfAConversationIsStillWorthItsSlot) {
+    // 16384 of 20000 reused: destroying 3616 tokens is cheaper than prefilling 16384.
+    const Tokens conv = seq_from(10, 20000);
+    const Tokens req = concat(seq_from(10, 16400), seq_from(900000, 500));
+    const std::vector<Tokens> residents{conv, {}};
+    const std::vector<std::vector<size_t>> sets{{1890, 16384}, {}};
+    const auto p = InferenceServer::warm_prefix_pick_set(residents, {0, 0}, req, sets);
+    EXPECT_EQ(p.slot_id, 0);
+    EXPECT_EQ(p.lcp, 16384u);
+    EXPECT_TRUE(p.rewind);
+}
+
+TEST(WarmPickSet, AWholeStreamHitIsNeverOverriddenByTheColdOption) {
+    const Tokens res = seq_from(10, 3000);
+    const Tokens req = concat(res, seq_from(900000, 50));
+    const auto p = InferenceServer::warm_prefix_pick_set({res, {}}, {0, 0}, req, {{}, {}});
+    EXPECT_EQ(p.slot_id, 0);
+    EXPECT_EQ(p.lcp, 3000u);
+    EXPECT_FALSE(p.rewind);
+}
+
+TEST(WarmPickSet, ANearCopyOfASlotIsStillTakenInsteadOfARewindElsewhere) {
+    // Slot 0: the request's earlier version (shares 5645 of 5700, as 12-14 side requests do);
+    // slot 1: a conversation that shares only the head.
+    const Tokens earlier = concat(seq_from(10, 5645), seq_from(500000, 121));
+    const Tokens conv = seq_from(10, 30000);
+    const Tokens req = concat(seq_from(10, 5645), seq_from(900000, 76));
+    const std::vector<Tokens> residents{earlier, conv};
+    const std::vector<std::vector<size_t>> sets{{1890, 2543, 5645}, {1890, 29996}};
+    const auto p = InferenceServer::warm_prefix_pick_set(residents, {0, 0}, req, sets);
+    EXPECT_EQ(p.slot_id, 0);
+    EXPECT_EQ(p.lcp, 5645u);
+    EXPECT_TRUE(p.rewind);
+}
+
+TEST(WarmPickSet, ADeadSlotIsTheOneALiveConversationIsSparedFor) {
+    // Both slots hold 30 K streams sharing the 5124-token opening with the request;
+    // slot 0 was released 5 s ago, slot 1 15 minutes ago.
+    const Tokens head = seq_from(10, 5124);
+    const Tokens a = concat(head, seq_from(100000, 24876));
+    const Tokens b = concat(head, seq_from(200000, 24876));
+    const Tokens req = concat(head, seq_from(900000, 3000));
+    const std::vector<std::vector<size_t>> sets{{1890, 5124}, {1890, 5124}};
+    const auto p = InferenceServer::warm_prefix_pick_set({a, b}, {0, 0}, req, sets, {}, {30000, 30000}, {5.0, 900.0});
+    EXPECT_EQ(p.slot_id, 1);
+    EXPECT_EQ(p.lcp, 5124u);
+    EXPECT_TRUE(p.rewind);
+}
+
+TEST(WarmPickSet, ALiveConversationIsNotRewoundForAHeadWorthUnderAFifthOfIt) {
+    // 5124 of 30000 (gain 5124 against 24876 destroyed at weight 1/3): go cold in the empty slot.
+    const Tokens head = seq_from(10, 5124);
+    const Tokens a = concat(head, seq_from(100000, 24876));
+    const Tokens req = concat(head, seq_from(900000, 3000));
+    const auto p = InferenceServer::warm_prefix_pick_set({a, {}}, {0, 0}, req, {{1890, 5124}, {}}, {}, {}, {5.0, 5.0});
+    EXPECT_EQ(p.slot_id, 1);
+    EXPECT_EQ(p.lcp, 0u);
+    // The same head against a 12 K stream is worth the rewind.
+    const Tokens small = concat(head, seq_from(100000, 6876));
+    const auto q = InferenceServer::warm_prefix_pick_set({small, {}}, {0, 0}, req, {{1890, 5124}, {}}, {}, {}, {5.0, 5.0});
+    EXPECT_EQ(q.slot_id, 0);
+    EXPECT_EQ(q.lcp, 5124u);
+}
+
+TEST(WarmPickSet, AnUnrelatedRequestTakesTheDeadSlotBeforeTheLiveOne) {
+    const Tokens live = seq_from(10, 10000);
+    const Tokens dead = seq_from(500000, 12000);
+    const Tokens req = seq_from(900000, 3000);
+    const auto p = InferenceServer::warm_prefix_pick_set({live, dead}, {0, 0}, req, {{}, {}}, {}, {10000, 12000}, {5.0, 600.0});
+    EXPECT_EQ(p.slot_id, 1);
+    EXPECT_EQ(p.lcp, 0u);
+    // Without idle times it is the lower keep score, as before.
+    const auto q = InferenceServer::warm_prefix_pick_set({live, dead}, {0, 0}, req, {{}, {}}, {}, {10000, 12000});
+    EXPECT_EQ(q.slot_id, 0);
+}
+
+// Applies a pick the way assign_to_slot does for the stream and the set:
+// the slot ends up with the request's tokens; its set keeps the entries at or
+// below the cut and gains the request's own (system end, last message, prompt end).
+struct SchedSim {
+    std::vector<Tokens> residents;
+    std::vector<std::vector<size_t>> sets;
+    std::vector<uint64_t> keep;
+    SchedSim(size_t n) : residents(n), sets(n), keep(n, 0) {}
+    int serve(const Tokens& req, size_t last_msg_start) {
+        std::vector<size_t> pe(residents.size(), 0);
+        const std::vector<char> idle(residents.size(), 0);
+        const auto p = InferenceServer::warm_prefix_pick_set(residents, idle, req, sets, pe, keep);
+        const size_t s = static_cast<size_t>(p.slot_id);
+        std::vector<size_t> kept;
+        if (p.lcp > 0)
+            for (size_t c : sets[s]) if (c <= p.lcp) kept.push_back(c);
+        if (kept.empty() || kept.front() != 1890) kept.insert(kept.begin(), 1890);
+        kept.push_back(last_msg_start);
+        kept.push_back(req.size() - 4);
+        std::sort(kept.begin(), kept.end());
+        kept.erase(std::unique(kept.begin(), kept.end()), kept.end());
+        sets[s] = kept;
+        residents[s] = req;
+        keep[s] += req.size();
+        return p.slot_id;
+    }
+};
+
+TEST(SlotChoiceSim, TwoConversationsAndASideStreamKeepTheirSlots) {
+    // Slot 0 and 1 hold two live conversations; every request of the side stream
+    // shares only the 1890-token head with them, and its previous side request
+    // up to the start of that one's last message.
+    SchedSim sim(3);
+    const Tokens head = seq_from(10, 1890);
+    const Tokens conv_a = concat(head, seq_from(100000, 28110));
+    const Tokens conv_b = concat(head, seq_from(200000, 18110));
+    EXPECT_EQ(sim.serve(conv_a, 27000), 0);
+    EXPECT_EQ(sim.serve(conv_b, 17000), 1);
+    // Side stream: its own opening after the head, then growing, the last message replaced each time.
+    Tokens side = concat(head, seq_from(300000, 3700));
+    std::set<int> side_slots;
+    for (int i = 0; i < 8; ++i) {
+        const size_t last_start = side.size();
+        Tokens req = concat(side, seq_from(400000 + 1000 * static_cast<uint32_t>(i), 100));
+        side_slots.insert(sim.serve(req, last_start));
+        side = req;
+        // The next request drops this one's last message and adds its own.
+        side.resize(last_start);
+        side = concat(side, seq_from(700000 + 1000 * static_cast<uint32_t>(i), 60));
+    }
+    EXPECT_EQ(side_slots, (std::set<int>{2}));
+    EXPECT_EQ(sim.residents[0], conv_a);
+    EXPECT_EQ(sim.residents[1], conv_b);
+}
+
+TEST(SlotChoiceSim, ANewConversationOnTheSharedHeadTakesTheSideSlotNotAConversation) {
+    SchedSim sim(3);
+    const Tokens head = seq_from(10, 1890);
+    const Tokens conv_a = concat(head, seq_from(100000, 28110));
+    const Tokens conv_b = concat(head, seq_from(200000, 18110));
+    const Tokens side = concat(head, seq_from(300000, 3700));
+    sim.serve(conv_a, 27000);
+    sim.serve(conv_b, 17000);
+    sim.serve(side, 3000);
+    EXPECT_EQ(sim.serve(concat(head, seq_from(500000, 9000)), 9000), 2);
+    EXPECT_EQ(sim.residents[0], conv_a);
+    EXPECT_EQ(sim.residents[1], conv_b);
+}
+
 TEST(SlotForkPick, AnyCheckpointOfTheSourcesSetIsAForkPoint) {
     const Tokens src = seq_from(10, 40000);
     const Tokens req = concat(seq_from(10, 20000), seq_from(900000, 600));
@@ -1793,6 +1968,63 @@ TEST(SlotCheckpoints, AColdLongPromptSavesTheSystemEndPeriodicAndPromptEndStates
     EXPECT_TRUE(e.drops.empty());
 }
 
+// A 30000-token conversation: system message ends at 2999, the opening (first
+// user) message at 5123, the second last at 20000, the last at 26000.
+Tokens chat_prompt(int32_t base, size_t n = 30000) {
+    Tokens t = seq_from(base, n);
+    for (size_t i : {2999u, 5123u, 20000u, 26000u}) t[i] = kCkptStop;
+    return t;
+}
+
+TEST(SlotCheckpoints, AColdChatPromptAlsoSavesItsOpeningEndAndItsLastMessageStart) {
+    InferenceServer s(ckpt_config(8));
+    CkptEngine e;
+    wire_ckpt_engine(s, e, false);
+    e.prompts["A"] = chat_prompt(10);
+    std::thread loop([&s] { s.run(); });
+    serve_one(s, "A");
+    s.stop();
+    loop.join();
+    ASSERT_EQ(e.prefills.size(), 1u);
+    // system end, opening end, periodic, last message (after the stop at 20000), prompt end
+    EXPECT_EQ(e.prefills[0].cuts, (std::vector<size_t>{3000, 5124, 16384, 20001, 29996}));
+}
+
+TEST(SlotCheckpoints, ARequestThatReplacesTheLastMessageRewindsToItsStart) {
+    InferenceServer s(ckpt_config(8));
+    CkptEngine e;
+    wire_ckpt_engine(s, e, false);
+    e.prompts["A"] = chat_prompt(10);
+    // B: the same conversation up to A's last message (starts at 20001), then another one.
+    Tokens a = chat_prompt(10);
+    a.resize(20001);
+    e.prompts["B"] = concat(a, seq_from(900000, 700));
+    e.prompts["B"][20600] = kCkptStop;
+    testing::internal::CaptureStdout();
+    std::thread loop([&s] { s.run(); });
+    serve_one(s, "A");
+    serve_one(s, "B");
+    s.stop();
+    loop.join();
+    const std::string out = testing::internal::GetCapturedStdout();
+    ASSERT_EQ(e.rewinds.size(), 1u);
+    EXPECT_EQ(e.rewinds[0].pos, 20001u);
+    EXPECT_NE(out.find("HIT slot=0: reused 20001 tokens (rewound to its last-message checkpoint)"),
+              std::string::npos) << out;
+}
+
+TEST(SlotCheckpoints, ASmallerCapPlacesNeitherNewRole) {
+    InferenceServer s(ckpt_config(4));
+    CkptEngine e;
+    wire_ckpt_engine(s, e, false);
+    e.prompts["A"] = chat_prompt(10);
+    std::thread loop([&s] { s.run(); });
+    serve_one(s, "A");
+    s.stop();
+    loop.join();
+    EXPECT_EQ(e.prefills[0].cuts, (std::vector<size_t>{3000, 16384, 29996}));
+}
+
 TEST(SlotCheckpoints, TheLegacyCapSavesOnlyThePromptEnd) {
     for (size_t cap : {size_t(1), size_t(2)}) {
         InferenceServer s(ckpt_config(cap));
@@ -1890,7 +2122,11 @@ TEST(SlotCheckpoints, TheLegacyCapPrefillsTheSameRequestCold) {
 }
 
 TEST(SlotCheckpoints, ARewoundRequestKeepsTheStatesBelowTheCutForTheNextOne) {
-    InferenceServer s(ckpt_config(8));
+    // One slot: with a free one, C (which shares only the 3000-token head with
+    // B's 21 K stream) would go there instead of overwriting B.
+    InferenceServer::Config cfg = ckpt_config(8);
+    cfg.max_slots = 1;
+    InferenceServer s(cfg);
     CkptEngine e;
     wire_ckpt_engine(s, e, false);
     e.prompts["A"] = long_prompt(10);
@@ -3187,6 +3423,23 @@ TEST(ConvStoreServer, AMonolithicPrefillRestoresBeforeItsSuffix) {
 
 // A save that no restore could use, or that adds a few tokens over the chain's
 // last node without ending a request, is not made.
+TEST(ConvStoreServer, TheOpeningEndIsANodeAndTheLastMessageStartIsNot) {
+    InferenceServer s(conv_config());
+    KeepEngine k;
+    wire_keep_engine(s, k);
+    ConvFake f;
+    f.wire(s, k.e.pos);
+    // The opening ends at 6144 and the last message starts at 22528, both on the
+    // fake engine's 2048 steps, off its 4096 store grid.
+    Tokens t = seq_from(10, 30000);
+    for (size_t i : {2999u, 6143u, 22527u, 26000u}) t[i] = kCkptStop;
+    k.e.prompts["A"] = t;
+    serve_all(s, {prompt_request("A", 1)}, f);
+    const auto ends = ends_of(f);
+    EXPECT_NE(std::find(ends.begin(), ends.end(), 6144u), ends.end());    // the shared opening
+    EXPECT_EQ(std::find(ends.begin(), ends.end(), 22528u), ends.end());   // RAM only
+}
+
 TEST(ConvStoreServer, ANodeShorterThanTheRestoreMinimumIsNotSaved) {
     InferenceServer s(conv_config());
     KeepEngine k;

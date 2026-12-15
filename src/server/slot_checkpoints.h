@@ -22,6 +22,14 @@
 //   Periodic   a multiple of `period` (16384).
 //   PromptEnd  kCheckpointTail tokens before a prompt's end (P5).
 //   Boundary   where a warm request started its suffix prefill (the fork seam).
+//   OpeningEnd the end of the message after the system end (a client's first user
+//              message: the environment / context message). New conversations and
+//              subagents of one client share their head up to here (2026-12-15).
+//   LastMsg    the start of the prompt's last message, i.e. just after the stop
+//              token before the last one. A request that repeats the conversation
+//              but replaces its last message (a side request, a retry) rewinds here.
+// OpeningEnd and LastMsg are placed only when the cap leaves room for them
+// (Policy::extended(), cap >= 6); with a smaller cap the set is as before.
 // One entry can carry several roles (two things placed at the same position
 // are one saved state).
 //
@@ -43,6 +51,8 @@ enum Role : unsigned {
     kPeriodic = 2,
     kPromptEnd = 4,
     kBoundary = 8,
+    kOpeningEnd = 16,
+    kLastMsg = 32,
 };
 
 struct Entry {
@@ -55,13 +65,20 @@ struct Policy {
     size_t system_min = 1024;   // a system end earlier than this is not worth a copy
     size_t period = 16384;
     size_t tail = 4;            // InferenceServer::kCheckpointTail
+    size_t opening_max = 16384; // an opening end past this is the client's task, not a shared head
+    size_t opening_min_gain = 256;   // an opening end closer than this to the system end adds nothing
+    size_t last_msg_min_gain = 256;  // a LastMsg closer than this to the prefill start saves nothing
 
     static constexpr size_t kMaxCap = 64;
     // The set needs room for the three entries eviction never takes (system
     // end, newest prompt-end, newest boundary) plus one to give up.
     static constexpr size_t kMinSetCap = 3;
 
+    // Protected now: system end, opening end, newest prompt-end, boundary, last-msg.
+    static constexpr size_t kExtendedCap = 6;
+
     bool legacy() const { return cap < kMinSetCap; }
+    bool extended() const { return cap >= kExtendedCap; }
 };
 
 // Position of the system-prompt end: just after the first stop token that is at
@@ -73,11 +90,37 @@ inline size_t system_end_from_stops(const std::vector<size_t>& stops, size_t sys
     return 0;
 }
 
+// Where a prompt's structure puts its checkpoints. 0 = none. Built from the
+// ascending indices of the prompt's stop tokens (message ends).
+struct Marks {
+    size_t system_end = 0;
+    size_t opening_end = 0;
+    size_t last_msg = 0;
+};
+
+inline Marks marks_from_stops(const std::vector<size_t>& stops, const Policy& pol) {
+    Marks m;
+    if (pol.legacy()) return m;
+    size_t sys_idx = stops.size();
+    for (size_t i = 0; i < stops.size(); ++i)
+        if (stops[i] + 1 >= pol.system_min) { m.system_end = stops[i] + 1; sys_idx = i; break; }
+    if (!pol.extended()) return m;
+    // A message shorter than opening_min_gain after the system end adds nothing the
+    // system end does not give.
+    if (sys_idx + 1 < stops.size() && stops[sys_idx + 1] + 1 <= pol.opening_max &&
+        stops[sys_idx + 1] + 1 >= m.system_end + pol.opening_min_gain)
+        m.opening_end = stops[sys_idx + 1] + 1;
+    if (stops.size() >= 2) m.last_msg = stops[stops.size() - 2] + 1;
+    return m;
+}
+
 // What a role set is called in logs.
 inline const char* role_name(unsigned roles) {
     if (roles & kSystemEnd) return "system-end";
+    if (roles & kOpeningEnd) return "opening-end";
     if (roles & kPromptEnd) return "prompt-end";
     if (roles & kBoundary) return "reuse-boundary";
+    if (roles & kLastMsg) return "last-message";
     return "periodic";
 }
 
@@ -100,18 +143,20 @@ inline bool add_role(std::vector<Entry>& v, size_t pos, unsigned roles) {
     return true;
 }
 
-// The positions eviction may never take: the system end, the newest prompt-end,
-// the newest boundary.
+// The positions eviction may never take: the system end, the opening end, the
+// newest prompt-end, the newest boundary, the newest last-message.
 inline bool is_protected(const std::vector<Entry>& v, const Entry& e) {
-    if (e.roles & kSystemEnd) return true;
-    size_t newest_pe = 0, newest_bd = 0;
-    bool has_pe = false, has_bd = false;
+    if (e.roles & (kSystemEnd | kOpeningEnd)) return true;
+    size_t newest_pe = 0, newest_bd = 0, newest_lm = 0;
+    bool has_pe = false, has_bd = false, has_lm = false;
     for (const Entry& x : v) {
         if ((x.roles & kPromptEnd) && (!has_pe || x.pos > newest_pe)) { newest_pe = x.pos; has_pe = true; }
         if ((x.roles & kBoundary) && (!has_bd || x.pos > newest_bd)) { newest_bd = x.pos; has_bd = true; }
+        if ((x.roles & kLastMsg) && (!has_lm || x.pos > newest_lm)) { newest_lm = x.pos; has_lm = true; }
     }
     return ((e.roles & kPromptEnd) && e.pos == newest_pe) ||
-           ((e.roles & kBoundary) && e.pos == newest_bd);
+           ((e.roles & kBoundary) && e.pos == newest_bd) ||
+           ((e.roles & kLastMsg) && e.pos == newest_lm);
 }
 
 // Drop entries until at most `cap` remain. Never takes a protected entry (see
@@ -194,7 +239,8 @@ struct Plan {
 
 // plen <= tail: no checkpoint at all (the old rule); the set is unchanged.
 inline Plan plan_prefill(const std::vector<Entry>& existing, size_t start, size_t plen,
-                         size_t system_end, const Policy& pol) {
+                         size_t system_end, const Policy& pol,
+                         size_t opening_end = 0, size_t last_msg = 0) {
     Plan plan;
     plan.entries = existing;
     if (plen <= pol.tail) return plan;
@@ -211,6 +257,13 @@ inline Plan plan_prefill(const std::vector<Entry>& existing, size_t start, size_
     } else {
         if (system_end > start && system_end < prompt_end)
             if (add_role(plan.entries, system_end, kSystemEnd)) plan.save.push_back(system_end);
+        if (pol.extended()) {
+            if (opening_end > start && opening_end < prompt_end)
+                if (add_role(plan.entries, opening_end, kOpeningEnd)) plan.save.push_back(opening_end);
+            // Not within last_msg_min_gain of the start: the boundary there serves as well.
+            if (last_msg >= start + pol.last_msg_min_gain && last_msg < prompt_end)
+                if (add_role(plan.entries, last_msg, kLastMsg)) plan.save.push_back(last_msg);
+        }
         for (size_t k = (start / pol.period + 1) * pol.period; k < prompt_end; k += pol.period)
             if (add_role(plan.entries, k, kPeriodic)) plan.save.push_back(k);
     }

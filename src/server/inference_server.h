@@ -689,6 +689,7 @@ public:
         : config_(config), slots_(config.max_slots),
           slot_resident_tokens_(config.max_slots),
           slot_keep_score_(config.max_slots, 0),
+          slot_released_at_(config.max_slots, std::chrono::steady_clock::now()),
           slot_ckpts_(config.max_slots) {
         if (config.prefill_decode_steps > kMaxPrefillDecodeSteps)
             throw std::invalid_argument(
@@ -817,6 +818,9 @@ public:
     // rewind ⇒ the hit is the slot's prompt-end checkpoint, not its whole
     // retained stream: restore it and cut the KV back to lcp before appending.
     struct WarmPick { int slot_id; size_t lcp; bool rewind = false; bool superseded = false; };
+    // Loss weights of warm_prefix_pick_set, out of kLossScale.
+    static constexpr long long kLossScale = 60, kLossLive = 20, kLossDead = 3;
+    static constexpr double kLiveWithinS = 120.0;
 
     // Prefix-aware slot routing (pure; unit-tested in test_inference_server.cpp).
     // Among the FREE slots (active[i] == 0), pick the one whose retained token
@@ -861,10 +865,32 @@ public:
             const std::vector<int32_t>& tokens,
             const std::vector<std::vector<size_t>>& sets,
             const std::vector<size_t>& prompt_ends = {},
-            const std::vector<uint64_t>& keep_score = {}) {
+            const std::vector<uint64_t>& keep_score = {},
+            const std::vector<double>& idle_s = {}) {
+        // Each option is scored by what it gains now minus what it destroys, in
+        // tokens, the loss weighted by how likely the destroyed stream is to
+        // come back. In the 2026-12-11..15 traces, 102 streams of 8 K or more
+        // were overwritten: of those idle up to 30 s 13 of 34 returned within
+        // 4 h, up to 120 s 3 of 13, longer 0 of 55. So a stream idle up to
+        // kLiveWithinS weighs kLossLive/kLossScale (1/3) and an older one
+        // kLossDead/kLossScale (1/20, the rule-of-three bound on 0 of 55).
+        // Scores are multiplied by kLossScale to stay in integers:
+        //   whole-stream hit  S*R                  (nothing destroyed)
+        //   rewind to c       S*c - w_i*(R - c)    (the stream past c is gone)
+        //   cold into slot j  -w_j*R_j             (a superseded near-copy: 0)
+        // A request matching only the system head used to rewind a slot holding
+        // a 30 K conversation while another slot was empty or dead (2026-12-15).
+        // Reuse wins only if it scores at least the cold option; a tie keeps
+        // the reuse. `idle_s[i]` = seconds since slot i was released; empty =
+        // unknown, every stream counts as live and the cold slot is
+        // cold_slot_pick's.
+        auto weight = [&](size_t i) -> long long {
+            return (i < idle_s.size() && idle_s[i] > kLiveWithinS) ? kLossDead : kLossLive;
+        };
         int best = -1;
         size_t best_lcp = 0;
         bool best_rewind = false;
+        long long best_score = 0;
         for (size_t i = 0; i < residents.size(); ++i) {
             if (active[i]) continue;
             const auto& res = residents[i];
@@ -872,26 +898,54 @@ public:
             const size_t n = std::min(res.size(), tokens.size());
             size_t l = 0;
             while (l < n && res[l] == tokens[l]) ++l;
-            if (l == res.size() && res.size() < tokens.size() && res.size() > best_lcp) {
+            const long long r = static_cast<long long>(res.size());
+            if (l == res.size() && res.size() < tokens.size() && kLossScale * r > best_score) {
                 best = static_cast<int>(i);
                 best_lcp = res.size();
                 best_rewind = false;
+                best_score = kLossScale * r;
             }
             if (i < sets.size() && !sets[i].empty()) {
                 // at most l, below the request's length and below the stream's own
                 const size_t limit = std::min({l, tokens.size() - 1, res.size() - 1});
                 const size_t c = slot_ckpt::deepest_at_or_below(sets[i], limit);
-                if (c > best_lcp) {
+                const long long cc = static_cast<long long>(c);
+                const long long score = kLossScale * cc - weight(i) * (r - cc);
+                if (c > 0 && (best < 0 || score > best_score)) {
                     best = static_cast<int>(i);
                     best_lcp = c;
                     best_rewind = true;
+                    best_score = score;
                 }
             }
         }
-        if (best >= 0) return {best, best_lcp, best_rewind};
         const int stale = superseded_slot_pick(residents, active, tokens, prompt_ends);
+        int cold = stale;
+        long long cold_score = 0;
+        if (cold < 0) {
+            if (idle_s.empty()) {
+                cold = cold_slot_pick(residents, active, keep_score);
+                if (cold >= 0)
+                    cold_score = -weight(static_cast<size_t>(cold)) *
+                                 static_cast<long long>(residents[static_cast<size_t>(cold)].size());
+            } else {
+                // The cheapest to lose: empty first, else the least expected loss,
+                // ties to the lower keep score, then the lower index.
+                long long cheapest = 0;
+                for (size_t i = 0; i < residents.size(); ++i) {
+                    if (active[i]) continue;
+                    const long long loss = weight(i) * static_cast<long long>(residents[i].size());
+                    const bool better = cold < 0 || loss < cheapest ||
+                        (loss == cheapest && i < keep_score.size() &&
+                         keep_score[i] < keep_score[static_cast<size_t>(cold)]);
+                    if (better) { cold = static_cast<int>(i); cheapest = loss; }
+                }
+                cold_score = -cheapest;
+            }
+        }
+        if (best >= 0 && best_score >= cold_score) return {best, best_lcp, best_rewind};
         if (stale >= 0) return {stale, 0, false, true};
-        return {cold_slot_pick(residents, active, keep_score), 0, false};
+        return {cold, 0, false};
     }
 
     // Which prefilling slot runs the next chunk (pure; unit-tested): the one with
@@ -1479,6 +1533,7 @@ private:
         // GreedyDual-Size keep score: the eviction clock plus this slot's
         // rebuild cost, the tokens it holds (see cold_slot_pick).
         slot_keep_score_[slot_id] = eviction_clock_ + slot.context_tokens.size();
+        slot_released_at_[slot_id] = std::chrono::steady_clock::now();
         // Conversational slot (--conversational): snapshot the turn into the
         // conversation log + closer and KEEP the KV live + bound (warm for the
         // next turn) instead of the transparent retain/clear below.
@@ -1564,14 +1619,16 @@ private:
             ? slot_ckpt::newest_with_role(slot_ckpts_[slot_id], slot_ckpt::kPromptEnd) : 0;
     }
 
-    // The end of the system prompt in `tokens` (just past the first stop token at
-    // least system_min tokens in), or 0: none, or the set is off.
-    size_t prompt_system_end(const std::vector<int32_t>& tokens) const {
+    // Where the prompt's structure puts checkpoints (system end, opening end,
+    // last-message start; each 0 = none, or the set is off). Read from the
+    // message-end stop tokens, never from a fixed count.
+    slot_ckpt::Marks prompt_marks(const std::vector<int32_t>& tokens) const {
         const slot_ckpt::Policy pol = checkpoint_policy();
-        if (pol.legacy() || !is_stop_token_) return 0;
+        if (pol.legacy() || !is_stop_token_) return {};
+        std::vector<size_t> stops;
         for (size_t i = 0; i < tokens.size(); ++i)
-            if (is_stop_token_(tokens[i]) && i + 1 >= pol.system_min) return i + 1;
-        return 0;
+            if (is_stop_token_(tokens[i])) stops.push_back(i);
+        return slot_ckpt::marks_from_stops(stops, pol);
     }
 
     // A warm-text prefill of `part` (= the prompt's tokens[done, n)) at
@@ -1579,11 +1636,12 @@ private:
     // conversation re-sends the reply as text, which rarely re-tokenizes to the
     // generated ids, but this prompt — up to its last kCheckpointTail tokens —
     // stays its prefix, so the slot can rewind here. With --slot-checkpoints >= 3
-    // the prefill also saves the end of the system prompt (`system_end`, 0 =
-    // none) and every 16384th token. slot_ckpt::plan_prefill decides which;
+    // the prefill also saves the end of the system prompt, the opening end, the
+    // start of the last message (`marks`, 0 = none) and every 16384th token.
+    // slot_ckpt::plan_prefill decides which;
     // nothing is placed before `done` (the part already in KV).
     int warm_prefill(int slot_id, const std::vector<int32_t>& part, int start_pos,
-                     size_t done, size_t system_end = 0, bool* deferred = nullptr) {
+                     size_t done, const slot_ckpt::Marks& marks = {}, bool* deferred = nullptr) {
         const slot_ckpt::Policy pol = checkpoint_policy();
         auto& ents = slot_ckpts_[slot_id];
         const size_t n = done + part.size();
@@ -1599,7 +1657,8 @@ private:
             }
             return prefill_(slot_id, part, start_pos);
         }
-        slot_ckpt::Plan plan = slot_ckpt::plan_prefill(ents, done, n, system_end, pol);
+        slot_ckpt::Plan plan = slot_ckpt::plan_prefill(ents, done, n, marks.system_end, pol,
+                                                       marks.opening_end, marks.last_msg);
         for (size_t pos : plan.drop) drop_checkpoint_at(slot_id, pos);
         if (interleave) {
             begin_deferred(slot_id, part, start_pos, done, plan.save, &plan);
@@ -1704,7 +1763,12 @@ private:
         const size_t at = slot.pf->job->resident_tokens();
         if (at == 0 || at <= slot.pf->last_stored || at > slot.context_tokens.size()) return;
         const auto& save = slot.pf->plan.save;
-        const bool planned = slot.pf->plan_valid && std::find(save.begin(), save.end(), at) != save.end();
+        bool planned = slot.pf->plan_valid && std::find(save.begin(), save.end(), at) != save.end();
+        // A last-message point is a RAM point for the next side request or retry;
+        // a node on disk for it would add a 66 MB state per prompt for nothing.
+        if (planned)
+            for (const slot_ckpt::Entry& e : slot.pf->plan.entries)
+                if (e.pos == at && e.roles == slot_ckpt::kLastMsg) planned = false;
         if (!planned && at < slot.pf->last_stored + config_.conv_store_step) return;
         conv_save(slot_id, slot.context_tokens, at, /*request_end=*/false);
         slot.pf->last_stored = at;
@@ -1805,8 +1869,10 @@ private:
         kv_bos_count_ = pos - static_cast<int>(at);
         const std::vector<int32_t> suffix(prompt.begin() + static_cast<long>(at), prompt.end());
         note_reuse_boundary(slot_id, at);
+        const slot_ckpt::Marks marks = prompt_marks(prompt);
         slot_ckpt::Plan plan = slot_ckpt::plan_prefill(slot_ckpts_[slot_id], at, prompt.size(),
-                                                       prompt_system_end(prompt), checkpoint_policy());
+                                                       marks.system_end, checkpoint_policy(),
+                                                       marks.opening_end, marks.last_msg);
         for (size_t p : plan.drop) drop_checkpoint_at(slot_id, p);
         std::unique_ptr<PrefillJob> job = prefill_begin_(slot_id, suffix, pos, at, plan.save);
         if (!job)
@@ -2195,6 +2261,7 @@ private:
             slot.context_tokens.begin(), slot.context_tokens.begin() + static_cast<long>(have));
         if (conv_store_) conv_save(slot_id, slot_resident_tokens_[slot_id], have, /*request_end=*/true);
         slot_keep_score_[slot_id] = eviction_clock_ + have;   // as release_slot_kv
+        slot_released_at_[slot_id] = std::chrono::steady_clock::now();
         std::cout << "[chat-cache] KEPT slot=" << slot_id << ": " << have << " of "
                   << slot.context_tokens.size() << " prompt tokens after a "
                   << slot.request->finish_reason << " prefill" << std::endl;
@@ -2341,9 +2408,13 @@ private:
                 ckpt_sets[i] = slot_ckpt::restorable_positions(slot_ckpts_[i], ckpt_policy);
                 prompt_ends[i] = prompt_end_len(i);
             }
+            std::vector<double> idle_s(slots_.size());
+            const auto now = std::chrono::steady_clock::now();
+            for (size_t i = 0; i < slots_.size(); ++i)
+                idle_s[i] = std::chrono::duration<double>(now - slot_released_at_[i]).count();
             const WarmPick pick = warm_prefix_pick_set(
                 slot_resident_tokens_, slot_active_flags(), warm_tokens,
-                ckpt_sets, prompt_ends, slot_keep_score_);
+                ckpt_sets, prompt_ends, slot_keep_score_, idle_s);
             slot_id = pick.slot_id;
             warm_lcp = pick.lcp;
             warm_rewind = pick.rewind;
@@ -2488,7 +2559,7 @@ private:
                         kv_bos_count_ = pos - static_cast<int>(at);
                         const std::vector<int32_t> suffix(tokens.begin() + static_cast<long>(at), tokens.end());
                         note_reuse_boundary(slot_id, at);
-                        first_token = warm_prefill(slot_id, suffix, pos, at, prompt_system_end(tokens), &deferred);
+                        first_token = warm_prefill(slot_id, suffix, pos, at, prompt_marks(tokens), &deferred);
                     }
                 } catch (const session::ConvStoreError& e) {
                     conv_load_failed(slot_id, e.what());
@@ -2513,7 +2584,7 @@ private:
                         tokens.begin() + static_cast<long>(fork.at), tokens.end());
                     note_reuse_boundary(slot_id, fork.at);
                     first_token = warm_prefill(slot_id, suffix, pos, fork.at,
-                                               prompt_system_end(tokens), &deferred);
+                                               prompt_marks(tokens), &deferred);
                     std::cout << "[chat-cache] FORK slot=" << slot_id << " from slot="
                               << fork.src << " at pos=" << fork.at << ", prefilled "
                               << suffix.size() << " suffix (matched " << fork.matched
@@ -2563,7 +2634,7 @@ private:
                     tokens.begin() + static_cast<long>(warm_lcp), tokens.end());
                 note_reuse_boundary(slot_id, warm_lcp);
                 first_token = warm_prefill(slot_id, suffix, pos, warm_lcp,
-                                           prompt_system_end(tokens), &deferred);
+                                           prompt_marks(tokens), &deferred);
                 req->trace.route = warm_rewind ? "warm-rewind" : "warm-hit";
                 req->trace.reused = warm_lcp;
                 std::cout << "[chat-cache] HIT slot=" << slot_id << ": reused "
@@ -2575,7 +2646,7 @@ private:
             } else {
                 clear_retained_if_any(slot_id);  // drop stale KV; prefill at 0
                 first_token = warm_prefill(slot_id, tokens, /*start_pos=*/0, 0,
-                                           prompt_system_end(tokens), &deferred);
+                                           prompt_marks(tokens), &deferred);
                 // Observe the model's leading-BOS count once: after a pos-0
                 // prefill of N tokens the KV is at bos + N (the callback prepends
                 // BOS for Gemma -it). Needed to retain exactly the materialized KV.
@@ -3343,6 +3414,9 @@ private:
     // its last release_slot_kv): which idle warm slot a cold request evicts —
     // the lowest (cold_slot_pick). The clock rises to each evicted score.
     std::vector<uint64_t> slot_keep_score_;
+    // When each slot was last released (its idleness weighs how likely its
+    // stream is to return; see warm_prefix_pick_set).
+    std::vector<std::chrono::steady_clock::time_point> slot_released_at_;
     uint64_t eviction_clock_ = 0;
     // Per slot: the recurrent-state checkpoints saved for it (positions and
     // roles; the states live in the integration, keyed by the same positions).

@@ -266,3 +266,102 @@ TEST(TrimAbove, DropsEveryEntryPastTheCut) {
     EXPECT_EQ(sc::trim_above(e, 20000), (Positions{39996}));
     EXPECT_EQ(pos_of(e), (Positions{3000, 16384}));
 }
+
+// ── Opening end and last-message start (2026-12-15) ─────────────────────────
+// Stop positions below are Qwen Code's, from the live trace.
+
+TEST(Marks, TheOpeningIsTheMessageAfterTheSystemEndAndTheLastMessageStartsAfterTheStopBeforeTheLastOne) {
+    const sc::Marks m = sc::marks_from_stops({1889, 5123, 5250, 5425}, policy(8));
+    EXPECT_EQ(m.system_end, 1890u);
+    EXPECT_EQ(m.opening_end, 5124u);
+    EXPECT_EQ(m.last_msg, 5251u);
+}
+
+TEST(Marks, TheMainThreadsHeadHasItsOpeningAtTheSecondStopToo) {
+    const sc::Marks m = sc::marks_from_stops({5744, 8941, 13765}, policy(8));
+    EXPECT_EQ(m.system_end, 5745u);
+    EXPECT_EQ(m.opening_end, 8942u);
+    EXPECT_EQ(m.last_msg, 8942u);   // the opening is also the last message's start
+}
+
+TEST(Marks, ALongSecondMessageIsTheClientsTaskNotASharedHead) {
+    EXPECT_EQ(sc::marks_from_stops({1889, 30000, 30100}, policy(8)).opening_end, 0u);
+    EXPECT_EQ(sc::marks_from_stops({1889}, policy(8)).opening_end, 0u);   // no message after it
+    EXPECT_EQ(sc::marks_from_stops({1889}, policy(8)).last_msg, 0u);      // one message only
+    EXPECT_EQ(sc::marks_from_stops({}, policy(8)).system_end, 0u);
+}
+
+TEST(Marks, AShortMessageAfterTheSystemEndIsNotAnOpening) {
+    // Qwen Code's side requests: system end 2543, then a 60-token message.
+    const sc::Marks m = sc::marks_from_stops({174, 415, 2542, 2602, 2614}, policy(8));
+    EXPECT_EQ(m.system_end, 2543u);
+    EXPECT_EQ(m.opening_end, 0u);
+    EXPECT_EQ(m.last_msg, 2603u);
+}
+
+TEST(Marks, ASmallCapKeepsOnlyTheSystemEndAndTheLegacyPairNone) {
+    for (size_t cap : {3u, 4u, 5u}) {
+        const sc::Marks m = sc::marks_from_stops({1889, 5123, 5250, 5425}, policy(cap));
+        EXPECT_EQ(m.system_end, 1890u);
+        EXPECT_EQ(m.opening_end, 0u);
+        EXPECT_EQ(m.last_msg, 0u);
+    }
+    const sc::Marks legacy = sc::marks_from_stops({1889, 5123, 5250}, policy(2));
+    EXPECT_EQ(legacy.system_end, 0u);
+    EXPECT_EQ(legacy.opening_end, 0u);
+    EXPECT_EQ(legacy.last_msg, 0u);
+}
+
+TEST(PlanPrefill, AColdPromptAlsoSavesTheOpeningEndAndTheLastMessageStart) {
+    const auto plan = sc::plan_prefill({}, 0, 19218, 1890, policy(8), 5124, 5251 + 12000);
+    EXPECT_EQ(plan.save, (Positions{1890, 5124, 16384, 17251, 19214}));
+    EXPECT_EQ(roles_at(plan.entries, 5124), static_cast<unsigned>(sc::kOpeningEnd));
+    EXPECT_EQ(roles_at(plan.entries, 17251), static_cast<unsigned>(sc::kLastMsg));
+}
+
+TEST(PlanPrefill, ASideRequestRewoundToItsBoundarySavesTheLastMessageStart) {
+    // The 2026-12-14 slot 2: system end 1890, boundary 2543; the request ends at 5761
+    // and its last message starts at 5645.
+    Entries existing{{1890, sc::kSystemEnd}, {2543, sc::kBoundary}};
+    const auto plan = sc::plan_prefill(existing, 2543, 5761, 1890, policy(8), 5124, 5645);
+    EXPECT_EQ(plan.save, (Positions{5124, 5645, 5757}));
+    EXPECT_TRUE(plan.drop.empty());
+}
+
+TEST(PlanPrefill, ALastMessageCloseToTheStartIsNotWorthACopy) {
+    Entries existing{{1890, sc::kSystemEnd}};
+    const auto near = sc::plan_prefill(existing, 5000, 5400, 1890, policy(8), 0, 5100);
+    EXPECT_EQ(near.save, (Positions{5396}));
+    const auto far = sc::plan_prefill(existing, 5000, 5800, 1890, policy(8), 0, 5256);
+    EXPECT_EQ(far.save, (Positions{5256, 5796}));
+}
+
+TEST(PlanPrefill, TheOpeningAndLastMessageMergeWhenTheyAreTheSamePosition) {
+    const auto plan = sc::plan_prefill({}, 0, 14000, 5745, policy(8), 8942, 8942);
+    EXPECT_EQ(plan.save, (Positions{5745, 8942, 13996}));
+    EXPECT_EQ(roles_at(plan.entries, 8942), static_cast<unsigned>(sc::kOpeningEnd | sc::kLastMsg));
+}
+
+TEST(PlanPrefill, ASmallCapPlacesNeitherNewRole) {
+    const auto plan = sc::plan_prefill({}, 0, 19218, 1890, policy(5), 5124, 17251);
+    EXPECT_EQ(plan.save, (Positions{1890, 16384, 19214}));
+}
+
+TEST(Evict, NeverTakesTheOpeningEndOrTheNewestLastMessage) {
+    // cap 6: system end, opening end, newest last-message, boundary, prompt end are protected;
+    // the one entry left to give up is the old last-message.
+    Entries v{{1890, sc::kSystemEnd}, {5124, sc::kOpeningEnd}, {5645, sc::kLastMsg},
+              {5700, sc::kBoundary}, {9000, sc::kLastMsg}, {9100, sc::kPromptEnd}, {9500, sc::kLastMsg}};
+    const auto dropped = sc::evict(v, 6);
+    ASSERT_EQ(dropped.size(), 1u);
+    // 5645 and 9000 are older last-messages: ordinary entries, the one with the smallest gap goes
+    EXPECT_TRUE(dropped[0] == 5645u || dropped[0] == 9000u);
+    EXPECT_NE(roles_at(v, 9500), 0u);
+    EXPECT_NE(roles_at(v, 5124), 0u);
+}
+
+TEST(Role, NamesTheNewRolesInTheLog) {
+    EXPECT_STREQ(sc::role_name(sc::kOpeningEnd), "opening-end");
+    EXPECT_STREQ(sc::role_name(sc::kLastMsg), "last-message");
+    EXPECT_STREQ(sc::role_name(sc::kSystemEnd | sc::kOpeningEnd), "system-end");
+}

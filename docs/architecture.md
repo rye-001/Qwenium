@@ -1049,6 +1049,21 @@ the roles it plays:
   dropping `i` re-prefills `pos[i] − pos[i−1]` more tokens — the lowest
   position on a tie. A position planned and then evicted in the same prefill is
   never saved. An old prompt end or boundary is an ordinary entry once a newer one exists.
+  **Opening end and last message (2026-12-15; only when the cap is ≥ 6, else
+  the set is as above).** Two more roles, both read from the message-end stop
+  tokens of the prompt, never from a fixed count (`slot_ckpt::marks_from_stops`):
+  *opening end*, the end of the message after the system end (Qwen Code's
+  first user message, its environment/context: new conversations and
+  subagents share their head up to it, 5,124 and 8,942 tokens in the traces;
+  placed only if ≥ 256 past the system end and ≤ 16384); *last message*, the
+  start of the prompt's last message (just after the second-to-last stop;
+  placed only if ≥ 256 past where the prefill starts). A request that
+  repeats a conversation but replaces its last message (Qwen Code's side
+  request after each turn, a retried or edited last message) rewinds to the
+  last-message point instead of the system end. The opening end is
+  protected like the system end, the newest last message like the newest
+  prompt end; with the default cap of 8 a long conversation (≥ 65 K) gives up
+  its lowest periodic entry for them (replay: 25 periodic evictions against 17).
 - *Matching.* A request whose longest common prefix with a free slot's retained
   stream is `L` restores the deepest entry at or below `L` (and below its own
   length: a suffix must remain), unless the whole retained stream is the
@@ -1276,6 +1291,12 @@ slot state on disk and reads it back.
   or queued node stays. "Last used" is the file's mtime, touched on every use, so
   it survives a restart; another identity's files age the same way. `/health`
   `conv_store.expired` counts removals.
+- *The opening end is a node (2026-12-15).* A prefill's plan saves the opening
+  end (checkpoint set above) and the store writes a node there under the same
+  rules, so a new conversation whose opening is not in any slot restores it
+  (5,109 tokens in 0.5 s against 5 s cold; one node of ~220 MB per distinct
+  opening, shared by the chains below it). The last-message point is RAM only:
+  `conv_save_point` skips a point whose only role is last-message.
 - *What is not written (2026-12-15; the writes were ~20 GB/hour, restores rare).*
   `InferenceServer::conv_save` skips (counted in `conv_store.skipped_small`):
   a node that ends below `conv_store_min_gain` (2048; no restore can use a chain
@@ -1557,6 +1578,22 @@ since 2026-12-06, below).
   evicted an 80.7 K conversation (its next turn prefilled 81,530 tokens
   cold); by cost the cheaper side slot goes, and a large prefix nobody
   returns to still ages out as the clock passes it.
+  **Slot choice scores what a reuse destroys (2026-12-15).** `warm_prefix_pick_set`
+  scores every reuse option as what it gains minus what it destroys, the
+  destroyed tokens weighted by how likely the stream is to return: a whole-stream
+  hit destroys nothing; a rewind to `c` of a stream of `R` tokens loses `R − c`;
+  going cold loses the cold slot's stream. Weight 1/3 for a slot released up to
+  120 s ago, 1/20 for an older one (the 2026-12-11..15 traces: of 102 overwritten
+  streams ≥ 8 K, 13 of 34 idle ≤ 30 s returned, 3 of 13 ≤ 120 s, 0 of 55 longer; the
+  1/20 is the rule-of-three bound). A reuse wins only if it scores at least the
+  cold option, which is the slot with the least expected loss (empty first) when
+  idle times are known. So a request matching only a system head no longer
+  rewinds a live conversation more than four times its size (a 5 K head, a
+  20 K+ stream) while another slot is empty or idle; a head worth over a quarter
+  of the stream is still taken. Real model
+  (2026-12-15, `-s 3`): two long conversations and a side stream sharing one
+  head — before, all three went to slot 0 and each follow-up re-prefilled 22–28 s;
+  after, each kept its slot and the follow-ups prefilled 0.24 s.
   A cold request whose shared prefix with a free slot is at least half of
   the request and at least half of that slot's last prompt is that slot's
   edited re-send (a side request with its tail changed); it overwrites that
