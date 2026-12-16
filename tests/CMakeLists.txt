@@ -393,6 +393,15 @@ target_link_libraries(health-tests PRIVATE
 target_compile_features(health-tests PRIVATE cxx_std_17)
 gtest_discover_tests(health-tests)
 
+# --host values and the busy-port check (server/listen_address.h), real sockets.
+add_executable(listen-address-tests
+    unit/test_listen_address.cpp
+)
+target_include_directories(listen-address-tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(listen-address-tests PRIVATE GTest::gtest_main Threads::Threads)
+target_compile_features(listen-address-tests PRIVATE cxx_std_17)
+gtest_discover_tests(listen-address-tests)
+
 # Chat-request tool fields refused by name (docs/plan-tool-calling.md P0).
 add_executable(tool-request-tests
     unit/test_tool_request.cpp

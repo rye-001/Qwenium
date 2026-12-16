@@ -32,15 +32,15 @@ curl -s http://localhost:8080/v1/chat/completions \
 requests (1–10, default 10). Both cost memory. `--help` on either binary lists
 every flag.
 
-> The server listens on all network interfaces and has no authentication. Run
-> it on a network you trust or behind a firewall.
+> The server has no authentication and listens on every network your machine is
+> on. Add `--host 127.0.0.1` to keep it to this machine.
 
 ### As a coding-agent backend
 
 ```bash
 ./build/bin/qwenium-server -m Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf \
   -c 131072 -s 3 --chat-prefix-cache --persistent-graph --speculative suffix \
-  --conv-store ~/.cache/qwenium
+  --conv-store ~/.cache/qwenium --host 127.0.0.1
 ```
 
 Point any OpenAI-compatible agent at `http://localhost:8080/v1`. Developed

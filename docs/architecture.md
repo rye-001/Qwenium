@@ -806,7 +806,11 @@ fail-loud rejection of oversized prompts; on stop (SIGTERM / SIGINT) every
 in-flight and queued request ends with a 503 "server is shutting down", and a
 submit after stop is refused the same way. The port is bound before the model
 loads, without `SO_REUSEPORT`, so a busy port is a fail-loud exit naming it,
-not a second listener. Per-slot sampler state (temperature, top_k, top_p,
+not a second listener. `--host` (2026-12-16) sets the IPv4 address, default
+`0.0.0.0` (every interface; the server has no authentication), `127.0.0.1` or
+`localhost` for this machine only; other names and IPv6 are refused. macOS lets
+`127.0.0.1:P` and `0.0.0.0:P` be bound by two servers at once, so the port is
+also asked whether it already answers before the bind (`server/listen_address`). Per-slot sampler state (temperature, top_k, top_p,
 min_p, repetition_penalty, seed) and per-slot GBNF grammar are honored on the
 server path.
 
