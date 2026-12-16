@@ -550,6 +550,35 @@ std::string typed_value(const ojson* schema, const std::string& text, const std:
     return s + " )";
 }
 
+// A Qwen-XML string value in a forced call: any text, except a line after the
+// first that starts with "</parameter>" (that is the closer). Lines may start
+// with '<'. A quoted "</parameter>" elsewhere stays text; followed only by whitespace and then
+// "<parameter=" or "</function>" it is read as the closer (value_end) — the one
+// case where this grammar lets through more than parse gives back.
+// Shape: every rule keeps at most one continuing alternative and puts it last.
+// GrammarVocab also offers the alternatives AFTER a finished sequence or rule
+// reference, so any other shape lets the refused line through.
+// The first line is free (xml-mid). After each newline: nothing, the start of a
+// closer (only a newline or the value's end can follow it), or a line that
+// leaves the closer and runs free (xml-resume).
+std::string qwen_xml_text_rules() {
+    const std::string closer = "</parameter>";
+    std::string start, chain;
+    for (size_t n = 1; n < closer.size(); ++n) {
+        start += gbnf_lit(closer.substr(0, n)) + " | ";
+        const std::string c(1, closer[n]);
+        chain += "xml-x" + std::to_string(n) + " ::= [^" + c + "\\n]";
+        if (n + 1 < closer.size()) chain += " | " + gbnf_lit(c) + " xml-x" + std::to_string(n + 1);
+        chain += "\n";
+    }
+    return "xml-text ::= xml-mid xml-line*\n"
+           "xml-mid ::= [^\\n]*\n"
+           "xml-line ::= \"\\n\" xml-start?\n"
+           "xml-start ::= " + start + "xml-resume\n"
+           "xml-resume ::= xml-exit xml-mid\n"
+           "xml-exit ::= [^<\\n] | \"<\" xml-x1\n" + chain;
+}
+
 // ── HermesJson: Qwen3 ────────────────────────────────────────────────────────
 
 const char* kHermesToolsHead =
@@ -909,9 +938,7 @@ public:
         }
         g.gbnf = "root ::= ws ws " + gbnf_lit("<tool_call>\n<function=") + " ( " + fns + " ) " +
                  gbnf_lit("</function>\n</tool_call>") + "\n" + rules +
-                 // Free text until "\n</parameter>": a run of newlines must be
-                 // followed by a character that is not '<' (or the closer).
-                 "xml-text ::= ( [^\\n] | \"\\n\"+ [^<\\n] )*\n" + kJsonRules;
+                 qwen_xml_text_rules() + kJsonRules;
         if (reasoning_opened(chat)) { g.gate_opener = "<think>"; g.gate_closer = "</think>"; g.gate_start_inside = true; }
         return g;
     }
