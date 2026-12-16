@@ -210,6 +210,49 @@ int32_t GreedySampler::sample_sparse(std::vector<float>& sparse_logits,
     return id;
 }
 
+// ---- Top-k selection ----
+
+std::vector<std::pair<int, float>> top_k_by_logit(const std::vector<float>& logits, size_t k) {
+    const size_t n = logits.size();
+    if (k == 0 || k > n)
+        throw std::runtime_error("top_k_by_logit: k; expected: in [1, " + std::to_string(n)
+                                 + "], actual: " + std::to_string(k));
+    // Total order. The tie break is explicit because the sampler supports a
+    // caller-chosen seed (OpenAI `seed`) and a reproducible draw stream needs a
+    // reproducible candidate list.
+    const auto better = [](const std::pair<int, float>& a, const std::pair<int, float>& b) {
+        return a.second != b.second ? a.second > b.second : a.first < b.first;
+    };
+    std::vector<std::pair<int, float>> best;
+    best.reserve(k);
+    for (size_t i = 0; i < k; ++i) best.emplace_back(static_cast<int>(i), logits[i]);
+
+    // `best` is a heap with its worst entry in front. Ids are scanned in ascending
+    // order, so an equal logit loses the tie and only a strictly higher one enters.
+    // Almost no block holds one: the inner test vectorizes and skips the rest. This
+    // runs per token while the GPU waits; copying the vocabulary into pairs for
+    // nth_element took about 1 ms at 248 320 tokens (M5 Pro, 2026-12-16).
+    if (k < n) {
+        constexpr size_t kBlock = 64;
+        std::make_heap(best.begin(), best.end(), better);
+        for (size_t i = k; i < n; i += kBlock) {
+            const size_t end = std::min(i + kBlock, n);
+            const float worst = best.front().second;
+            unsigned any = 0;
+            for (size_t j = i; j < end; ++j) any |= static_cast<unsigned>(logits[j] > worst);
+            if (!any) continue;
+            for (size_t j = i; j < end; ++j) {
+                if (!(logits[j] > best.front().second)) continue;
+                std::pop_heap(best.begin(), best.end(), better);
+                best.back() = {static_cast<int>(j), logits[j]};
+                std::push_heap(best.begin(), best.end(), better);
+            }
+        }
+    }
+    std::sort(best.begin(), best.end(), better);
+    return best;
+}
+
 // ---- TemperatureSampler ----
 
 TemperatureSampler::TemperatureSampler(float temperature, float repetition_penalty,
@@ -260,31 +303,10 @@ int TemperatureSampler::sample(std::vector<float>& logits,
     for (size_t i = 0; i < vocab_size; ++i)
         logits[i] /= temperature_;
 
-    std::vector<std::pair<int, float>> sorted;
-    sorted.reserve(vocab_size);
-    for (size_t i = 0; i < vocab_size; ++i)
-        sorted.emplace_back(static_cast<int>(i), logits[i]);
-
-    // Total order: logit descending, token id ascending on exact ties. The tie
-    // break is explicit because the sampler supports a caller-chosen seed
-    // (OpenAI `seed`) and a reproducible draw stream needs a reproducible
-    // candidate list; a logit-only comparator leaves ties unspecified.
-    const auto by_logit = [](const std::pair<int, float>& a,
-                             const std::pair<int, float>& b) {
-        return a.second != b.second ? a.second > b.second : a.first < b.first;
-    };
-
-    // Only the top-k candidates can survive, so rank only that many. Fully
-    // sorting the vocabulary is O(V log V) every step, and at Qwen 3.5's
-    // 248 320-token vocabulary that cost 15 ms/token -- about as much as the
-    // entire forward pass. nth_element makes the selection O(V) and leaves
-    // only the k survivors to sort.
-    if (top_k_ > 0 && top_k_ < static_cast<int>(vocab_size)) {
-        const size_t keep = static_cast<size_t>(top_k_);
-        std::nth_element(sorted.begin(), sorted.begin() + keep, sorted.end(), by_logit);
-        sorted.resize(keep);
-    }
-    std::sort(sorted.begin(), sorted.end(), by_logit);
+    // Only the top-k candidates can survive, so rank only that many (0 = all).
+    const bool limited = top_k_ > 0 && top_k_ < static_cast<int>(vocab_size);
+    std::vector<std::pair<int, float>> sorted =
+        top_k_by_logit(logits, limited ? static_cast<size_t>(top_k_) : vocab_size);
 
     if (top_p_ > 0.0f && top_p_ < 1.0f) {
         const float max_l = sorted[0].second;

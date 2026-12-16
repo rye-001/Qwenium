@@ -8,6 +8,7 @@
 #include <memory>
 #include <random>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include <string>
 
@@ -191,6 +192,10 @@ private:
     float repetition_penalty_;
     int   repetition_lookback_;
 };
+
+// The k highest logits as (token id, logit), best first: logit descending, token
+// id ascending on exact ties. Needs 0 < k <= logits.size() and no NaN.
+std::vector<std::pair<int, float>> top_k_by_logit(const std::vector<float>& logits, size_t k);
 
 class TemperatureSampler : public Sampler {
 public:
