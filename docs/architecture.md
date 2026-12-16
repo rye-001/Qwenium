@@ -1264,8 +1264,9 @@ slot state on disk and reads it back.
   included, only if the KV ends exactly there, never after a failed step). A
   store point adds **no cut**: it copies the state between two engine calls, so
   prefill output with the store on is that of the store off. Monolithic paths
-  (`--no-prefill-interleave`, verify/rewind speculation) write the release node
-  only.
+  (`--no-prefill-interleave`, verify/rewind speculation) copy the release node
+  only. Whether a copied node goes to disk at once is the next point but one
+  ("held").
 - *Lookup and restore.* One hash pass over the prompt finds the deepest complete
   chain that leaves a token to prefill; it is used only if it reaches at least
   2048 tokens (`conv_store_min_gain`) past what a slot in memory offers (hit,
@@ -1297,6 +1298,33 @@ slot state on disk and reads it back.
   (5,109 tokens in 0.5 s against 5 s cold; one node of ~220 MB per distinct
   opening, shared by the chains below it). The last-message point is RAM only:
   `conv_save_point` skips a point whose only role is last-message.
+- *Held nodes (2026-12-16; an hour of agent work wrote 40 GB, 25 GB of it
+  recurrent states: a turn made two short nodes of 66 MB state each).* A node is
+  always **copied** where the rules above say, so what it holds is the slot at
+  that moment. If it adds fewer than `conv_store_hold_tokens` (4096) over the
+  chain's last written node, the copy is **held** in host RAM, one per slot,
+  instead of queued. The next copy on the slot replaces it when its stream
+  contains the held one (it then covers those rows, from the same parent); any
+  other copy writes it first. A held node is written when its slot has been idle
+  for `conv_store_hold_idle` (30 s of `awake_clock`; the run loop's 100 ms idle
+  wait drives this), when the slot takes a request whose prompt does not contain
+  it (another conversation, a rewind below it, an image), and at shutdown, after
+  the loop ends and before the store goes (`[conv-store] SAVE ... held until
+  idle|reuse|new stream|shutdown`). Nothing that changes the slot afterwards
+  (clear, rewind, fork, restore) can change the bytes, so no such path has to
+  flush first. The **system end and opening end are never held**: other
+  conversations branch off there.
+  *Crash bound:* a graceful shutdown writes every held node, so the last turn of
+  every slot is on disk as before. A crash loses, beyond a write still queued,
+  at most one held node per slot: fewer than 4096 tokens past the last written
+  node, and only of a slot busy with that stream or idle for under 30 s.
+  *Price:* the intermediate nodes a held node replaced are never written, so a
+  request that branches off inside an older turn restores up to 4095 tokens
+  short of what it did (about 5 s of prefill). Host RAM: at most
+  ~190 MB per slot (under 4096 rows plus one state). Replay
+  (`~/qwenium-traces/tools/conv_store_writes_replay.py`, logs of 12-15/16):
+  30–43 % fewer bytes; the 20 restores of the 12-16 log would have re-prefilled
+  5.9 K tokens more in all.
 - *What is not written (2026-12-15; the writes were ~20 GB/hour, restores rare).*
   `InferenceServer::conv_save` skips (counted in `conv_store.skipped_small`):
   a node that ends below `conv_store_min_gain` (2048; no restore can use a chain
@@ -1324,9 +1352,9 @@ slot state on disk and reads it back.
   34 K of 132 K prompt tokens against 95 K (31 s against 85 s).
 - *Cost.* Copying a node takes 4–27 ms (66–192 MB, between prefill steps or at
   release); a restore of 11.7 K tokens 0.11 s, of 25.6 K 0.18–0.23 s, against 25 s
-  of prefill. Disk: every turn writes about two states (prompt end and reply) of
-  66 MB each besides its rows; in the replay ~240 MB per request, so the states
-  are most of the disk. Host RAM: the write queue; no new GPU memory.
+  of prefill. Disk: a written node is one 66 MB state plus ~31 KB per token; the
+  states were most of the disk before nodes were held. Host RAM: the write queue
+  and the held nodes; no new GPU memory.
 
 **Future: pinned shared prefix.** If a workload appears where many requests
 share one long prompt, it is not a new server or scheduler. It is a new prefix
@@ -1729,7 +1757,7 @@ what stays here as client-facing primitives, each with its engine test:
 | per-phase attention (`prefill_attn_impl`) | `models/decode_policy` | `ForwardPassTapTest` FlashPrefillUnderMaterializedDecodeKeepsTheTap, FlashDecodeWithATapFailsLoud (5 recipes) |
 | MoE routing capture / replay | `layers/routing_trace`, `graph_inputs/routing_replay_input`, `layers/moe` | RoutingTrace ×17, RoutingReplayInput ×7, RoutingCaptureAfterSameShapePass…, `ForwardPassRoutingReplayTest` ×4 (Qwen3.6-35B-A3B, Gemma 4-26B-A4B; see §12) |
 | slot snapshots incl. RPOS | `session/slot_snapshot` | rope-divergence tests, `test-image-prefix-roundtrip` |
-| span capture / load (the conversation store) | `session/slot_snapshot`, `session/conv_store` | `ConvStore` ×9, `ConvStoreServer` ×6, `conv-store-restore-tests` ×3 (Qwen4) |
+| span capture / load (the conversation store) | `session/slot_snapshot`, `session/conv_store` | `ConvStore` ×9, `ConvStoreServer` ×9, `ConvStoreHeld` ×10, `conv-store-restore-tests` ×3 (Qwen4) |
 | `Bitmap` content rect | `vision/bitmap`, `image/image_loader` | image-loader tests |
 | `ServerVision` accessors (`prepare_image`, `encoder()`, marker ids, `projector_tag`, `projection_dim`) | `server/server_vision` | `server-vision-tests` ×3 (qwen3vl, gemma3, gemma4uv) |
 
