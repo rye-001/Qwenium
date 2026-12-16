@@ -9,8 +9,13 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
+#include <random>
 #include <set>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 #include <string>
 
@@ -250,4 +255,41 @@ TEST(MinPTest, DefaultConstructedSamplerHasItOff) {
     std::set<int> seen;
     for (int i = 0; i < 20000; ++i) { auto l = ratio_logits(); seen.insert(t.sample(l, {}, {})); }
     EXPECT_EQ(seen, (std::set<int>{0, 1, 2, 3}));
+}
+
+// top_k_by_logit against a full sort, the definition: same ids, same order.
+TEST(TopKTest, EqualsTheHeadOfAFullSort) {
+    std::mt19937 g(17);
+    std::normal_distribution<float> normal(0.0f, 2.5f);
+    const float inf = std::numeric_limits<float>::infinity();
+    const std::vector<size_t> sizes = {1, 2, 63, 64, 65, 84, 85, 1000, 20011};
+    for (size_t n : sizes) {
+        for (int kind = 0; kind < 6; ++kind) {
+            std::vector<float> l(n);
+            for (size_t i = 0; i < n; ++i) {
+                switch (kind) {
+                    case 0: l[i] = normal(g); break;                          // distinct
+                    case 1: l[i] = std::round(normal(g)); break;              // many ties
+                    case 2: l[i] = g() % 50 ? -inf : normal(g); break;        // grammar mask
+                    case 3: l[i] = -inf; break;                               // all masked
+                    case 4: l[i] = static_cast<float>(i); break;              // every block enters
+                    default: l[i] = -static_cast<float>(i); break;            // none enters
+                }
+            }
+            std::vector<std::pair<int, float>> all;
+            for (size_t i = 0; i < n; ++i) all.emplace_back(static_cast<int>(i), l[i]);
+            std::stable_sort(all.begin(), all.end(),
+                             [](const auto& a, const auto& b) { return a.second > b.second; });
+            for (size_t k : {size_t{1}, size_t{20}, size_t{64}, n}) {
+                if (k > n) continue;
+                const std::vector<std::pair<int, float>> want(all.begin(), all.begin() + static_cast<long>(k));
+                EXPECT_EQ(qinf::top_k_by_logit(l, k), want) << "n=" << n << " k=" << k << " kind=" << kind;
+            }
+        }
+    }
+}
+
+TEST(TopKTest, KOutOfRangeFailsLoud) {
+    EXPECT_THROW(qinf::top_k_by_logit({1.0f, 2.0f}, 0), std::runtime_error);
+    EXPECT_THROW(qinf::top_k_by_logit({1.0f, 2.0f}, 3), std::runtime_error);
 }

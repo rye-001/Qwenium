@@ -1,4 +1,5 @@
 #include "gemma4v_encoder.h"
+#include "../engine/graph_compute.h"
 
 #include <cmath>
 #include <stdexcept>
@@ -291,11 +292,8 @@ std::vector<float> Gemma4vEncoder::encode(const Bitmap& bitmap) {
         ggml_backend_tensor_set(pos_y, ys.data(), 0, ys.size() * sizeof(int32_t));
     }
 
-    const ggml_status st = ggml_backend_sched_graph_compute(scheduler_, gf);
-    if (st != GGML_STATUS_SUCCESS)
-        throw std::runtime_error(
-            "gemma4v_encoder: slot \"graph_compute\" expected GGML_STATUS_SUCCESS, actual: status " +
-            std::to_string(st));
+    qinf::engine::require_compute_success(
+        ggml_backend_sched_graph_compute(scheduler_, gf), "gemma4v_encoder");
 
     const int64_t n_elem = ggml_nelements(out);
     const int64_t expect = static_cast<int64_t>(projection_dim()) * n_out;

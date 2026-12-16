@@ -1,4 +1,5 @@
 #include "qwen3vl_encoder.h"
+#include "../engine/graph_compute.h"
 
 #include <cmath>
 #include <stdexcept>
@@ -406,11 +407,8 @@ std::vector<float> Qwen3VlEncoder::encode(const Bitmap& bitmap) {
                                 pos.size() * sizeof(int32_t));
     }
 
-    const ggml_status st = ggml_backend_sched_graph_compute(scheduler_, gf);
-    if (st != GGML_STATUS_SUCCESS)
-        throw std::runtime_error(
-            "qwen3vl_encoder: slot \"graph_compute\" expected "
-            "GGML_STATUS_SUCCESS, actual: status " + std::to_string(st));
+    qinf::engine::require_compute_success(
+        ggml_backend_sched_graph_compute(scheduler_, gf), "qwen3vl_encoder");
 
     // ── Copy out [projection_dim, n_out] ─────────────────────────────────────
     const int64_t n_elem = ggml_nelements(out);

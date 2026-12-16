@@ -1,4 +1,5 @@
 #include "gemma4uv_encoder.h"
+#include "../engine/graph_compute.h"
 
 #include <stdexcept>
 #include <string>
@@ -289,11 +290,8 @@ std::vector<float> Gemma4UvEncoder::encode(const Bitmap& bitmap) {
     ggml_backend_tensor_set(pos_x, px.data(), 0, px.size() * sizeof(int32_t));
     ggml_backend_tensor_set(pos_y, py.data(), 0, py.size() * sizeof(int32_t));
 
-    const ggml_status st = ggml_backend_sched_graph_compute(scheduler_, gf);
-    if (st != GGML_STATUS_SUCCESS)
-        throw std::runtime_error(
-            "gemma4uv_encoder: slot \"graph_compute\" expected "
-            "GGML_STATUS_SUCCESS, got status " + std::to_string(st) + ".");
+    qinf::engine::require_compute_success(
+        ggml_backend_sched_graph_compute(scheduler_, gf), "gemma4uv_encoder");
 
     // ── 7. Copy out [projection_dim, n_patch], projection_dim fastest ─────────
     const int64_t n_out = ggml_nelements(out);

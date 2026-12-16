@@ -766,6 +766,71 @@ TEST(ToolFormat, RequiredGrammarRefusesWhatIsNotACallOfTheTools) {
     }
 }
 
+// A forced Qwen-XML value is raw text: HTML/XML lines start with '<'. What the
+// grammar lets through must parse back to the same value.
+TEST(ToolFormat, RequiredGrammarAllowsAValueLineStartingWithLt) {
+    ToolChat chat = case_named("bool_true_arg");
+    chat.messages.resize(1);
+    chat.enable_thinking = false;
+    const ToyVocab v = toy_for(qinf::tools::ToolDialect::QwenXml);
+    const std::vector<std::string> values = {
+        "", "\n", "a\n", "a\n\n", "<", "a\n<", "a\n</", "a\n<p>x</p>", "a\n</param", "a\n</parameter",
+        "a\n</param\n", "a\n</parameter\n\n<", "a\n<\n</p\nb", "a\n</parameters>", "a\n</parameter x>",
+        "<!DOCTYPE html>\n<html>\n<body>\n<p>hi</p>\n</body>\n</html>\n",
+        "a\n<parameter>\n</function>x", "a\n<<</b>", "x = \"</parameter>\";\ny = \"<parameter=\";\n",
+        "// </parameter>\n<tool_call>", "a\n </parameter>x", "a\n<</parameter>x", "</parameter>\nfirst line",
+    };
+    const std::string head = "<tool_call>\n<function=create_event>\n", tail = "</function>\n</tool_call>";
+    const std::string mins = "<parameter=duration_min>\n5\n</parameter>\n";
+    const auto titled = [](const std::string& value) { return "<parameter=title>\n" + value + "\n</parameter>\n"; };
+    for (const std::string& h : {kQwen35, kQwen4}) {
+        const std::string g = grammar_of(h, chat).gbnf;
+        for (const std::string& value : values) {
+            // The value before another parameter, and last in the call.
+            for (const std::string& call : {head + titled(value) + mins + tail, head + mins + titled(value) + tail}) {
+                EXPECT_EQ(grammar_verdict(g, v, call), "") << h << " " << ojson(value).dump();
+                const ParsedReply r = parse(h, call, chat);
+                ASSERT_EQ(r.calls.size(), 1u) << ojson(value).dump();
+                EXPECT_EQ(r.calls[0].arguments["title"].get<std::string>(), value) << h;
+                EXPECT_EQ(r.calls[0].arguments["duration_min"], 5) << h;
+            }
+        }
+        // A line starting with the closer cannot be written.
+        for (const std::string& value : {"a\n</parameter>", "a\n</parameter>\nmore",
+                                         "a\n\n</parameter> x", "a\n<\n</parameter>x", "a\n</p\n</parameter>x",
+                                         "a\n</parameter\n</parameter>x"}) {
+            const std::string call = head + titled(std::string(value) + "\nrest") + tail;
+            EXPECT_NE(grammar_verdict(g, v, call), "") << h << " " << ojson(value).dump();
+        }
+    }
+}
+
+// The value rule against its definition, on random text: a value is accepted
+// exactly when no line after the first starts with "</parameter>".
+TEST(ToolFormat, RequiredGrammarValueRuleOnRandomText) {
+    ToolChat chat = case_named("bool_true_arg");
+    chat.messages.resize(1);
+    chat.enable_thinking = false;
+    const ToyVocab v = toy_for(qinf::tools::ToolDialect::QwenXml);
+    const std::string g = grammar_of(kQwen4, chat).gbnf;
+    const std::vector<std::string> pieces = {"\n", "<", "/", "</", "p", "a", ">", " ", "</p", "arameter",
+                                             "</parameter", "</parameter>", "\n</parameter", "\n</parameter>", "\n<"};
+    uint32_t seed = 12345;
+    const auto rnd = [&seed](size_t n) { seed = seed * 1103515245u + 12345u; return (seed >> 16) % n; };
+    int refused = 0;
+    for (int it = 0; it < 3000; ++it) {
+        std::string value;
+        for (size_t k = rnd(7); k > 0; --k) value += pieces[rnd(pieces.size())];
+        const bool bad = value.find("\n</parameter>") != std::string::npos;
+        const std::string call = "<tool_call>\n<function=create_event>\n<parameter=title>\n" + value +
+                                 "\n</parameter>\n</function>\n</tool_call>";
+        const std::string verdict = grammar_verdict(g, v, call);
+        ASSERT_EQ(verdict.empty(), !bad) << ojson(value).dump() << " " << verdict;
+        refused += bad;
+    }
+    EXPECT_GT(refused, 100);
+}
+
 // The gate tokens follow the template's thinking state.
 TEST(ToolFormat, RequiredGrammarGatesTheReasoningBlock) {
     ToolChat chat = case_named("tools_only");

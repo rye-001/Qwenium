@@ -23,6 +23,7 @@
 #include <cstdio>
 
 #include "slot_checkpoints.h"
+#include "engine/backend_latch.h"
 #include "session/conv_store.h"
 
 namespace qinf {
@@ -76,6 +77,11 @@ struct TokenQueue {
         std::lock_guard<std::mutex> lock(mutex_);
         finished_ = true;
         cv_.notify_one();
+    }
+
+    bool finished() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return finished_;
     }
 
     // Returns token_id, or QUEUE_END when done
@@ -524,6 +530,19 @@ public:
         // A save that is not a request end and adds fewer tokens than this over
         // the chain's last node waits for the next one (it adds one 66 MB state).
         size_t conv_store_min_new = 256;
+        // A node that adds fewer than conv_store_hold_tokens over the chain's
+        // last written node is copied but HELD in RAM, one per slot (0 = hold
+        // nothing). A later node of the same stream replaces it. It is written
+        // when its slot has been idle for conv_store_hold_idle (awake_clock),
+        // takes a request that does not extend it, or the server shuts down.
+        // The system end and the opening end are never held: other
+        // conversations branch off there. A crash (not a shutdown) therefore
+        // loses at most one held node per slot: fewer than
+        // conv_store_hold_tokens tokens past the last written node, and only of
+        // a slot that is busy with that stream or has been idle for less than
+        // conv_store_hold_idle.
+        size_t conv_store_hold_tokens = 4096;
+        std::chrono::nanoseconds conv_store_hold_idle = std::chrono::seconds(30);
     };
 
     // Callback types for integration with your existing code
@@ -690,7 +709,7 @@ public:
           slot_resident_tokens_(config.max_slots),
           slot_keep_score_(config.max_slots, 0),
           slot_released_at_(config.max_slots, std::chrono::steady_clock::now()),
-          slot_ckpts_(config.max_slots) {
+          slot_ckpts_(config.max_slots), conv_held_(config.max_slots) {
         if (config.prefill_decode_steps > kMaxPrefillDecodeSteps)
             throw std::invalid_argument(
                 "parameter 'prefill_decode_steps': expected 0 (by time share) or an integer in [1, " +
@@ -1310,13 +1329,20 @@ public:
 
     // Submit a request (called from HTTP thread)
     bool submit(std::shared_ptr<InferenceRequest> req) {
+        if (const auto why = failure()) {
+            req->error_status = 503;
+            req->error_message = *why;
+            return false;
+        }
         if (config_.max_queue_depth > 0 && request_queue_.size() >= (size_t)config_.max_queue_depth) {
             return false;  // Queue full, reject
         }
         req->submitted_at = std::chrono::steady_clock::now();
         if (!request_queue_.push(req)) {
+            // Closed: the loop has ended. failure() again, for a loop that died
+            // since the check above.
             req->error_status = 503;
-            req->error_message = "server is shutting down";
+            req->error_message = failure().value_or("server is shutting down");
             return false;
         }
         stats_.requests_received++;
@@ -1341,6 +1367,20 @@ public:
             ControlOp{ControlOp::Type::ClearAll, std::string(), std::promise<int>()});
     }
 
+    // Why this server can no longer answer, or nullopt while it can (thread-safe):
+    // the loop died on an exception, or the compute backend is latched
+    // (engine/backend_latch.h) and the loop runs on, failing every request.
+    // Not set by one request's failure, before run(), or by stop().
+    std::optional<std::string> failure() const {
+        {
+            std::lock_guard<std::mutex> lock(failure_mutex_);
+            if (!loop_error_.empty()) return loop_error_;
+        }
+        if (const auto cause = engine::backend_latched_cause())
+            return "the GPU backend failed: " + *cause + "; restart the server";
+        return std::nullopt;
+    }
+
     // Get stats (thread-safe)
     const ServerStats& stats() const { return stats_; }
 
@@ -1357,31 +1397,43 @@ public:
         try {
             run_loop();
             running_ = false;
+            conv_flush_all();
             fail_unfinished("server is shutting down");
         } catch (const std::exception& e) {
             std::cerr << "[inference] fatal: " << e.what()
                       << "\n[inference] the inference loop has stopped; "
                          "restart the server" << std::endl;
             running_ = false;
-            fail_unfinished(std::string("the inference loop stopped: ") + e.what());
+            std::string why = std::string("the inference loop stopped: ") + e.what() +
+                              "; restart the server";
+            {
+                // Before the queue closes, so a refused submit() can read it.
+                std::lock_guard<std::mutex> lock(failure_mutex_);
+                loop_error_ = why;
+            }
+            conv_flush_all();   // held nodes are finished copies: still good
+            fail_unfinished(why);
         }
     }
 
     // Once the loop has exited nothing decodes again, so every request still
     // in a slot or in the queue is finished here with a named error. Without
     // this its HTTP thread waits in pop_blocking forever, and http.stop() then
-    // waits on that thread: SIGTERM during a request never exited.
+    // waits on that thread: SIGTERM during a request never exited. That
+    // includes the one a fatal exception caught between queue and slot.
     // Slots and KV are left as they are; the process is on its way out.
     void fail_unfinished(const std::string& why) {
         auto fail = [&](const std::shared_ptr<InferenceRequest>& req, int slot_id) {
+            if (!req || req->token_queue->finished()) return;
             req->error_status = 503;  // the request was fine; the server is going away
             fail_request(req, why, slot_id, "shutdown");
         };
         for (const auto& req : request_queue_.close()) fail(req, -1);
         for (int slot_id : active_slot_ids_)
-            if (slots_[slot_id].request) fail(slots_[slot_id].request, slot_id);
+            fail(slots_[slot_id].request, slot_id);
         for (int slot_id : prefilling_ids_)
-            if (slots_[slot_id].request) fail(slots_[slot_id].request, slot_id);
+            fail(slots_[slot_id].request, slot_id);
+        fail(assigning_, -1);
     }
 
     void run_loop() {
@@ -1389,6 +1441,9 @@ public:
         while (!stop_requested_) {
             // 0. Apply any queued clear/flush control ops (from HTTP threads).
             process_control_ops();
+            // Held store nodes of idle slots; the idle wait below returns every
+            // 100 ms, so this runs on a quiet server too.
+            conv_flush_idle();
 
             // 1. Assign pending requests to free slots
             assign_requests_to_slots();
@@ -1541,7 +1596,7 @@ private:
             release_conversation_turn(slot_id);
             return;
         }
-        if (slot.request && is_warm_text_request(*slot.request)) {
+        if (slot.request && is_warm_text_request(*slot.request) && !failure()) {
             // Retain EXACTLY the tokens the KV materialized. context_tokens holds
             // the full prompt + every generated token, but the FINAL sampled
             // token is never fed back into the KV (generation stops on it), and a
@@ -1717,16 +1772,38 @@ private:
     }
 
     // ── Conversation store (--conv-store) ────────────────────────────────────
-    // Save the store's node that ends at `end` of the slot's stream `tokens`;
-    // the slot's state must be exactly that of tokens[0, end). A failure to
-    // copy costs the node, not the request. Two saves are not made, and a
-    // restart restores nothing less for it:
+    // A node copied from a slot and not yet written (Config::
+    // conv_store_hold_tokens). It owns its bytes and token ids, so nothing done
+    // to the slot afterwards can change what gets written.
+    struct HeldNode {
+        std::vector<int32_t> tokens;   // the slot's stream [0, end)
+        size_t begin = 0;              // the parent: the last written node's end
+        ConvPieces pieces;
+        double copy_ms = 0.0;
+        std::chrono::nanoseconds since{0};   // awake_clock at the copy
+    };
+
+    // True iff `tokens` begins with all of `prefix`.
+    static bool conv_extends(const std::vector<int32_t>& tokens, const std::vector<int32_t>& prefix) {
+        return tokens.size() >= prefix.size() &&
+               std::equal(prefix.begin(), prefix.end(), tokens.begin());
+    }
+
+    // Copy the store's node that ends at `end` of the slot's stream `tokens`;
+    // the slot's state must be exactly that of tokens[0, end). The node is
+    // written at once or held (Config::conv_store_hold_tokens); `shared` = the
+    // system end or opening end, written at once. A failure to copy costs the
+    // node, not the request. Two copies are not made, and a restart restores
+    // nothing less for it:
     //  - end < conv_store_min_gain: a restore needs a chain that reaches that
     //    far, and a later node on this slot copies these rows again;
     //  - not a request end, and fewer than conv_store_min_new tokens over the
     //    chain's last node: the next save covers them (at most that many tokens
     //    are lost when a request fails before its end).
-    void conv_save(int slot_id, const std::vector<int32_t>& tokens, size_t end, bool request_end) {
+    void conv_save(int slot_id, const std::vector<int32_t>& tokens, size_t end, bool request_end,
+                   bool shared = false) {
+        // A failed server writes no new node (held ones: conv_write).
+        if (failure()) return;
         if (end < config_.conv_store_min_gain) {
             stats_.conv_skipped_small++;
             return;
@@ -1740,17 +1817,88 @@ private:
         }
         try {
             const auto t0 = std::chrono::steady_clock::now();
-            ConvPieces pieces = conv_capture_(slot_id, begin, end);
-            const double ms = std::chrono::duration<double, std::milli>(
+            HeldNode node;
+            node.pieces = conv_capture_(slot_id, begin, end);
+            node.copy_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t0).count();
-            const double mb = static_cast<double>(pieces.rows.size() + pieces.state.size()) / 1e6;
-            if (conv_store_->save(tokens, begin, end, std::move(pieces.rows), std::move(pieces.state)))
-                std::cout << "[conv-store] SAVE slot=" << slot_id << ": [" << begin << ", " << end
-                          << "), " << mb << " MB, copied in " << ms << " ms" << std::endl;
+            node.tokens.assign(tokens.begin(), tokens.begin() + static_cast<long>(end));
+            node.begin = begin;
+            node.since = config_.awake_clock();
+            // The older held node: covered by this one if this stream contains
+            // it (this node starts at or below it), else it is written now.
+            std::optional<HeldNode>& held = conv_held_[slot_id];
+            if (held && !conv_extends(node.tokens, held->tokens)) conv_write_held(slot_id, "new stream");
+            if (!shared && end - begin < config_.conv_store_hold_tokens)
+                held = std::move(node);
+            else if (conv_write(slot_id, node, ""))
+                held.reset();   // the written node covers it
         } catch (const std::exception& e) {
             stats_.conv_capture_errors++;
             std::cerr << "[conv-store] error: slot " << slot_id << ": node at " << end
                       << ": expected a copy of the slot, actual: " << e.what() << std::endl;
+        }
+    }
+
+    // Queue a copied node for the store's writer (the node's bytes are
+    // consumed). False = not queued: the store says why on stderr when it is an
+    // error (a full queue).
+    bool conv_write(int slot_id, HeldNode& node, const char* why) {
+        const size_t end = node.tokens.size();
+        // A failed GPU step is noticed one compute late (engine/graph_compute.h),
+        // so a node copied just before may hold its damaged state.
+        if (engine::backend_latched_cause()) {
+            std::cerr << "[conv-store] warning: slot " << slot_id << ": node at " << end
+                      << " dropped, not written: the GPU backend has failed" << std::endl;
+            return false;
+        }
+        const double mb = static_cast<double>(node.pieces.rows.size() + node.pieces.state.size()) / 1e6;
+        if (!conv_store_->save(node.tokens, node.begin, end, std::move(node.pieces.rows),
+                               std::move(node.pieces.state)))
+            return false;
+        std::cout << "[conv-store] SAVE slot=" << slot_id << ": [" << node.begin << ", " << end
+                  << "), " << mb << " MB, copied in " << node.copy_ms << " ms";
+        if (*why) std::cout << ", held until " << why;
+        std::cout << std::endl;
+        return true;
+    }
+
+    void conv_write_held(int slot_id, const char* why) {
+        std::optional<HeldNode>& held = conv_held_[slot_id];
+        if (!held) return;
+        conv_write(slot_id, *held, why);
+        held.reset();
+    }
+
+    // The slot takes a request whose prompt is `tokens` (null = not a warm text
+    // request). A held node waits on only while that stream contains it.
+    void conv_release_held(int slot_id, const std::vector<int32_t>* tokens) {
+        const std::optional<HeldNode>& held = conv_held_[slot_id];
+        if (held && (!tokens || !conv_extends(*tokens, held->tokens)))
+            conv_write_held(slot_id, "reuse");
+    }
+
+    // Write the held nodes of slots idle for conv_store_hold_idle. A busy slot's
+    // stream contains its held node: the request's own save will cover it.
+    void conv_flush_idle() {
+        const auto now = config_.awake_clock();
+        for (size_t i = 0; i < conv_held_.size(); ++i)
+            if (conv_held_[i] && !slots_[i].busy() &&
+                now - conv_held_[i]->since >= config_.conv_store_hold_idle)
+                conv_write_held(static_cast<int>(i), "idle");
+    }
+
+    // Shutdown: write every held node. The writer queue is emptied before each,
+    // so its bound never drops one; the store's destructor writes the last.
+    void conv_flush_all() {
+        for (size_t i = 0; i < conv_held_.size(); ++i) {
+            if (!conv_held_[i]) continue;
+            try {
+                conv_store_->drain();
+                conv_write_held(static_cast<int>(i), "shutdown");
+            } catch (const std::exception& e) {
+                std::cerr << "[conv-store] error: slot " << i
+                          << ": expected the held node to be written, actual: " << e.what() << std::endl;
+            }
         }
     }
 
@@ -1766,11 +1914,15 @@ private:
         bool planned = slot.pf->plan_valid && std::find(save.begin(), save.end(), at) != save.end();
         // A last-message point is a RAM point for the next side request or retry;
         // a node on disk for it would add a 66 MB state per prompt for nothing.
+        bool shared = false;
         if (planned)
-            for (const slot_ckpt::Entry& e : slot.pf->plan.entries)
-                if (e.pos == at && e.roles == slot_ckpt::kLastMsg) planned = false;
+            for (const slot_ckpt::Entry& e : slot.pf->plan.entries) {
+                if (e.pos != at) continue;
+                if (e.roles == slot_ckpt::kLastMsg) planned = false;
+                shared = (e.roles & (slot_ckpt::kSystemEnd | slot_ckpt::kOpeningEnd)) != 0;
+            }
         if (!planned && at < slot.pf->last_stored + config_.conv_store_step) return;
-        conv_save(slot_id, slot.context_tokens, at, /*request_end=*/false);
+        conv_save(slot_id, slot.context_tokens, at, /*request_end=*/false, shared);
         slot.pf->last_stored = at;
     }
 
@@ -1984,9 +2136,19 @@ private:
                       const char* where = "rejected") {
         req->error_message = message;
         req->finish_reason = "error";
+        name_failure(*req);
         req->token_queue->finish();
         log_request_end(req, slot_id, where);
         stats_.requests_failed++;
+    }
+
+    // Once the server has failed, a request ends with that reason and 503, not
+    // with the one compute it happened to run into.
+    void name_failure(InferenceRequest& req) const {
+        if (const auto why = failure()) {
+            req.error_message = *why;
+            req.error_status = 503;
+        }
     }
 
     // Opaque conversation id, "conv_"-prefixed so it never collides with the
@@ -2274,7 +2436,7 @@ private:
     // clear the slot.
     size_t keepable_prefill_tokens(int slot_id) {
         const Slot& slot = slots_[slot_id];
-        if (!is_warm_text_request(*slot.request) || !get_cache_pos_) return 0;
+        if (failure() || !is_warm_text_request(*slot.request) || !get_cache_pos_) return 0;
         const size_t have = slot.pf->job->resident_tokens();
         if (have == 0 || have > slot.context_tokens.size()) return 0;
         // The warm path appends at get_cache_pos == bos + resident: check it
@@ -2350,6 +2512,7 @@ private:
             charge(*slot.request, chunk_start);
             slot.request->error_message = e.what();
             slot.request->finish_reason = "error";
+            name_failure(*slot.request);
             log_slot_end(slot, "prefill-error");
             slot.request->token_queue->finish();
             stats_.requests_failed++;
@@ -2375,7 +2538,17 @@ private:
         activate_slot(slot_id, req, std::move(tokens), first_token);
     }
 
+    // assigning_ holds the request while it is in no queue and no slot set, so a
+    // fatal exception from here cannot strand its client (fail_unfinished).
     void assign_to_slot(std::shared_ptr<InferenceRequest> req) {
+        assigning_ = req;
+        place_request(std::move(req));
+        assigning_.reset();
+    }
+
+    void place_request(std::shared_ptr<InferenceRequest> req) {
+        // A latched backend computes nothing: do not touch the engine.
+        if (const auto why = failure()) return fail_request(req, *why);
         // Warm conversational server: a request carrying a conversation_id routes
         // through the registry (create/continue/fail), NOT the transparent
         // chat-prefix path. An empty id => the stateless/transparent path below
@@ -2433,6 +2606,7 @@ private:
         }
         if (slot_id < 0)
             return fail_request(req, "internal error: no free slot available");
+        if (conv_store_) conv_release_held(slot_id, warm_text ? &warm_tokens : nullptr);
 
         // Conversation store: a chain on disk that reaches well past what the
         // slots in memory offer replaces the warm hit, the rewind or the fork.
@@ -3026,6 +3200,7 @@ private:
                     charge(*slot.request, step_start);
                     slot.request->error_message = e.what();
                     slot.request->finish_reason = "error";
+                    name_failure(*slot.request);
                     log_slot_end(slot, "decode-error");
                     slot.request->token_queue->finish();
                     stats_.requests_failed++;
@@ -3167,6 +3342,7 @@ private:
             // Same fail-loud contract as the batched path's compute failure.
             slot.request->error_message = e.what();
             slot.request->finish_reason = "error";
+            name_failure(*slot.request);
             log_slot_end(slot, "decode-error");
             slot.request->token_queue->finish();
             stats_.requests_failed++;
@@ -3227,6 +3403,7 @@ private:
                 charge(*slot.request, step_start);
                 slot.request->error_message = e.what();
                 slot.request->finish_reason = "error";
+                name_failure(*slot.request);
                 log_slot_end(slot, "decode-error");
                 slot.request->token_queue->finish();
                 stats_.requests_failed++;
@@ -3305,6 +3482,7 @@ private:
             // this slot's request gets a named error, the slot is released.
             slot.request->error_message = e.what();
             slot.request->finish_reason = "error";
+            name_failure(*slot.request);
             log_slot_end(slot, "decode-error");
             slot.request->token_queue->finish();
             stats_.requests_failed++;
@@ -3367,6 +3545,9 @@ private:
     std::set<int> active_slot_ids_;
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_requested_{false};
+    mutable std::mutex failure_mutex_;
+    std::string loop_error_;   // why run() died; empty otherwise
+    std::shared_ptr<InferenceRequest> assigning_;   // see assign_to_slot
     ServerStats stats_;
 
     // Callbacks
@@ -3423,6 +3604,7 @@ private:
     // Every position is ≤ the resident's length; reset wherever the resident is
     // dropped (forget_checkpoints). See slot_checkpoints.h.
     std::vector<std::vector<slot_ckpt::Entry>> slot_ckpts_;
+    std::vector<std::optional<HeldNode>> conv_held_;   // per slot: copied, not yet written
     ForkSlotFunc fork_slot_;
     SaveBoundaryFunc save_boundary_;
     bool fork_kv_only_ = false;

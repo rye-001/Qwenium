@@ -52,6 +52,8 @@
 #include "session/prefix_library.h"
 #include "session/slot_snapshot.h"
 #include "session/conv_store.h"
+#include "health.h"
+#include "listen_address.h"
 
 // Speculative decoding (--speculative [pld|mtp|suffix]): reuses the CLI's
 // exact draft-source seam and verify/rewind/checkpoint machinery
@@ -99,14 +101,22 @@ static_assert(std::atomic<bool>::is_always_lock_free,
 // the same busy port and the kernel split connections between two models.
 // SO_REUSEADDR alone still allows a restart over TIME_WAIT. listen() used to
 // swallow a failed bind: the server printed its banner and then hung.
-bool bind_or_report(httplib::Server& http, int port) {
+// port_answers covers the case SO_REUSEADDR lets through (listen_address.h).
+bool bind_or_report(httplib::Server& http, const std::string& address, int port) {
+    if (qinf::server::port_answers(address, port)) {
+        std::cerr << "--port: expected a free port, actual: " << address << ":" << port
+                  << " is taken by a server that is already running" << std::endl;
+        return false;
+    }
     http.set_socket_options([](socket_t sock) {
         int yes = 1;
         setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const void*>(&yes), sizeof(yes));
     });
-    if (http.bind_to_port("0.0.0.0", port)) return true;
+    if (http.bind_to_port(address, port)) return true;
     const int err = errno;
-    std::cerr << "--port: expected a free port, actual: 0.0.0.0:" << port
+    std::cerr << (err == EADDRNOTAVAIL ? "--host: expected an address of this machine, actual: "
+                                       : "--port: expected a free port, actual: ")
+              << address << ":" << port
               << " cannot be bound (" << std::strerror(err) << ")" << std::endl;
     return false;
 }
@@ -1839,7 +1849,6 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
     // Health check
     http.Get("/health", [&](const httplib::Request&, httplib::Response& res) {
         json response = {
-            {"status", "ok"},
             {"active_slots", inference.stats().active_slots.load()},
             {"queue_depth", inference.queue_depth()},
             {"requests_received", inference.stats().requests_received.load()},
@@ -1863,7 +1872,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                 {"capture_errors", inference.stats().conv_capture_errors.load()},
                 {"skipped_small", inference.stats().conv_skipped_small.load()}};
         }
-        res.set_content(response.dump(), "application/json");
+        qinf::server::set_health_reply(res, std::move(response), inference.failure());
     });
 
     // OpenAI-compatible completions endpoint
@@ -2728,6 +2737,7 @@ int main(int argc, char* argv[]) {
 
     // Parse arguments
     int port = 8080;
+    std::string listen_on = qinf::server::kAllInterfaces;  // --host
     std::string model_path;
     std::string mmproj_path;  // optional Gemma vision projector GGUF
     std::string image_embed_cache_dir;   // V1: opt-in disk image-embed cache
@@ -2789,6 +2799,15 @@ int main(int argc, char* argv[]) {
         if (arg == "--port" || arg == "-p") {
             if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
             port = std::stoi(argv[++i]);
+        } else if (arg == "--host") {
+            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
+            const std::string host = argv[++i];
+            listen_on = qinf::server::listen_address(host);
+            if (listen_on.empty()) {
+                std::cerr << "--host: expected an IPv4 address or localhost, actual: '" << host
+                          << "'" << std::endl;
+                return 1;
+            }
         } else if (arg == "--model" || arg == "-m") {
             if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
             model_path = argv[++i];
@@ -2943,6 +2962,7 @@ int main(int argc, char* argv[]) {
             std::cout << "Usage: " << argv[0] << " [options]\n"
                       << "Options:\n"
                       << "  --port,   -p PORT  Port to listen on (default: 8080)\n"
+                      << "  --host ADDR        IPv4 address to listen on (default: 0.0.0.0, every network this machine is on; 127.0.0.1 or localhost: this machine only). There is no authentication\n"
                       << "  --model,  -m PATH  Path to model file\n"
                       << "  --mmproj, -j PATH  Vision projector GGUF (Gemma 3 / "
                          "Gemma 4 / Qwen 3.5-family); enables image input on "
@@ -3143,7 +3163,7 @@ int main(int argc, char* argv[]) {
             // --mmproj with --embed loads an embedding model's image tower
             // (gemma4v): /v1/embeddings then also takes image_url items.
             httplib::Server http;  // bound before the load, as in the main path
-            if (!bind_or_report(http, port)) return 1;
+            if (!bind_or_report(http, listen_on, port)) return 1;
             qinf::server::EmbeddingService service(model_path, static_cast<uint32_t>(max_ctx),
                                                    flash_attn, mmproj_path);
             setup_embedding_routes(http, service);
@@ -3159,7 +3179,7 @@ int main(int argc, char* argv[]) {
                       << service.dim() << ", up to " << service.max_tokens()
                       << " tokens per input"
                       << (service.serves_images() ? ", images: yes (image_url items)" : ", text only")
-                      << ") on http://0.0.0.0:" << port << std::endl;
+                      << ") on http://" << listen_on << ":" << port << std::endl;
             std::cout << "Endpoints:\n  GET  /health\n  POST /v1/embeddings\n  GET  /v1/models"
                       << std::endl;
             http.listen_after_bind();
@@ -3177,7 +3197,7 @@ int main(int argc, char* argv[]) {
         // Bound first, so a busy port fails before a long model load. Declared
         // before the inference server, so it outlives every route it serves.
         httplib::Server http;
-        if (!bind_or_report(http, port)) return 1;
+        if (!bind_or_report(http, listen_on, port)) return 1;
 
         // Initialize model integration
         QweniumServerIntegration integration(model_path, max_ctx, max_slots, mmproj_path,
@@ -3303,7 +3323,7 @@ int main(int argc, char* argv[]) {
             http.stop();
         });
 
-        std::cout << "Server starting on http://0.0.0.0:" << port << std::endl;
+        std::cout << "Server starting on http://" << listen_on << ":" << port << std::endl;
         std::cout << "Endpoints:" << std::endl;
         std::cout << "  GET  /health" << std::endl;
         std::cout << "  POST /v1/completions       (text-only)" << std::endl;

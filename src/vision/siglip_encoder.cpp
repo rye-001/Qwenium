@@ -1,4 +1,5 @@
 #include "siglip_encoder.h"
+#include "../engine/graph_compute.h"
 
 #include <cmath>
 #include <stdexcept>
@@ -358,12 +359,8 @@ std::vector<float> SiglipEncoder::encode(const Bitmap& bitmap) {
     ggml_backend_tensor_set(inp_raw, bitmap.pixels.data(), 0,
                             bitmap.pixels.size() * sizeof(float));
 
-    const ggml_status st = ggml_backend_sched_graph_compute(scheduler_, gf);
-    if (st != GGML_STATUS_SUCCESS) {
-        throw std::runtime_error(
-            "vision_encoder: slot \"graph_compute\" expected "
-            "GGML_STATUS_SUCCESS, got status " + std::to_string(st) + ".");
-    }
+    qinf::engine::require_compute_success(
+        ggml_backend_sched_graph_compute(scheduler_, gf), "siglip_encoder");
 
     // ── 8. Copy the projected image embeddings out to host ────────────────────
     // Shape: [projection_dim=2560, mm_tokens_per_image=256], projection_dim-

@@ -377,6 +377,31 @@ target_link_libraries(stream-heartbeat-tests PRIVATE
 target_compile_features(stream-heartbeat-tests PRIVATE cxx_std_17)
 gtest_discover_tests(stream-heartbeat-tests)
 
+# /health once the server cannot answer (server/health.h), over a real socket.
+add_executable(health-tests
+    unit/test_health.cpp
+)
+target_include_directories(health-tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(health-tests PRIVATE
+    httplib::httplib
+    nlohmann_json::nlohmann_json
+    qinf-session
+    ggml
+    GTest::gtest_main
+    Threads::Threads
+)
+target_compile_features(health-tests PRIVATE cxx_std_17)
+gtest_discover_tests(health-tests)
+
+# --host values and the busy-port check (server/listen_address.h), real sockets.
+add_executable(listen-address-tests
+    unit/test_listen_address.cpp
+)
+target_include_directories(listen-address-tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(listen-address-tests PRIVATE GTest::gtest_main Threads::Threads)
+target_compile_features(listen-address-tests PRIVATE cxx_std_17)
+gtest_discover_tests(listen-address-tests)
+
 # Chat-request tool fields refused by name (docs/plan-tool-calling.md P0).
 add_executable(tool-request-tests
     unit/test_tool_request.cpp
@@ -466,6 +491,7 @@ add_executable(inference-server-tests
 target_link_libraries(inference-server-tests PRIVATE
     GTest::gtest_main
     qinf-session
+    ggml    # ggml_status, for engine/graph_compute.h
 )
 target_include_directories(inference-server-tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_compile_features(inference-server-tests PRIVATE cxx_std_17)
@@ -961,6 +987,25 @@ target_compile_definitions(qwen4-copy-speculation-tests PRIVATE
     QINF_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_compile_features(qwen4-copy-speculation-tests PRIVATE cxx_std_17)
 gtest_discover_tests(qwen4-copy-speculation-tests)
+
+# Qwen4 prefills/decode steps with no complete QSA block yet. Self-skips without the GGUF.
+add_executable(qwen4-short-prefill-tests
+    unit/test_qwen4_short_prefill.cpp
+)
+
+target_link_libraries(qwen4-short-prefill-tests PRIVATE
+    GTest::gtest_main
+    qinf-models
+    qinf-engine
+    qinf-loader
+    ggml
+)
+
+target_compile_definitions(qwen4-short-prefill-tests PRIVATE
+    QINF_MODELS_DIR="${PROJECT_SOURCE_DIR}/models"
+    QINF_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_compile_features(qwen4-short-prefill-tests PRIVATE cxx_std_17)
+gtest_discover_tests(qwen4-short-prefill-tests)
 
 # Prefill output-ID slice (last-token LM-head elision). No-model fail-loud
 # unit tests run unconditionally; the qwen35 + gemma1 bit-identical /
