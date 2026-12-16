@@ -31,7 +31,15 @@
 #include <stdexcept>
 #include <string>
 
+#include "backend_latch.h"
 #include "ggml-backend.h"
+
+// KNOWN GAP, accepted 2026-12-16: on Metal the status comes one compute late.
+// ggml_backend_sched_graph_compute takes it before it synchronizes, and
+// ggml-metal learns of a failed command buffer only while synchronizing. So the
+// step that failed returns SUCCESS and its output is used; the next compute
+// returns FAILED. A ready ggml patch and the recovery steps are in
+// qemmi-tasks/tasks/2026-12-16-failed-metal-compute-reports-success.md.
 
 namespace qinf::engine {
 
@@ -63,6 +71,7 @@ inline void require_compute_success(ggml_status st, const char* site) {
                "--ctx-size, the image resolution, or the number of slots. "
                "Refusing rather than decoding from an uncomputed buffer.";
     }
+    if (st == GGML_STATUS_FAILED) note_backend_latched(msg);
     throw std::runtime_error(msg);
 }
 

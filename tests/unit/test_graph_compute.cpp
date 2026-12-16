@@ -76,3 +76,19 @@ TEST(GraphCompute, StatusNamesAreHumanReadable) {
     EXPECT_STREQ(ggml_status_name(GGML_STATUS_ALLOC_FAILED), "GGML_STATUS_ALLOC_FAILED");
     EXPECT_STREQ(ggml_status_name(GGML_STATUS_ABORTED),      "GGML_STATUS_ABORTED");
 }
+
+// Only GGML_STATUS_FAILED marks the backend dead (engine/backend_latch.h): a
+// graph that did not fit says nothing about the next one. The first cause stays.
+TEST(GraphCompute, OnlyAFailedComputeLatchesTheBackend) {
+    using qinf::engine::backend_latched_cause;
+    qinf::engine::reset_backend_latch_for_test();
+    for (ggml_status st : {GGML_STATUS_SUCCESS, GGML_STATUS_ALLOC_FAILED, GGML_STATUS_ABORTED}) {
+        try { require_compute_success(st, "unit"); } catch (const std::runtime_error&) {}
+        EXPECT_FALSE(backend_latched_cause().has_value()) << ggml_status_name(st);
+    }
+    EXPECT_THROW(require_compute_success(GGML_STATUS_FAILED, "first"), std::runtime_error);
+    EXPECT_THROW(require_compute_success(GGML_STATUS_FAILED, "second"), std::runtime_error);
+    ASSERT_TRUE(backend_latched_cause().has_value());
+    EXPECT_EQ(backend_latched_cause()->rfind("first:", 0), 0u) << *backend_latched_cause();
+    qinf::engine::reset_backend_latch_for_test();
+}

@@ -52,6 +52,7 @@
 #include "session/prefix_library.h"
 #include "session/slot_snapshot.h"
 #include "session/conv_store.h"
+#include "health.h"
 
 // Speculative decoding (--speculative [pld|mtp|suffix]): reuses the CLI's
 // exact draft-source seam and verify/rewind/checkpoint machinery
@@ -1839,7 +1840,6 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
     // Health check
     http.Get("/health", [&](const httplib::Request&, httplib::Response& res) {
         json response = {
-            {"status", "ok"},
             {"active_slots", inference.stats().active_slots.load()},
             {"queue_depth", inference.queue_depth()},
             {"requests_received", inference.stats().requests_received.load()},
@@ -1863,7 +1863,7 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
                 {"capture_errors", inference.stats().conv_capture_errors.load()},
                 {"skipped_small", inference.stats().conv_skipped_small.load()}};
         }
-        res.set_content(response.dump(), "application/json");
+        qinf::server::set_health_reply(res, std::move(response), inference.failure());
     });
 
     // OpenAI-compatible completions endpoint

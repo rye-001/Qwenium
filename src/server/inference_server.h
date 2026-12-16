@@ -23,6 +23,7 @@
 #include <cstdio>
 
 #include "slot_checkpoints.h"
+#include "engine/backend_latch.h"
 #include "session/conv_store.h"
 
 namespace qinf {
@@ -76,6 +77,11 @@ struct TokenQueue {
         std::lock_guard<std::mutex> lock(mutex_);
         finished_ = true;
         cv_.notify_one();
+    }
+
+    bool finished() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return finished_;
     }
 
     // Returns token_id, or QUEUE_END when done
@@ -1323,13 +1329,20 @@ public:
 
     // Submit a request (called from HTTP thread)
     bool submit(std::shared_ptr<InferenceRequest> req) {
+        if (const auto why = failure()) {
+            req->error_status = 503;
+            req->error_message = *why;
+            return false;
+        }
         if (config_.max_queue_depth > 0 && request_queue_.size() >= (size_t)config_.max_queue_depth) {
             return false;  // Queue full, reject
         }
         req->submitted_at = std::chrono::steady_clock::now();
         if (!request_queue_.push(req)) {
+            // Closed: the loop has ended. failure() again, for a loop that died
+            // since the check above.
             req->error_status = 503;
-            req->error_message = "server is shutting down";
+            req->error_message = failure().value_or("server is shutting down");
             return false;
         }
         stats_.requests_received++;
@@ -1352,6 +1365,20 @@ public:
     std::future<int> clear_all_conversations() {
         return enqueue_control(
             ControlOp{ControlOp::Type::ClearAll, std::string(), std::promise<int>()});
+    }
+
+    // Why this server can no longer answer, or nullopt while it can (thread-safe):
+    // the loop died on an exception, or the compute backend is latched
+    // (engine/backend_latch.h) and the loop runs on, failing every request.
+    // Not set by one request's failure, before run(), or by stop().
+    std::optional<std::string> failure() const {
+        {
+            std::lock_guard<std::mutex> lock(failure_mutex_);
+            if (!loop_error_.empty()) return loop_error_;
+        }
+        if (const auto cause = engine::backend_latched_cause())
+            return "the GPU backend failed: " + *cause + "; restart the server";
+        return std::nullopt;
     }
 
     // Get stats (thread-safe)
@@ -1377,26 +1404,36 @@ public:
                       << "\n[inference] the inference loop has stopped; "
                          "restart the server" << std::endl;
             running_ = false;
+            std::string why = std::string("the inference loop stopped: ") + e.what() +
+                              "; restart the server";
+            {
+                // Before the queue closes, so a refused submit() can read it.
+                std::lock_guard<std::mutex> lock(failure_mutex_);
+                loop_error_ = why;
+            }
             conv_flush_all();   // held nodes are finished copies: still good
-            fail_unfinished(std::string("the inference loop stopped: ") + e.what());
+            fail_unfinished(why);
         }
     }
 
     // Once the loop has exited nothing decodes again, so every request still
     // in a slot or in the queue is finished here with a named error. Without
     // this its HTTP thread waits in pop_blocking forever, and http.stop() then
-    // waits on that thread: SIGTERM during a request never exited.
+    // waits on that thread: SIGTERM during a request never exited. That
+    // includes the one a fatal exception caught between queue and slot.
     // Slots and KV are left as they are; the process is on its way out.
     void fail_unfinished(const std::string& why) {
         auto fail = [&](const std::shared_ptr<InferenceRequest>& req, int slot_id) {
+            if (!req || req->token_queue->finished()) return;
             req->error_status = 503;  // the request was fine; the server is going away
             fail_request(req, why, slot_id, "shutdown");
         };
         for (const auto& req : request_queue_.close()) fail(req, -1);
         for (int slot_id : active_slot_ids_)
-            if (slots_[slot_id].request) fail(slots_[slot_id].request, slot_id);
+            fail(slots_[slot_id].request, slot_id);
         for (int slot_id : prefilling_ids_)
-            if (slots_[slot_id].request) fail(slots_[slot_id].request, slot_id);
+            fail(slots_[slot_id].request, slot_id);
+        fail(assigning_, -1);
     }
 
     void run_loop() {
@@ -1559,7 +1596,7 @@ private:
             release_conversation_turn(slot_id);
             return;
         }
-        if (slot.request && is_warm_text_request(*slot.request)) {
+        if (slot.request && is_warm_text_request(*slot.request) && !failure()) {
             // Retain EXACTLY the tokens the KV materialized. context_tokens holds
             // the full prompt + every generated token, but the FINAL sampled
             // token is never fed back into the KV (generation stops on it), and a
@@ -1765,6 +1802,8 @@ private:
     //    are lost when a request fails before its end).
     void conv_save(int slot_id, const std::vector<int32_t>& tokens, size_t end, bool request_end,
                    bool shared = false) {
+        // A failed server writes no new node (held ones: conv_write).
+        if (failure()) return;
         if (end < config_.conv_store_min_gain) {
             stats_.conv_skipped_small++;
             return;
@@ -1805,6 +1844,13 @@ private:
     // error (a full queue).
     bool conv_write(int slot_id, HeldNode& node, const char* why) {
         const size_t end = node.tokens.size();
+        // A failed GPU step is noticed one compute late (engine/graph_compute.h),
+        // so a node copied just before may hold its damaged state.
+        if (engine::backend_latched_cause()) {
+            std::cerr << "[conv-store] warning: slot " << slot_id << ": node at " << end
+                      << " dropped, not written: the GPU backend has failed" << std::endl;
+            return false;
+        }
         const double mb = static_cast<double>(node.pieces.rows.size() + node.pieces.state.size()) / 1e6;
         if (!conv_store_->save(node.tokens, node.begin, end, std::move(node.pieces.rows),
                                std::move(node.pieces.state)))
@@ -2090,9 +2136,19 @@ private:
                       const char* where = "rejected") {
         req->error_message = message;
         req->finish_reason = "error";
+        name_failure(*req);
         req->token_queue->finish();
         log_request_end(req, slot_id, where);
         stats_.requests_failed++;
+    }
+
+    // Once the server has failed, a request ends with that reason and 503, not
+    // with the one compute it happened to run into.
+    void name_failure(InferenceRequest& req) const {
+        if (const auto why = failure()) {
+            req.error_message = *why;
+            req.error_status = 503;
+        }
     }
 
     // Opaque conversation id, "conv_"-prefixed so it never collides with the
@@ -2380,7 +2436,7 @@ private:
     // clear the slot.
     size_t keepable_prefill_tokens(int slot_id) {
         const Slot& slot = slots_[slot_id];
-        if (!is_warm_text_request(*slot.request) || !get_cache_pos_) return 0;
+        if (failure() || !is_warm_text_request(*slot.request) || !get_cache_pos_) return 0;
         const size_t have = slot.pf->job->resident_tokens();
         if (have == 0 || have > slot.context_tokens.size()) return 0;
         // The warm path appends at get_cache_pos == bos + resident: check it
@@ -2456,6 +2512,7 @@ private:
             charge(*slot.request, chunk_start);
             slot.request->error_message = e.what();
             slot.request->finish_reason = "error";
+            name_failure(*slot.request);
             log_slot_end(slot, "prefill-error");
             slot.request->token_queue->finish();
             stats_.requests_failed++;
@@ -2481,7 +2538,17 @@ private:
         activate_slot(slot_id, req, std::move(tokens), first_token);
     }
 
+    // assigning_ holds the request while it is in no queue and no slot set, so a
+    // fatal exception from here cannot strand its client (fail_unfinished).
     void assign_to_slot(std::shared_ptr<InferenceRequest> req) {
+        assigning_ = req;
+        place_request(std::move(req));
+        assigning_.reset();
+    }
+
+    void place_request(std::shared_ptr<InferenceRequest> req) {
+        // A latched backend computes nothing: do not touch the engine.
+        if (const auto why = failure()) return fail_request(req, *why);
         // Warm conversational server: a request carrying a conversation_id routes
         // through the registry (create/continue/fail), NOT the transparent
         // chat-prefix path. An empty id => the stateless/transparent path below
@@ -3133,6 +3200,7 @@ private:
                     charge(*slot.request, step_start);
                     slot.request->error_message = e.what();
                     slot.request->finish_reason = "error";
+                    name_failure(*slot.request);
                     log_slot_end(slot, "decode-error");
                     slot.request->token_queue->finish();
                     stats_.requests_failed++;
@@ -3274,6 +3342,7 @@ private:
             // Same fail-loud contract as the batched path's compute failure.
             slot.request->error_message = e.what();
             slot.request->finish_reason = "error";
+            name_failure(*slot.request);
             log_slot_end(slot, "decode-error");
             slot.request->token_queue->finish();
             stats_.requests_failed++;
@@ -3334,6 +3403,7 @@ private:
                 charge(*slot.request, step_start);
                 slot.request->error_message = e.what();
                 slot.request->finish_reason = "error";
+                name_failure(*slot.request);
                 log_slot_end(slot, "decode-error");
                 slot.request->token_queue->finish();
                 stats_.requests_failed++;
@@ -3412,6 +3482,7 @@ private:
             // this slot's request gets a named error, the slot is released.
             slot.request->error_message = e.what();
             slot.request->finish_reason = "error";
+            name_failure(*slot.request);
             log_slot_end(slot, "decode-error");
             slot.request->token_queue->finish();
             stats_.requests_failed++;
@@ -3474,6 +3545,9 @@ private:
     std::set<int> active_slot_ids_;
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_requested_{false};
+    mutable std::mutex failure_mutex_;
+    std::string loop_error_;   // why run() died; empty otherwise
+    std::shared_ptr<InferenceRequest> assigning_;   // see assign_to_slot
     ServerStats stats_;
 
     // Callbacks

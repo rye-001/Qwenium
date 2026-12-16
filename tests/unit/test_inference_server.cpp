@@ -35,6 +35,7 @@
 
 #include <gtest/gtest.h>
 
+#include "../../src/engine/graph_compute.h"
 #include "../../src/server/inference_server.h"
 
 using qinf::InferenceServer;
@@ -524,6 +525,178 @@ TEST(StopInFlight, ClientCancelBumpsCancelledNotTimedOut) {
 // /health read active_slots 0 while a long cold prefill ran (the slot joined
 // the count only once it decoded), so a busy server looked hung. The prefill
 // below blocks until the test has read the count.
+// ── After a fatal failure ───────────────────────────────────────────────────
+// Two ways to be dead: the loop died on an exception, or the compute backend
+// latched (engine/backend_latch.h) and the loop runs on. Either way failure()
+// names the cause, and every request ends with it and 503.
+
+namespace {
+
+struct LatchReset {   // the latch is process-wide; the other tests need it clear
+    LatchReset() { qinf::engine::reset_backend_latch_for_test(); }
+    ~LatchReset() { qinf::engine::reset_backend_latch_for_test(); }
+};
+
+void wait_for(const std::atomic<bool>& flag) {
+    while (!flag) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+// The request ended with the server's failure, which names `cause`.
+void expect_failed_with(InferenceServer& s, qinf::InferenceRequest& r, const std::string& cause) {
+    while (r.token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {}
+    ASSERT_TRUE(s.failure().has_value());
+    EXPECT_NE(s.failure()->find(cause), std::string::npos) << *s.failure();
+    EXPECT_NE(s.failure()->find("restart the server"), std::string::npos) << *s.failure();
+    EXPECT_EQ(r.finish_reason, "error");
+    EXPECT_EQ(r.error_message, *s.failure());
+    EXPECT_EQ(r.error_status, 503);
+}
+
+void expect_refused(InferenceServer& s) {
+    auto late = endless_request();
+    EXPECT_FALSE(s.submit(late));
+    ASSERT_TRUE(s.failure().has_value());
+    EXPECT_EQ(late->error_message, *s.failure());
+    EXPECT_EQ(late->error_status, 503);
+}
+
+}  // namespace
+
+TEST(ServerFailure, AFatalExceptionDuringPrefillEndsEveryRequest) {
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    InferenceServer s(c);
+    wire_endless_decoder(s);
+    std::atomic<bool> in_prefill{false}, go{false};
+    s.set_prefill([&](int, const std::vector<int32_t>&, int) -> int {
+        in_prefill = true;
+        wait_for(go);
+        throw std::runtime_error("prefill broke");
+    });
+    // The clean-up of the contained failure throws too: it escapes run(), with
+    // the request in neither the queue nor a slot set.
+    s.set_clear_slot([](int) { throw std::runtime_error("clear broke"); });
+    EXPECT_FALSE(s.failure().has_value());
+    std::thread loop([&s] { s.run(); });
+
+    auto active = endless_request(), queued = endless_request();
+    ASSERT_TRUE(s.submit(active));
+    wait_for(in_prefill);
+    ASSERT_TRUE(s.submit(queued));
+    EXPECT_FALSE(s.failure().has_value());
+    go = true;
+    loop.join();
+
+    expect_failed_with(s, *active, "the inference loop stopped: clear broke");
+    expect_failed_with(s, *queued, "clear broke");
+    expect_refused(s);
+    EXPECT_EQ(s.stats().requests_received.load(), 2u);
+    EXPECT_EQ(s.stats().requests_failed.load(), 2u);
+}
+
+TEST(ServerFailure, AFatalExceptionDuringDecodeSurvivesShutdown) {
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    InferenceServer s(c);
+    wire_endless_decoder(s);
+    std::atomic<bool> fail{false};
+    s.set_is_stop_token([&](int) -> bool {
+        if (fail) throw std::runtime_error("decode broke");
+        return false;
+    });
+    std::thread loop([&s] { s.run(); });
+
+    auto active = endless_request(), queued = endless_request();
+    ASSERT_TRUE(s.submit(active));
+    ASSERT_NE(active->token_queue->pop_blocking(), qinf::TokenQueue::QUEUE_END);
+    ASSERT_TRUE(s.submit(queued));
+    EXPECT_FALSE(s.failure().has_value());
+    fail = true;
+    expect_failed_with(s, *active, "the inference loop stopped: decode broke");
+    expect_failed_with(s, *queued, "decode broke");
+
+    s.stop();   // SIGTERM after the failure
+    loop.join();
+    expect_refused(s);
+    EXPECT_NE(s.failure()->find("decode broke"), std::string::npos);
+    EXPECT_EQ(s.stats().requests_failed.load(), 2u);
+}
+
+TEST(ServerFailure, ALatchedBackendFailsEveryRequestAndOneBadRequestDoesNot) {
+    LatchReset reset;
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    InferenceServer s(c);
+    wire_endless_decoder(s);
+    std::atomic<int> prefills{0};
+    std::atomic<int> mode{0};   // 0 ok, 1 bad request, 2 graph did not fit, 3 latch
+    s.set_prefill([&](int, const std::vector<int32_t>&, int) { ++prefills; return 7; });
+    s.set_batched_decode([&](const std::vector<int32_t>& t, const std::vector<int>&) {
+        const int m = mode.load();
+        if (m == 1) throw std::runtime_error("bad request");
+        if (m == 2) qinf::engine::require_compute_success(GGML_STATUS_ALLOC_FAILED, "decode_step");
+        if (m == 3) qinf::engine::require_compute_success(GGML_STATUS_FAILED, "decode_step");
+        return std::vector<int>(t.size(), aperiodic_token(prefills * 100000u + t[0]));
+    });
+    std::thread loop([&s] { s.run(); });
+
+    for (int m : {1, 2}) {
+        mode = m;
+        auto r = endless_request();
+        ASSERT_TRUE(s.submit(r));
+        while (r->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {}
+        EXPECT_EQ(r->finish_reason, "error");
+        EXPECT_EQ(r->error_status, 0);
+        EXPECT_FALSE(s.failure().has_value()) << *s.failure();
+    }
+
+    mode = 0;
+    auto active = endless_request(), queued = endless_request();
+    active->max_tokens = queued->max_tokens = 1 << 30;
+    ASSERT_TRUE(s.submit(active));
+    ASSERT_NE(active->token_queue->pop_blocking(), qinf::TokenQueue::QUEUE_END);
+    ASSERT_TRUE(s.submit(queued));
+    const int before = prefills;
+    mode = 3;
+    expect_failed_with(s, *active, "the GPU backend failed: decode_step");
+    expect_failed_with(s, *queued, "the GPU backend failed");
+    EXPECT_EQ(prefills.load(), before);   // the queued one never reached the engine
+    EXPECT_TRUE(s.is_running());
+    expect_refused(s);
+
+    s.stop();
+    loop.join();
+    EXPECT_TRUE(s.failure().has_value());
+    EXPECT_EQ(s.stats().requests_failed.load(), 4u);
+}
+
+TEST(ServerFailure, ABackendLatchedDuringPrefillEndsTheRequestWith503) {
+    LatchReset reset;
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    InferenceServer s(c);
+    wire_endless_decoder(s);
+    std::atomic<bool> in_prefill{false}, go{false};
+    s.set_prefill([&](int, const std::vector<int32_t>&, int) -> int {
+        in_prefill = true;
+        wait_for(go);
+        qinf::engine::require_compute_success(GGML_STATUS_FAILED, "run_prefill");
+        return 7;
+    });
+    std::thread loop([&s] { s.run(); });
+
+    auto active = endless_request(), queued = endless_request();
+    ASSERT_TRUE(s.submit(active));
+    wait_for(in_prefill);
+    ASSERT_TRUE(s.submit(queued));
+    go = true;
+    expect_failed_with(s, *active, "run_prefill");
+    expect_failed_with(s, *queued, "run_prefill");
+    expect_refused(s);
+    s.stop();
+    loop.join();
+}
+
 TEST(ServerStats, ASlotBeingPrefilledCountsAsActive) {
     InferenceServer::Config c;
     c.max_slots = 2;
@@ -3716,4 +3889,113 @@ TEST(ConvStoreHeld, TheSystemEndAndTheOpeningEndAreWrittenAtOnce) {
     r.stop();
     EXPECT_EQ(disk_ends(r.f, t), (std::vector<size_t>{4096, 8192, 12000}));
     expect_on_disk(r.f, t);
+}
+
+// ── A failed server saves no state (engine/backend_latch.h) ─────────────────
+// Once failure() is set nothing new is copied or written, and a held node is
+// dropped: on Metal the failure shows one compute late, so the newest copy may
+// come from the failed step (engine/graph_compute.h).
+
+namespace {
+
+void fail_compute(const char* site) {
+    qinf::engine::require_compute_success(GGML_STATUS_FAILED, site);
+}
+
+}  // namespace
+
+TEST(FailedServerStore, AFailedDecodeStepEmitsNothingAndTheHeldNodeIsDropped) {
+    LatchReset reset;
+    HeldRig r;
+    r.k.e.prompts["A"] = long_prompt(10, 3000);
+    r.k.e.prompts["A2"] = concat(long_prompt(10, 3000), seq_from(900000, 100));
+    std::atomic<bool> fail{false};
+    r.s.set_batched_decode([&](const std::vector<int32_t>& t, const std::vector<int>& slots) {
+        if (fail) fail_compute("decode_step");
+        for (int slot : slots) r.k.e.pos[slot]++;
+        return std::vector<int>(t.size(), aperiodic_token(r.k.e.n.fetch_add(1)));
+    });
+    r.start();
+    serve_and_settle(r.s, r.f, "A");
+    fail = true;
+    auto second = prompt_request("A2", 8);
+    ASSERT_TRUE(r.s.submit(second));
+    int emitted = 0;
+    while (second->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) ++emitted;
+    EXPECT_EQ(emitted, 1);   // the prefill's token; none from the failed step
+    EXPECT_EQ(second->finish_reason, "error");
+    EXPECT_TRUE(r.s.failure().has_value());
+    r.stop();
+    EXPECT_EQ(ends_of(r.f), std::vector<size_t>{3000});
+    EXPECT_EQ(r.written(), 0u);
+}
+
+TEST(FailedServerStore, AFailedPrefillStepEmitsNothingAndTheHeldNodeIsDropped) {
+    LatchReset reset;
+    HeldRig r;
+    r.k.e.prompts["A"] = long_prompt(10, 3000);
+    r.k.e.prompts["A2"] = concat(long_prompt(10, 3000), seq_from(900000, 9000));
+    r.start();
+    serve_and_settle(r.s, r.f, "A");
+    r.k.on_chunk = [](int, size_t) { fail_compute("run_prefill"); };
+    auto second = prompt_request("A2", 8);
+    ASSERT_TRUE(r.s.submit(second));
+    EXPECT_EQ(second->token_queue->pop_blocking(), qinf::TokenQueue::QUEUE_END);
+    EXPECT_EQ(second->finish_reason, "error");
+    EXPECT_TRUE(r.s.failure().has_value());
+    r.stop();
+    EXPECT_EQ(ends_of(r.f), std::vector<size_t>{3000});
+    EXPECT_EQ(r.written(), 0u);
+}
+
+// The request ends normally although the backend has failed.
+TEST(FailedServerStore, ARequestEndingAfterTheFailureSavesNoNode) {
+    LatchReset reset;
+    HeldRig r(/*hold_tokens=*/0);
+    r.k.e.prompts["A"] = long_prompt(10, 3000);
+    r.s.set_is_stop_token([](int) {
+        qinf::engine::note_backend_latched("test");
+        return true;
+    });
+    r.start();
+    serve_and_settle(r.s, r.f, "A");
+    r.stop();
+    EXPECT_TRUE(r.f.captures.empty());
+    EXPECT_EQ(r.written(), 0u);
+}
+
+// The prefill's own store points, after the backend has failed.
+TEST(FailedServerStore, APrefillStorePointAfterTheFailureSavesNoNode) {
+    LatchReset reset;
+    HeldRig r(/*hold_tokens=*/0);
+    r.k.e.prompts["A"] = long_prompt(10, 20000);
+    r.k.on_chunk = [](int, size_t) { qinf::engine::note_backend_latched("test"); };
+    r.start();
+    serve_and_settle(r.s, r.f, "A");
+    r.stop();
+    EXPECT_TRUE(r.f.captures.empty());
+    EXPECT_EQ(r.written(), 0u);
+}
+
+// A prefill cancelled after the failure keeps and saves nothing.
+TEST(FailedServerStore, AStoppedPrefillAfterTheFailureKeepsAndSavesNothing) {
+    LatchReset reset;
+    HeldRig r(/*hold_tokens=*/0);
+    r.k.e.prompts["A"] = long_prompt(10, 20000);
+    auto request = prompt_request("A", 1);
+    r.k.on_chunk = [&](int, size_t chunk) {
+        if (chunk != 1) return;
+        qinf::engine::note_backend_latched("test");
+        request->cancelled = true;
+    };
+    testing::internal::CaptureStdout();
+    r.start();
+    ASSERT_TRUE(r.s.submit(request));
+    drain(request);
+    settle(r.s, r.f);
+    r.stop();
+    const std::string out = testing::internal::GetCapturedStdout();
+    EXPECT_EQ(out.find("KEPT"), std::string::npos) << out;
+    EXPECT_TRUE(r.f.captures.empty());
+    EXPECT_EQ(r.written(), 0u);
 }

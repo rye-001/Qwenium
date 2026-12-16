@@ -105,6 +105,12 @@ curl http://localhost:8080/health
 
 `requests_received` always equals `requests_completed + requests_cancelled + requests_timed_out + requests_repetition + requests_failed`: every accepted request ends under exactly one outcome. `requests_failed` counts requests that were accepted but ended in a named error (rejected before a slot ran, failed at shutdown, decode compute failure). `requests_repetition` counts generations the runaway guard ended (see below).
 
+**When the server cannot answer.** After a fatal failure `/health` answers HTTP 503:
+```json
+{"status": "failed", "error": "the GPU backend failed: decode_step: ...; restart the server", "active_slots": 0, "...": "the counters as above"}
+```
+This covers a GPU command-buffer failure (usually out-of-memory; the Metal backend stays failed until the process restarts) and an inference loop that stopped on an exception (`"the inference loop stopped: ...; restart the server"`). Requests in flight, queued or sent later end with the same message and status 503 (a stream already open gets it as an `error` event). One failed request does not change the status. A GPU failure is noticed at the compute after the failing one, so `/health` can say `ok` until the next request, and the failed step's output can reach a client or the conversation store. After a GPU failure, delete the `.node` files written around it before you restart (docs/architecture.md §6); SIGTERM still exits cleanly. An `--embed` server's `/health` does not report this.
+
 **Runaway guard.** On by default. A generation whose most recent tokens are one block of up to 512 tokens repeated at least 8 times over at least 2048 tokens (checked every 64 generated tokens, generated tokens only) is ended early instead of running to `max_tokens` or the request timeout. Clients see `finish_reason: "length"`; the log line is `[server-stop] ... reason=repetition` and `--request-trace` records `"finish":"repetition"`. `--no-repetition-guard` turns it off.
 
 **Slot fork.** With `--chat-prefix-cache`, a request that forks a conversation whose slot is still decoding (same history, different tail) copies that slot's state up to a safe boundary into a free slot and prefills only the rest, instead of a cold prefill. On by default; `--no-slot-fork` turns it off. It logs `[chat-cache] FORK slot=D from slot=S at pos=c, prefilled N suffix` and traces `route: "fork"`. Hybrid models (Qwen 3.5/3.6/4) fork at one of the source slot's saved recurrent checkpoints (next paragraph); Gemma needs none.

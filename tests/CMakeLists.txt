@@ -377,6 +377,22 @@ target_link_libraries(stream-heartbeat-tests PRIVATE
 target_compile_features(stream-heartbeat-tests PRIVATE cxx_std_17)
 gtest_discover_tests(stream-heartbeat-tests)
 
+# /health once the server cannot answer (server/health.h), over a real socket.
+add_executable(health-tests
+    unit/test_health.cpp
+)
+target_include_directories(health-tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(health-tests PRIVATE
+    httplib::httplib
+    nlohmann_json::nlohmann_json
+    qinf-session
+    ggml
+    GTest::gtest_main
+    Threads::Threads
+)
+target_compile_features(health-tests PRIVATE cxx_std_17)
+gtest_discover_tests(health-tests)
+
 # Chat-request tool fields refused by name (docs/plan-tool-calling.md P0).
 add_executable(tool-request-tests
     unit/test_tool_request.cpp
@@ -466,6 +482,7 @@ add_executable(inference-server-tests
 target_link_libraries(inference-server-tests PRIVATE
     GTest::gtest_main
     qinf-session
+    ggml    # ggml_status, for engine/graph_compute.h
 )
 target_include_directories(inference-server-tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_compile_features(inference-server-tests PRIVATE cxx_std_17)
