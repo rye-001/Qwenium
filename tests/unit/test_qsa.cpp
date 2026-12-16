@@ -195,3 +195,39 @@ TEST(Qsa, SelectionMaskUsesTheFewestOps) {
     EXPECT_NE(rows->op, GGML_OP_CONT);   // the concat result itself, not a copy of it
     ggml_free(ctx);
 }
+
+// A step with no complete block yet (a prompt shorter than one QSA block) has no
+// concat: the row list is the tail_rows input itself, which must keep its name
+// so QsaPlanInput still finds it.
+TEST(Qsa, NoCompleteBlockKeepsTailRowsSlot) {
+    QsaStepPlan plan = make_qsa_plan({0}, {0}, kCtx, kPool, /*top_blocks=*/512, /*n_pos=*/1);
+    ASSERT_EQ(plan.n_pool, 0u);
+
+    ggml_init_params p{ 2048 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context* ctx = ggml_init(p);
+    auto t2 = [&](int a, int b) { return ggml_new_tensor_2d(ctx, GGML_TYPE_F32, a, b); };
+    auto t1 = [&](int a) { return ggml_new_tensor_1d(ctx, GGML_TYPE_F32, a); };
+    ggml_tensor* x = t2(kE, 1);
+    QsaAttnWeights qw{t2(kE, 2 * kH * kD), t1(kD), t2(kE, kHkv * kD), t1(kD), t2(kE, kHkv * kD), t2(kH * kD, kE),
+                      t2(kE, kHi * kDi), t2(kE, kDi), t1(kDi), t1(kDi)};
+    ggml_tensor* kv_k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kHkv * kD, kCtx, 1);
+    ggml_tensor* kv_v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kHkv * kD, kCtx, 1);
+    ggml_tensor* ix_k = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kDi, kCtx, 1);
+    ggml_tensor* ix_v = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kDi, kCtx, 1);
+    ggml_tensor* pos  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+    ggml_cgraph* gf = ggml_new_graph(ctx);
+    const QsaPlanTensors pt = build_qsa_plan_tensors(ctx, gf, plan);
+    const QsaAttnParams hp{kD, kH, kHkv, kD, kHi, kDi, 10000.0f, kCtx, kEps, MRopeSections{}};
+    ggml_tensor* out = build_qsa_attention(ctx, gf, x, qw, hp, kv_k, kv_v, ix_k, ix_v, pt, pos, 0);
+    ggml_build_forward_expand(gf, out);
+
+    EXPECT_NE(ggml_graph_get_tensor(gf, "qsa_tail_rows"), nullptr);
+    StepContext step; step.gf = gf;
+    ggml_backend_t be = ggml_backend_cpu_init();
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+    EXPECT_NO_THROW(QsaPlanInput(plan).set_input(step));
+
+    ggml_backend_buffer_free(buf);
+    ggml_backend_free(be);
+    ggml_free(ctx);
+}

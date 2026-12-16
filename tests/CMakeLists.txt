@@ -962,6 +962,25 @@ target_compile_definitions(qwen4-copy-speculation-tests PRIVATE
 target_compile_features(qwen4-copy-speculation-tests PRIVATE cxx_std_17)
 gtest_discover_tests(qwen4-copy-speculation-tests)
 
+# Qwen4 prefills/decode steps with no complete QSA block yet. Self-skips without the GGUF.
+add_executable(qwen4-short-prefill-tests
+    unit/test_qwen4_short_prefill.cpp
+)
+
+target_link_libraries(qwen4-short-prefill-tests PRIVATE
+    GTest::gtest_main
+    qinf-models
+    qinf-engine
+    qinf-loader
+    ggml
+)
+
+target_compile_definitions(qwen4-short-prefill-tests PRIVATE
+    QINF_MODELS_DIR="${PROJECT_SOURCE_DIR}/models"
+    QINF_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_compile_features(qwen4-short-prefill-tests PRIVATE cxx_std_17)
+gtest_discover_tests(qwen4-short-prefill-tests)
+
 # Prefill output-ID slice (last-token LM-head elision). No-model fail-loud
 # unit tests run unconditionally; the qwen35 + gemma1 bit-identical /
 # composition differentials self-skip when their model is absent.

@@ -148,7 +148,8 @@ ggml_tensor* build_qsa_attention(ggml_context* ctx, ggml_cgraph* gf, ggml_tensor
     ggml_tensor* mask = ggml_reshape_4d(ctx, ggml_cast(ctx, sel_mask, GGML_TYPE_F16), n_sel, 1, 1, T);
     // A concat result is already contiguous; the cont would be a copy kernel for nothing.
     if (!ggml_is_contiguous(sel_rows)) sel_rows = ggml_cont(ctx, sel_rows);
-    name_q(sel_rows, "qsa_rows", il);
+    // With no complete block yet, sel_rows IS the qsa_tail_rows input: renaming it would hide the slot.
+    if (plan.n_pool > 0) name_q(sel_rows, "qsa_rows", il);
 
     // ── 5. Attention over the whole cache, each token its own rows ──────────
     const int64_t R = kv_k->ne[1] * kv_k->ne[2];
