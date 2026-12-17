@@ -3,6 +3,7 @@
 
 #include "../engine/model.h"
 #include "../graph_inputs/qsa_plan_input.h"
+#include "../graph_inputs/feature_tap_rows_input.h"
 #include "../qinf_error.h"
 #include "../engine/graph_compute.h"
 
@@ -174,6 +175,7 @@ Qwen4ForwardPass::Qwen4ForwardPass(const Model& model, const ModelMetadata* meta
     const auto& m = *metadata;
     cfg_ = Qwen4Config::from_metadata(m);
     n_main_layers_ = m.block_count - cfg_.base.nextn_predict_layers;
+    n_slots_ = max_batch_size;
 
     // E1 (2026-12-05): Qwen4 runs QSA sparse attention, so its context is bounded
     // by memory, not by an O(n²) attention. 128 K per slot is the tested ceiling.
@@ -323,6 +325,29 @@ void Qwen4ForwardPass::bind_weights()
         ", actual " + std::to_string(ngram_w_.table->ne[0]));
 }
 
+// ── Feature taps ─────────────────────────────────────────────────────────────
+
+void Qwen4ForwardPass::enable_feature_taps(FeatureTapKind kind, const std::vector<uint32_t>& layers,
+                                           uint32_t ring_rows)
+{
+    if (!supports_feature_tap(kind))
+        throw std::runtime_error("qwen4exp feature taps: parameter 'kind' expected attn_input, actual layer_input");
+    if (taps_)
+        throw std::runtime_error("qwen4exp feature taps: expected off, actual already enabled");
+    std::vector<int32_t> map(n_main_layers_, -1);
+    for (size_t k = 0; k < layers.size(); ++k) {
+        if (layers[k] >= n_main_layers_ || map[layers[k]] >= 0)
+            throw std::runtime_error("qwen4exp feature taps: parameter 'layers' expected distinct layers < " +
+                                     std::to_string(n_main_layers_) + ", actual " + std::to_string(layers[k]));
+        map[layers[k]] = static_cast<int32_t>(k);
+    }
+    ggml_backend_t backend = model_.has_metal_backend() ? model_.get_backend_metal() : model_.get_backend_cpu();
+    taps_ = std::make_unique<FeatureRing>(static_cast<uint32_t>(layers.size()),
+                                          static_cast<uint32_t>(meta_.embedding_length),
+                                          ring_rows, n_slots_, backend);
+    tap_of_layer_ = std::move(map);
+}
+
 // ── Graph helpers ────────────────────────────────────────────────────────────
 
 QsaAttnParams Qwen4ForwardPass::qsa_params() const
@@ -409,6 +434,18 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
     const NgramShape sh = ngram_shape();
     const int64_t hc_dim = static_cast<int64_t>(cfg_.hc) * meta_.embedding_length;
 
+    // Feature taps: where this step's rows go in the ring (an input value).
+    ggml_tensor* tap_cols = nullptr;
+    if (taps_) {
+        const int64_t n_cols = std::min<int64_t>(n_tok, taps_->rows());
+        tap_cols = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_cols);
+        ggml_set_input(tap_cols);
+        set_tensor_name(gf, tap_cols, FeatureTapRowsInput::slot_);
+        ggml_build_forward_expand(gf, tap_cols);
+        graph_inputs_.add(std::make_unique<FeatureTapRowsInput>(
+            taps_->rows(), slot_idx, decode || batch_ ? 0u : get_cache_pos(slot_idx)));
+    }
+
     for (uint32_t il = 0; il < n_main_layers_; ++il) {
         if (il == cfg_.ngram_layer && batch_) {
             // A multi-slot pass: one conv sequence per request, ragged.
@@ -481,6 +518,12 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
         const int kv_idx = ssm ? 0 : kv_layer_map_[il];
 
         HcMix a = build_hc_mix(ctx, res, hc_view(layers_[il].hc_attn), eps, static_cast<int>(il));
+        if (taps_ && tap_of_layer_[il] >= 0) {
+            const int64_t n_cols = tap_cols->ne[0];
+            ggml_tensor* rows = ggml_view_2d(ctx, a.mixed, a.mixed->ne[0], n_cols, a.mixed->nb[1],
+                                             (a.mixed->ne[1] - n_cols) * a.mixed->nb[1]);
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx, taps_->layer(tap_of_layer_[il]), rows, tap_cols));
+        }
         ggml_tensor* cur = nullptr;
         if (!ssm) {
             // QSA: the attention layers bypass qwen35_family's mixer (E4).

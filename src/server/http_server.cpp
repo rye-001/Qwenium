@@ -55,7 +55,7 @@
 #include "health.h"
 #include "listen_address.h"
 
-// Speculative decoding (--speculative [pld|mtp|suffix]): reuses the CLI's
+// Speculative decoding (--speculative [pld|mtp|suffix|dflash]): reuses the CLI's
 // exact draft-source seam and verify/rewind/checkpoint machinery
 // (docs/architecture.md §5/§6) — no second verify path. The verify/rewind
 // adapter itself (make_speculative_verify/rewind below) is intentionally
@@ -66,9 +66,11 @@
 // models/) if a third front end ever needs it too.
 #include "sampling/speculative.h"
 #include "sampling/suffix_path_draft.h"
+#include "sampling/hybrid_draft.h"      // --speculative dflash
 #include "sampling/draft_config.h"
 #include "sampling/draft_source.h"
 #include "models/i_mtp_draftable.h"
+#include "models/dflash2_drafter.h"  // --draft-model
 #include "models/graph_arena.h"     // FP_GRAPH_SIZE (MTP head's dedicated scheduler)
 #include "state/deltanet_state.h"   // DeltaNetState::checkpoint/restore/release
 
@@ -199,7 +201,8 @@ public:
                           const std::string& image_prefix_cache_dir = "",
                           const std::string& prefix_cache_dir = "",
                           ggml_type kv_type = GGML_TYPE_F32,
-                          bool gguf_sampling = true)
+                          bool gguf_sampling = true,
+                          const std::string& draft_model_path = "")
         : max_ctx_per_slot_(max_ctx_per_slot),
           max_slots_(max_slots < 1 ? 1 : (max_slots > MAX_SLOTS ? MAX_SLOTS : max_slots)),
           kv_type_(kv_type) {
@@ -229,6 +232,11 @@ public:
             sampling_defaults_ = qinf::make_sampling_defaults(g, gguf_sampling);
             std::cout << "Sampling defaults: " << sampling_defaults_.describe() << std::endl;
         }
+
+        // A wrong --draft-model file fails here, before the long load.
+        std::optional<Dflash2Config> draft_config;
+        if (!draft_model_path.empty())
+            draft_config = probe_dflash2(draft_model_path, model_.get_metadata());
 
         model_.load_tensors();
 
@@ -311,6 +319,9 @@ public:
         
         scheduler_ = model_.get_scheduler();
 
+        // The drafter's taps add graph nodes, so they go on before any reserve.
+        if (draft_config) load_drafter(draft_model_path, *draft_config);
+
         // Reserve memory for the maximum batch size to prevent reallocation
         // errors.
         reserve_max_batch();
@@ -344,6 +355,26 @@ public:
         }
 
         std::cout << "Model loaded successfully" << std::endl;
+    }
+
+    // --draft-model: the DFlash2 drafter and the target's feature taps.
+    void load_drafter(const std::string& path, const Dflash2Config& config) {
+        auto* taps = dynamic_cast<IFeatureTaps*>(forward_pass_.get());
+        if (!taps || !taps->supports_feature_tap(config.tap))
+            throw std::runtime_error("--draft-model: architecture '" + model_.get_metadata().architecture +
+                                     "' expected to offer the attn_input feature tap, actual: it does not");
+        drafter_ = std::make_unique<Dflash2Drafter>(path, model_, static_cast<uint32_t>(max_slots_));
+        taps->enable_feature_taps(config.tap, config.target_layers, drafter_->ring_rows());
+        features_ = taps->feature_ring();
+        drafter_->reserve(*features_);
+        const auto mib = [](size_t bytes) { return static_cast<size_t>((bytes + (1u << 19)) >> 20); };
+        std::cout << "Drafter (--draft-model " << path << "): " << config.n_layers << " layers, taps on layers ";
+        for (size_t i = 0; i < config.target_layers.size(); ++i)
+            std::cout << (i ? "," : "") << config.target_layers[i];
+        std::cout << ". Memory: weights " << mib(drafter_->weight_bytes()) << " MiB, compute "
+                  << mib(drafter_->compute_bytes()) << " MiB, K/V " << mib(drafter_->kv_bytes())
+                  << " MiB and feature rings " << mib(features_->bytes()) << " MiB for " << max_slots_
+                  << " slot(s)" << std::endl;
     }
 
     // Only owns a raw resource when --speculative mtp built a dedicated
@@ -458,7 +489,7 @@ public:
                   << std::endl;
     }
 
-    // ── Speculative decoding (--speculative [pld|mtp|suffix]) ───────────────
+    // ── Speculative decoding (--speculative [pld|mtp|suffix|dflash]) ───────────────
     // Builds the CLI's own draft source + SpeculativeDecoder (sampling/
     // speculative.h, sampling/draft_source.h) — same construction as
     // cli/main.cpp and cli/complete.cpp, just at server startup instead of
@@ -479,9 +510,9 @@ public:
                             int mtp_max_draft, const std::string& suffix_length) {
         const auto& meta = model_.get_metadata();
         if (forward_pass_->supports_copy_speculation()) {
-            if (mode != "suffix") {
+            if (mode != "suffix" && mode != "dflash") {
                 std::cerr << "--speculative: architecture '" << meta.architecture
-                          << "' speculates by copy drafting only: expected 'suffix', actual '"
+                          << "' speculates by copy drafting only: expected 'suffix' or 'dflash', actual '"
                           << mode << "'" << std::endl;
                 return false;
             }
@@ -490,10 +521,16 @@ public:
                     suffix_max_match, suffix_min_match, suffix_max_draft, suffix_max_indexed,
                     forward_pass_->max_verify_tokens() - 1, meta.stop_token_ids);
                 qinf::set_suffix_length(cfg, suffix_length, meta.id_to_token);
+                const bool dflash = mode == "dflash";
+                if (dflash && !cfg.by_value)
+                    throw std::runtime_error("--suffix-length: expected 'value' with --speculative dflash (it "
+                                             "chooses between copy and the drafter by value), actual 'tau'");
+                if (dflash && !drafter_)
+                    throw std::runtime_error("--speculative dflash: expected --draft-model, actual: not given");
                 const std::string length = cfg.by_value
                     ? std::string(", length by expected value per region (--suffix-length value)")
                     : ", tau " + std::to_string(cfg.tau) + " (--suffix-length tau)";
-                std::cout << "Copy speculation ON (--speculative suffix): suffix match "
+                std::cout << "Copy speculation ON (--speculative " << mode << "): suffix match "
                           << cfg.min_match << ".." << cfg.max_match << ", draft <= " << cfg.max_draft
                           << length << ". One pass per step; batched decode when no draft is "
                              "worth verifying. Token-stable, not byte-identical, vs speculation off."
@@ -506,15 +543,33 @@ public:
                                   ? "ON, one pass for 2.." + std::to_string(forward_pass_->max_verify_slots()) +
                                     " slots (--no-multi-speculation turns it off)"
                                   : std::string("OFF, a sole decoding slot only")) << std::endl;
-                spec_ = std::make_unique<qinf::SpeculativeDecoder>(
-                    std::make_unique<qinf::SuffixPathDraft>(std::move(cfg)), (int)meta.vocab_size);
+                std::unique_ptr<qinf::IDraftSource> source =
+                    std::make_unique<qinf::SuffixPathDraft>(std::move(cfg));
+                if (dflash) {
+                    qinf::HybridDraftConfig hc;
+                    hc.table = &qinf::kQwen4Dflash2Accept;
+                    auto hybrid = std::make_unique<qinf::HybridDraft>(
+                        std::move(source),
+                        [this](uint32_t slot, int32_t pending) { return draft_guess(slot, pending); }, hc);
+                    hybrid_ = hybrid.get();
+                    source = std::move(hybrid);
+                    std::cout << "Drafter ON: it drafts when the copy draft is worth under " << hc.theta
+                              << " plain steps, on a sole decoding slot only; grammar and banned-token "
+                                 "slots do not speculate." << std::endl;
+                }
+                spec_ = std::make_unique<qinf::SpeculativeDecoder>(std::move(source), (int)meta.vocab_size);
             } catch (const std::exception& e) {
-                std::cerr << "--speculative suffix: " << e.what() << std::endl;
+                std::cerr << "--speculative " << mode << ": " << e.what() << std::endl;
                 return false;
             }
             copy_speculation_ = true;
             speculative_mode_ = mode;
             return true;
+        }
+        if (mode == "dflash") {
+            std::cerr << "--speculative dflash: expected an architecture that speculates by copy drafting, "
+                         "actual '" << meta.architecture << "'" << std::endl;
+            return false;
         }
         if (!suffix_length.empty()) {
             std::cerr << "--suffix-length: expected an architecture that speculates by copy drafting, "
@@ -603,6 +658,7 @@ public:
         return true;
     }
     bool speculative_enabled() const { return spec_ != nullptr; }
+    bool drafter_enabled() const { return hybrid_ != nullptr; }
 
     void configure_server(qinf::InferenceServer& server) {
         server.set_tokenize([this](const std::string& text) {
@@ -683,7 +739,9 @@ public:
                 server.set_draft_count([this](int slot_id) {
                     std::lock_guard<std::mutex> lock(model_mutex_);
                     const auto d = spec_->last_draft(static_cast<uint32_t>(slot_id));
-                    return qinf::InferenceServer::DraftCount{d.drafted, d.accepted};
+                    const uint32_t slot = static_cast<uint32_t>(slot_id);
+                    const bool drafter = slot < from_drafter_.size() && from_drafter_[slot];
+                    return qinf::InferenceServer::DraftCount{d.drafted, d.accepted, drafter};
                 });
                 if (multi_speculation_)
                     server.set_copy_speculate_batch(
@@ -704,9 +762,10 @@ public:
             // disables speculation outright): draft tokens are never checked
             // against the grammar, so accepting one could emit something the
             // grammar would have masked out.
-            // Banned tokens likewise: a draft is accepted by comparing it with
-            // the model's argmax, never through the slot's sampler, so a ban
-            // (tool_choice "none") would not hold on a speculating slot.
+            // Banned tokens likewise: on the legacy path a draft is accepted by
+            // comparing it with the model's argmax, never through the slot's
+            // sampler, so a ban would not hold. Nothing sets a ban today
+            // (docs/architecture.md §12).
             server.set_speculative_eligible([this](int slot_id) {
                 return slot_grammars_[slot_id] == nullptr &&
                        slot_samplers_[slot_id]->banned_tokens().empty();
@@ -1375,9 +1434,11 @@ private:
         const uint32_t slot = static_cast<uint32_t>(slot_id);
         const uint32_t rows = forward_pass_->get_cache_pos(slot);
         const uint32_t ctx  = static_cast<uint32_t>(max_ctx_per_slot_);
+        if (slot >= from_drafter_.size()) from_drafter_.resize(slot + 1, false);
+        from_drafter_[slot] = false;
         if (rows + 1 >= ctx) return false;   // no room for a draft
         auto& sampler = slot_samplers_[slot_id];
-        return spec_->copy_step(
+        const bool stepped = spec_->copy_step(
             prompt_tokens, generated_tokens, std::min(forward_pass_->max_verify_tokens(), ctx - rows) - 1,
             [&](const std::vector<int32_t>& tokens) {
                 return forward_pass_->verify_tokens(tokens, slot, scheduler_);
@@ -1389,6 +1450,21 @@ private:
                 return t;
             },
             emit, slot);
+        if (stepped && hybrid_ && hybrid_->last_source(slot) == qinf::HybridDraft::Source::Drafter) {
+            const auto d = spec_->last_draft(slot);
+            from_drafter_[slot] = true;
+            drafter_steps_++;
+            drafter_drafted_ += d.drafted;
+            drafter_accepted_ += d.accepted;
+        }
+        return stepped;
+    }
+
+    // The hybrid source's bridge to the drafter. Runs inside copy_step, under
+    // model_mutex_.
+    qinf::DrafterGuess draft_guess(uint32_t slot, int32_t pending) {
+        DraftGuess g = drafter_->draft(slot, pending, forward_pass_->get_cache_pos(slot), *features_);
+        return {std::move(g.tokens), std::move(g.probs)};
     }
 
     // One copy-speculation pass over several slots (the CopySpeculateBatchFunc
@@ -1402,6 +1478,7 @@ private:
         for (const auto& s : slots) {
             const uint32_t slot = static_cast<uint32_t>(s.slot_id);
             const uint32_t rows = forward_pass_->get_cache_pos(slot);
+            if (slot < from_drafter_.size()) from_drafter_[slot] = false;
             if (rows >= ctx) return false;   // the batched step reports it
             auto* sampler = slot_samplers_[s.slot_id].get();
             qinf::SpeculativeDecoder::BatchSlot b;
@@ -1437,7 +1514,11 @@ private:
                   << " tokens_accepted=" << s.tokens_accepted
                   << " wasted=" << (s.tokens_drafted - s.tokens_accepted)
                   << " tokens_per_step=" << s.tokens_per_step()
-                  << " multi_slot_passes=" << spec_->batch_passes() << std::endl;
+                  << " multi_slot_passes=" << spec_->batch_passes();
+        if (hybrid_)
+            std::cout << " drafter_steps=" << drafter_steps_ << " drafter_drafted=" << drafter_drafted_
+                      << " drafter_accepted=" << drafter_accepted_;
+        std::cout << std::endl;
     }
 
     // One speculative decode step for slot_id (the SpeculativeDecodeFunc body
@@ -1537,6 +1618,13 @@ private:
 
     Model model_;
     std::unique_ptr<ForwardPassBase> forward_pass_;
+    // --draft-model: null when not given. features_ is the forward pass's ring;
+    // hybrid_ points into spec_'s draft source (--speculative dflash).
+    std::unique_ptr<Dflash2Drafter> drafter_;
+    FeatureRing*       features_ = nullptr;
+    qinf::HybridDraft* hybrid_ = nullptr;
+    std::vector<bool>  from_drafter_;   // per slot: the last step's draft was the drafter's
+    uint64_t drafter_steps_ = 0, drafter_drafted_ = 0, drafter_accepted_ = 0;
     std::unique_ptr<Tokenizer> tokenizer_;
     // Per-slot samplers (index = slot_id). Greedy by default; rebuilt per request
     // by prepare_slot(). Each slot's TemperatureSampler owns its own RNG, so a
@@ -1643,11 +1731,11 @@ private:
 
     ggml_type kv_type_ = GGML_TYPE_F32;  // --kv-type / --kv-f16 select otherwise
 
-    // Speculative decoding (--speculative [pld|mtp|suffix]). Null (default)
+    // Speculative decoding (--speculative [pld|mtp|suffix|dflash]). Null (default)
     // ⇒ configure_server registers neither speculative callback, and
     // decode_step() never leaves the batched path — the byte-identical gate.
     std::unique_ptr<qinf::SpeculativeDecoder> spec_;
-    std::string speculative_mode_;  // "pld" | "mtp" | "suffix"; empty if off
+    std::string speculative_mode_;  // "pld" | "mtp" | "suffix" | "dflash"; empty if off
     bool copy_speculation_ = false; // recipe verify/commit (Qwen4): spec_ drives copy_step
     bool multi_speculation_ = true; // one pass over several slots (--no-multi-speculation)
     // MTP's dedicated scheduler (--speculative mtp only); freed in ~QweniumServerIntegration.
@@ -2771,10 +2859,11 @@ int main(int argc, char* argv[]) {
     int max_slots = 10;  // concurrent slots. KV cache = ctx × slots × F32, so
                          // dropping to 1 frees ~10× context headroom — the right
                          // trade for one-request-at-a-time delegation.
-    // Speculative decoding (--speculative [pld|mtp|suffix]). Off by default;
+    // Speculative decoding (--speculative [pld|mtp|suffix|dflash]). Off by default;
     // mirrors the CLI's spelling and defaults (cli/main.cpp / cli/cli_args.h).
     bool speculative = false;
-    std::string speculative_mode = "pld";  // "pld" | "mtp" | "suffix"
+    std::string speculative_mode = "pld";  // "pld" | "mtp" | "suffix" | "dflash"
+    std::string draft_model_path;          // --draft-model: the DFlash2 drafter
     int pld_ngram_size = 3;
     int pld_max_draft = 5;
     // Default 1, not 2. Measured 2026-09-11 on Qwen3.6-35B-A3B-MTP
@@ -2929,9 +3018,13 @@ int main(int argc, char* argv[]) {
             // == pld (back-compat).
             if (i + 1 < argc && (std::string(argv[i + 1]) == "pld" ||
                                  std::string(argv[i + 1]) == "mtp" ||
-                                 std::string(argv[i + 1]) == "suffix")) {
+                                 std::string(argv[i + 1]) == "suffix" ||
+                                 std::string(argv[i + 1]) == "dflash")) {
                 speculative_mode = argv[++i];
             }
+        } else if (arg == "--draft-model") {
+            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
+            draft_model_path = argv[++i];
         } else if (arg == "--pld-ngram") {
             if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
             pld_ngram_size = std::stoi(argv[++i]);
@@ -3037,14 +3130,18 @@ int main(int argc, char* argv[]) {
                          "and after any prefill chunk). Qwen4: exact width, bit-identical "
                          "to the default; Qwen3.5/3.6 + Gemma3: n_kv bucketed, token-"
                          "stable. Costs one extra decode compute buffer on the GPU\n"
-                      << "  --speculative [pld|mtp|suffix]  Opt-in: speculative "
+                      << "  --speculative [pld|mtp|suffix|dflash]  Opt-in: speculative "
                          "decoding; bare/pld = Prompt Lookup, mtp = trained "
                          "NextN head (MTP GGUFs only), suffix = session-scoped "
                          "adaptive-length lookup (qwen4exp: suffix only, run as copy speculation: "
                          "one pass per step, exact at any temperature). Engages only when exactly one "
                          "slot is active (falls back to batched decode otherwise, "
                          "logged once) and never on a slot running a per-request "
-                         "grammar. Token-stable, not byte-identical.\n"
+                         "grammar. Token-stable, not byte-identical. dflash (qwen4exp): suffix "
+                         "plus a drafter model for the steps copying has nothing for; needs "
+                         "--draft-model.\n"
+                      << "  --draft-model PATH        DFlash2 drafter GGUF for --speculative dflash "
+                         "(must carry dflash.target_feature_tap)\n"
                       << "  --pld-ngram N             PLD n-gram match size "
                          "(default: 3)\n"
                       << "  --pld-max-draft K         PLD max draft tokens "
@@ -3113,6 +3210,7 @@ int main(int argc, char* argv[]) {
             {!prefill_interleave,             "--no-prefill-interleave"},
             {prefill_decode_steps_set,        "--prefill-decode-steps"},
             {speculative,                     "--speculative"},
+            {!draft_model_path.empty(),       "--draft-model"},
             {kv_type != GGML_TYPE_F32,        "--kv-type / --kv-f16"},
             {slots_set,                       "--slots"},
             {persistent_graph,                "--persistent-graph"},
@@ -3137,6 +3235,23 @@ int main(int argc, char* argv[]) {
     }
     if (conv_store_age_set && conv_store_dir.empty()) {
         std::cerr << "--conv-store-max-age-days: expected --conv-store, actual: not given" << std::endl;
+        return 1;
+    }
+
+    const bool dflash = speculative && speculative_mode == "dflash";
+    if (dflash && draft_model_path.empty()) {
+        std::cerr << "--speculative dflash: expected --draft-model, actual: not given" << std::endl;
+        return 1;
+    }
+    if (!draft_model_path.empty() && !dflash) {
+        std::cerr << "--draft-model: expected --speculative dflash, actual: "
+                  << (speculative ? "--speculative " + speculative_mode : std::string("no --speculative"))
+                  << std::endl;
+        return 1;
+    }
+    if (dflash && suffix_length == "tau") {
+        std::cerr << "--suffix-length: expected 'value' with --speculative dflash (it chooses between copy "
+                     "and the drafter by value), actual 'tau'" << std::endl;
         return 1;
     }
 
@@ -3202,7 +3317,8 @@ int main(int argc, char* argv[]) {
         // Initialize model integration
         QweniumServerIntegration integration(model_path, max_ctx, max_slots, mmproj_path,
                                           image_embed_cache_dir, image_prefix_cache_dir,
-                                          prefix_cache_dir, kv_type, gguf_sampling);
+                                          prefix_cache_dir, kv_type, gguf_sampling,
+                                          draft_model_path);
         if (flash_attn && !integration.enable_flash_attn()) return 1;
         if (persistent_graph && !integration.enable_persistent_graph()) return 1;
         integration.set_multi_speculation(multi_speculation);
@@ -3210,8 +3326,8 @@ int main(int argc, char* argv[]) {
             !integration.enable_conv_store(conv_store_dir, static_cast<uint64_t>(conv_store_max_gb) << 30,
                                          static_cast<uint32_t>(conv_store_max_age_days)))
             return 1;
-        if (!multi_speculation && !(speculative && speculative_mode == "suffix")) {
-            std::cerr << "--no-multi-speculation: expected --speculative suffix, actual "
+        if (!multi_speculation && !(speculative && (speculative_mode == "suffix" || dflash))) {
+            std::cerr << "--no-multi-speculation: expected --speculative suffix or dflash, actual "
                       << (speculative ? "--speculative " + speculative_mode : std::string("no --speculative"))
                       << std::endl;
             return 1;
@@ -3251,6 +3367,7 @@ int main(int argc, char* argv[]) {
                       << std::endl;
         config.token_log_path = token_log_path;        // opt-in token-id request log
         config.request_trace_path = request_trace_path; // opt-in routing/timing trace
+        config.trace_drafter = integration.drafter_enabled();
         config.repetition_guard = repetition_guard;     // on by default; --no-repetition-guard
         if (!repetition_guard)
             std::cout << "Runaway guard OFF (--no-repetition-guard): a looping "

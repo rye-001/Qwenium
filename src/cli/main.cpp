@@ -186,8 +186,14 @@ bool parse_args(int argc, char** argv, CliArgs& args) {
             // Optional mode argument: bare --speculative == pld (back-compat).
             if (i + 1 < argc && (std::string(argv[i + 1]) == "pld" ||
                                  std::string(argv[i + 1]) == "mtp" ||
-                                 std::string(argv[i + 1]) == "suffix")) {
+                                 std::string(argv[i + 1]) == "suffix" ||
+                                 std::string(argv[i + 1]) == "dflash")) {
                 args.speculative_mode = argv[++i];
+            }
+            if (args.speculative_mode == "dflash") {
+                std::cerr << "--speculative dflash: expected the server (qwenium-server), actual the CLI"
+                          << std::endl;
+                return false;
             }
         } else if (arg == "--suffix-max-match") {
             if (i + 1 >= argc) return missing_value(arg, argv[0]);

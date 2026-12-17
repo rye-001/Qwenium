@@ -46,10 +46,14 @@
 //                      single unused float — it reuses DeltaNetState for the
 //                      backend buffer and clear/clone, nothing else)
 //   NgramHistory     — per slot, the token id at each KV row (host)
+//   FeatureRing      — only when a drafter asks (IFeatureTaps): the attention
+//                      input of the tapped layers per position, a slot's range
+//                      following the KV position. Off = no node, no memory.
 //
 // Reference: llama.cpp src/models/qwen4exp.cpp (b13015).
 
 #include "forward_pass_base.h"
+#include "i_feature_taps.h"
 #include "qwen35.h"                 // Qwen35Config
 #include "../layers/hyper_connection.h"
 #include "../layers/ngram_embedding.h"
@@ -85,7 +89,7 @@ struct Qwen4Config {
     static Qwen4Config from_metadata(const ModelMetadata& meta);
 };
 
-class Qwen4ForwardPass : public ForwardPassBase {
+class Qwen4ForwardPass : public ForwardPassBase, public IFeatureTaps {
 public:
     Qwen4ForwardPass(const Model&         model,
                      const ModelMetadata* metadata,
@@ -129,7 +133,14 @@ public:
                                     ggml_backend_sched_t scheduler) override;
     void commit_batch(const std::vector<uint32_t>& keep, ggml_backend_sched_t scheduler) override;
 
+    // ── IFeatureTaps: AttnInput = the layer's HcMix.mixed ──────────────────
+    bool supports_feature_tap(FeatureTapKind kind) const override { return kind == FeatureTapKind::AttnInput; }
+    void enable_feature_taps(FeatureTapKind kind, const std::vector<uint32_t>& layers,
+                             uint32_t ring_rows) override;
+    FeatureRing* feature_ring() override { return taps_.get(); }
+
     void advance_cache(uint32_t n_tokens, uint32_t slot_idx) override {
+        if (taps_) taps_->write(slot_idx, kv_cache_->get_pos(slot_idx), n_tokens);
         kv_cache_->advance(n_tokens, slot_idx);
     }
     void clear_slot(uint32_t slot_idx) override {
@@ -145,8 +156,10 @@ public:
         dn_state_->clear_slot(slot_idx);
         ngram_state_->clear_slot(slot_idx);
         ngram_history_.clear_slot(slot_idx);
+        if (taps_) taps_->clear(slot_idx);
     }
     void set_cache_pos(uint32_t pos, uint32_t slot_idx) override {
+        if (taps_) taps_->rewind(slot_idx, pos);
         kv_cache_->set_pos(pos, slot_idx);
     }
     uint32_t get_cache_pos(uint32_t slot_idx) const override {
@@ -158,6 +171,7 @@ public:
         dn_state_->clone_slot(src_slot, dst_slot);
         ngram_state_->clone_slot(src_slot, dst_slot);
         ngram_history_.clone_slot(src_slot, dst_slot, n_tokens);
+        if (taps_) taps_->clear(dst_slot);
     }
 
     simple_kv_cache* snapshot_kv_cache() override { return kv_cache_.get(); }
@@ -167,6 +181,7 @@ public:
     }
     void restore_token_history(uint32_t slot, uint32_t first_row,
                                const std::vector<int32_t>& tokens) override {
+        if (taps_) taps_->clear(slot);   // rows written from outside carry no features
         for (size_t i = 0; i < tokens.size(); ++i)
             ngram_history_.record(slot, static_cast<int64_t>(first_row + i), tokens[i]);
     }
@@ -248,4 +263,8 @@ private:
     std::unique_ptr<DeltaNetState>   dn_state_;
     std::unique_ptr<DeltaNetState>   ngram_state_;
     NgramHistory                     ngram_history_;
+
+    std::unique_ptr<FeatureRing> taps_;          // null = off: no node, no memory
+    std::vector<int32_t>         tap_of_layer_;  // [n_layers]: ring tensor, or -1
+    uint32_t                     n_slots_ = 1;
 };

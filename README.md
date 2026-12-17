@@ -92,6 +92,12 @@ Treat them as private.
 - `--speculative suffix` copies ahead when the model repeats earlier text, as
   it does when editing code. `pld` is a simpler lookup (not on Qwen 4), and
   `mtp` uses Qwen 3.6's trained draft head (experimental).
+- `--speculative dflash --draft-model FILE` (Qwen 4, server only) is `suffix`
+  plus a small DFlash2 drafter model for the steps copying has nothing for. On
+  recorded coding chats it was about 1.12× faster than `suffix` alone, about
+  1.2× on short tasks. It takes about 0.45 GB of memory plus 57 MB per slot, and drafts
+  only while one reply is decoding. The drafter GGUF must carry
+  `dflash.target_feature_tap`.
 - `--persistent-graph` reuses the decode graph between steps (Qwen 3.5 and
   later, Gemma 3).
 - `--flash-attn` fuses attention into one kernel: 5–32% faster decode depending

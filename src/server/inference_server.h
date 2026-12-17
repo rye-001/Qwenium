@@ -237,6 +237,9 @@ struct InferenceRequest {
         uint32_t drafted_steps = 0, undrafted_steps = 0;
         uint32_t tokens_drafted = 0, tokens_accepted = 0;
         uint32_t multi_slot_passes = 0;   // passes shared with another slot
+        // The part of the three counts above that came from a drafter model
+        // (--speculative dflash).
+        uint32_t drafter_steps = 0, drafter_drafted = 0, drafter_accepted = 0;
     } trace;
 };
 
@@ -520,6 +523,8 @@ public:
         // offline (which prefixes repeat, where edits land, what a checkpoint
         // or an SSD cache would have saved) without storing the client's work.
         std::string request_trace_path;
+        // --speculative dflash: the trace line carries the drafter's counts.
+        bool trace_drafter = false;
 
         // Conversation store (--conv-store, set_conv_store): a node is saved
         // about every conv_store_step prefilled tokens, and a chain from disk
@@ -787,7 +792,7 @@ public:
         copy_batch_max_slots_ = max_slots;
     }
     // For --request-trace: what the last copy-speculation pass did for a slot.
-    struct DraftCount { uint32_t drafted = 0, accepted = 0; };
+    struct DraftCount { uint32_t drafted = 0, accepted = 0; bool drafter = false; };
     using DraftCountFunc = std::function<DraftCount(int slot_id)>;
     void set_draft_count(DraftCountFunc fn) { draft_count_ = std::move(fn); }
     void set_speculative_eligible(SpeculativeEligibleFunc fn) { speculative_eligible_ = std::move(fn); }
@@ -1178,6 +1183,9 @@ public:
         long long queue_ms = 0, prefill_ms = 0, decode_ms = 0, total_ms = 0;
         uint32_t drafted_steps = 0, undrafted_steps = 0;
         uint32_t tokens_drafted = 0, tokens_accepted = 0, multi_slot_passes = 0;
+        // Written only when `drafter` (--speculative dflash is on).
+        bool drafter = false;
+        uint32_t drafter_steps = 0, drafter_drafted = 0, drafter_accepted = 0;
         bool grammar = false;
         // The sampling the request really used (after GGUF defaults).
         float temperature = 0.0f, top_p = 0.95f, min_p = 0.0f;
@@ -1222,6 +1230,10 @@ public:
             ",\"tokens_drafted\":" + std::to_string(t.tokens_drafted) +
             ",\"tokens_accepted\":" + std::to_string(t.tokens_accepted) +
             ",\"multi_slot_passes\":" + std::to_string(t.multi_slot_passes) +
+            (t.drafter ? ",\"drafter_steps\":" + std::to_string(t.drafter_steps) +
+                         ",\"drafter_drafted\":" + std::to_string(t.drafter_drafted) +
+                         ",\"drafter_accepted\":" + std::to_string(t.drafter_accepted)
+                       : std::string()) +
             ",\"grammar\":" + (t.grammar ? "true" : "false") +
             ",\"temperature\":" + trace_float(t.temperature) +
             ",\"top_k\":" + std::to_string(t.top_k) +
@@ -3068,6 +3080,10 @@ private:
         t.tokens_drafted = req->trace.tokens_drafted;
         t.tokens_accepted = req->trace.tokens_accepted;
         t.multi_slot_passes = req->trace.multi_slot_passes;
+        t.drafter = config_.trace_drafter;
+        t.drafter_steps = req->trace.drafter_steps;
+        t.drafter_drafted = req->trace.drafter_drafted;
+        t.drafter_accepted = req->trace.drafter_accepted;
         t.grammar = !req->grammar.empty();
         t.temperature = req->temperature;
         t.top_k = req->top_k;
@@ -3290,6 +3306,11 @@ private:
         else t.undrafted_steps++;
         t.tokens_drafted += c.drafted;
         t.tokens_accepted += c.accepted;
+        if (c.drafter) {
+            t.drafter_steps++;
+            t.drafter_drafted += c.drafted;
+            t.drafter_accepted += c.accepted;
+        }
         if (shared) t.multi_slot_passes++;
     }
 

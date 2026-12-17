@@ -1,0 +1,525 @@
+#include "dflash2_drafter.h"
+
+#include "../engine/graph_compute.h"
+#include "../layers/attention.h"
+#include "../layers/ffn.h"
+#include "../loader/gguf_loader.h"
+
+#include "ggml-cpu.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
+
+namespace {
+
+constexpr uint32_t kBlockRows = 8;   // the block this file is written for
+constexpr size_t   kGraphNodes = 4096;
+
+[[noreturn]] void refuse(const std::string& what, const std::string& expected, const std::string& actual) {
+    throw std::runtime_error("dflash2: " + what + " expected " + expected + ", actual " + actual);
+}
+void expect_eq(const std::string& what, uint64_t expected, uint64_t actual) {
+    if (expected != actual) refuse(what, std::to_string(expected), std::to_string(actual));
+}
+
+std::string shape_str(const std::vector<uint64_t>& s) {
+    std::string r = "[";
+    for (size_t i = 0; i < s.size(); ++i) r += (i ? ", " : "") + std::to_string(s[i]);
+    return r + "]";
+}
+
+std::vector<uint32_t> read_layers(const ModelMetadata& meta) {
+    const std::string key = "dflash.target_layers";
+    if (!meta.raw_kv.contains(key)) refuse("key '" + key + "'", "a layer list", "absent");
+    try {
+        return meta.raw_kv.get_uint32_array(key);
+    } catch (const std::runtime_error&) {
+        std::vector<uint32_t> out;
+        for (int32_t v : meta.raw_kv.get_int32_array(key)) {
+            if (v < 0) refuse("key '" + key + "'", "non-negative entries", std::to_string(v));
+            out.push_back(static_cast<uint32_t>(v));
+        }
+        return out;
+    }
+}
+
+}  // namespace
+
+Dflash2Config check_dflash2(const ModelMetadata& meta, const DraftTargetShape& target) {
+    if (meta.architecture != "dflash")
+        refuse("general.architecture", "'dflash'", "'" + meta.architecture + "'");
+    const auto& kv = meta.raw_kv;
+    auto u32 = [&](const std::string& k) {
+        if (!kv.contains("dflash." + k)) refuse("key 'dflash." + k + "'", "present", "absent");
+        return kv.get_uint32("dflash." + k);
+    };
+    auto f32 = [&](const std::string& k) {
+        if (!kv.contains("dflash." + k)) refuse("key 'dflash." + k + "'", "present", "absent");
+        return kv.get_float("dflash." + k);
+    };
+    if (!meta.tensor_inventory.count("selector_hidden.weight"))
+        refuse("tensor 'selector_hidden.weight' (the DFlash2 selector)", "present", "absent");
+
+    const std::optional<std::string> tap = kv.get_string_opt("dflash.target_feature_tap");
+    if (!tap) refuse("key 'dflash.target_feature_tap'", "'attn_input'", "absent");
+    if (*tap != "attn_input") refuse("key 'dflash.target_feature_tap'", "'attn_input'", "'" + *tap + "'");
+
+    Dflash2Config c;
+    c.tap       = FeatureTapKind::AttnInput;
+    c.n_layers  = u32("block_count");
+    c.n_embd    = u32("embedding_length");
+    c.n_ff      = u32("feed_forward_length");
+    c.n_head    = u32("attention.head_count");
+    c.n_head_kv = u32("attention.head_count_kv");
+    c.head_dim  = u32("attention.key_length");
+    c.block     = u32("block_size");
+    c.window    = u32("attention.sliding_window");
+    c.kernel    = u32("conv_kernel_size");
+    c.group     = u32("conv_group_size");
+    c.rank      = u32("selector_rank");
+    c.top_k     = u32("selector_top_k");
+    c.ctx_train = u32("context_length");
+    c.freq_base = f32("rope.freq_base");
+    c.eps       = f32("attention.layer_norm_rms_epsilon");
+    if (!kv.contains("tokenizer.ggml.mask_token_id"))
+        refuse("key 'tokenizer.ggml.mask_token_id'", "present", "absent");
+    c.mask_token = static_cast<int32_t>(kv.get_uint32("tokenizer.ggml.mask_token_id"));
+
+    expect_eq("key 'dflash.block_size'", kBlockRows, c.block);
+    expect_eq("key 'dflash.attention.value_length'", c.head_dim, u32("attention.value_length"));
+    expect_eq("key 'dflash.rope.dimension_count'", c.head_dim, u32("rope.dimension_count"));
+    if (!kv.get_bool_opt("dflash.attention.causal").value_or(false))
+        refuse("key 'dflash.attention.causal'", "true", "false or absent");
+    if (kv.contains("dflash.logit_scale") && kv.get_float("dflash.logit_scale") != 1.0f)
+        refuse("key 'dflash.logit_scale'", "1", std::to_string(kv.get_float("dflash.logit_scale")));
+    if (c.kernel == 0 || c.group == 0 || c.n_embd % c.group != 0)
+        refuse("key 'dflash.conv_group_size'", "a divisor of the hidden size", std::to_string(c.group));
+
+    expect_eq("hidden size (dflash.embedding_length vs the target's)", target.n_embd, c.n_embd);
+    if (target.vocab == 0) refuse("target vocabulary size", "> 0", "0");
+    c.target_layers = read_layers(meta);
+    if (c.target_layers.empty()) refuse("key 'dflash.target_layers'", "a non-empty list", "empty");
+    for (uint32_t l : c.target_layers)
+        if (l >= target.n_layers)
+            refuse("key 'dflash.target_layers'", "layers < " + std::to_string(target.n_layers), std::to_string(l));
+
+    const uint64_t H = c.n_embd, V = target.vocab, D = c.head_dim;
+    const uint64_t kvd = D * c.n_head_kv, qd = D * c.n_head, proj = 2 * c.kernel * (H / c.group);
+    auto need = [&](const std::string& name, std::vector<uint64_t> shape) {
+        auto it = meta.tensor_inventory.find(name);
+        if (it == meta.tensor_inventory.end()) refuse("tensor '" + name + "'", shape_str(shape), "absent");
+        std::vector<uint64_t> got = it->second.shape;
+        while (got.size() > shape.size() && got.back() == 1) got.pop_back();
+        if (got != shape) refuse("tensor '" + name + "' shape", shape_str(shape), shape_str(got));
+    };
+    need("fc.weight", {H * c.target_layers.size(), H});
+    need("enc.output_norm.weight", {H});
+    need("output_norm.weight", {H});
+    need("selector_hidden.weight", {H, c.rank});
+    need("selector_predecessor.weight", {c.rank, V});
+    need("selector_successor.weight", {c.rank, V});
+    for (uint32_t i = 0; i < c.n_layers; ++i) {
+        const std::string b = "blk." + std::to_string(i) + ".";
+        need(b + "attn_norm.weight", {H});
+        need(b + "attn_q.weight", {H, qd});
+        need(b + "attn_k.weight", {H, kvd});
+        need(b + "attn_v.weight", {H, kvd});
+        need(b + "attn_output.weight", {qd, H});
+        need(b + "attn_q_norm.weight", {D});
+        need(b + "attn_k_norm.weight", {D});
+        need(b + "attn_conv_base", {H, c.kernel, 2});
+        need(b + "attn_conv_proj.weight", {H, proj});
+        need(b + "ffn_conv_base", {H, c.kernel, 2});
+        need(b + "ffn_conv_proj.weight", {H, proj});
+        need(b + "ffn_norm.weight", {H});
+        need(b + "ffn_gate.weight", {H, c.n_ff});
+        need(b + "ffn_up.weight", {H, c.n_ff});
+        need(b + "ffn_down.weight", {c.n_ff, H});
+    }
+    return c;
+}
+
+static DraftTargetShape draft_target_shape(const ModelMetadata& m) {
+    return {m.embedding_length, m.vocab_size, m.block_count - m.nextn_predict_layers()};
+}
+
+Dflash2Config probe_dflash2(const std::string& path, const ModelMetadata& target) {
+    if (!std::ifstream(path, std::ios::binary))
+        refuse("drafter file '" + path + "'", "a readable file", "absent or unreadable");
+    try {
+        GGUFLoader loader;
+        loader.load_model(path, /*validate_as_text_model=*/false);
+        ModelMetadata meta;
+        loader.extract_metadata(meta);
+        return check_dflash2(meta, draft_target_shape(target));
+    } catch (const std::exception& e) {
+        throw std::runtime_error("drafter file '" + path + "': " + e.what());
+    }
+}
+
+DraftGuess walk_selector(const std::vector<int32_t>& cand, const std::vector<float>& scores,
+                         uint32_t top_k, uint32_t n_pos) {
+    if (top_k == 0 || cand.size() != static_cast<size_t>(top_k) * n_pos ||
+        scores.size() != static_cast<size_t>(top_k) * top_k * n_pos)
+        refuse("selector sizes (cand, scores)",
+               std::to_string(top_k * n_pos) + ", " + std::to_string(top_k * top_k * n_pos),
+               std::to_string(cand.size()) + ", " + std::to_string(scores.size()));
+    DraftGuess g;
+    uint32_t prev = 0;
+    for (uint32_t i = 0; i < n_pos; ++i) {
+        const float* row = scores.data() + static_cast<size_t>(i) * top_k * top_k + static_cast<size_t>(prev) * top_k;
+        const uint32_t best = static_cast<uint32_t>(std::max_element(row, row + top_k) - row);
+        float sum = 0.0f;
+        for (uint32_t k = 0; k < top_k; ++k) sum += std::exp(row[k] - row[best]);
+        g.tokens.push_back(cand[static_cast<size_t>(i) * top_k + best]);
+        g.probs.push_back(1.0f / sum);
+        prev = best;
+    }
+    return g;
+}
+
+// ── Construction ─────────────────────────────────────────────────────────────
+
+Dflash2Drafter::Dflash2Drafter(const std::string& path, const Model& target, uint32_t n_slots)
+    : target_(&target), n_slots_(n_slots) {
+    if (n_slots == 0) refuse("parameter 'n_slots'", "> 0", "0");
+    load(path, target);
+
+    ring_rows_ = ring_rows();
+    kv_rows_ = ring_rows_ + cfg_.block;
+    ggml_backend_t main = target.has_metal_backend() ? target.get_backend_metal() : target.get_backend_cpu();
+    const int64_t kvd = static_cast<int64_t>(cfg_.head_dim) * cfg_.n_head_kv;
+    ggml_init_params ip{ggml_tensor_overhead() * (2 * cfg_.n_layers + 1), nullptr, true};
+    kv_ctx_ = ggml_init(ip);
+    for (uint32_t i = 0; i < cfg_.n_layers; ++i) {
+        kv_k_.push_back(ggml_new_tensor_2d(kv_ctx_, GGML_TYPE_F16, kvd, static_cast<int64_t>(kv_rows_) * n_slots));
+        kv_v_.push_back(ggml_new_tensor_2d(kv_ctx_, GGML_TYPE_F16, kvd, static_cast<int64_t>(kv_rows_) * n_slots));
+    }
+    kv_buf_ = ggml_backend_alloc_ctx_tensors(kv_ctx_, main);
+    if (!kv_buf_) refuse("K/V buffer", "allocated", "null");
+    ggml_backend_buffer_clear(kv_buf_, 0);
+    kv_lo_.assign(n_slots, UINT32_MAX);
+
+    if (target.has_metal_backend()) {
+        ggml_backend_t backends[] = {target.get_backend_metal(), target.get_backend_cpu()};
+        sched_ = ggml_backend_sched_new(backends, nullptr, 2, kGraphNodes, true, false);
+    } else {
+        ggml_backend_t backends[] = {target.get_backend_cpu()};
+        sched_ = ggml_backend_sched_new(backends, nullptr, 1, kGraphNodes, false, false);
+    }
+    if (!sched_) refuse("scheduler", "created", "null");
+    graph_mem_.resize(ggml_tensor_overhead() * kGraphNodes + ggml_graph_overhead_custom(kGraphNodes, false));
+}
+
+Dflash2Drafter::~Dflash2Drafter() {
+    if (sched_) ggml_backend_sched_free(sched_);
+    if (kv_buf_) ggml_backend_buffer_free(kv_buf_);
+    if (kv_ctx_) ggml_free(kv_ctx_);
+    if (weights_buf_) ggml_backend_buffer_free(weights_buf_);
+    if (weights_ctx_) ggml_free(weights_ctx_);
+}
+
+void Dflash2Drafter::load(const std::string& path, const Model& target) {
+    GGUFLoader loader;
+    loader.load_model(path, /*validate_as_text_model=*/false);
+    ModelMetadata meta;
+    loader.extract_metadata(meta);
+
+    const DraftTargetShape shape = draft_target_shape(target.get_metadata());
+    cfg_ = check_dflash2(meta, shape);
+    if (!target.get_token_embedding_weight() || !target.get_output_weight())
+        refuse("target token embedding and output head", "loaded", "absent");
+    if (target.get_output_weight()->ne[1] != static_cast<int64_t>(shape.vocab))
+        refuse("target output head rows", std::to_string(shape.vocab),
+               std::to_string(target.get_output_weight()->ne[1]));
+
+    ggml_init_params ip{ggml_tensor_overhead() * (meta.tensor_inventory.size() + 1), nullptr, true};
+    weights_ctx_ = ggml_init(ip);
+    if (!weights_ctx_) refuse("weights context", "created", "null");
+    std::unordered_map<std::string, ggml_tensor*> tensors;
+    loader.load_tensor_metadata(weights_ctx_, tensors);
+    ggml_backend_t backend = target.has_metal_backend() ? target.get_backend_metal() : target.get_backend_cpu();
+    weights_buf_ = ggml_backend_alloc_ctx_tensors(weights_ctx_, backend);
+    if (!weights_buf_) refuse("weights buffer", "allocated", "null");
+    for (auto& [name, t] : tensors) ggml_backend_tensor_set(t, loader.get_tensor_data(name), 0, ggml_nbytes(t));
+
+    auto req = [&](const std::string& n) {
+        auto it = tensors.find(n);
+        if (it == tensors.end()) refuse("tensor '" + n + "'", "loaded", "absent");
+        return it->second;
+    };
+    fc_ = req("fc.weight");
+    enc_norm_ = req("enc.output_norm.weight");
+    out_norm_ = req("output_norm.weight");
+    sel_hidden_ = req("selector_hidden.weight");
+    sel_prev_ = req("selector_predecessor.weight");
+    sel_next_ = req("selector_successor.weight");
+    for (uint32_t i = 0; i < cfg_.n_layers; ++i) {
+        const std::string b = "blk." + std::to_string(i) + ".";
+        layers_.push_back(Layer{
+            req(b + "attn_norm.weight"), req(b + "attn_q.weight"), req(b + "attn_k.weight"),
+            req(b + "attn_v.weight"), req(b + "attn_output.weight"), req(b + "attn_q_norm.weight"),
+            req(b + "attn_k_norm.weight"), req(b + "attn_conv_base"), req(b + "attn_conv_proj.weight"),
+            req(b + "ffn_conv_base"), req(b + "ffn_conv_proj.weight"), req(b + "ffn_norm.weight"),
+            req(b + "ffn_gate.weight"), req(b + "ffn_up.weight"), req(b + "ffn_down.weight")});
+    }
+}
+
+size_t Dflash2Drafter::weight_bytes() const { return ggml_backend_buffer_get_size(weights_buf_); }
+size_t Dflash2Drafter::kv_bytes() const { return ggml_backend_buffer_get_size(kv_buf_); }
+size_t Dflash2Drafter::compute_bytes() const {
+    size_t n = 0;
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched_); ++i)
+        n += ggml_backend_sched_get_buffer_size(sched_, ggml_backend_sched_get_backend(sched_, i));
+    return n;
+}
+
+// ── Projection: feature rows → this drafter's K/V ────────────────────────────
+
+namespace {
+
+struct Graph {
+    ggml_context* ctx;
+    ggml_cgraph*  gf;
+    Graph(std::vector<uint8_t>& mem) {
+        ggml_init_params ip{mem.size(), mem.data(), true};
+        ctx = ggml_init(ip);
+        if (!ctx) refuse("graph context", "created", "null");
+        gf = ggml_new_graph_custom(ctx, kGraphNodes, false);
+    }
+    ~Graph() { ggml_free(ctx); }
+    ggml_tensor* input(ggml_type type, int64_t n0, int64_t n1 = 1) {
+        ggml_tensor* t = ggml_new_tensor_2d(ctx, type, n0, n1);
+        ggml_set_input(t);
+        ggml_build_forward_expand(gf, t);
+        return t;
+    }
+};
+
+void compute(ggml_backend_sched_t sched, ggml_cgraph* gf, const char* what) {
+    qinf::engine::require_compute_success(ggml_backend_sched_graph_compute(sched, gf), what);
+}
+
+double seconds_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+}  // namespace
+
+void Dflash2Drafter::project(uint32_t slot, uint32_t first, uint32_t end, const FeatureRing& features) {
+    const int64_t m = end - first;
+    const int64_t D = cfg_.head_dim, Hkv = cfg_.n_head_kv;
+    Graph g(graph_mem_);
+    ggml_context* ctx = g.ctx;
+    ggml_tensor* src = g.input(GGML_TYPE_I32, m);   // feature ring columns (get_rows)
+    ggml_tensor* dst = g.input(GGML_TYPE_I64, m);   // this K/V ring's columns
+    ggml_tensor* pos = g.input(GGML_TYPE_I32, m);
+
+    ggml_tensor* cat = nullptr;
+    for (uint32_t k = 0; k < features.n_layers(); ++k) {
+        ggml_tensor* rows = ggml_get_rows(ctx, features.layer(k), src);   // F32
+        cat = cat ? ggml_concat(ctx, cat, rows, 0) : rows;
+    }
+    ggml_tensor* enc = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_mul_mat(ctx, fc_, cat), cfg_.eps), enc_norm_);
+
+    for (uint32_t i = 0; i < cfg_.n_layers; ++i) {
+        const Layer& L = layers_[i];
+        ggml_tensor* K = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, L.k, enc), D, Hkv, m);
+        K = ggml_mul(ctx, ggml_rms_norm(ctx, K, cfg_.eps), L.k_norm);
+        K = ggml_rope_ext(ctx, K, pos, nullptr, static_cast<int>(D), GGML_ROPE_TYPE_NEOX,
+                          static_cast<int>(cfg_.ctx_train), cfg_.freq_base, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        ggml_build_forward_expand(g.gf, ggml_set_rows(ctx, kv_k_[i], ggml_reshape_2d(ctx, K, D * Hkv, m), dst));
+        ggml_build_forward_expand(g.gf, ggml_set_rows(ctx, kv_v_[i], ggml_mul_mat(ctx, L.v, enc), dst));
+    }
+
+    std::vector<int64_t> d(m);
+    std::vector<int32_t> s(m), p(m);
+    for (int64_t r = 0; r < m; ++r) {
+        const uint32_t at = first + static_cast<uint32_t>(r);
+        s[r] = static_cast<int32_t>(features.column(slot, at));
+        d[r] = static_cast<int64_t>(slot) * kv_rows_ + at % ring_rows_;
+        p[r] = static_cast<int32_t>(at);
+    }
+    ggml_backend_sched_reset(sched_);
+    if (!ggml_backend_sched_alloc_graph(sched_, g.gf)) refuse("projection graph allocation", "ok", "failed");
+    ggml_backend_tensor_set(src, s.data(), 0, m * sizeof(int32_t));
+    ggml_backend_tensor_set(dst, d.data(), 0, m * sizeof(int64_t));
+    ggml_backend_tensor_set(pos, p.data(), 0, m * sizeof(int32_t));
+    compute(sched_, g.gf, "dflash2 projection");
+}
+
+void Dflash2Drafter::reserve(FeatureRing& features) {
+    project(0, 0, kProjectRows, features);
+    draft(0, 0, 0, features);   // nothing in the range: the block pass alone
+    ggml_backend_buffer_clear(kv_buf_, 0);
+    timing_ = Timing{};
+}
+
+// ── The block pass and the selector ──────────────────────────────────────────
+
+// Each row of x is mixed with the rows before it in the block, by weights that
+// come from the row itself (`dynamic`) plus a learned base: one two-tap filter
+// per group of hidden channels.
+ggml_tensor* Dflash2Drafter::convolve(ggml_context* ctx, ggml_tensor* x, ggml_tensor* dynamic,
+                                      ggml_tensor* base, uint32_t side) const {
+    const int64_t H = cfg_.n_embd, n = x->ne[1], groups = H / cfg_.group;
+    ggml_tensor* out = nullptr;
+    for (uint32_t tap = 0; tap < cfg_.kernel && tap < n; ++tap) {
+        ggml_tensor* coeff = ggml_cont(ctx, ggml_view_2d(ctx, dynamic, groups, n, dynamic->nb[1],
+                                  (side * cfg_.kernel + tap) * groups * ggml_element_size(dynamic)));
+        coeff = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, coeff, 1, groups, n), cfg_.group, groups, n, 1);
+        ggml_tensor* weight = ggml_add(ctx, ggml_reshape_2d(ctx, coeff, H, n),
+            ggml_view_1d(ctx, base, H, (tap + side * cfg_.kernel) * H * ggml_element_size(base)));
+        ggml_tensor* values = x;
+        if (tap > 0)
+            values = ggml_pad_ext(ctx, ggml_view_2d(ctx, x, H, n - tap, x->nb[1], 0), 0, 0, tap, 0, 0, 0, 0, 0);
+        ggml_tensor* term = ggml_mul(ctx, weight, values);
+        out = out ? ggml_add(ctx, out, term) : term;
+    }
+    return out;
+}
+
+DraftGuess Dflash2Drafter::draft(uint32_t slot, int32_t pending, uint32_t pos, FeatureRing& features) {
+    if (slot >= n_slots_ || slot >= features.n_slots())
+        refuse("parameter 'slot'", "< " + std::to_string(n_slots_), std::to_string(slot));
+    if (features.n_layers() != cfg_.target_layers.size())
+        refuse("feature ring layers", std::to_string(cfg_.target_layers.size()), std::to_string(features.n_layers()));
+    if (features.width() != cfg_.n_embd)
+        refuse("feature ring width", std::to_string(cfg_.n_embd), std::to_string(features.width()));
+    if (features.rows() != ring_rows_)
+        refuse("feature ring rows", std::to_string(ring_rows_), std::to_string(features.rows()));
+    timing_ = Timing{};
+
+    // Positions with right features: [lo, hi), below the pending token and in
+    // the attention window.
+    const FeatureRingRange range = features.range(slot);
+    const uint32_t hi = std::min(range.hi, pos);
+    uint32_t lo = std::max(range.lo, pos > cfg_.window ? pos + 1 - cfg_.window : 0u);
+    const uint32_t first = std::max(lo, range.consumed);
+    if (first < hi) {
+        // Skipping past rows never projected (or changed) leaves a hole below.
+        kv_lo_[slot] = first > range.consumed ? first : std::min(kv_lo_[slot], first);
+        const auto t0 = std::chrono::steady_clock::now();
+        for (uint32_t at = first; at < hi; at += kProjectRows)
+            project(slot, at, std::min(hi, at + kProjectRows), features);
+        timing_.project_s = seconds_since(t0);
+        features.mark_consumed(slot, hi);
+        timing_.rows = hi - first;
+    }
+    lo = std::max(lo, kv_lo_[slot]);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const int64_t H = cfg_.n_embd, D = cfg_.head_dim, Hq = cfg_.n_head, Hkv = cfg_.n_head_kv;
+    const int64_t n = cfg_.block, R = kv_rows_, K = cfg_.top_k, P = n - 1, rank = cfg_.rank;
+    Graph g(graph_mem_);
+    ggml_context* ctx = g.ctx;
+    ggml_tensor* tokens = g.input(GGML_TYPE_I32, n);
+    ggml_tensor* anchor = g.input(GGML_TYPE_I32, 1);
+    ggml_tensor* ids_pos = g.input(GGML_TYPE_I32, n);
+    ggml_tensor* block_cols = g.input(GGML_TYPE_I64, n);
+    ggml_tensor* mask = g.input(GGML_TYPE_F16, R, n);
+
+    ggml_tensor* cur = ggml_get_rows(ctx, target_->get_token_embedding_weight(), tokens);
+    for (uint32_t i = 0; i < cfg_.n_layers; ++i) {
+        const Layer& L = layers_[i];
+        ggml_tensor* x = ggml_mul(ctx, ggml_rms_norm(ctx, cur, cfg_.eps), L.attn_norm);
+        ggml_tensor* dyn = ggml_mul_mat(ctx, L.attn_conv_proj, x);
+        x = convolve(ctx, x, dyn, L.attn_conv_base, 0);
+
+        ggml_tensor* q  = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, L.q, x), D, Hq, n);
+        ggml_tensor* kb = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, L.k, x), D, Hkv, n);
+        q  = ggml_mul(ctx, ggml_rms_norm(ctx, q, cfg_.eps), L.q_norm);
+        kb = ggml_mul(ctx, ggml_rms_norm(ctx, kb, cfg_.eps), L.k_norm);
+        q  = ggml_rope_ext(ctx, q, ids_pos, nullptr, static_cast<int>(D), GGML_ROPE_TYPE_NEOX,
+                           static_cast<int>(cfg_.ctx_train), cfg_.freq_base, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        kb = ggml_rope_ext(ctx, kb, ids_pos, nullptr, static_cast<int>(D), GGML_ROPE_TYPE_NEOX,
+                           static_cast<int>(cfg_.ctx_train), cfg_.freq_base, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        // The block's own K/V go after the ring's context rows.
+        ggml_tensor* k_all = ggml_set_rows(ctx, kv_k_[i], ggml_reshape_2d(ctx, kb, D * Hkv, n), block_cols);
+        ggml_tensor* v_all = ggml_set_rows(ctx, kv_v_[i], ggml_mul_mat(ctx, L.v, x), block_cols);
+        auto slot_view = [&](ggml_tensor* all) {
+            return ggml_view_3d(ctx, all, D, Hkv, R, D * ggml_element_size(all), all->nb[1],
+                                static_cast<size_t>(slot) * R * all->nb[1]);
+        };
+        ggml_tensor* att = build_attn_mha(ctx, g.gf, q, slot_view(k_all), slot_view(v_all), mask, nullptr,
+                                          1.0f / std::sqrt(static_cast<float>(D)), 0, static_cast<int>(i),
+                                          0.0f, /*use_flash=*/true);
+        ggml_tensor* out = convolve(ctx, ggml_mul_mat(ctx, L.out, att), dyn, L.attn_conv_base, 1);
+        ggml_tensor* ffn_in = ggml_add(ctx, out, cur);
+
+        ggml_tensor* f = ggml_mul(ctx, ggml_rms_norm(ctx, ffn_in, cfg_.eps), L.ffn_norm);
+        ggml_tensor* fdyn = ggml_mul_mat(ctx, L.ffn_conv_proj, f);
+        f = convolve(ctx, f, fdyn, L.ffn_conv_base, 0);
+        f = build_ffn_swiglu(ctx, g.gf, f, L.gate, L.up, L.down, static_cast<int>(i), Phase::Prefill);
+        f = convolve(ctx, f, fdyn, L.ffn_conv_base, 1);
+        cur = ggml_add(ctx, f, ffn_in);
+    }
+    cur = ggml_mul(ctx, ggml_rms_norm(ctx, cur, cfg_.eps), out_norm_);
+
+    // Rows 1.. of the block guess the tokens after the pending one.
+    ggml_tensor* guess = ggml_view_2d(ctx, cur, H, P, cur->nb[1], cur->nb[1]);
+    ggml_tensor* logits = ggml_mul_mat(ctx, target_->get_output_weight(), guess);   // [vocab, P]
+    ggml_tensor* cand = ggml_top_k(ctx, logits, static_cast<int>(K));               // I32 [K, P]
+    const int64_t V = logits->ne[0];
+    ggml_tensor* unary = ggml_reshape_2d(ctx,
+        ggml_get_rows(ctx, ggml_reshape_3d(ctx, logits, 1, V, P), cand), K, P);
+    ggml_tensor* gate = ggml_mul_mat(ctx, sel_hidden_, guess);                      // [rank, P]
+
+    // Predecessor embeddings per position: the pending token for the first,
+    // the previous position's candidates for the rest.
+    ggml_tensor* p0 = ggml_repeat_4d(ctx, ggml_get_rows(ctx, sel_prev_, anchor), rank, K, 1, 1);
+    ggml_tensor* rest = ggml_get_rows(ctx, sel_prev_,
+        ggml_cont(ctx, ggml_view_1d(ctx, cand, K * (P - 1), 0)));
+    ggml_tensor* pred = ggml_reshape_3d(ctx, ggml_concat(ctx, p0, rest, 1), rank, K, P);
+    ggml_tensor* cond = ggml_mul(ctx, pred,
+        ggml_repeat(ctx, ggml_reshape_3d(ctx, gate, rank, 1, P), pred));
+    ggml_tensor* succ = ggml_reshape_3d(ctx,
+        ggml_get_rows(ctx, sel_next_, ggml_reshape_1d(ctx, cand, K * P)), rank, K, P);
+    ggml_tensor* score = ggml_mul_mat(ctx, succ, cond);                             // [K, K, P]
+    score = ggml_add(ctx, score, ggml_repeat(ctx, ggml_reshape_3d(ctx, unary, K, 1, P), score));
+
+    ggml_set_output(cand);
+    ggml_set_output(score);
+    ggml_build_forward_expand(g.gf, cand);
+    ggml_build_forward_expand(g.gf, score);
+
+    std::vector<int32_t> in_tokens(n, cfg_.mask_token), in_pos(n);
+    in_tokens[0] = pending;
+    std::vector<int64_t> cols(n);
+    for (int64_t i = 0; i < n; ++i) {
+        in_pos[i] = static_cast<int32_t>(pos + i);
+        cols[i] = static_cast<int64_t>(slot) * R + ring_rows_ + i;
+    }
+    // Causal, windowed: query i sees ring rows holding positions in
+    // (pos + i - window, pos), and block rows up to itself.
+    const ggml_fp16_t keep = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t drop = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
+    std::vector<ggml_fp16_t> m(static_cast<size_t>(R * n), drop);
+    for (uint32_t p = lo; p < hi; ++p)
+        for (int64_t i = 0; i < n; ++i)
+            if (pos + i < static_cast<int64_t>(p) + cfg_.window)
+                m[static_cast<size_t>(i * R + p % ring_rows_)] = keep;
+    for (int64_t i = 0; i < n; ++i)
+        for (int64_t b = 0; b <= i; ++b) m[static_cast<size_t>(i * R + ring_rows_ + b)] = keep;
+
+    ggml_backend_sched_reset(sched_);
+    if (!ggml_backend_sched_alloc_graph(sched_, g.gf)) refuse("block graph allocation", "ok", "failed");
+    ggml_backend_tensor_set(tokens, in_tokens.data(), 0, n * sizeof(int32_t));
+    ggml_backend_tensor_set(anchor, &pending, 0, sizeof(int32_t));
+    ggml_backend_tensor_set(ids_pos, in_pos.data(), 0, n * sizeof(int32_t));
+    ggml_backend_tensor_set(block_cols, cols.data(), 0, n * sizeof(int64_t));
+    ggml_backend_tensor_set(mask, m.data(), 0, m.size() * sizeof(ggml_fp16_t));
+    compute(sched_, g.gf, "dflash2 block");
+
+    std::vector<int32_t> c(static_cast<size_t>(K * P));
+    std::vector<float> s(static_cast<size_t>(K * K * P));
+    ggml_backend_tensor_get(cand, c.data(), 0, c.size() * sizeof(int32_t));
+    ggml_backend_tensor_get(score, s.data(), 0, s.size() * sizeof(float));
+    DraftGuess out = walk_selector(c, s, static_cast<uint32_t>(K), static_cast<uint32_t>(P));
+    timing_.block_s = seconds_since(t0);
+    return out;
+}

@@ -3007,6 +3007,20 @@ TEST(RequestTrace, EachRequestCarriesItsOwnSpeculationCounts) {
     EXPECT_EQ(trace_number(line, "multi_slot_passes"), 0);
 }
 
+TEST(RequestTrace, DrafterCountsAppearOnlyWithADrafter) {
+    qinf::InferenceServer::TraceLine t;
+    t.route = "cold";
+    t.drafter_steps = 2;
+    t.drafter_drafted = 9;
+    t.drafter_accepted = 4;
+    const std::string off = qinf::InferenceServer::format_trace_line(t);
+    EXPECT_EQ(off.find("drafter"), std::string::npos) << off;
+    t.drafter = true;
+    const std::string on = qinf::InferenceServer::format_trace_line(t);
+    EXPECT_NE(on.find("\"multi_slot_passes\":0,\"drafter_steps\":2,\"drafter_drafted\":9,"
+                      "\"drafter_accepted\":4,"), std::string::npos) << on;
+}
+
 TEST(RequestTrace, ASharedPassCountsForEverySlotInIt) {
     const std::string path = ::testing::TempDir() + "qwenium_trace_shared.jsonl";
     std::remove(path.c_str());

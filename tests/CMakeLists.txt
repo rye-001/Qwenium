@@ -2156,6 +2156,24 @@ add_test(NAME server-rejects-flag-without-value COMMAND qwenium-server --ctx)
 set_tests_properties(server-rejects-flag-without-value PROPERTIES
     PASS_REGULAR_EXPRESSION "--ctx: expected a value")
 
+# --speculative dflash and --draft-model come together, on the server only.
+add_test(NAME cli-rejects-dflash COMMAND qwenium-cli /nonexistent-model.gguf -p hi --speculative dflash)
+set_tests_properties(cli-rejects-dflash PROPERTIES
+    PASS_REGULAR_EXPRESSION "--speculative dflash: expected the server \\(qwenium-server\\), actual the CLI")
+add_test(NAME server-rejects-dflash-without-draft-model
+         COMMAND qwenium-server --model /nonexistent-model.gguf --speculative dflash)
+set_tests_properties(server-rejects-dflash-without-draft-model PROPERTIES
+    PASS_REGULAR_EXPRESSION "--speculative dflash: expected --draft-model, actual: not given")
+add_test(NAME server-rejects-draft-model-without-dflash
+         COMMAND qwenium-server --model /nonexistent-model.gguf --speculative suffix --draft-model /x.gguf)
+set_tests_properties(server-rejects-draft-model-without-dflash PROPERTIES
+    PASS_REGULAR_EXPRESSION "--draft-model: expected --speculative dflash, actual: --speculative suffix")
+add_test(NAME server-rejects-dflash-with-tau
+         COMMAND qwenium-server --model /nonexistent-model.gguf --speculative dflash
+                 --draft-model /x.gguf --suffix-length tau)
+set_tests_properties(server-rejects-dflash-with-tau PROPERTIES
+    PASS_REGULAR_EXPRESSION "--suffix-length: expected 'value' with --speculative dflash.*actual 'tau'")
+
 # --embed --image needs the embedding model's image tower (docs/plan-embed-image.md G6).
 add_test(NAME cli-embed-image-needs-mmproj
          COMMAND qwenium-cli /nonexistent-model.gguf --embed --image x.png)
@@ -2189,3 +2207,65 @@ target_include_directories(conv-store-restore-tests PRIVATE ${PROJECT_SOURCE_DIR
 target_compile_definitions(conv-store-restore-tests PRIVATE
     QINF_MODELS_DIR="${PROJECT_SOURCE_DIR}/models")
 target_compile_features(conv-store-restore-tests PRIVATE cxx_std_17)
+
+# DFlash2 drafter gates: drafter alone, prefill cost and memory. Needs the GGUFs.
+add_executable(drafter-gate
+    perf/drafter_gate.cpp
+)
+target_link_libraries(drafter-gate PRIVATE
+    qinf-models
+    qinf-loader
+    qinf-engine
+    sampling
+    ggml
+)
+target_compile_features(drafter-gate PRIVATE cxx_std_17)
+
+# DFlash2 drafter mode, model-free: the feature ring's ranges, the ring-column
+# input, the selector walk and the drafter file refusals.
+add_executable(feature-ring-tests unit/test_feature_ring.cpp)
+target_link_libraries(feature-ring-tests PRIVATE GTest::gtest_main qinf-state ggml)
+target_compile_features(feature-ring-tests PRIVATE cxx_std_17)
+gtest_discover_tests(feature-ring-tests)
+
+add_executable(feature-tap-rows-input-tests unit/test_feature_tap_rows_input.cpp)
+target_link_libraries(feature-tap-rows-input-tests PRIVATE GTest::gtest_main qinf-graph-inputs ggml)
+target_compile_features(feature-tap-rows-input-tests PRIVATE cxx_std_17)
+gtest_discover_tests(feature-tap-rows-input-tests)
+
+add_executable(dflash2-drafter-tests unit/test_dflash2_drafter.cpp)
+target_link_libraries(dflash2-drafter-tests PRIVATE
+    GTest::gtest_main qinf-models qinf-engine qinf-loader ggml)
+target_compile_features(dflash2-drafter-tests PRIVATE cxx_std_17)
+gtest_discover_tests(dflash2-drafter-tests)
+
+# Qwen4 with the feature taps on: output unchanged (persistent decode, two
+# slots, verify_batch) and the ring rows. Self-skips without the GGUF.
+add_executable(qwen4-feature-taps-tests unit/test_qwen4_feature_taps.cpp)
+target_link_libraries(qwen4-feature-taps-tests PRIVATE
+    GTest::gtest_main qinf-models qinf-engine qinf-loader ggml)
+target_compile_definitions(qwen4-feature-taps-tests PRIVATE
+    QINF_MODELS_DIR="${PROJECT_SOURCE_DIR}/models"
+    QINF_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_compile_features(qwen4-feature-taps-tests PRIVATE cxx_std_17)
+gtest_discover_tests(qwen4-feature-taps-tests)
+
+# HybridDraft (--speculative dflash): copy first, drafter when copy is poor.
+add_executable(hybrid-draft-tests unit/test_hybrid_draft.cpp)
+target_link_libraries(hybrid-draft-tests PRIVATE GTest::gtest_main sampling)
+target_compile_features(hybrid-draft-tests PRIVATE cxx_std_17)
+gtest_discover_tests(hybrid-draft-tests)
+
+# --speculative dflash against copy alone, as the server runs them. Needs the GGUFs.
+add_executable(hybrid-gate
+    perf/hybrid_gate.cpp
+)
+target_link_libraries(hybrid-gate PRIVATE
+    qinf-models
+    qinf-loader
+    qinf-engine
+    qinf-orchestration
+    sampling
+    ggml
+)
+target_compile_features(hybrid-gate PRIVATE cxx_std_17)

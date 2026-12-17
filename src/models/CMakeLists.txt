@@ -16,6 +16,7 @@ add_library(qinf-models STATIC
     gemma4.cpp           # tokenizer/chat surface + G4.8 stub
     gemma_embedding2.cpp # encoder: EmbeddingGemma-2 (no cache, no decode)
     model_registry.cpp
+    dflash2_drafter.cpp  # DFlash2 drafter (never a target; not in the registry)
 )
 
 target_include_directories(qinf-models PUBLIC
