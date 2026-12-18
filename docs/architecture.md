@@ -1440,6 +1440,16 @@ changes the client. The decisions are pure (`server/fast_compaction.h`, test
   `<state_snapshot>` block. The slot may hold more turns after. At least 4 turns,
   1 of them the assistant's. No tolerance. A slot that answered an earlier cold
   request is not a candidate. Two slots with different kept text are a tie.
+- *The opening tag (2026-12-18).* The client accepts a summary only inside
+  `<state_snapshot>`; without it, it drops the whole reply and asks again. Some
+  replies write `<summary>` there instead, with or without the flag's empty think
+  block. So in every recognised compaction reply, also one served as sent, the
+  tokens of `<state_snapshot>` follow the first `</analysis>` whatever the sampler
+  picked (`SnapshotOpener`). It sits in `pick_token` (`http_server.cpp`), the one
+  place all of Qwen4's decode paths sample through, so drafts are verified against
+  it. Nothing changes where the model writes the tag itself; the log says which.
+  Reading, matching and the closing tag are untouched, and a reply without an
+  `</analysis>` is left alone.
 - *Served as sent, with the reason in the log:* no match, a tie, a busy slot, a
   slot with no room for the reply (8192 tokens, or `max_tokens` if less), or no
   saved state near enough the cut that reading from it is shorter than the request.

@@ -252,6 +252,7 @@ public:
         // like KV. Default each sampler to greedy; prepare_slot() rebuilds a
         // slot's sampler/grammar from its request when that request is assigned.
         slot_samplers_.resize(max_slots_);
+        slot_openers_.resize(max_slots_);
         for (auto& s : slot_samplers_)
             s = std::make_unique<qinf::GreedySampler>();
         slot_grammars_.resize(max_slots_);  // null unless a request sets a grammar
@@ -1038,8 +1039,36 @@ private:
         // tool_choice "none": the call opener can never be sampled.
         sampler->set_banned_tokens(req.banned_tokens);
 
+        slot_openers_[slot_id].reset();
+        if (req.compaction != qinf::compaction::Kind::None)
+            slot_openers_[slot_id] = std::make_unique<qinf::compaction::SnapshotOpener>(
+                [this](const std::string& text) { return tokenizer_->encode(text); },
+                [this](int32_t id) { return tokenizer_->decode({id}); });
+
         slot_samplers_[slot_id] = std::move(sampler);
         slot_grammars_[slot_id] = std::move(grammar);  // null clears any prior grammar
+    }
+
+    // A slot's next token: its sampler's, which a grammar then follows. In a
+    // compaction reply the snapshot's opening tag replaces what was sampled
+    // where it belongs (fast_compaction.h). Every decode path but the legacy
+    // speculative one (not Qwen4) comes through here, so a draft is verified
+    // against the token really used.
+    int32_t pick_token(int slot_id, std::vector<float>& logits, const std::vector<int32_t>& context) {
+        auto& sampler = *slot_samplers_[slot_id];
+        int32_t tok = sampler.sample(logits, context, vocab_);
+        if (auto& opener = slot_openers_[slot_id]) {
+            tok = opener->next(tok);
+            if (opener->opened()) {
+                std::cout << "[fast-compaction] slot=" << slot_id << " reply opens its <state_snapshot>"
+                          << (opener->changed() ? ": written by the server, the model wrote something else"
+                                                : " by itself")
+                          << std::endl;
+                opener.reset();
+            }
+        }
+        sampler.accept_token(tok);
+        return tok;
     }
 
     // Caller holds model_mutex_.
@@ -1091,8 +1120,7 @@ private:
         // stays byte-identical to greedy). accept_token advances the grammar
         // cursor (no-op when no grammar) so the next step and the accepting-state
         // stop check see this token.
-        const int tok = slot_samplers_[slot_id]->sample(last_token_logits, context, vocab_);
-        slot_samplers_[slot_id]->accept_token(tok);
+        const int tok = pick_token(slot_id, last_token_logits, context);
         return tok;
     }
 
@@ -1366,8 +1394,7 @@ private:
         const size_t vocab_size = md.vocab_size;
         std::vector<float> last_token_logits(logits.end() - vocab_size, logits.end());
         std::vector<int32_t> context(out_tokens);
-        const int tok = slot_samplers_[slot_id]->sample(last_token_logits, context, vocab_);
-        slot_samplers_[slot_id]->accept_token(tok);  // advance grammar (no-op if none)
+        const int tok = pick_token(slot_id, last_token_logits, context);  // advances a grammar too
         return tok;
     }
 
@@ -1422,9 +1449,7 @@ private:
             // output and is a separate, deliberate behavior change. The vocab is
             // passed so a slot grammar can mask logits (no-op otherwise);
             // accept_token then advances that grammar's cursor.
-            const int tok = slot_samplers_[slot_ids[i]]->sample(slot_logits, {}, vocab_);
-            slot_samplers_[slot_ids[i]]->accept_token(tok);
-            next_tokens.push_back(tok);
+            next_tokens.push_back(pick_token(slot_ids[i], slot_logits, {}));
 
             // Advance cache for each slot in the batch
             forward_pass_->advance_cache(1, slot_ids[i]);
@@ -1469,18 +1494,13 @@ private:
         if (slot >= from_drafter_.size()) from_drafter_.resize(slot + 1, false);
         from_drafter_[slot] = false;
         if (rows + 1 >= ctx) return false;   // no room for a draft
-        auto& sampler = slot_samplers_[slot_id];
         const bool stepped = spec_->copy_step(
             prompt_tokens, generated_tokens, std::min(forward_pass_->max_verify_tokens(), ctx - rows) - 1,
             [&](const std::vector<int32_t>& tokens) {
                 return forward_pass_->verify_tokens(tokens, slot, scheduler_);
             },
             [&](uint32_t keep) { forward_pass_->commit_verified(keep, slot, scheduler_); },
-            [&](std::vector<float>& row) {
-                const int32_t t = sampler->sample(row, {}, vocab_);   // as run_batched_decode
-                sampler->accept_token(t);
-                return t;
-            },
+            [&](std::vector<float>& row) { return pick_token(slot_id, row, {}); },   // as run_batched_decode
             emit, slot);
         if (stepped && hybrid_ && hybrid_->last_source(slot) == qinf::HybridDraft::Source::Drafter) {
             const auto d = spec_->last_draft(slot);
@@ -1512,16 +1532,13 @@ private:
             const uint32_t rows = forward_pass_->get_cache_pos(slot);
             if (slot < from_drafter_.size()) from_drafter_[slot] = false;
             if (rows >= ctx) return false;   // the batched step reports it
-            auto* sampler = slot_samplers_[s.slot_id].get();
             qinf::SpeculativeDecoder::BatchSlot b;
             b.slot      = slot;
             b.prompt    = &s.prompt_tokens;
             b.generated = &s.generated_tokens;
             b.max_draft = s.draft ? std::min(max_rows, ctx - rows) - 1 : 0;
-            b.sample    = [this, sampler](std::vector<float>& row) {
-                const int32_t t = sampler->sample(row, {}, vocab_);   // as run_batched_decode
-                sampler->accept_token(t);
-                return t;
+            b.sample    = [this, id = s.slot_id](std::vector<float>& row) {
+                return pick_token(id, row, {});   // as run_batched_decode
             };
             b.emit      = s.emit;
             batch.push_back(std::move(b));
@@ -1662,6 +1679,9 @@ private:
     // by prepare_slot(). Each slot's TemperatureSampler owns its own RNG, so a
     // seeded request is reproducible and concurrent slots never interleave draws.
     std::vector<std::unique_ptr<qinf::Sampler>> slot_samplers_;
+    // --fast-compaction: set while the slot's compaction reply has not opened
+    // its <state_snapshot>; null for every other request.
+    std::vector<std::unique_ptr<qinf::compaction::SnapshotOpener>> slot_openers_;
     // Per-slot grammars (index = slot_id; null unless the request set a GBNF
     // grammar). Owns the cursor the slot's sampler points at via set_grammar; its
     // accepting state drives the engine's grammar-completion stop. Text-only.

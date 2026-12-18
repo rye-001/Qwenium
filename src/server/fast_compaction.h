@@ -19,6 +19,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace qinf {
@@ -313,6 +314,62 @@ inline bool close_think(std::string& prompt) {
     prompt += "</think>";
     return true;
 }
+
+// Makes a compaction reply open its <state_snapshot>: the client accepts a
+// summary only inside that tag and otherwise asks for it all over again. Some
+// replies write <summary> in its place. Fed every token the slot's sampler
+// picks; right after the reply's first </analysis> it returns the opening's
+// tokens instead, whatever was sampled. Where the model writes them itself,
+// nothing changes. The reply is then sampled as before, its closing tag too.
+class SnapshotOpener {
+public:
+    using TokenText = std::function<std::string(int32_t)>;
+    using Encode = std::function<std::vector<int32_t>(const std::string&)>;
+
+    SnapshotOpener(const Encode& encode, TokenText text)
+        : spaced_(encode("\n\n<state_snapshot>")), bare_(encode("<state_snapshot>")), text_(std::move(text)) {}
+
+    // The token the reply continues with, given the one sampled for it.
+    int32_t next(int32_t sampled) {
+        if (done_) return sampled;
+        if (forced_ == nullptr) {
+            tail_ += text_(sampled);
+            const size_t at = tail_.find(kAnalysisEnd);
+            if (at == std::string::npos) {
+                if (tail_.size() >= kAnalysisEnd.size()) tail_.erase(0, tail_.size() - kAnalysisEnd.size() + 1);
+                return sampled;
+            }
+            // A token may end the tag and go on: with blanks, or with other
+            // text, and then the reply is left as it is.
+            const std::string_view rest = std::string_view(tail_).substr(at + kAnalysisEnd.size());
+            if (!detail::strip(rest).empty()) done_ = true;
+            else forced_ = rest.empty() ? &spaced_ : &bare_;
+            return sampled;
+        }
+        const int32_t out = (*forced_)[at_++];
+        changed_ = changed_ || out != sampled;
+        done_ = at_ == forced_->size();
+        return out;
+    }
+
+    // True once the opening is written, and whether the model would have
+    // written something else.
+    bool opened() const { return done_ && forced_ != nullptr; }
+    bool changed() const { return changed_; }
+
+private:
+    static constexpr std::string_view kAnalysisEnd = "</analysis>";
+    std::vector<int32_t> spaced_, bare_;
+    TokenText text_;
+    std::string tail_;
+    const std::vector<int32_t>* forced_ = nullptr;
+    size_t at_ = 0;
+    bool changed_ = false, done_ = false;
+
+public:
+    SnapshotOpener(const SnapshotOpener&) = delete;   // forced_ points into it
+    SnapshotOpener& operator=(const SnapshotOpener&) = delete;
+};
 
 }  // namespace compaction
 }  // namespace qinf

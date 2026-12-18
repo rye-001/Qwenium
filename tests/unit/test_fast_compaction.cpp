@@ -280,3 +280,83 @@ TEST(FastCompactionTail, CloseThinkOnlyWhereOneWasOpened) {
     EXPECT_FALSE(close_think(p));
     EXPECT_EQ(p, "x<|im_start|>assistant\n<think></think>");
 }
+
+// ── the reply's opening tag ──────────────────────────────────────────────────
+
+namespace {
+
+// A vocabulary of text pieces; the reply's opening is cut as the model cuts it.
+struct Pieces {
+    std::vector<std::string> text;
+    int32_t id(const std::string& t) {
+        for (size_t i = 0; i < text.size(); ++i)
+            if (text[i] == t) return static_cast<int32_t>(i);
+        text.push_back(t);
+        return static_cast<int32_t>(text.size() - 1);
+    }
+    SnapshotOpener opener() {
+        return SnapshotOpener(
+            [this](const std::string& s) {
+                std::vector<int32_t> out;
+                if (s.substr(0, 2) == "\n\n") out.push_back(id("\n\n"));
+                for (const char* t : {"<", "state", "_snapshot", ">"}) out.push_back(id(t));
+                return out;
+            },
+            [this](int32_t i) { return text[i]; });
+    }
+    // Samples `sampled` one after another; returns the text really written.
+    std::string run(SnapshotOpener& o, const std::vector<std::string>& sampled) {
+        std::string out;
+        for (const auto& t : sampled) out += text[o.next(id(t))];
+        return out;
+    }
+};
+
+}  // namespace
+
+TEST(FastCompactionOpener, ReplacesAnotherTagAfterTheAnalysis) {
+    Pieces v;
+    auto o = v.opener();
+    EXPECT_EQ(v.run(o, {"<", "analysis", ">", "a", "</", "analysis", ">"}), "<analysis>a</analysis>");
+    EXPECT_FALSE(o.opened());
+    EXPECT_EQ(v.run(o, {"\n\n", "<", "summary", ">", "\n"}), "\n\n<state_snapshot>");
+    EXPECT_TRUE(o.opened());
+    EXPECT_TRUE(o.changed());
+    EXPECT_EQ(v.run(o, {"x", "</", "analysis", ">", "y"}), "x</analysis>y") << "once per reply";
+}
+
+TEST(FastCompactionOpener, ChangesNothingWhenTheModelWritesIt) {
+    Pieces v;
+    auto o = v.opener();
+    const std::vector<std::string> reply = {"a", "</", "analysis", ">", "\n\n", "<", "state", "_snapshot", ">", "\n", "b"};
+    std::string all;
+    for (const auto& t : reply) all += t;
+    EXPECT_EQ(v.run(o, reply), all);
+    EXPECT_TRUE(o.opened());
+    EXPECT_FALSE(o.changed());
+}
+
+TEST(FastCompactionOpener, TheTagMayEndInsideAToken) {
+    Pieces v;
+    auto blank = v.opener();
+    EXPECT_EQ(v.run(blank, {".</", "analysis", ">\n\n", "<", "summary", ">", "\n"}), ".</analysis>\n\n<state_snapshot>");
+    auto text = v.opener();
+    EXPECT_EQ(v.run(text, {"</analysis", "><", "state", "_snapshot", ">"}), "</analysis><state_snapshot>") << "left alone";
+    EXPECT_FALSE(text.opened());
+}
+
+TEST(FastCompactionOpener, AReplyThatWouldEndAfterItsAnalysisGoesOn) {
+    Pieces v;
+    auto o = v.opener();
+    EXPECT_EQ(v.run(o, {"</", "analysis", ">", "<|im_end|>", "q", "q", "q", "q"}), "</analysis>\n\n<state_snapshot>");
+}
+
+TEST(FastCompactionOpener, WithoutAnAnalysisTheReplyIsLeftAlone) {
+    Pieces v;
+    auto o = v.opener();
+    const std::vector<std::string> reply = {"<", "analysis", ">", "long ", "text ", "</", "summary", ">", "end"};
+    std::string all;
+    for (const auto& t : reply) all += t;
+    EXPECT_EQ(v.run(o, reply), all);
+    EXPECT_FALSE(o.opened());
+}
