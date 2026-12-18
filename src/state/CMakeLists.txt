@@ -4,6 +4,7 @@ add_library(qinf-state STATIC
     kv_cache_simple.cpp
     recurrent_state.cpp
     deltanet_state.cpp
+    feature_ring.cpp
     token_sequence_section.cpp
 )
 

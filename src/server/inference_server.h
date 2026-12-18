@@ -22,6 +22,7 @@
 #include <ctime>
 #include <cstdio>
 
+#include "fast_compaction.h"
 #include "slot_checkpoints.h"
 #include "engine/backend_latch.h"
 #include "session/conv_store.h"
@@ -237,7 +238,18 @@ struct InferenceRequest {
         uint32_t drafted_steps = 0, undrafted_steps = 0;
         uint32_t tokens_drafted = 0, tokens_accepted = 0;
         uint32_t multi_slot_passes = 0;   // passes shared with another slot
+        // The part of the three counts above that came from a drafter model
+        // (--speculative dflash).
+        uint32_t drafter_steps = 0, drafter_drafted = 0, drafter_accepted = 0;
     } trace;
+
+    // --fast-compaction: set by the chat route for a client's compaction request
+    // (fast_compaction.h). Shared: the route has already closed the prompt's
+    // think block. Cold: the scheduler looks for the slot that holds its
+    // history; `compaction_user_parts` are the content arrays of its user
+    // messages, which the rendered prompt no longer shows.
+    qinf::compaction::Kind compaction = qinf::compaction::Kind::None;
+    std::vector<std::vector<std::string>> compaction_user_parts;
 };
 
 // =============================================================================
@@ -368,6 +380,9 @@ struct Slot {
     // accumulates exactly what this request emitted.
     size_t prompt_n = 0;
     std::vector<int32_t> generated_ids;
+    // A fast compaction answers from a conversation the client is about to
+    // rewrite: the slot's keep score and release time stay what they were.
+    std::optional<std::pair<uint64_t, std::chrono::steady_clock::time_point>> prior_age;
 
     void reset() {
         request.reset();
@@ -381,6 +396,7 @@ struct Slot {
         last_token_pending = false;
         prompt_n = 0;
         generated_ids.clear();
+        prior_age.reset();
     }
 };
 
@@ -520,6 +536,8 @@ public:
         // offline (which prefixes repeat, where edits land, what a checkpoint
         // or an SSD cache would have saved) without storing the client's work.
         std::string request_trace_path;
+        // --speculative dflash: the trace line carries the drafter's counts.
+        bool trace_drafter = false;
 
         // Conversation store (--conv-store, set_conv_store): a node is saved
         // about every conv_store_step prefilled tokens, and a chain from disk
@@ -787,7 +805,7 @@ public:
         copy_batch_max_slots_ = max_slots;
     }
     // For --request-trace: what the last copy-speculation pass did for a slot.
-    struct DraftCount { uint32_t drafted = 0, accepted = 0; };
+    struct DraftCount { uint32_t drafted = 0, accepted = 0; bool drafter = false; };
     using DraftCountFunc = std::function<DraftCount(int slot_id)>;
     void set_draft_count(DraftCountFunc fn) { draft_count_ = std::move(fn); }
     void set_speculative_eligible(SpeculativeEligibleFunc fn) { speculative_eligible_ = std::move(fn); }
@@ -830,6 +848,16 @@ public:
         fork_kv_only_ = kv_only;
     }
     void set_is_stop_token(IsStopTokenFunc fn) { is_stop_token_ = std::move(fn); }
+    // --fast-compaction: what the slot search of a cold compaction request needs.
+    // `text` decodes a run of token ids, special tokens kept; `turn_start` is the
+    // id of <|im_start|>. Unset: cold requests are served as any other.
+    using TurnTextFunc = std::function<std::string(const int32_t*, size_t)>;
+    void set_turn_text(TurnTextFunc text, int32_t turn_start) {
+        turn_text_ = std::move(text);
+        turn_start_ = turn_start;
+    }
+    // Room a matched slot must have left for the summary (or max_tokens, if less).
+    static constexpr size_t kCompactionReplyReserve = 8192;
 
     // Result of warm slot selection: the chosen slot and how many of its
     // retained tokens are reused (lcp). lcp > 0 ⇒ warm hit (append the suffix);
@@ -1178,6 +1206,9 @@ public:
         long long queue_ms = 0, prefill_ms = 0, decode_ms = 0, total_ms = 0;
         uint32_t drafted_steps = 0, undrafted_steps = 0;
         uint32_t tokens_drafted = 0, tokens_accepted = 0, multi_slot_passes = 0;
+        // Written only when `drafter` (--speculative dflash is on).
+        bool drafter = false;
+        uint32_t drafter_steps = 0, drafter_drafted = 0, drafter_accepted = 0;
         bool grammar = false;
         // The sampling the request really used (after GGUF defaults).
         float temperature = 0.0f, top_p = 0.95f, min_p = 0.0f;
@@ -1222,6 +1253,10 @@ public:
             ",\"tokens_drafted\":" + std::to_string(t.tokens_drafted) +
             ",\"tokens_accepted\":" + std::to_string(t.tokens_accepted) +
             ",\"multi_slot_passes\":" + std::to_string(t.multi_slot_passes) +
+            (t.drafter ? ",\"drafter_steps\":" + std::to_string(t.drafter_steps) +
+                         ",\"drafter_drafted\":" + std::to_string(t.drafter_drafted) +
+                         ",\"drafter_accepted\":" + std::to_string(t.drafter_accepted)
+                       : std::string()) +
             ",\"grammar\":" + (t.grammar ? "true" : "false") +
             ",\"temperature\":" + trace_float(t.temperature) +
             ",\"top_k\":" + std::to_string(t.top_k) +
@@ -1568,6 +1603,99 @@ private:
         return -1;
     }
 
+    // See Slot::prior_age.
+    void keep_prior_age(int slot_id) {
+        const auto& age = slots_[slot_id].prior_age;
+        if (!age) return;
+        slot_keep_score_[slot_id] = age->first;
+        slot_released_at_[slot_id] = age->second;
+    }
+
+    // ── Fast compaction (--fast-compaction, fast_compaction.h) ───────────────
+    // A cold compaction request shares no prefix with anything, though a slot
+    // holds its conversation. When an idle one does, `tokens` (the request as
+    // sent) becomes that slot's stream up to the request's last history turn
+    // plus one instruction turn, and the request goes on as a warm hit: rewind
+    // the slot to `lcp`, prefill the rest. False = served as any other request;
+    // the reason is logged. Logs carry counts and slot numbers, never text.
+    bool use_conversation_slot(const InferenceRequest& req, std::vector<int32_t>& tokens,
+                               int& slot_id, size_t& lcp, bool& rewind) {
+        if (!turn_text_ || !raw_tokenize_ || !get_cache_pos_) return false;
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto ms = [&t0] {
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        };
+        compaction::Request ask;
+        compaction::split_turns(tokens, turn_start_, turn_text_, ask.turns);
+        ask.user_parts = req.compaction_user_parts;
+        std::vector<compaction::Slot> held;
+        std::vector<size_t> held_at(slots_.size(), 0);
+        size_t read = 0;
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            const bool busy = slots_[i].busy();
+            const std::vector<int32_t>& stream = busy ? slots_[i].context_tokens : slot_resident_tokens_[i];
+            if (stream.empty() || !slot_conversation_[i].empty()) continue;
+            compaction::Slot s;
+            s.id = static_cast<int>(i);
+            s.busy = busy;
+            s.n_tokens = stream.size();
+            compaction::split_turns(stream, turn_start_, turn_text_, s.turns, &s.turn_begin);
+            read += stream.size();
+            held_at[i] = held.size();
+            held.push_back(std::move(s));
+        }
+        compaction::Limits lim;
+        lim.capacity = config_.max_context > 0 ? static_cast<size_t>(config_.max_context - 1) : SIZE_MAX / 2;
+        lim.tail_tokens = raw_tokenize_(compaction::instruction_tail(ask, "<|im_end|>\n")).size() + 2;
+        lim.reserve = std::min(static_cast<size_t>(std::max(req.max_tokens, 1)), kCompactionReplyReserve);
+        const compaction::Match found = compaction::match(ask, held, lim);
+        const auto today = [&](const std::string& why) {
+            std::cout << "[fast-compaction] cold request of " << tokens.size() << " tokens served as sent: "
+                      << why << " (" << held.size() << " slot(s), " << read << " tokens read in "
+                      << ms() << " ms)" << std::endl;
+            return false;
+        };
+        if (found.cuts.empty()) return today(found.reason);
+
+        // Of equivalent slots, the one with a saved state nearest its cut.
+        const slot_ckpt::Policy pol = checkpoint_policy();
+        compaction::Cut best;
+        size_t at = 0;
+        for (const compaction::Cut& c : found.cuts) {
+            const size_t n = slot_resident_tokens_[c.slot].size();
+            const size_t p = c.tokens >= n ? n
+                : slot_ckpt::deepest_at_or_below(slot_ckpt::restorable_positions(slot_ckpts_[c.slot], pol), c.tokens);
+            if (p > at) { at = p; best = c; }
+        }
+        if (at == 0)
+            return today("slot " + std::to_string(found.cuts[0].slot) + " holds the conversation but no saved state at or below " +
+                         std::to_string(found.cuts[0].tokens) + " tokens");
+        const std::vector<int32_t>& res = slot_resident_tokens_[best.slot];
+        const std::vector<int32_t> tail = raw_tokenize_(
+            compaction::instruction_tail(ask, held[held_at[best.slot]].turns[best.turns - 1]));
+        std::vector<int32_t> next(res.begin(), res.begin() + static_cast<long>(best.tokens));
+        next.insert(next.end(), tail.begin(), tail.end());
+        const size_t reread = next.size() - at;
+        const size_t back = best.tokens - std::min(at, best.tokens);
+        std::string from = "its end";
+        if (at != res.size())
+            for (const slot_ckpt::Entry& e : slot_ckpts_[best.slot])
+                if (e.pos == at) from = std::string("its ") + slot_ckpt::role_name(e.roles) + " checkpoint";
+        if (reread >= tokens.size())
+            return today("slot " + std::to_string(best.slot) + " holds the conversation but its nearest saved state is " +
+                         std::to_string(back) + " tokens before the cut: " + std::to_string(reread) + " to read");
+        std::cout << "[fast-compaction] cold request of " << tokens.size() << " tokens answered from slot="
+                  << best.slot << ": keeps " << best.tokens << " of its " << res.size() << " tokens, appends "
+                  << tail.size() << "; resumes at " << from << ", " << at << " (" << back
+                  << " tokens before the cut), reads " << reread << " (" << held.size() << " slot(s), "
+                  << read << " tokens read in " << ms() << " ms)" << std::endl;
+        slot_id = best.slot;
+        lcp = at;
+        rewind = at != res.size();
+        tokens = std::move(next);
+        return true;
+    }
+
     // A plain text request eligible for warm chat-prefix reuse: the cache is on,
     // it carries no image (image KV splices placeholder ids — not token-prefix
     // reusable), and it is not routed to the disk system-prefix cache. The same
@@ -1589,6 +1717,7 @@ private:
         // rebuild cost, the tokens it holds (see cold_slot_pick).
         slot_keep_score_[slot_id] = eviction_clock_ + slot.context_tokens.size();
         slot_released_at_[slot_id] = std::chrono::steady_clock::now();
+        keep_prior_age(slot_id);
         // Conversational slot (--conversational): snapshot the turn into the
         // conversation log + closer and KEEP the KV live + bound (warm for the
         // next turn) instead of the transparent retain/clear below.
@@ -2424,6 +2553,7 @@ private:
         if (conv_store_) conv_save(slot_id, slot_resident_tokens_[slot_id], have, /*request_end=*/true);
         slot_keep_score_[slot_id] = eviction_clock_ + have;   // as release_slot_kv
         slot_released_at_[slot_id] = std::chrono::steady_clock::now();
+        keep_prior_age(slot_id);
         std::cout << "[chat-cache] KEPT slot=" << slot_id << ": " << have << " of "
                   << slot.context_tokens.size() << " prompt tokens after a "
                   << slot.request->finish_reason << " prefill" << std::endl;
@@ -2571,9 +2701,17 @@ private:
         size_t miss_match_checkpoint = 0;   // that slot's prompt end (0 = none)
         ForkPick fork;                      // src >= 0: a cold miss served by copying instead
         int slot_id;
-        if (warm_text) {
+        if (warm_text)
             warm_tokens = (req->skip_template && raw_tokenize_)
                 ? raw_tokenize_(req->prompt) : tokenize_(req->prompt);
+        const size_t sent_tokens = warm_tokens.size();   // the request as the client sent it
+        // --fast-compaction: warm_tokens, the slot and the cut come from the slot
+        // that holds the request's history.
+        const bool compacted = warm_text && req->compaction == compaction::Kind::Cold &&
+                               use_conversation_slot(*req, warm_tokens, slot_id, warm_lcp, warm_rewind);
+        if (compacted) {
+            // chosen above
+        } else if (warm_text) {
             std::vector<std::vector<size_t>> ckpt_sets(slots_.size());
             std::vector<size_t> prompt_ends(slots_.size(), 0);
             const slot_ckpt::Policy ckpt_policy = checkpoint_policy();
@@ -2612,7 +2750,7 @@ private:
         // slots in memory offer replaces the warm hit, the rewind or the fork.
         std::vector<session::ConvStore::Node> chain;
         const size_t offered = fork.src >= 0 ? fork.at : warm_lcp;
-        if (warm_text && conv_store_ && get_cache_pos_ && checkpointed_prefill_ &&
+        if (warm_text && !compacted && conv_store_ && get_cache_pos_ && checkpointed_prefill_ &&
             !(config_.max_context > 0 && static_cast<int>(warm_tokens.size()) >= config_.max_context)) {
             chain = conv_store_->lookup(warm_tokens);
             if (!chain.empty() && chain.back().key.end < offered + config_.conv_store_min_gain) {
@@ -2625,6 +2763,9 @@ private:
 
         req->started_at = std::chrono::steady_clock::now();
         req->started_awake = config_.awake_clock();
+        slots_[slot_id].prior_age.reset();
+        if (compacted)
+            slots_[slot_id].prior_age.emplace(slot_keep_score_[slot_id], slot_released_at_[slot_id]);
 
         // Configure this slot's sampler + grammar from the request BEFORE prefill
         // samples the first token, so the whole generation — first token included
@@ -2895,6 +3036,13 @@ private:
             }
         }
 
+        if (compacted) {
+            req->trace.route = "compaction-warm";
+            req->prompt_tokens = static_cast<int>(sent_tokens);
+        } else if (req->compaction == compaction::Kind::Shared) {
+            req->trace.route = "compaction-shared";
+            req->prompt_tokens--;   // the route appended </think>
+        }
         charge(*req, req->started_awake);   // placement, and a monolithic prefill
         if (deferred) {
             park_prefilling(slot_id, std::move(req), std::move(tokens),
@@ -3068,6 +3216,10 @@ private:
         t.tokens_drafted = req->trace.tokens_drafted;
         t.tokens_accepted = req->trace.tokens_accepted;
         t.multi_slot_passes = req->trace.multi_slot_passes;
+        t.drafter = config_.trace_drafter;
+        t.drafter_steps = req->trace.drafter_steps;
+        t.drafter_drafted = req->trace.drafter_drafted;
+        t.drafter_accepted = req->trace.drafter_accepted;
         t.grammar = !req->grammar.empty();
         t.temperature = req->temperature;
         t.top_k = req->top_k;
@@ -3290,6 +3442,11 @@ private:
         else t.undrafted_steps++;
         t.tokens_drafted += c.drafted;
         t.tokens_accepted += c.accepted;
+        if (c.drafter) {
+            t.drafter_steps++;
+            t.drafter_drafted += c.drafted;
+            t.drafter_accepted += c.accepted;
+        }
         if (shared) t.multi_slot_passes++;
     }
 
@@ -3548,6 +3705,8 @@ private:
     mutable std::mutex failure_mutex_;
     std::string loop_error_;   // why run() died; empty otherwise
     std::shared_ptr<InferenceRequest> assigning_;   // see assign_to_slot
+    TurnTextFunc turn_text_;                        // --fast-compaction
+    int32_t turn_start_ = -1;
     ServerStats stats_;
 
     // Callbacks

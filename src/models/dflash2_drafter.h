@@ -1,0 +1,137 @@
+#pragma once
+// dflash2_drafter.h — the DFlash2 drafter (GGUF arch "dflash"): guesses the next
+// tokens of a target from the target's own hidden features.
+//
+// Responsibility: load the drafter GGUF and refuse one that does not fit the
+//   target; keep its K/V of the committed positions; per call run one pass over
+//   [pending token, MASK × 7] and walk the low-rank selector: up to 7 tokens,
+//   each with the probability the selector gives it. Never a target, so not in
+//   the model registry. Guesses only: the caller verifies them.
+// Why its own file: not a ForwardPassBase recipe (no logits of its own to
+//   sample, no KV the engine manages); the block convolution and the selector
+//   are used by nothing else. FFN and attention come from src/layers/.
+// State owned: the weights buffer, one scheduler, and per slot a K/V ring
+//   addressed like FeatureRing (position % rows), plus 8 rows for the block
+//   itself so the block never evicts context.
+// Reference: llama.cpp src/models/dflash.cpp, dflash2.cpp, common/speculative.cpp.
+// Unit test: tests/unit/test_dflash2_drafter.cpp
+
+#include "i_feature_taps.h"
+#include "../engine/model.h"
+
+#include "ggml.h"
+#include "ggml-backend.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+// What the drafter must fit.
+struct DraftTargetShape {
+    uint32_t n_embd = 0;
+    uint32_t vocab = 0;
+    uint32_t n_layers = 0;
+};
+
+struct Dflash2Config {
+    uint32_t n_layers = 0, n_embd = 0, n_ff = 0, n_head = 0, n_head_kv = 0, head_dim = 0;
+    uint32_t block = 0, window = 0, kernel = 0, group = 0, rank = 0, top_k = 0;
+    uint32_t ctx_train = 0;
+    float    freq_base = 0.0f, eps = 0.0f;
+    int32_t  mask_token = -1;
+    FeatureTapKind tap = FeatureTapKind::AttnInput;
+    std::vector<uint32_t> target_layers;
+};
+
+// The config of `meta`, checked against `target`: architecture, selector, tap,
+// widths, layers and every tensor's presence and shape. Throws naming the
+// parameter, the expected and the actual value.
+Dflash2Config check_dflash2(const ModelMetadata& meta, const DraftTargetShape& target);
+
+// check_dflash2 on the file at `path`, against a target whose metadata (not
+// its weights) is loaded: a wrong file fails before the long load. The message
+// names the file.
+Dflash2Config probe_dflash2(const std::string& path, const ModelMetadata& target);
+
+struct DraftGuess {
+    std::vector<int32_t> tokens;
+    std::vector<float>   probs;   // the selector's probability of each, given the ones before
+};
+
+// The selector's best path. `cand` holds n_pos × top_k token ids, `scores`
+// n_pos × top_k (predecessor) × top_k (candidate), candidate fastest. At the
+// first position every predecessor row is the same (its predecessor is the
+// pending token, not a candidate).
+DraftGuess walk_selector(const std::vector<int32_t>& cand, const std::vector<float>& scores,
+                         uint32_t top_k, uint32_t n_pos);
+
+class Dflash2Drafter {
+public:
+    // `target` must be loaded; its token embedding and output head are used and
+    // must outlive this.
+    Dflash2Drafter(const std::string& path, const Model& target, uint32_t n_slots);
+    ~Dflash2Drafter();
+    Dflash2Drafter(const Dflash2Drafter&) = delete;
+    Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
+
+    const Dflash2Config& config() const { return cfg_; }
+    // Rows the target's feature ring needs: the window plus slack for rewinds.
+    uint32_t ring_rows() const { return cfg_.window + 256; }
+
+    // Guesses for the tokens after `pending`, which sits at position `pos`, from
+    // the rows of `features` below pos. Projects the rows not yet projected.
+    DraftGuess draft(uint32_t slot, int32_t pending, uint32_t pos, FeatureRing& features);
+
+    // Allocate the compute buffer for the largest passes now, so startup either
+    // has the memory or fails, and compute_bytes() is final. Call before the
+    // first request: it overwrites slot 0's K/V and feature rows.
+    void reserve(FeatureRing& features);
+
+    // What the last draft() did: rows projected, and seconds in each pass.
+    struct Timing { uint32_t rows = 0; double project_s = 0.0, block_s = 0.0; };
+    Timing last_timing() const { return timing_; }
+
+    size_t weight_bytes() const;
+    size_t kv_bytes() const;
+    size_t compute_bytes() const;
+
+private:
+    struct Layer {
+        ggml_tensor *attn_norm, *q, *k, *v, *out, *q_norm, *k_norm;
+        ggml_tensor *attn_conv_base, *attn_conv_proj, *ffn_conv_base, *ffn_conv_proj;
+        ggml_tensor *ffn_norm, *gate, *up, *down;
+    };
+
+    // Rows per projection pass: a long prompt's window is projected in pieces,
+    // which keeps the compute buffer small at no cost to a decode step.
+    static constexpr uint32_t kProjectRows = 256;
+
+    void load(const std::string& path, const Model& target);
+    void project(uint32_t slot, uint32_t first, uint32_t end, const FeatureRing& features);
+    ggml_tensor* convolve(ggml_context* ctx, ggml_tensor* x, ggml_tensor* dynamic, ggml_tensor* base,
+                          uint32_t side) const;
+
+    Dflash2Config cfg_;
+    const Model*  target_ = nullptr;
+    uint32_t      n_slots_ = 0, ring_rows_ = 0, kv_rows_ = 0;
+
+    ggml_context*         weights_ctx_ = nullptr;
+    ggml_backend_buffer_t weights_buf_ = nullptr;
+    ggml_tensor *fc_ = nullptr, *enc_norm_ = nullptr, *out_norm_ = nullptr;
+    ggml_tensor *sel_hidden_ = nullptr, *sel_prev_ = nullptr, *sel_next_ = nullptr;
+    std::vector<Layer> layers_;
+
+    ggml_context*         kv_ctx_ = nullptr;
+    ggml_backend_buffer_t kv_buf_ = nullptr;
+    std::vector<ggml_tensor*> kv_k_, kv_v_;   // [head_dim·n_head_kv, kv_rows·n_slots] F16
+
+    // Lowest position whose K/V this drafter holds, per slot. A rewind can move
+    // the window back over rows the first projection skipped.
+    std::vector<uint32_t> kv_lo_;
+
+    ggml_backend_sched_t sched_ = nullptr;
+    std::vector<uint8_t> graph_mem_;
+    Timing timing_;
+};

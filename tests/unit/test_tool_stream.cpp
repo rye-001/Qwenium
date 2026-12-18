@@ -178,6 +178,33 @@ TEST(ToolStream, AnUnclosedReasoningBlockStreamsAsReasoning) {
     EXPECT_EQ(got.content, "");
 }
 
+// --fast-compaction closes a shared request's think block in the prompt and
+// sets the chat to "off" for the parse (mark_compaction, http_server.cpp): the
+// reply is content from its first byte, and a call in it still arrives whole.
+TEST(ToolStream, AReplyAfterAClosedThinkBlockIsContentAndCalls) {
+    const auto* f = qinf::tools::lookup_tool_format("50383841da44f207");   // Qwen4
+    ASSERT_NE(f, nullptr);
+    ToolChat chat = chat_of(cases()["cases"][0]);
+    chat.enable_thinking = false;
+    chat.reasoning_effort = "off";
+    chat.allow_undeclared_calls = true;
+    const std::string reply = "<analysis>a</analysis>\n\n<tool_call>\n<function=read_file>\n"
+                              "<parameter=path>\n/tmp/x\n</parameter>\n</function>\n</tool_call>";
+    ToolStream ts(*f, chat);
+    std::string content, reasoning;
+    for (size_t i = 0; i < reply.size(); i += 3) {
+        const StreamDelta d = ts.feed(reply.substr(i, 3));
+        content += d.content;
+        reasoning += d.reasoning;
+    }
+    StreamDelta rest;
+    const ParsedReply got = ts.finish(reply, rest);
+    EXPECT_EQ(content + rest.content, "<analysis>a</analysis>");
+    EXPECT_EQ(reasoning + rest.reasoning, "");
+    ASSERT_EQ(got.calls.size(), 1u);
+    EXPECT_EQ(got.calls[0].name, "read_file");
+}
+
 TEST(ToolStream, Utf8IncompleteTail) {
     using qinf::server::utf8_incomplete_tail;
     const std::string rain = "\xF0\x9F\x8C\xA7";   // U+1F327, 4 bytes

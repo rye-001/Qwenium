@@ -1,0 +1,104 @@
+// DFlash2 drafter without a model: the selector walk and the file refusals.
+#include <gtest/gtest.h>
+
+#include "models/dflash2_drafter.h"
+
+#include <cmath>
+#include <functional>
+#include <stdexcept>
+#include <string>
+
+TEST(WalkSelector, FollowsThePredecessorItChose) {
+    // 2 candidates, 2 positions. Position 0 picks candidate 1, so position 1
+    // reads the row of predecessor 1, whose best is candidate 0.
+    const std::vector<int32_t> cand{10, 11, 20, 21};
+    const std::vector<float> scores{
+        0.0f, 2.0f, 0.0f, 2.0f,     // position 0: every predecessor row the same
+        0.0f, 9.0f, 3.0f, 0.0f};    // position 1: rows for predecessor 0 and 1
+    const DraftGuess g = walk_selector(cand, scores, 2, 2);
+    EXPECT_EQ(g.tokens, (std::vector<int32_t>{11, 20}));
+    EXPECT_NEAR(g.probs[0], 1.0f / (1.0f + std::exp(-2.0f)), 1e-6f);
+    EXPECT_NEAR(g.probs[1], 1.0f / (1.0f + std::exp(-3.0f)), 1e-6f);
+}
+
+TEST(WalkSelector, WrongSizesAreRefused) {
+    EXPECT_THROW(walk_selector({1, 2}, {0.0f}, 2, 1), std::runtime_error);
+}
+
+// ── Refusals ────────────────────────────────────────────────────────────────
+
+static ModelMetadata good_drafter() {
+    ModelMetadata m;
+    m.architecture = "dflash";
+    auto u = [&](const std::string& k, uint32_t v) { m.raw_kv.set("dflash." + k, v); };
+    u("block_count", 1); u("embedding_length", 32); u("feed_forward_length", 48);
+    u("attention.head_count", 2); u("attention.head_count_kv", 1); u("attention.key_length", 16);
+    u("attention.value_length", 16); u("rope.dimension_count", 16); u("block_size", 8);
+    u("attention.sliding_window", 64); u("conv_kernel_size", 2); u("conv_group_size", 16);
+    u("selector_rank", 4); u("selector_top_k", 4); u("context_length", 1024);
+    m.raw_kv.set("dflash.rope.freq_base", 10000.0f);
+    m.raw_kv.set("dflash.attention.layer_norm_rms_epsilon", 1e-6f);
+    m.raw_kv.set("dflash.attention.causal", true);
+    m.raw_kv.set("dflash.target_layers", std::vector<uint32_t>{1, 2});
+    m.raw_kv.set("dflash.target_feature_tap", std::string("attn_input"));
+    m.raw_kv.set("tokenizer.ggml.mask_token_id", uint32_t{99});
+    auto t = [&](const std::string& n, std::vector<uint64_t> shape) {
+        TensorMetadata tm;
+        tm.name = n;
+        tm.shape = std::move(shape);
+        m.tensor_inventory[n] = tm;
+    };
+    t("fc.weight", {64, 32}); t("enc.output_norm.weight", {32}); t("output_norm.weight", {32});
+    t("selector_hidden.weight", {32, 4}); t("selector_predecessor.weight", {4, 100});
+    t("selector_successor.weight", {4, 100});
+    const std::string b = "blk.0.";
+    t(b + "attn_norm.weight", {32}); t(b + "attn_q.weight", {32, 32}); t(b + "attn_k.weight", {32, 16});
+    t(b + "attn_v.weight", {32, 16}); t(b + "attn_output.weight", {32, 32});
+    t(b + "attn_q_norm.weight", {16}); t(b + "attn_k_norm.weight", {16});
+    t(b + "attn_conv_base", {32, 2, 2}); t(b + "attn_conv_proj.weight", {32, 8});
+    t(b + "ffn_conv_base", {32, 2, 2}); t(b + "ffn_conv_proj.weight", {32, 8});
+    t(b + "ffn_norm.weight", {32}); t(b + "ffn_gate.weight", {32, 48}); t(b + "ffn_up.weight", {32, 48});
+    t(b + "ffn_down.weight", {48, 32});
+    return m;
+}
+
+static const DraftTargetShape kTarget{32, 100, 4};
+
+static std::string refusal(const std::function<void(ModelMetadata&)>& break_it,
+                           DraftTargetShape target = kTarget) {
+    ModelMetadata m = good_drafter();
+    break_it(m);
+    try {
+        check_dflash2(m, target);
+    } catch (const std::runtime_error& e) {
+        return e.what();
+    }
+    return "";
+}
+
+TEST(CheckDflash2, AcceptsAFittingDrafter) {
+    const Dflash2Config c = check_dflash2(good_drafter(), kTarget);
+    EXPECT_EQ(c.target_layers, (std::vector<uint32_t>{1, 2}));
+    EXPECT_EQ(c.mask_token, 99);
+}
+
+TEST(CheckDflash2, RefusesByNameExpectedAndActual) {
+    auto has = [](const std::string& msg, const std::string& part) { return msg.find(part) != std::string::npos; };
+    std::string m;
+    m = refusal([](ModelMetadata& x) { x.architecture = "llama"; });
+    EXPECT_TRUE(has(m, "architecture") && has(m, "'dflash'") && has(m, "'llama'")) << m;
+    m = refusal([](ModelMetadata& x) { x.tensor_inventory.erase("selector_hidden.weight"); });
+    EXPECT_TRUE(has(m, "selector") && has(m, "absent")) << m;
+    m = refusal([](ModelMetadata& x) { x.raw_kv.set("dflash.target_feature_tap", std::string("layer_input")); });
+    EXPECT_TRUE(has(m, "target_feature_tap") && has(m, "attn_input") && has(m, "layer_input")) << m;
+    m = refusal([](ModelMetadata&) {}, DraftTargetShape{64, 100, 4});
+    EXPECT_TRUE(has(m, "hidden size") && has(m, "64") && has(m, "32")) << m;
+    m = refusal([](ModelMetadata&) {}, DraftTargetShape{32, 200, 4});
+    EXPECT_TRUE(has(m, "selector_predecessor") && has(m, "200") && has(m, "100")) << m;
+    m = refusal([](ModelMetadata&) {}, DraftTargetShape{32, 100, 2});
+    EXPECT_TRUE(has(m, "target_layers") && has(m, "< 2")) << m;
+    m = refusal([](ModelMetadata& x) { x.tensor_inventory.erase("blk.0.ffn_up.weight"); });
+    EXPECT_TRUE(has(m, "blk.0.ffn_up.weight") && has(m, "absent")) << m;
+    m = refusal([](ModelMetadata& x) { x.tensor_inventory["fc.weight"].shape = {32, 32}; });
+    EXPECT_TRUE(has(m, "fc.weight") && has(m, "[64, 32]") && has(m, "[32, 32]")) << m;
+}

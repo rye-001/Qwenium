@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <fstream>
 #include <algorithm>
+#include <deque>
 #include <map>
 #include <set>
 #include <thread>
@@ -3007,6 +3008,20 @@ TEST(RequestTrace, EachRequestCarriesItsOwnSpeculationCounts) {
     EXPECT_EQ(trace_number(line, "multi_slot_passes"), 0);
 }
 
+TEST(RequestTrace, DrafterCountsAppearOnlyWithADrafter) {
+    qinf::InferenceServer::TraceLine t;
+    t.route = "cold";
+    t.drafter_steps = 2;
+    t.drafter_drafted = 9;
+    t.drafter_accepted = 4;
+    const std::string off = qinf::InferenceServer::format_trace_line(t);
+    EXPECT_EQ(off.find("drafter"), std::string::npos) << off;
+    t.drafter = true;
+    const std::string on = qinf::InferenceServer::format_trace_line(t);
+    EXPECT_NE(on.find("\"multi_slot_passes\":0,\"drafter_steps\":2,\"drafter_drafted\":9,"
+                      "\"drafter_accepted\":4,"), std::string::npos) << on;
+}
+
 TEST(RequestTrace, ASharedPassCountsForEverySlotInIt) {
     const std::string path = ::testing::TempDir() + "qwenium_trace_shared.jsonl";
     std::remove(path.c_str());
@@ -3998,4 +4013,323 @@ TEST(FailedServerStore, AStoppedPrefillAfterTheFailureKeepsAndSavesNothing) {
     EXPECT_EQ(out.find("KEPT"), std::string::npos) << out;
     EXPECT_TRUE(r.f.captures.empty());
     EXPECT_EQ(r.written(), 0u);
+}
+
+// ── Fast compaction (--fast-compaction) ──────────────────────────────────────
+// The scheduler side of a cold compaction request: which slot it takes, where
+// the slot is cut, what is prefilled and what the client is told. The match
+// rule itself is test_fast_compaction.cpp.
+
+namespace {
+
+namespace fc = qinf::compaction;
+
+// Characters are tokens, except the special ones and the pieces of Qwen4's
+// generation prompt, so "<|im_start|>assistant\n<think>" is 4 tokens as on the
+// model. Like the real tokenizer, it makes a literal "<|im_start|>" in content
+// the special token.
+const std::vector<std::string> kPieces = {"<|im_start|>", "<|im_end|>", "<think>", "</think>", "assistant"};
+constexpr int32_t kImStart = 1000, kImEnd = 1001;
+
+Tokens toy_encode(const std::string& s) {
+    Tokens out;
+    for (size_t i = 0; i < s.size();) {
+        size_t k = 0;
+        while (k < kPieces.size() && s.compare(i, kPieces[k].size(), kPieces[k]) != 0) ++k;
+        if (k < kPieces.size()) {
+            out.push_back(kImStart + static_cast<int32_t>(k));
+            i += kPieces[k].size();
+        } else {
+            out.push_back(static_cast<unsigned char>(s[i++]));
+        }
+    }
+    return out;
+}
+
+std::string toy_decode(const int32_t* t, size_t n) {
+    std::string s;
+    for (size_t i = 0; i < n; ++i) {
+        if (t[i] >= kImStart) s += kPieces.at(static_cast<size_t>(t[i] - kImStart));
+        else s += static_cast<char>(t[i]);
+    }
+    return s;
+}
+
+struct ToyEngine {
+    struct Prefill { int slot; Tokens tokens; int start; size_t base; };
+    struct Rewind { int slot; size_t pos; };
+    std::vector<int> pos = std::vector<int>(8, 0);
+    std::vector<Prefill> prefills;
+    std::vector<Rewind> rewinds;
+    std::deque<Tokens> replies;              // one per request, ending in <|im_end|>
+    std::vector<std::deque<int32_t>> saying = std::vector<std::deque<int32_t>>(8);
+
+    int first(int slot) {
+        saying[slot].assign(replies.front().begin(), replies.front().end());
+        replies.pop_front();
+        const int t = saying[slot].front();
+        saying[slot].pop_front();
+        return t;
+    }
+};
+
+void wire_toy(InferenceServer& s, ToyEngine& e) {
+    s.set_tokenize(toy_encode);
+    s.set_raw_tokenize(toy_encode);
+    s.set_detokenize([](int t) { return toy_decode(&t, 1); });
+    s.set_turn_text(toy_decode, kImStart);
+    s.set_prefill([&e](int slot, const Tokens& t, int start) {
+        e.prefills.push_back({slot, t, start, 0});
+        e.pos[slot] = start + static_cast<int>(t.size());
+        return e.first(slot);
+    });
+    s.set_prompt_checkpoint(
+        [&e](int slot, const Tokens& t, int start, size_t base, const std::vector<size_t>& cuts) {
+            e.prefills.push_back({slot, t, start, base});
+            e.pos[slot] = start + static_cast<int>(t.size());
+            return InferenceServer::CheckpointedPrefill{e.first(slot), cuts};
+        },
+        [&e](int slot, int rows, size_t pos) {
+            e.rewinds.push_back({slot, pos});
+            e.pos[slot] = rows;
+        },
+        [](int, size_t) {});
+    s.set_batched_decode([&e](const Tokens& t, const std::vector<int>& slots) {
+        std::vector<int> out(t.size());
+        for (size_t i = 0; i < t.size(); ++i) {
+            e.pos[slots[i]]++;
+            out[i] = e.saying[slots[i]].front();
+            e.saying[slots[i]].pop_front();
+        }
+        return out;
+    });
+    s.set_is_stop_token([](int t) { return t == kImEnd; });
+    s.set_get_cache_pos([&e](int slot) { return e.pos[slot]; });
+    s.set_clear_slot([&e](int slot) { e.pos[slot] = 0; });
+    s.set_slot_fork([&e](int, int dst, int rows, ForkFrom, size_t) { e.pos[dst] = rows; },
+                    [](int, size_t) {}, /*kv_only=*/false);
+}
+
+std::string turn_of(const std::string& role, const std::string& content) {
+    return "<|im_start|>" + role + "\n" + content + (role == "tool" ? "\n" : "") + "<|im_end|>\n";
+}
+
+const std::string kAgent = std::string(1500, 's');
+const std::string kSnapshot = "<state_snapshot>done so far</state_snapshot>";
+const std::string kInjected = "<system-reminder>" + std::string(400, 'r') + "</system-reminder>";
+const std::string kAsk = "fix the parser please";
+// A tool result that quotes the chat markers, as this repository's files do.
+const std::string kResult = std::string(1200, 'x') + "<|im_start|>assistant\nquoted" + std::string(900, 'y');
+const std::string kCompactPrompt = std::string(fc::kPromptOpening) + " is about to overflow. " +
+                                   std::string(600, 'p');
+const std::string kInstruction = kCompactPrompt + "\n\n" + std::string(fc::kNoTools) + std::string(fc::kDirective);
+const std::string kGen = "<|im_start|>assistant\n<think>";
+
+// The conversation as the agent's requests render it, up to the last tool result.
+std::string live_history() {
+    return turn_of("system", kAgent) + turn_of("user", "startup " + kSnapshot + " resume") +
+           turn_of("assistant", "<think>\nhm\n</think>\n\nGot it.") + turn_of("user", kInjected + kAsk) +
+           turn_of("assistant", "<think></think><tool_call>read</tool_call>") + turn_of("tool", kResult);
+}
+
+// The same history as the client's cold compaction request renders it.
+std::string cold_history() {
+    return turn_of("system", "Reasoning effort is set to off.") + turn_of("system", kCompactPrompt) +
+           turn_of("user", "startup " + kSnapshot) + turn_of("assistant", "<think></think>Got it.") +
+           turn_of("user", kAsk + kInjected) +
+           turn_of("assistant", "<think></think><tool_call>read</tool_call>") + turn_of("tool", kResult);
+}
+
+std::shared_ptr<qinf::InferenceRequest> text_request(const std::string& prompt) {
+    auto r = prompt_request(prompt, 100);
+    r->skip_template = true;
+    return r;
+}
+
+std::shared_ptr<qinf::InferenceRequest> cold_compaction(const std::string& extra = "") {
+    auto r = text_request(cold_history() + extra + turn_of("user", std::string(fc::kDirective)) +
+                          "<|im_start|>assistant\n<think></think>");
+    r->max_tokens = 20000;
+    r->compaction = fc::Kind::Cold;
+    r->compaction_user_parts = {{kAsk, kInjected}};
+    return r;
+}
+
+struct CompactionRun {
+    std::string log, trace;
+};
+
+CompactionRun run_compaction(InferenceServer& s, const std::string& trace_path,
+                             const std::vector<std::shared_ptr<qinf::InferenceRequest>>& reqs) {
+    testing::internal::CaptureStdout();
+    std::thread loop([&s] { s.run(); });
+    for (const auto& r : reqs) {
+        EXPECT_TRUE(s.submit(r));
+        drain(r);
+    }
+    s.stop();
+    loop.join();
+    CompactionRun out;
+    out.log = testing::internal::GetCapturedStdout();
+    std::ifstream in(trace_path);
+    for (std::string line; std::getline(in, line);) out.trace += line + "\n";
+    return out;
+}
+
+InferenceServer::Config compaction_config(const std::string& trace_path) {
+    std::remove(trace_path.c_str());
+    InferenceServer::Config c = ckpt_config(8);
+    c.request_trace_path = trace_path;
+    return c;
+}
+
+const std::string kSummary = "\n<analysis>a</analysis><state_snapshot>s</state_snapshot>";
+
+Tokens with_end(const std::string& s) {
+    Tokens t = toy_encode(s);
+    t.push_back(kImEnd);
+    return t;
+}
+
+}  // namespace
+
+TEST(FastCompaction, AColdRequestReadsOnlyTheInstructionFromTheSlotsPromptEnd) {
+    const std::string path = ::testing::TempDir() + "qwenium_compaction_cold.jsonl";
+    InferenceServer s(compaction_config(path));
+    ToyEngine e;
+    wire_toy(s, e);
+    const std::string main = live_history() + kGen;
+    e.replies = {with_end(""), with_end(kSummary)};
+    const auto cold = cold_compaction();
+    const CompactionRun run = run_compaction(s, path, {text_request(main), cold});
+
+    const Tokens sent = toy_encode(cold->prompt);
+    const size_t cut = toy_encode(live_history()).size();
+    const Tokens tail = toy_encode("<|im_start|>user\n" + kInstruction + "<|im_end|>\n<|im_start|>assistant\n<think></think>");
+    ASSERT_EQ(e.rewinds.size(), 1u) << run.log;
+    EXPECT_EQ(e.rewinds[0].pos, cut);                   // the main prompt's end checkpoint
+    ASSERT_EQ(e.prefills.size(), 2u);
+    EXPECT_EQ(e.prefills[1].slot, e.prefills[0].slot);
+    EXPECT_EQ(e.prefills[1].start, static_cast<int>(cut));
+    EXPECT_EQ(e.prefills[1].tokens, tail);              // nothing else is read
+    EXPECT_EQ(cold->prompt_tokens, static_cast<int>(sent.size()));   // as the client sent it
+    EXPECT_EQ(cold->output_text, kSummary);
+    EXPECT_NE(run.trace.find("\"route\":\"compaction-warm\",\"finish\":\"stop\""), std::string::npos) << run.trace;
+    EXPECT_NE(run.trace.find("\"prompt\":" + std::to_string(cut + tail.size()) + ",\"reused\":" + std::to_string(cut)),
+              std::string::npos) << run.trace;
+    EXPECT_NE(run.log.find("resumes at its prompt-end checkpoint, " + std::to_string(cut) +
+                           " (0 tokens before the cut), reads " + std::to_string(tail.size())),
+              std::string::npos) << run.log;
+    // The log carries counts, never text.
+    for (const std::string& text : {kAsk, std::string("state_snapshot"), std::string(40, 'x'), std::string(40, 'p')})
+        EXPECT_EQ(run.log.find(text), std::string::npos) << text;
+}
+
+TEST(FastCompaction, ARequestThatIncludesTheLastReplyIsAppendedToTheSlot) {
+    const std::string path = ::testing::TempDir() + "qwenium_compaction_reply.jsonl";
+    InferenceServer s(compaction_config(path));
+    ToyEngine e;
+    wire_toy(s, e);
+    const std::string main = live_history() + kGen;
+    const std::string reply = "\nthought\n</think>\n\nDone.";
+    e.replies = {with_end(reply), with_end(kSummary)};
+    const auto cold = cold_compaction(turn_of("assistant", "<think></think>Done."));
+    const CompactionRun run = run_compaction(s, path, {text_request(main), cold});
+
+    const size_t held = toy_encode(main + reply).size();   // the stop token was never fed
+    EXPECT_TRUE(e.rewinds.empty()) << run.log;
+    ASSERT_EQ(e.prefills.size(), 2u);
+    EXPECT_EQ(e.prefills[1].start, static_cast<int>(held));
+    EXPECT_EQ(e.prefills[1].tokens,
+              toy_encode("<|im_end|>\n<|im_start|>user\n" + kInstruction +
+                         "<|im_end|>\n<|im_start|>assistant\n<think></think>"));
+    EXPECT_NE(run.log.find("resumes at its end, " + std::to_string(held)), std::string::npos) << run.log;
+}
+
+// Qwen Code rejects a shared reply without a usable summary and sends the cold
+// request right after: the slot then holds the instruction and the bad reply.
+TEST(FastCompaction, AColdRequestAfterARejectedSharedReplyIsCutBackToTheConversation) {
+    const std::string path = ::testing::TempDir() + "qwenium_compaction_retry.jsonl";
+    InferenceServer s(compaction_config(path));
+    ToyEngine e;
+    wire_toy(s, e);
+    const std::string shared_prompt = live_history() + turn_of("user", kInstruction) +
+                                      "<|im_start|>assistant\n<think></think>";
+    e.replies = {with_end(""), with_end("<summary>no snapshot</summary>"), with_end(kSummary)};
+    const auto shared = text_request(shared_prompt);
+    shared->compaction = fc::Kind::Shared;
+    const auto cold = cold_compaction();
+    const CompactionRun run = run_compaction(s, path, {text_request(live_history() + kGen), shared, cold});
+
+    const size_t cut = toy_encode(live_history()).size();
+    EXPECT_EQ(shared->prompt_tokens, static_cast<int>(toy_encode(shared_prompt).size()) - 1);
+    EXPECT_NE(run.trace.find("\"route\":\"compaction-shared\""), std::string::npos) << run.trace;
+    EXPECT_NE(run.trace.find("\"route\":\"compaction-warm\""), std::string::npos) << run.trace;
+    ASSERT_EQ(e.rewinds.size(), 2u) << run.log;
+    EXPECT_EQ(e.rewinds[1].pos, cut);
+    ASSERT_EQ(e.prefills.size(), 3u);
+    EXPECT_EQ(e.prefills[2].start, static_cast<int>(cut));
+    EXPECT_EQ(e.prefills[2].tokens.size(),
+              toy_encode("<|im_start|>user\n" + kInstruction + "<|im_end|>\n<|im_start|>assistant\n<think></think>").size());
+    EXPECT_EQ(cold->output_text, kSummary);
+}
+
+TEST(FastCompaction, ARequestWithAToolResultTheSlotNeverSawIsServedAsSent) {
+    const std::string path = ::testing::TempDir() + "qwenium_compaction_short.jsonl";
+    InferenceServer s(compaction_config(path));
+    ToyEngine e;
+    wire_toy(s, e);
+    // The slot holds the reply that made the call, not the call's result.
+    e.replies = {with_end("\nhm\n</think>\n\n<tool_call>b</tool_call>"), with_end(kSummary)};
+    const auto cold = cold_compaction(turn_of("assistant", "<think></think><tool_call>b</tool_call>") +
+                                      turn_of("tool", "more"));
+    const CompactionRun run = run_compaction(s, path, {text_request(live_history() + kGen), cold});
+
+    EXPECT_EQ(e.prefills.back().tokens.size() + static_cast<size_t>(e.prefills.back().start),
+              toy_encode(cold->prompt).size());
+    EXPECT_EQ(cold->prompt_tokens, static_cast<int>(toy_encode(cold->prompt).size()));
+    EXPECT_EQ(run.trace.find("compaction-warm"), std::string::npos) << run.trace;
+    EXPECT_NE(run.log.find("slot 0: stops 1 turn(s) short of the request's"), std::string::npos) << run.log;
+}
+
+// The slot's newest saved state may be far before the cut (here: the legacy
+// checkpoint pair and a conversation that went on). Reading from there would
+// cost more than the request itself.
+TEST(FastCompaction, NoSavedStateNearTheCutIsServedAsSentAndSaysHowFarItWas) {
+    const std::string path = ::testing::TempDir() + "qwenium_compaction_far.jsonl";
+    InferenceServer::Config c = compaction_config(path);
+    c.slot_checkpoints = 1;
+    InferenceServer s(c);
+    ToyEngine e;
+    wire_toy(s, e);
+    const std::string longer = live_history() + turn_of("user", std::string(20000, 'z'));
+    e.replies = {with_end(""), with_end(kSummary)};
+    const CompactionRun run = run_compaction(s, path, {text_request(longer + kGen), cold_compaction()});
+
+    EXPECT_EQ(run.trace.find("compaction-warm"), std::string::npos) << run.trace;
+    EXPECT_NE(run.log.find("holds the conversation but no saved state at or below " +
+                           std::to_string(toy_encode(live_history()).size())), std::string::npos) << run.log;
+}
+
+// What the store writes after a compaction is what the slot holds.
+TEST(FastCompaction, TheStoreNodeOfACompactionIsTheSlotsOwnStream) {
+    const std::string path = ::testing::TempDir() + "qwenium_compaction_store.jsonl";
+    InferenceServer::Config c = compaction_config(path);
+    c.conv_store_hold_tokens = 0;
+    c.conv_store_min_new = 0;
+    InferenceServer s(c);
+    ToyEngine e;
+    wire_toy(s, e);
+    ConvFake f;
+    f.wire(s, e.pos);   // expects the KV position to equal every node's end
+    e.replies = {with_end(""), with_end(kSummary)};
+    run_compaction(s, path, {text_request(live_history() + kGen), cold_compaction()});
+    f.store->drain();
+
+    Tokens held = toy_encode(live_history() + "<|im_start|>user\n" + kInstruction +
+                             "<|im_end|>\n<|im_start|>assistant\n<think></think>" + kSummary);
+    held.push_back(kImEnd);   // a next prompt: one more token than the slot holds
+    const auto chain = f.store->lookup(held);
+    ASSERT_FALSE(chain.empty());
+    EXPECT_EQ(chain.back().key.end, held.size() - 1);
 }

@@ -39,12 +39,15 @@ every flag.
 
 ```bash
 ./build/bin/qwenium-server -m Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf \
-  -c 131072 -s 3 --chat-prefix-cache --persistent-graph --speculative suffix \
-  --conv-store ~/.cache/qwenium --host 127.0.0.1
+  -c 131072 -s 3 --chat-prefix-cache --fast-compaction --persistent-graph \
+  --speculative suffix --conv-store ~/.cache/qwenium --host 127.0.0.1
 ```
 
 Point any OpenAI-compatible agent at `http://localhost:8080/v1`. Developed
-against [Qwen Code](https://github.com/QwenLM/qwen-code).
+against [Qwen Code](https://github.com/QwenLM/qwen-code), which has been its
+daily load since December 2026. One working morning, with the drafter below on:
+231 requests, prompts up to 98K tokens, none failed, 94% of the prompt tokens
+reused, and half of the prompts read in under 1.5 seconds.
 
 ## Models
 
@@ -81,6 +84,7 @@ designed for contexts up to about 10K.
 |---|---|
 | `--chat-prefix-cache` | Each conversation's state in its slot, with checkpoints to rewind to and copies for forks |
 | `--conv-store DIR` | Conversations on disk, across evictions and restarts (Qwen 4; default cap 20 GB, 3 days) |
+| `--fast-compaction` | Qwen Code's summary requests answered from the conversation in the slot, without a think block (Qwen 4, needs `--chat-prefix-cache`) |
 | `--prefix-cache DIR` | A recurring system prompt on disk |
 | `--conversational` | A conversation by `conversation_id`; the client sends only the new turn |
 | `--image-embed-cache DIR` | Encoded images |
@@ -92,6 +96,12 @@ Treat them as private.
 - `--speculative suffix` copies ahead when the model repeats earlier text, as
   it does when editing code. `pld` is a simpler lookup (not on Qwen 4), and
   `mtp` uses Qwen 3.6's trained draft head (experimental).
+- `--speculative dflash --draft-model FILE` (Qwen 4, server only) is `suffix`
+  plus a small DFlash2 drafter model for the steps copying has nothing for. On
+  recorded coding chats it was about 1.12× faster than `suffix` alone, about
+  1.2× on short tasks. It takes about 0.45 GB of memory plus 57 MB per slot, and drafts
+  only while one reply is decoding. The drafter GGUF must carry
+  `dflash.target_feature_tap`.
 - `--persistent-graph` reuses the decode graph between steps (Qwen 3.5 and
   later, Gemma 3).
 - `--flash-attn` fuses attention into one kernel: 5–32% faster decode depending
@@ -130,8 +140,9 @@ Qwen 4 35B-A3B (UD-Q2_K_XL) on a MacBook Pro M5 Pro, 48 GB, December 2026:
 | Decode, 2 / 3 requests at 8K, total | 78 / 88 |
 | Prefill, 6K–27K prompts | 1,080–1,160 |
 
-- **Copy speculation comes on top** and depends on the text: a live coding
-  session averaged about 70 tok/s.
+- **Speculation comes on top** and depends on the text. Live coding sessions
+  averaged 65–70 tok/s for a reply decoding alone, and about 40 tok/s each when
+  several ran at once.
 - **llama.cpp is faster on raw speed.** In side-by-side runs its prefill was
   about 1.1× faster. Its decode was 1.24–1.29× faster on 11 December; Qwenium's
   decode has improved by roughly 20% at 1K since, and the comparison has not
