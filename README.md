@@ -81,6 +81,7 @@ designed for contexts up to about 10K.
 |---|---|
 | `--chat-prefix-cache` | Each conversation's state in its slot, with checkpoints to rewind to and copies for forks |
 | `--conv-store DIR` | Conversations on disk, across evictions and restarts (Qwen 4; default cap 20 GB, 3 days) |
+| `--fast-compaction` | Qwen Code's summary requests answered from the conversation in the slot, without a think block (Qwen 4, needs `--chat-prefix-cache`) |
 | `--prefix-cache DIR` | A recurring system prompt on disk |
 | `--conversational` | A conversation by `conversation_id`; the client sends only the new turn |
 | `--image-embed-cache DIR` | Encoded images |

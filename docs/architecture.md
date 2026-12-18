@@ -356,7 +356,7 @@ Every directory in `src/` is concept-named; each module's unit test lives at
 | `src/engine/` | The loaded model, and the orchestration of one step over it | `model` (owns weights/backend/scheduler; the load path), `decode_plan`/`decode_step` (batched decode orchestration), `decode_graph_cache` (opt-in persistent decode graph — reuse one built+allocated graph across steps on a dedicated scheduler while {slot set, the recipe's `decode_shape_key`, arena generation} hold, §5), `multimodal_prefill`, `readout` (one prefill or decode step with what a client reads back — taps, logits, MoE routing — every override scoped to the call; the client seam, §6), `worst_case_reserve` (size the scheduler once for the deepest decode batch and the largest prefill — one copy for every server; `reserve_worst_decode` / `reserve_decode_headroom` are its decode half, used for the persistent graph's dedicated scheduler), `embed` (one embedding: frame BOS/EOS, run an `IEmbeddingOutput` recipe, pool, L2-normalise; an `EmbedInput` can carry one image span armed through Seam B — §6), `graph_compute` (the one place a compute status is checked — fail-loud on backend failure), `backend_latch.h` (the process-wide "backend is dead" record that a `GGML_STATUS_FAILED` sets, §6) |
 | `src/vision/` | Image → soft tokens (§7) | `i_vision_encoder` (Seam A), `siglip_encoder` (Gemma 3, 27-layer ViT), `gemma4uv_encoder` (Gemma 4, blockless), `qwen3vl_encoder` (Qwen 3.5 family, ViT + 2×2 merger, in-ViT M-RoPE), `gemma4v_encoder` (EmbeddingGemma-2's ViT: Gemma blocks, 2-D learned positions + 2-D RoPE, 3×3 pool), `vision_profile` (projector → encoder+recipe dispatch), `image_preprocess` (preprocessing recipes; a `resample` parameter: align-corners bilinear by default, Pillow bicubic for gemma4v), `vision_loader` (4 projectors: `gemma3`, `gemma4uv`, `gemma4v` — vision tensors only, its audio tower is never loaded — and `qwen3vl_merger`), `vision_model`, `bitmap` |
 | `src/session/` | Persisting and reusing session state | The **format**: `snapshot_io`, `session_manifest`, `compat_header`, `section_ids` — versioned, sectioned, fail-loud on mismatch (built as `qinf-session`, deliberately dependency-free so it unit-tests in isolation). The **services** on top of it: `slot_snapshot` (extract/restore a slot, and `capture_span` / `load_span`: the rows of a token range plus the recurrent state), `prefix_library` (disk warm-KV blobs, hash-keyed, version-gated), `conv_store` (the conversation store's tree of nodes on disk, §6; pure std, in `qinf-session`), `image_embedding_cache` + `persistent_image_embedding_store`. The services that need `models/`/`graph_inputs/` build into `qinf-engine` or `qinf-snapshot` rather than into `qinf-session` — directory is the concept, target is the layering (see `session/CMakeLists.txt`). As of 2026-08-30 every one of them has exactly one home: `image_embedding_cache` is pure std so it joined `qinf-session`; `slot_snapshot` needs the model, so it is `qinf-snapshot`. |
-| `src/server/` | HTTP serving (§6) | `inference_server.h` (slots, queues, batching, warm paths — the engine-agnostic core), `slot_checkpoints.h` (the per-slot recurrent-checkpoint set: placement, cap, eviction — pure, 2026-12-11), `prefill_plan.h` (the engine-call list of one text prefill, for interleaved prefill — pure, 2026-12-11), `http_server.cpp` (endpoints, SSE, OpenAI mapping), `health.h` (the status half of `/health`: 200 `ok`, or 503 `failed` with the cause, §6), `server_vision` (image input on chat; its accessors also serve the lens server's image verdict), `embedding_service` (`/v1/embeddings` under `--embed`, §6), `image_data_uri` and `tool_request` (both in `qinf-server`. `image_data_uri` was the library's only source after the lens and the image verdict moved to qemmi-lens-server on 2026-10-03. `tool_request` holds the chat request's tool contract: tool requests parsed into a `ToolChat`, every unserved field refused by name, the reply message and the tool_choice check, §6; `tool_stream` (2026-12-06) streams a tool reply: reasoning and content live, calls whole after the parse, §6), `reply_end.h` (how an ended reply is told to the client: the `/v1/completions` stream tail and the cut-off note — pure, 2026-12-13), `stream_heartbeat.h` (the chunk a silent stream sends and the wait that sends it and notices a departed client, §6 — model-free, 2026-12-13) |
+| `src/server/` | HTTP serving (§6) | `inference_server.h` (slots, queues, batching, warm paths — the engine-agnostic core), `slot_checkpoints.h` (the per-slot recurrent-checkpoint set: placement, cap, eviction — pure, 2026-12-11), `fast_compaction.h` (`--fast-compaction`: is a request a client's compaction, which slot holds its history, what to append — pure, 2026-12-17), `prefill_plan.h` (the engine-call list of one text prefill, for interleaved prefill — pure, 2026-12-11), `http_server.cpp` (endpoints, SSE, OpenAI mapping), `health.h` (the status half of `/health`: 200 `ok`, or 503 `failed` with the cause, §6), `server_vision` (image input on chat; its accessors also serve the lens server's image verdict), `embedding_service` (`/v1/embeddings` under `--embed`, §6), `image_data_uri` and `tool_request` (both in `qinf-server`. `image_data_uri` was the library's only source after the lens and the image verdict moved to qemmi-lens-server on 2026-10-03. `tool_request` holds the chat request's tool contract: tool requests parsed into a `ToolChat`, every unserved field refused by name, the reply message and the tool_choice check, §6; `tool_stream` (2026-12-06) streams a tool reply: reasoning and content live, calls whole after the parse, §6), `reply_end.h` (how an ended reply is told to the client: the `/v1/completions` stream tail and the cut-off note — pure, 2026-12-13), `stream_heartbeat.h` (the chunk a silent stream sends and the wait that sends it and notices a departed client, §6 — model-free, 2026-12-13) |
 | `src/image/` | Host-side image pipeline (IO, not encoding) | `image_loader` (decode/resample/normalize → `Bitmap`; the encoder is content-blind, and the preprocessing *recipe* it applies lives in `vision/image_preprocess`), `image_prompt` (token-level marker expansion → the soft-token span). Both front ends consume these, which is why they are not in `cli/`. |
 | `src/cli/` | Terminal front end | `main` (flag parsing, wiring), `chat`/`complete`, `session_mode`, `speculative-bridge` |
 | `src/qinf_error.h` | The fail-loud error contract: errors name the slot/parameter, expected, then actual | `QINF_ASSERT`. The format is the rule, not the macro — most errors are written by hand, e.g. `assign_tensor_pointers`' `require()` |
@@ -846,7 +846,7 @@ The server is two classes of thread with exactly two lock boundaries:
 The engine seam is dependency-inverted: `InferenceServer` holds no reference
 to the model or ggml — it calls `std::function` callbacks (`prefill`,
 `batched_decode`, `clear_slot`, `tokenize`, `speculative_decode`,
-`speculative_eligible`, `slot_fork`, `prefill_begin` (interleaved prefill), …) wired at startup. The shared vocabulary across the
+`speculative_eligible`, `slot_fork`, `prefill_begin` (interleaved prefill), `turn_text` (fast compaction), …) wired at startup. The shared vocabulary across the
 seam is `slot_id` + token vectors, which is what makes the queueing/slot logic
 unit-testable with fake engines. The two speculative callbacks
 (`InferenceServer::set_speculative_decode` / `set_speculative_eligible`) are
@@ -1413,6 +1413,52 @@ slot state on disk and reads it back.
   states were most of the disk before nodes were held. Host RAM: the write queue
   and the held nodes; no new GPU memory.
 
+**Fast compaction (`--fast-compaction`, off by default; needs `--chat-prefix-cache`; Qwen4 only; 2026-12-17).**
+Qwen Code (0.30.3) asks for a summary when its context is nearly full, in two
+shapes. The server changes the reply to one and the prompt of the other. It never
+changes the client. The decisions are pure (`server/fast_compaction.h`, test
+`tests/unit/test_fast_compaction.cpp`); the scheduler side is pinned in
+`tests/unit/test_inference_server.cpp` (`FastCompaction`).
+- *Shared* (a session's first: the normal prompt plus one user turn with the
+  compaction prompt). The prompt stays, so the prefix is reused as for any
+  request; the generation prompt closes its think block (`<think></think>`), and
+  the reply is parsed as one without reasoning.
+- *Cold* (every later one: the compaction prompt as system message, no tools,
+  thinking off, the history with thoughts stripped, one directive turn; it shares
+  no prefix with anything, so 50-75 K tokens were read again). If an idle slot
+  holds that history, the request becomes a warm hit on it: the slot is cut after
+  the last history turn and one user turn is appended, saying what the shared
+  request says (the request's own system text, "do not call tools", the
+  directive), then an empty think block. `usage.prompt_tokens` stays the count of
+  the request as sent, since the client computes its new context size from it.
+- *Match rule.* Both sides are split at the `<|im_start|>` token and compared turn
+  by turn, after the leading system turns (the client's own differ by design).
+  Every turn up to the end of the request must be equal; an assistant turn without
+  its thinking; a user turn may hold the request's own content parts in another
+  order (Qwen Code's main request moves injected context ahead of the typed text,
+  its cold request does not); the first turn may differ around the identical old
+  `<state_snapshot>` block. The slot may hold more turns after. At least 4 turns,
+  1 of them the assistant's. No tolerance. A slot that answered an earlier cold
+  request is not a candidate. Two slots with different kept text are a tie.
+- *Served as sent, with the reason in the log:* no match, a tie, a busy slot, a
+  slot with no room for the reply (8192 tokens, or `max_tokens` if less), or no
+  saved state near enough the cut that reading from it is shorter than the request.
+  "stops N turns short" (e.g. a tool result the slot never saw) is told apart from
+  "turn i differs".
+- *Cost and state.* The cut is where the last prompt ended, so the prompt-end
+  checkpoint sits exactly there: about 780 tokens read. Matching decodes the
+  candidate slots' tokens (about 13 ms for 90 K). The slot keeps the age it had
+  before (the old conversation is dead once compacted). The conversation store
+  writes what the slot holds.
+- *Gate (M5 Pro, AC, Qwen4-35B-A3B UD-Q2_K_XL, one 110 K slot, the two stored
+  compactions, requests rebuilt from stored token chains).* The prompt built for
+  the cold request is token for token the replay's prompt. Whole request, today /
+  with the flag: `--speculative suffix` 129.5 / 85.1 s and 115.6 / 91.9 s; with
+  the drafter 85.4 / 56.0 s and 107.3 / 88.7 s. The summaries with the flag are
+  longer (4-6 K tokens against 1-4 K), so write time varies with them; all 14 had
+  a closed `<state_snapshot>`. With the flag off, or for any other request, tokens
+  and trace fields are unchanged.
+
 **Future: pinned shared prefix.** If a workload appears where many requests
 share one long prompt, it is not a new server or scheduler. It is a new prefix
 source (a pinned prefix that eviction never touches: a reserved slot or a saved
@@ -1436,7 +1482,8 @@ worse than no flag.
 **Request trace (`--request-trace <path>`, off by default; 2026-12-08).** One
 JSON line per finished request, without content: how the prompt was served
 (`route`: `warm-hit`, `warm-rewind`, `fork`, `cold`, `cold-superseded`, `stateless`,
-`conversational`, `image`, `system-prefix-cache`), tokens reused, the closest
+`conversational`, `image`, `system-prefix-cache`, and under `--fast-compaction`
+`compaction-shared`, `compaction-warm`), tokens reused, the closest
 cached prefix on a miss, queue / prefill / decode / total milliseconds
 (`total_ms` starts at the slot assignment, so `queue_ms` is not part of it;
 `prefill_ms` ends at the first token and `decode_ms` is what follows it: decode
@@ -3005,6 +3052,11 @@ Current, verified against the tree at time of writing:
   message or a tool result containing `<tool_call>` or `<|im_end|>` becomes
   the control token. This is not new behaviour, but tool results — text from
   outside the conversation — make it reachable without the user typing it.
+- **`--fast-compaction` follows one client's wording (2026-12-17).** It looks for
+  Qwen Code 0.30.3's compaction prompt opening and directive, and relies on its
+  part reordering. If the client changes either, nothing matches and requests are
+  served as without the flag; only the trace route (no `compaction-*` on a day
+  with compactions) and the `[fast-compaction]` log lines show it.
 
 ## 13. Keeping this document alive
 

@@ -377,6 +377,29 @@ public:
                   << " slot(s)" << std::endl;
     }
 
+    // --fast-compaction (fast_compaction.h). Qwen4 only: its compaction replay is
+    // the one measured. Refused by name otherwise.
+    bool enable_fast_compaction() {
+        const auto& md = model_.get_metadata();
+        if (md.architecture != "qwen4exp") {
+            std::cerr << "--fast-compaction: expected a qwen4exp model (the one whose compaction "
+                         "replies were measured), actual: " << md.architecture << std::endl;
+            return false;
+        }
+        turn_start_id_ = special_token_id("<|im_start|>");
+        if (turn_start_id_ < 0) {
+            std::cerr << "--fast-compaction: expected '<|im_start|>' as a special token, actual: not in "
+                         "the vocabulary" << std::endl;
+            return false;
+        }
+        std::cout << "Fast compaction ON (--fast-compaction): Qwen Code's compaction requests are "
+                     "answered without a think block, the later ones from the slot that holds the "
+                     "conversation (--request-trace route compaction-shared / compaction-warm)."
+                  << std::endl;
+        return true;
+    }
+    bool fast_compaction() const { return turn_start_id_ >= 0; }
+
     // Only owns a raw resource when --speculative mtp built a dedicated
     // scheduler for the NextN head (mirrors cli/complete.cpp's own
     // ggml_backend_sched_free at end of run_complete; the server's instance
@@ -672,6 +695,15 @@ public:
             // rendered the full <|im_start|> conversation. Encode verbatim.
             return tokenizer_->encode(text);
         });
+
+        // --fast-compaction: a cold compaction request is compared with the
+        // slots' turns as text, special tokens kept (normalize_output drops them).
+        if (fast_compaction())
+            server.set_turn_text(
+                [this](const int32_t* ids, size_t n) {
+                    return tokenizer_->decode(std::vector<int32_t>(ids, ids + n));
+                },
+                turn_start_id_);
 
         server.set_detokenize([this](int token_id) {
             std::string text = tokenizer_->decode(token_id);
@@ -1727,6 +1759,7 @@ private:
     // gated, transparent: a recurring system-prompt block skips its prefill on a
     // HIT (content-keyed by the prefix tokens). §1 decision A follow-on.
     std::unique_ptr<PrefixLibrary> text_prefix_lib_;
+    int32_t turn_start_id_ = -1;                             // --fast-compaction: <|im_start|>
     std::shared_ptr<qinf::session::ConvStore> conv_store_;   // --conv-store
 
     ggml_type kv_type_ = GGML_TYPE_F32;  // --kv-type / --kv-f16 select otherwise
@@ -1882,6 +1915,46 @@ static std::optional<bool> extract_enable_thinking(const json& body) {
             return kw["enable_thinking"].get<bool>();
     }
     return std::nullopt;
+}
+
+// --fast-compaction: marks a client's compaction request for the scheduler
+// (fast_compaction.h). A shared one (the normal prompt plus one instruction)
+// also starts its reply after an empty think block, so the reply is parsed as
+// one without reasoning.
+static void mark_compaction(const json& body, std::optional<qinf::server::ToolRequest>& tool_req,
+                            qinf::InferenceRequest& req, bool& reasoning_opened) {
+    namespace fc = qinf::compaction;
+    std::vector<fc::Message> messages;
+    for (const auto& m : body["messages"])
+        messages.push_back({m.value("role", "user"),
+                            chat_content_to_text(m.contains("content") ? m["content"] : json())});
+    static const std::string off = "<|im_start|>assistant\n<think></think>";
+    const bool thinking_off = req.prompt.size() >= off.size() &&
+                              req.prompt.compare(req.prompt.size() - off.size(), off.size(), off) == 0;
+    const bool has_tools = body.contains("tools") && body["tools"].is_array() && !body["tools"].empty();
+    const fc::Kind kind = fc::recognise(messages, has_tools, thinking_off);
+    if (kind == fc::Kind::Shared && fc::close_think(req.prompt)) {
+        req.compaction = kind;
+        reasoning_opened = false;
+        if (tool_req) {   // what the reply parser reads; the prompt is already rendered
+            tool_req->chat.enable_thinking = false;
+            tool_req->chat.reasoning_effort = "off";
+        }
+        std::cout << "[fast-compaction] shared request: the reply starts after an empty think block"
+                  << std::endl;
+    } else if (kind == fc::Kind::Cold) {
+        req.compaction = kind;
+        for (const auto& m : body["messages"]) {
+            if (m.value("role", "user") != "user" || !m.contains("content") || !m["content"].is_array())
+                continue;
+            std::vector<std::string> parts;
+            for (const auto& part : m["content"]) {
+                std::string text = chat_content_to_text(json::array({part}));
+                if (!text.empty()) parts.push_back(std::move(text));
+            }
+            if (parts.size() > 1) req.compaction_user_parts.push_back(std::move(parts));
+        }
+    }
 }
 
 // =============================================================================
@@ -2416,6 +2489,12 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, Qweni
             }
         }
 
+        // --fast-compaction. A grammar (the client's, or a forced tool call's)
+        // or a conversation handle keeps the request as it is.
+        if (integration.fast_compaction() && !wants_image && inf_req->grammar.empty() &&
+            inf_req->conversation_id.empty())
+            mark_compaction(body, tool_req, *inf_req, reasoning_opened);
+
         if (!inference.submit(inf_req)) {
             res.status = 503;
             res.set_content(json({{"error", inf_req->error_message.empty()
@@ -2832,6 +2911,7 @@ int main(int argc, char* argv[]) {
     std::string image_prefix_cache_dir;  // V2: opt-in disk image-prefix KV cache
     std::string prefix_cache_dir;        // text: opt-in disk system-prefix KV cache
     bool chat_prefix_cache = false;      // text: opt-in warm per-slot KV reuse (chat)
+    bool fast_compaction = false;        // --fast-compaction: answer a client's compaction request from the slot
     std::string conv_store_dir;          // --conv-store DIR: slot state on disk (off by default)
     long conv_store_max_gb = 20;         // --conv-store-max-gb N: its size cap
     bool conv_store_max_set = false;
@@ -2923,6 +3003,8 @@ int main(int argc, char* argv[]) {
             prefix_cache_dir = argv[++i];
         } else if (arg == "--chat-prefix-cache") {
             chat_prefix_cache = true;
+        } else if (arg == "--fast-compaction") {
+            fast_compaction = true;
         } else if (arg == "--conv-store") {
             if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
             conv_store_dir = argv[++i];
@@ -3078,6 +3160,9 @@ int main(int argc, char* argv[]) {
                       << "  --chat-prefix-cache       Opt-in: retain each slot's KV "
                          "and prefill only the new turn of a growing conversation "
                          "(transparent, token-identical; text path)\n"
+                      << "  --fast-compaction         With --chat-prefix-cache (qwen4exp): "
+                         "answer Qwen Code's compaction requests without a think block, and from "
+                         "the slot that holds the conversation when it can be told apart\n"
                       << "  --conv-store DIR          With --chat-prefix-cache (qwen4exp): "
                          "keep slot state on disk and restore an evicted or finished "
                          "conversation instead of prefilling it again. Off by default\n"
@@ -3199,6 +3284,7 @@ int main(int argc, char* argv[]) {
             {!image_prefix_cache_dir.empty(), "--image-prefix-cache"},
             {!prefix_cache_dir.empty(),       "--prefix-cache"},
             {chat_prefix_cache,               "--chat-prefix-cache"},
+            {fast_compaction,                 "--fast-compaction"},
             {!conv_store_dir.empty(),         "--conv-store"},
             {conversational,                  "--conversational"},
             {!token_log_path.empty(),         "--token-log"},
@@ -3227,6 +3313,11 @@ int main(int argc, char* argv[]) {
     if (!conv_store_dir.empty() && !chat_prefix_cache) {
         std::cerr << "--conv-store: expected --chat-prefix-cache (the store restores slots of that "
                      "cache), actual: not given" << std::endl;
+        return 1;
+    }
+    if (fast_compaction && !chat_prefix_cache) {
+        std::cerr << "--fast-compaction: expected --chat-prefix-cache (it answers from that cache's "
+                     "slots), actual: not given" << std::endl;
         return 1;
     }
     if (conv_store_max_set && conv_store_dir.empty()) {
@@ -3322,6 +3413,7 @@ int main(int argc, char* argv[]) {
         if (flash_attn && !integration.enable_flash_attn()) return 1;
         if (persistent_graph && !integration.enable_persistent_graph()) return 1;
         integration.set_multi_speculation(multi_speculation);
+        if (fast_compaction && !integration.enable_fast_compaction()) return 1;
         if (!conv_store_dir.empty() &&
             !integration.enable_conv_store(conv_store_dir, static_cast<uint64_t>(conv_store_max_gb) << 30,
                                          static_cast<uint32_t>(conv_store_max_age_days)))

@@ -519,6 +519,17 @@ target_link_libraries(prefill-plan-tests PRIVATE
 target_compile_features(prefill-plan-tests PRIVATE cxx_std_17)
 gtest_discover_tests(prefill-plan-tests)
 
+# --fast-compaction: recognising a client's compaction request, matching it to
+# the slot that holds its history, the appended turn. Pure and model-free.
+add_executable(fast-compaction-tests
+    unit/test_fast_compaction.cpp
+)
+target_link_libraries(fast-compaction-tests PRIVATE
+    GTest::gtest_main
+)
+target_compile_features(fast-compaction-tests PRIVATE cxx_std_17)
+gtest_discover_tests(fast-compaction-tests)
+
 # Prefix library (Phase 4 L2 service surface). Model-free — links core (pulls
 # qinf-session for CompatHeader + snapshot_io). Key stability, hit/miss, the
 # fail-loud header refusal (the Phase 4 non-negotiable), eviction, atomic store.
