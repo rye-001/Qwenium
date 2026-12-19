@@ -10,6 +10,7 @@ add_library(qinf-models STATIC
     qwen35_family.cpp
     qwen36.cpp
     qwen4.cpp
+    qwen4_mtp.cpp         # Qwen4's NextN block as a drafter (IMtpHead)
     gemma1.cpp
     gemma2.cpp
     gemma3.cpp
@@ -17,6 +18,7 @@ add_library(qinf-models STATIC
     gemma_embedding2.cpp # encoder: EmbeddingGemma-2 (no cache, no decode)
     model_registry.cpp
     dflash2_drafter.cpp  # DFlash2 drafter (never a target; not in the registry)
+    mtp_head_drafter.cpp # guesses from a recipe's own MTP head (IMtpHead)
 )
 
 target_include_directories(qinf-models PUBLIC
@@ -27,6 +29,7 @@ target_include_directories(qinf-models PUBLIC
 
 target_link_libraries(qinf-models PUBLIC
     ggml
+    sampling             # token_dist.h, top_k_by_logit (the drafters)
     qinf-engine
     qinf-layers
     qinf-state

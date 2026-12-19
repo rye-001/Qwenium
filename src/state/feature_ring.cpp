@@ -22,7 +22,7 @@ void FeatureRingRange::rewind(uint32_t r) {
 void FeatureRingRange::clear() { *this = FeatureRingRange{}; }
 
 FeatureRing::FeatureRing(uint32_t n_layers, uint32_t width, uint32_t rows, uint32_t n_slots,
-                         ggml_backend_t backend)
+                         ggml_backend_t backend, ggml_type type)
     : width_(width), rows_(rows), n_slots_(n_slots) {
     if (n_layers == 0 || width == 0 || rows == 0 || n_slots == 0)
         throw std::runtime_error("FeatureRing: parameters 'n_layers, width, rows, n_slots' expected > 0, actual " +
@@ -32,7 +32,7 @@ FeatureRing::FeatureRing(uint32_t n_layers, uint32_t width, uint32_t rows, uint3
     ctx_ = ggml_init(ip);
     if (!ctx_) throw std::runtime_error("FeatureRing: ggml_init expected a context, actual null");
     for (uint32_t k = 0; k < n_layers; ++k) {
-        ggml_tensor* t = ggml_new_tensor_2d(ctx_, GGML_TYPE_F16, width,
+        ggml_tensor* t = ggml_new_tensor_2d(ctx_, type, width,
                                             static_cast<int64_t>(rows) * n_slots);
         ggml_set_name(t, ("feature_ring." + std::to_string(k)).c_str());
         layers_.push_back(t);

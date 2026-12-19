@@ -1,6 +1,7 @@
 #pragma once
 
 #include "grammar_vocab.h"
+#include "token_dist.h"
 #include "token_trie.h"
 #include <algorithm>
 #include <cstdint>
@@ -40,6 +41,22 @@ public:
     virtual int sample(std::vector<float>& logits,
                        const std::vector<int32_t>& last_tokens,
                        const std::vector<std::string>& token_strs) = 0;
+
+    // The distribution sample() draws from for the same arguments: after bans,
+    // grammar, penalties, temperature, top_k, top_p and min_p, best first.
+    // Temperature 0 gives all mass on the argmax. Consumes no random numbers.
+    // Speculative sampling reads it; the dense path only.
+    virtual TokenDist final_distribution(std::vector<float>& logits,
+                                         const std::vector<int32_t>& last_tokens,
+                                         const std::vector<std::string>& token_strs);
+
+    // A uniform draw in [0, 1) from the sampler's own generator, so a verifier
+    // that draws on its behalf keeps the request's seed meaningful. Throws for
+    // a sampler without one (greedy).
+    virtual double uniform01();
+
+    // The request's temperature; 0 for a sampler that takes the argmax.
+    virtual float temperature() const { return 0.0f; }
 
     // Sample from sparse logits produced by the sparse LM head.
     // sparse_logits[j] is the logit for token valid_ids[j].
@@ -182,11 +199,18 @@ public:
                const std::vector<int32_t>& last_tokens,
                const std::vector<std::string>& token_strs = {}) override;
 
+    TokenDist final_distribution(std::vector<float>& logits,
+                                 const std::vector<int32_t>& last_tokens,
+                                 const std::vector<std::string>& token_strs) override;
+
     int32_t sample_sparse(std::vector<float>& sparse_logits,
                           const std::vector<int32_t>& valid_ids,
                           const std::vector<int32_t>& last_tokens) override;
 
 private:
+    // Bans, grammar and penalty; the argmax of what is left.
+    int constrained_argmax(std::vector<float>& logits, const std::vector<int32_t>& last_tokens,
+                           const std::vector<std::string>& token_strs);
     void apply_repetition_penalty(std::vector<float>& logits,
                                   const std::vector<int32_t>& last_tokens);
     float repetition_penalty_;
@@ -210,6 +234,12 @@ public:
                const std::vector<int32_t>& last_tokens,
                const std::vector<std::string>& token_strs) override;
 
+    TokenDist final_distribution(std::vector<float>& logits,
+                                 const std::vector<int32_t>& last_tokens,
+                                 const std::vector<std::string>& token_strs) override;
+    double uniform01() override { return qinf::uniform01(gen_); }
+    float temperature() const override { return temperature_; }
+
     int32_t sample_sparse(std::vector<float>& sparse_logits,
                           const std::vector<int32_t>& valid_ids,
                           const std::vector<int32_t>& last_tokens) override;
@@ -225,6 +255,12 @@ public:
     void read_rng_state(qinf::session::SnapshotReader&) override;
 
 private:
+    // Bans, grammar and penalty (the steps before temperature).
+    void constrain(std::vector<float>& logits, const std::vector<int32_t>& last_tokens,
+                   const std::vector<std::string>& token_strs);
+    // Temperature, top_k, top_p, min_p, softmax: candidates best first. The one
+    // implementation both sample() and final_distribution() use.
+    TokenDist shape(std::vector<float>& logits) const;
     void apply_repetition_penalty(std::vector<float>& logits,
                                   const std::vector<int32_t>& last_tokens);
 

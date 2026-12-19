@@ -9,6 +9,13 @@
 //   valued with it in the cost.
 // Guesses only: copy_step accepts a token when the request's own sampler draws
 //   it, so the output distribution does not change.
+// Sampled guesses (enable_sampled_guesses, off by default): the drafter DRAWS
+//   its guesses from its spread, and copy_step keeps each with probability
+//   min(1, p/q). That stays exact only if no choice below depends on a drawn
+//   token that is then dropped. So the source and the length are valued on the
+//   drafter's most likely path (DrafterGuess::plan), which the model state
+//   alone decides; the draws never enter. The price: past the first position
+//   where a draw leaves that path, the value is an estimate for another path.
 // Several decoding slots (propose_valued) use the copy source alone.
 // Layering: sampling/ does not depend on models/, so the drafter is reached
 //   through a std::function (the MtpDraft pattern).
@@ -21,6 +28,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -32,6 +40,14 @@ namespace qinf {
 struct DrafterGuess {
     std::vector<int32_t> tokens;
     std::vector<float>   probs;   // its own probability of each, given the ones before
+
+    // Drawn guesses only (all three the same length, or all empty):
+    // spread[j] is what tokens[j] was drawn from; probs[j] is its probability
+    // there (for logs: it depends on the draw). plan[j] is the probability of the
+    // most likely token at position j along the most likely path, the number a
+    // match-rule guess would carry as probs[j]. It does not depend on any draw.
+    std::vector<TokenDist> spread;
+    std::vector<float>     plan;
 };
 
 // P(guess j is accepted | all before it were), by depth and by the drafter's
@@ -61,16 +77,67 @@ inline constexpr DrafterAcceptTable kQwen4Dflash2Accept = {{
     {0.175f, 0.297f, 0.510f, 0.680f, 0.838f, 0.931f, 0.988f},
 }};
 
+// Tables measured with tests/perf/hybrid_gate (calib arms) on Qwen4-35B-A3B
+// UD-IQ4_XS, M5 Pro, 2026-12-19, T = 1, top_k 20, top_p 0.95, min_p 0.05, the 16
+// synthetic prompts of sets A and B, 2 seeds, 600 tokens. Cells under 40 guesses
+// took the neighbouring cell's value. Row = guess 1, 2, 3 and later; column =
+// the key below the chooser reads: the guess's own probability (match rule) or the
+// first position's top probability (`plan`, sampled guesses). Guesses reached per
+// row: DFlash2 match 4521 / 3109 / 5892, DFlash2 sampled 4573 / 3299 / 5847,
+// MTP match 5530 / 4112, MTP sampled 5084 / 4075 (MTP rows 2 and 3 share one).
+// Re-measure for another drafter file, quant or workload.
+//
+// The shipped DFlash2 match table above stays the default: the re-measured one did
+// not beat it on the same sets (1.22x against 1.27x over copy), so it is not used.
+inline constexpr DrafterAcceptTable kQwen4Dflash2SampledAccept = {{
+    {0.309f, 0.439f, 0.549f, 0.701f, 0.816f, 0.910f, 0.993f},
+    {0.340f, 0.416f, 0.522f, 0.622f, 0.743f, 0.901f, 0.973f},
+    {0.272f, 0.398f, 0.471f, 0.628f, 0.756f, 0.905f, 0.964f},
+}};
+
+// The MTP head's guesses, depth 2 (the second row is the second guess's).
+inline constexpr DrafterAcceptTable kQwen4MtpAccept = {{
+    {0.265f, 0.362f, 0.523f, 0.643f, 0.803f, 0.922f, 0.991f},
+    {0.186f, 0.299f, 0.479f, 0.622f, 0.736f, 0.875f, 0.978f},
+    {0.186f, 0.299f, 0.479f, 0.622f, 0.736f, 0.875f, 0.978f},   // not measured: the second guess's row again
+}};
+inline constexpr DrafterAcceptTable kQwen4MtpSampledAccept = {{
+    {0.420f, 0.574f, 0.658f, 0.708f, 0.801f, 0.923f, 0.989f},
+    {0.621f, 0.688f, 0.706f, 0.717f, 0.717f, 0.753f, 0.831f},
+    {0.621f, 0.688f, 0.706f, 0.717f, 0.717f, 0.753f, 0.831f},   // not measured: the second guess's row again
+}};
+
 struct HybridDraftConfig {
     double theta = 1.6;           // a copy draft worth this much is used as it is (sets A and B)
     double drafter_cost = 0.3;    // one drafter pass, in plain decode steps
     const DrafterAcceptTable* table = nullptr;   // required
+
+    // The MTP head as the drafter. A pass is 2.3 ms of about 17.6 ms (0.13 plain
+    // steps); depth 2 costs a second pass when it runs, so 0.2 is counted. Copy is
+    // taken as it is from 1.3 (A and B, 2026-12-19). `sampled` picks the table.
+    static HybridDraftConfig for_mtp_head(bool sampled) {
+        HybridDraftConfig c;
+        c.theta = 1.3;
+        c.drafter_cost = 0.2;
+        c.table = sampled ? &kQwen4MtpSampledAccept : &kQwen4MtpAccept;
+        return c;
+    }
+    // DFlash2: today's table and numbers with the match rule; with sampled guesses
+    // the table measured for them, same theta and cost (tuned 1.3 / 1.6 / 2.0 on
+    // A and B: 1.6 was best).
+    static HybridDraftConfig for_dflash(bool sampled) {
+        HybridDraftConfig c;
+        c.table = sampled ? &kQwen4Dflash2SampledAccept : &kQwen4Dflash2Accept;
+        return c;
+    }
 };
 
 class HybridDraft : public IDraftSource {
 public:
     // (slot, pending token) -> guesses for the tokens after it. Empty = none.
     using DrafterFn = std::function<DrafterGuess(uint32_t, int32_t)>;
+    // The same, drawing the guesses at `temperature` with the given generator.
+    using SampledDrafterFn = std::function<DrafterGuess(uint32_t, int32_t, float, std::mt19937_64&)>;
     enum class Source { None = 0, Copy = 1, Drafter = 2 };
 
     HybridDraft(std::unique_ptr<IDraftSource> copy, DrafterFn drafter, HybridDraftConfig config)
@@ -87,27 +154,32 @@ public:
                                      std::to_string(config_.drafter_cost));
     }
 
-    std::vector<int32_t> propose(const DraftContext& ctx) override {
-        if (ctx.slot >= last_.size()) last_.resize(ctx.slot + 1, Source::None);
-        last_[ctx.slot] = Source::None;
-        ValuedDraft copy = copy_->propose_valued(ctx);
-        const Choice plain_copy = best(copy.accept, 0.0);
-        if (plain_copy.length > 0 && plain_copy.value >= config_.theta)
-            return take(ctx.slot, Source::Copy, std::move(copy.tokens), plain_copy.length);
-        if (ctx.generated_tokens.empty()) return {};
+    // Turns on drawn guesses for requests with temperature > 0. Each slot has a
+    // generator of its own for them, never the request's; `seed` starts them all
+    // (slot k at seed + k) until seed_slot sets one.
+    void enable_sampled_guesses(SampledDrafterFn drafter, uint64_t seed) {
+        if (!drafter)
+            throw std::runtime_error("HybridDraft: parameter 'sampled drafter' expected callable, actual empty");
+        sampled_drafter_ = std::move(drafter);
+        base_seed_ = seed;
+        rngs_.clear();
+    }
+    // Restart one slot's drawing generator, at the start of a request: the same seed
+    // gives the same draws.
+    void seed_slot(uint32_t slot, uint64_t seed) {
+        if (slot >= rngs_.size()) rngs_.resize(slot + 1);
+        rngs_[slot].seed(seed);
+        seeded_.resize(rngs_.size(), false);
+        seeded_[slot] = true;
+    }
 
-        ++drafter_calls_;
-        DrafterGuess g = drafter_(ctx.slot, ctx.generated_tokens.back());
-        if (g.tokens.size() != g.probs.size())
-            throw std::runtime_error("HybridDraft: drafter 'probs' expected one per token (" +
-                                     std::to_string(g.tokens.size()) + "), actual " +
-                                     std::to_string(g.probs.size()));
-        const Choice c = best(copy.accept, config_.drafter_cost);
-        const Choice d = best(accept_of(g.probs), config_.drafter_cost);
-        if (d.length > 0 && d.value > c.value)
-            return take(ctx.slot, Source::Drafter, std::move(g.tokens), d.length);
-        if (c.length > 0) return take(ctx.slot, Source::Copy, std::move(copy.tokens), c.length);
-        return {};
+    std::vector<int32_t> propose(const DraftContext& ctx) override {
+        DrawnDraft d = choose(ctx, false);
+        return std::move(d.tokens);
+    }
+
+    DrawnDraft propose_drawn(const DraftContext& ctx) override {
+        return choose(ctx, sampled_drafter_ && ctx.temperature > 0.0f);
     }
 
     bool values_drafts() const override { return true; }
@@ -131,6 +203,38 @@ public:
     }
 
 private:
+    // The step's draft. `drawn`: ask the drafter for guesses drawn from its spread.
+    // Copy-or-drafter and the length are read from draw-free numbers only.
+    DrawnDraft choose(const DraftContext& ctx, bool drawn) {
+        if (ctx.slot >= last_.size()) last_.resize(ctx.slot + 1, Source::None);
+        last_[ctx.slot] = Source::None;
+        ValuedDraft copy = copy_->propose_valued(ctx);
+        const Choice plain_copy = best(copy.accept, 0.0);
+        if (plain_copy.length > 0 && plain_copy.value >= config_.theta)
+            return take(ctx.slot, Source::Copy, std::move(copy.tokens), {}, plain_copy.length);
+        if (ctx.generated_tokens.empty()) return {};
+
+        ++drafter_calls_;
+        DrafterGuess g = drawn ? sampled_drafter_(ctx.slot, ctx.generated_tokens.back(), ctx.temperature, rng_of(ctx.slot))
+                               : drafter_(ctx.slot, ctx.generated_tokens.back());
+        if (g.tokens.size() != g.probs.size())
+            throw std::runtime_error("HybridDraft: drafter 'probs' expected one per token (" +
+                                     std::to_string(g.tokens.size()) + "), actual " +
+                                     std::to_string(g.probs.size()));
+        if (drawn && (g.spread.size() != g.tokens.size() || g.plan.size() != g.tokens.size()))
+            throw std::runtime_error("HybridDraft: drafter 'spread' and 'plan' expected one per token (" +
+                                     std::to_string(g.tokens.size()) + "), actual " +
+                                     std::to_string(g.spread.size()) + " and " + std::to_string(g.plan.size()));
+        if (!drawn) { g.spread.clear(); g.plan.clear(); }
+        // A drawn guess is valued by its plan, never by probs (the draw's own probability).
+        const Choice c = best(copy.accept, config_.drafter_cost);
+        const Choice d = best(accept_of(drawn ? g.plan : g.probs), config_.drafter_cost);
+        if (d.length > 0 && d.value > c.value)
+            return take(ctx.slot, Source::Drafter, std::move(g.tokens), std::move(g.spread), d.length);
+        if (c.length > 0) return take(ctx.slot, Source::Copy, std::move(copy.tokens), {}, c.length);
+        return {};
+    }
+
     struct Choice {
         int    length = 0;
         double value = 0.0;
@@ -147,14 +251,26 @@ private:
         }
         return out;
     }
-    std::vector<int32_t> take(uint32_t slot, Source from, std::vector<int32_t> tokens, int length) {
+    DrawnDraft take(uint32_t slot, Source from, std::vector<int32_t> tokens, std::vector<TokenDist> spread,
+                    int length) {
         tokens.resize(static_cast<std::size_t>(length));
+        if (!spread.empty()) spread.resize(static_cast<std::size_t>(length));
         last_[slot] = from;
-        return tokens;
+        return {std::move(tokens), std::move(spread)};
     }
 
     std::unique_ptr<IDraftSource> copy_;
     DrafterFn                     drafter_;
+    SampledDrafterFn              sampled_drafter_;
+    std::mt19937_64& rng_of(uint32_t slot) {
+        if (slot >= rngs_.size()) rngs_.resize(slot + 1);
+        seeded_.resize(rngs_.size(), false);
+        if (!seeded_[slot]) { rngs_[slot].seed(base_seed_ + slot); seeded_[slot] = true; }
+        return rngs_[slot];
+    }
+    std::vector<std::mt19937_64>  rngs_;
+    std::vector<bool>             seeded_;
+    uint64_t                      base_seed_ = 0;
     HybridDraftConfig             config_;
     std::vector<Source>           last_;
     long                          drafter_calls_ = 0;

@@ -27,9 +27,9 @@ std::vector<int64_t> FeatureTapRowsInput::columns(const StepContext& step) const
 
 void FeatureTapRowsInput::set_input(const StepContext& step) {
     const std::vector<int64_t> cols = columns(step);
-    ggml_tensor* t = require_tensor(step, slot_, GGML_TYPE_I64);
+    ggml_tensor* t = require_tensor(step, name_, GGML_TYPE_I64);
     if (static_cast<size_t>(t->ne[0]) != cols.size())
-        throw std::runtime_error(std::string("FeatureTapRowsInput: slot '") + slot_ + "' expected " +
+        throw std::runtime_error(std::string("FeatureTapRowsInput: slot '") + name_ + "' expected " +
                                  std::to_string(t->ne[0]) + " rows, actual " + std::to_string(cols.size()));
     ggml_backend_tensor_set(t, cols.data(), 0, cols.size() * sizeof(int64_t));
 }

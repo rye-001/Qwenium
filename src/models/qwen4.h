@@ -54,6 +54,8 @@
 
 #include "forward_pass_base.h"
 #include "i_feature_taps.h"
+#include "i_mtp_head.h"
+#include "graph_arena.h"
 #include "qwen35.h"                 // Qwen35Config
 #include "../layers/hyper_connection.h"
 #include "../layers/ngram_embedding.h"
@@ -89,14 +91,14 @@ struct Qwen4Config {
     static Qwen4Config from_metadata(const ModelMetadata& meta);
 };
 
-class Qwen4ForwardPass : public ForwardPassBase, public IFeatureTaps {
+class Qwen4ForwardPass : public ForwardPassBase, public IFeatureTaps, public IMtpHead {
 public:
     Qwen4ForwardPass(const Model&         model,
                      const ModelMetadata* metadata,
                      uint32_t             context_len,
                      uint32_t             max_batch_size = 1,
                      ggml_type            kv_type = GGML_TYPE_F32);
-    ~Qwen4ForwardPass() override = default;
+    ~Qwen4ForwardPass() override;
 
     int n_pos_per_token() const {
         return cfg_.base.mrope_sections.active ? MRopePositionsInput::kComponents : 1;
@@ -139,9 +141,38 @@ public:
                              uint32_t ring_rows) override;
     FeatureRing* feature_ring() override { return taps_.get(); }
 
+    // ── IMtpHead: the NextN block as a drafter (qwen4_mtp.cpp) ─────────────
+    bool has_mtp_head() const override { return cfg_.base.has_mtp_head(); }
+    void enable_mtp_head(uint32_t ring_rows) override;
+    bool mtp_head_enabled() const override { return mtp_ring_ != nullptr; }
+    size_t mtp_head_bytes() const override;
+    uint32_t mtp_valid_rows(uint32_t slot) const override;
+    uint32_t mtp_lag(uint32_t slot) const override;
+    void mtp_catch_up(uint32_t slot) override;
+    MtpRow mtp_first(uint32_t slot, int32_t pending, bool want_hidden) override;
+    MtpRow mtp_next(uint32_t slot, int32_t token, const std::vector<float>& hidden, uint32_t row) override;
+    // Test hook: head cache rows [0, rows) of `slot` as floats: K/V keys, V values,
+    // indexer keys, pooled block keys. F16 or F32 caches only.
+    std::vector<std::vector<float>> mtp_dump(uint32_t slot, uint32_t rows) const;
+    // Test hook: forget every head row of `slot` (the next catch-up recomputes them from the ring).
+    void mtp_discard(uint32_t slot) { mtp_forget(slot, 0); }
+    // Test hook: the residual ring's rows [first, end) of `slot` (must still be in the ring).
+    std::vector<float> mtp_residuals(uint32_t slot, uint32_t first, uint32_t end) const;
+    std::vector<float> mtp_residual(uint32_t slot, uint32_t row) const override;
+    void mtp_set_residual(uint32_t slot, uint32_t row, const std::vector<float>& residual) override;
+    uint32_t mtp_row_limit() const override { return kv_cache_->get_n_ctx_max(); }
+    uint32_t mtp_hidden_width() const override { return cfg_.hc * static_cast<uint32_t>(meta_.embedding_length); }
+
     void advance_cache(uint32_t n_tokens, uint32_t slot_idx) override {
         if (taps_) taps_->write(slot_idx, kv_cache_->get_pos(slot_idx), n_tokens);
+        if (mtp_ring_) mtp_ring_->write(slot_idx, kv_cache_->get_pos(slot_idx), n_tokens);
         kv_cache_->advance(n_tokens, slot_idx);
+        // A prefill chunk (more rows than a verify pass takes): the head follows at
+        // once, so the ring never holds more unseen rows than one chunk.
+        // (A pass whose tokens were never recorded, the scheduler's worst-case reserve,
+        // has nothing to follow.)
+        if (mtp_ring_ && n_tokens > kMaxVerify && ngram_history_.at(slot_idx, kv_cache_->get_pos(slot_idx) - 1) >= 0)
+            mtp_catch_up(slot_idx);
     }
     void clear_slot(uint32_t slot_idx) override {
         // A cleared slot's pending verify is moot; the others stay pending.
@@ -157,9 +188,12 @@ public:
         ngram_state_->clear_slot(slot_idx);
         ngram_history_.clear_slot(slot_idx);
         if (taps_) taps_->clear(slot_idx);
+        mtp_forget(slot_idx, 0);
     }
     void set_cache_pos(uint32_t pos, uint32_t slot_idx) override {
         if (taps_) taps_->rewind(slot_idx, pos);
+        if (mtp_ring_) mtp_ring_->rewind(slot_idx, pos);
+        mtp_forget(slot_idx, pos);
         kv_cache_->set_pos(pos, slot_idx);
     }
     uint32_t get_cache_pos(uint32_t slot_idx) const override {
@@ -172,16 +206,22 @@ public:
         ngram_state_->clone_slot(src_slot, dst_slot);
         ngram_history_.clone_slot(src_slot, dst_slot, n_tokens);
         if (taps_) taps_->clear(dst_slot);
+        mtp_clone(src_slot, dst_slot, n_tokens);
     }
 
     simple_kv_cache* snapshot_kv_cache() override { return kv_cache_.get(); }
-    // Every row store a restore from disk must write: the KV and the indexer cache.
+    // Every row store a restore from disk must write: the KV and the indexer cache,
+    // and with the MTP head on, the head's two. The list is part of the compat
+    // header, so a node written with the head is never read without it, nor the
+    // other way round.
     std::vector<simple_kv_cache*> snapshot_kv_caches() override {
+        if (mtp_ring_) return {kv_cache_.get(), idx_cache_.get(), mtp_kv_.get(), mtp_idx_.get()};
         return {kv_cache_.get(), idx_cache_.get()};
     }
     void restore_token_history(uint32_t slot, uint32_t first_row,
                                const std::vector<int32_t>& tokens) override {
         if (taps_) taps_->clear(slot);   // rows written from outside carry no features
+        mtp_restored(slot, first_row, tokens.size());
         for (size_t i = 0; i < tokens.size(); ++i)
             ngram_history_.record(slot, static_cast<int64_t>(first_row + i), tokens[i]);
     }
@@ -228,8 +268,41 @@ private:
     std::vector<uint32_t> decode_kv_rows(const std::vector<uint32_t>& slots,
                                          const std::vector<int32_t>& positions) const;
 
+    // ── MTP head (qwen4_mtp.cpp); every member idle until enable_mtp_head ──
+    struct MtpPass;
+    // Slot's valid head rows drop to at most `rows` (a rewind, a clear, a restore).
+    void mtp_forget(uint32_t slot, uint32_t rows);
+    void mtp_clone(uint32_t src, uint32_t dst, uint32_t n_tokens);
+    // Rows [first, first + n) of the head's caches were written from outside (a
+    // restore from disk): they count as valid when they continue the valid ones.
+    // The ring holds no residuals then; the caller sets the last one.
+    void mtp_restored(uint32_t slot, uint32_t first, size_t n);
+    void mtp_run(const MtpPass& pass, std::vector<float>* logits, std::vector<float>* hidden_out);
+    // Head rows [valid, end) of `slot` from the trunk's residual ring; `pending`
+    // (>= 0) is the token of the trunk's next, unfed row. logits/hidden, when
+    // given, are the last row's.
+    void mtp_advance(uint32_t slot, uint32_t end, int32_t pending,
+                     std::vector<float>* logits, std::vector<float>* hidden_out);
+    void mtp_bind_weights();
+    // Writes the trunk's final residual rows of this pass into the head's ring.
+    void mtp_write_ring(ggml_cgraph* gf, ggml_tensor* res, uint32_t n_tok, uint32_t slot_idx, bool decode);
+
+    std::unique_ptr<FeatureRing>     mtp_ring_;    // null = off: no node, no memory; F32 residuals
+    std::unique_ptr<simple_kv_cache> mtp_kv_;
+    std::unique_ptr<simple_kv_cache> mtp_idx_;
+    std::unique_ptr<GraphArena>      mtp_arena_;
+    GraphInputSet                    mtp_inputs_;
+    ggml_backend_sched_t             mtp_sched_ = nullptr;
+    LayerWeights                     mtp_layer_;
+    ggml_tensor *mtp_eh_proj_ = nullptr, *mtp_enorm_ = nullptr, *mtp_hnorm_ = nullptr;
+    HcWeights                        mtp_head_hc_;
+    std::vector<uint32_t>            mtp_valid_;   // per slot: head rows [mtp_first_, mtp_valid_) hold true inputs
+    std::vector<uint32_t>            mtp_first_;   // per slot: 0, or where a partial start began
+    uint32_t                         mtp_skipped_ = 0;   // rows ever started past (residuals missing), for the log
+
     Qwen4Config cfg_;
     uint32_t    n_main_layers_ = 0;
+    ggml_type   kv_type_ = GGML_TYPE_F16;   // the trunk's K/V type; the head's follows it
     std::vector<int32_t> kv_layer_map_;
     std::vector<int32_t> dn_layer_map_;
     MoELayer::Hparams moe_hp_;

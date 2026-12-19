@@ -155,3 +155,16 @@ TEST(FeatureRing, ASlotOutOfRangeIsRefused) {
     FeatureRing r(1, 4, R, 2, cpu.b);
     EXPECT_THROW(r.write(2, 0, 1), std::runtime_error);
 }
+
+TEST(FeatureRing, TheElementTypeIsTheOneAskedFor) {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    {
+        FeatureRing f16(1, 64, 8, 2, cpu);
+        FeatureRing f32(1, 64, 8, 2, cpu, GGML_TYPE_F32);
+        EXPECT_EQ(f16.layer(0)->type, GGML_TYPE_F16);
+        EXPECT_EQ(f32.layer(0)->type, GGML_TYPE_F32);
+        EXPECT_EQ(f32.layer(0)->ne[1], 16);
+        EXPECT_GT(f32.bytes(), f16.bytes());
+    }
+    ggml_backend_free(cpu);
+}

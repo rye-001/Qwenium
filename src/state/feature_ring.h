@@ -1,8 +1,8 @@
 #pragma once
 // feature_ring.h — per-slot ring of the target's hidden features, for a drafter.
 //
-// Responsibility: the GPU tensors a recipe writes tapped rows into (F16
-//   [width, rows × n_slots], one per tapped layer) and, per slot, the range of
+// Responsibility: the GPU tensors a recipe writes tapped rows into (F16 by
+//   default, or the type given: [width, rows × n_slots], one per tapped layer) and, per slot, the range of
 //   positions whose rows are right. Position p of slot s sits at column
 //   s·rows + p % rows, so a rejected draft's rows are overwritten when those
 //   positions are fed again, as the KV cache does.
@@ -35,7 +35,7 @@ struct FeatureRingRange {
 class FeatureRing {
 public:
     FeatureRing(uint32_t n_layers, uint32_t width, uint32_t rows, uint32_t n_slots,
-                ggml_backend_t backend);
+                ggml_backend_t backend, ggml_type type = GGML_TYPE_F16);
     ~FeatureRing();
     FeatureRing(const FeatureRing&) = delete;
     FeatureRing& operator=(const FeatureRing&) = delete;
@@ -44,7 +44,7 @@ public:
     uint32_t width() const { return width_; }
     uint32_t rows() const { return rows_; }
     uint32_t n_slots() const { return n_slots_; }
-    ggml_tensor* layer(uint32_t k) const { return layers_.at(k); }   // F16 [width, rows·n_slots]
+    ggml_tensor* layer(uint32_t k) const { return layers_.at(k); }   // [width, rows·n_slots]
     size_t bytes() const;
 
     // Column of position p of slot s.

@@ -15,6 +15,7 @@
 #include <random>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include <vector>
 #include <string>
@@ -292,4 +293,99 @@ TEST(TopKTest, EqualsTheHeadOfAFullSort) {
 TEST(TopKTest, KOutOfRangeFailsLoud) {
     EXPECT_THROW(qinf::top_k_by_logit({1.0f, 2.0f}, 0), std::runtime_error);
     EXPECT_THROW(qinf::top_k_by_logit({1.0f, 2.0f}, 3), std::runtime_error);
+}
+
+// ── final_distribution: the numbers sample() draws from ─────────────────────
+
+namespace {
+
+std::vector<float> spread_logits() {
+    return {3.0f, 2.5f, 2.0f, 1.0f, 0.5f, 0.0f, -1.0f, -3.0f};
+}
+
+}  // namespace
+
+TEST(FinalDistribution, IsExactlyWhatSampleDrawsFrom) {
+    // Same seed: sample() must return the token a discrete draw over the
+    // reported probabilities gives, for every filter at once.
+    for (const auto& [top_k, top_p, min_p, temp] :
+         std::vector<std::tuple<int, float, float, float>>{
+             {0, 1.0f, 0.0f, 1.0f}, {4, 1.0f, 0.0f, 0.8f}, {0, 0.8f, 0.0f, 1.0f},
+             {0, 1.0f, 0.2f, 1.3f}, {5, 0.9f, 0.1f, 0.7f}}) {
+        qinf::TemperatureSampler a(temp, 1.0f, 64, top_k, top_p, min_p), b(temp, 1.0f, 64, top_k, top_p, min_p);
+        a.seed(77);
+        std::mt19937 mirror(77);
+        for (int i = 0; i < 300; ++i) {
+            std::vector<float> l1 = spread_logits(), l2 = spread_logits();
+            const qinf::TokenDist d = b.final_distribution(l2, {}, {});
+            std::discrete_distribution<> dd(d.probs.begin(), d.probs.end());
+            ASSERT_EQ(a.sample(l1, {}, {}), d.ids[dd(mirror)]) << "draw " << i;
+        }
+    }
+}
+
+TEST(FinalDistribution, AppliesTemperatureTopKTopPMinPBansAndPenalty) {
+    {   // top_k keeps the best k, best first, summing to 1
+        qinf::TemperatureSampler s(1.0f, 1.0f, 64, 3, 1.0f, 0.0f);
+        std::vector<float> l = spread_logits();
+        const qinf::TokenDist d = s.final_distribution(l, {}, {});
+        ASSERT_EQ(d.ids, (std::vector<int32_t>{0, 1, 2}));
+        EXPECT_NEAR(d.probs[0] + d.probs[1] + d.probs[2], 1.0, 1e-5);
+        EXPECT_GT(d.probs[0], d.probs[1]);
+    }
+    {   // a lower temperature sharpens
+        qinf::TemperatureSampler warm(1.0f, 1.0f, 64, 0, 1.0f, 0.0f), cold(0.5f, 1.0f, 64, 0, 1.0f, 0.0f);
+        std::vector<float> l1 = spread_logits(), l2 = spread_logits();
+        EXPECT_GT(cold.final_distribution(l2, {}, {}).probs[0], warm.final_distribution(l1, {}, {}).probs[0]);
+    }
+    {   // min_p drops what is under min_p * the best
+        qinf::TemperatureSampler s(1.0f, 1.0f, 64, 0, 1.0f, 0.5f);
+        std::vector<float> l = spread_logits();
+        const qinf::TokenDist d = s.final_distribution(l, {}, {});
+        for (float p : d.probs) EXPECT_GE(p, 0.5f * d.probs[0] - 1e-6f);
+        EXPECT_LT(d.ids.size(), l.size());
+    }
+    {   // a ban removes the token; a penalty demotes a recent one
+        qinf::TemperatureSampler s(1.0f, 2.0f, 64, 0, 1.0f, 0.0f);
+        s.set_banned_tokens({1});
+        std::vector<float> l = spread_logits();
+        const qinf::TokenDist d = s.final_distribution(l, {0}, {});
+        EXPECT_EQ(qinf::dist_prob(d, 1), 0.0);
+        std::vector<float> l2 = spread_logits();
+        qinf::TemperatureSampler plain(1.0f, 1.0f, 64, 0, 1.0f, 0.0f);
+        EXPECT_LT(qinf::dist_prob(d, 0) , qinf::dist_prob(plain.final_distribution(l2, {}, {}), 0));
+    }
+}
+
+TEST(FinalDistribution, TemperatureZeroAndGreedyPutAllMassOnTheArgmax) {
+    qinf::TemperatureSampler t(0.0f, 1.0f, 64, 0, 1.0f, 0.0f);
+    qinf::GreedySampler g;
+    std::vector<float> l1 = spread_logits(), l2 = spread_logits();
+    EXPECT_EQ(t.final_distribution(l1, {}, {}).ids, (std::vector<int32_t>{0}));
+    const qinf::TokenDist d = g.final_distribution(l2, {}, {});
+    EXPECT_EQ(d.ids, (std::vector<int32_t>{0}));
+    EXPECT_EQ(d.probs, (std::vector<float>{1.0f}));
+    EXPECT_THROW(g.uniform01(), std::runtime_error);   // no generator
+}
+
+TEST(FinalDistribution, ConsumesNoRandomNumbers) {
+    qinf::TemperatureSampler a(1.0f, 1.0f, 64, 0, 1.0f, 0.0f), b(1.0f, 1.0f, 64, 0, 1.0f, 0.0f);
+    a.seed(5);
+    b.seed(5);
+    std::vector<float> l = spread_logits();
+    (void)a.final_distribution(l, {}, {});
+    std::vector<float> l1 = spread_logits(), l2 = spread_logits();
+    EXPECT_EQ(a.sample(l1, {}, {}), b.sample(l2, {}, {}));
+}
+
+TEST(FinalDistribution, UniformComesFromTheSamplersOwnGenerator) {
+    qinf::TemperatureSampler a(1.0f, 1.0f, 64, 0, 1.0f, 0.0f), b(1.0f, 1.0f, 64, 0, 1.0f, 0.0f);
+    a.seed(9);
+    b.seed(9);
+    for (int i = 0; i < 20; ++i) {
+        const double u = a.uniform01();
+        EXPECT_GE(u, 0.0);
+        EXPECT_LT(u, 1.0);
+        EXPECT_EQ(u, b.uniform01());
+    }
 }

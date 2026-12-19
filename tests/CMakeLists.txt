@@ -530,6 +530,13 @@ target_link_libraries(fast-compaction-tests PRIVATE
 target_compile_features(fast-compaction-tests PRIVATE cxx_std_17)
 gtest_discover_tests(fast-compaction-tests)
 
+# --draft-sampling sampled next to the snapshot opener (server/sampled_verify.h). Model-free.
+add_executable(sampled-verify-tests unit/test_sampled_verify.cpp)
+target_link_libraries(sampled-verify-tests PRIVATE GTest::gtest_main sampling)
+target_include_directories(sampled-verify-tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_features(sampled-verify-tests PRIVATE cxx_std_17)
+gtest_discover_tests(sampled-verify-tests)
+
 # Prefix library (Phase 4 L2 service surface). Model-free — links core (pulls
 # qinf-session for CompatHeader + snapshot_io). Key stability, hit/miss, the
 # fail-loud header refusal (the Phase 4 non-negotiable), eviction, atomic store.
@@ -2244,6 +2251,21 @@ target_link_libraries(feature-tap-rows-input-tests PRIVATE GTest::gtest_main qin
 target_compile_features(feature-tap-rows-input-tests PRIVATE cxx_std_17)
 gtest_discover_tests(feature-tap-rows-input-tests)
 
+add_executable(qwen4-mtp-head-tests unit/test_qwen4_mtp_head.cpp)
+target_link_libraries(qwen4-mtp-head-tests PRIVATE
+    GTest::gtest_main qinf-models qinf-engine qinf-loader qinf-snapshot ggml)
+target_compile_definitions(qwen4-mtp-head-tests PRIVATE
+    QINF_MODELS_DIR="${PROJECT_SOURCE_DIR}/models"
+    QINF_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_compile_features(qwen4-mtp-head-tests PRIVATE cxx_std_17)
+gtest_discover_tests(qwen4-mtp-head-tests)
+
+add_executable(mtp-head-drafter-tests unit/test_mtp_head_drafter.cpp)
+target_link_libraries(mtp-head-drafter-tests PRIVATE
+    GTest::gtest_main qinf-models qinf-engine qinf-loader ggml)
+target_compile_features(mtp-head-drafter-tests PRIVATE cxx_std_17)
+gtest_discover_tests(mtp-head-drafter-tests)
+
 add_executable(dflash2-drafter-tests unit/test_dflash2_drafter.cpp)
 target_link_libraries(dflash2-drafter-tests PRIVATE
     GTest::gtest_main qinf-models qinf-engine qinf-loader ggml)
@@ -2260,6 +2282,12 @@ target_compile_definitions(qwen4-feature-taps-tests PRIVATE
     QINF_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_compile_features(qwen4-feature-taps-tests PRIVATE cxx_std_17)
 gtest_discover_tests(qwen4-feature-taps-tests)
+
+# token_dist.h: keep-or-replace for sampled guesses (header-only, no model).
+add_executable(token-dist-tests unit/test_token_dist.cpp)
+target_link_libraries(token-dist-tests PRIVATE GTest::gtest_main sampling)
+target_compile_features(token-dist-tests PRIVATE cxx_std_17)
+gtest_discover_tests(token-dist-tests)
 
 # HybridDraft (--speculative dflash): copy first, drafter when copy is poor.
 add_executable(hybrid-draft-tests unit/test_hybrid_draft.cpp)
