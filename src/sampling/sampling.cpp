@@ -30,6 +30,15 @@ void Sampler::apply_bans_sparse(std::vector<float>& sparse_logits,
             sparse_logits[j] = -std::numeric_limits<float>::infinity();
 }
 
+TokenDist Sampler::final_distribution(std::vector<float>&, const std::vector<int32_t>&,
+                                      const std::vector<std::string>&) {
+    throw std::runtime_error("Sampler::final_distribution: sampler expected one that exposes its distribution, actual one that does not");
+}
+
+double Sampler::uniform01() {
+    throw std::runtime_error("Sampler::uniform01: sampler expected one with a random generator, actual one without");
+}
+
 std::vector<int32_t> Sampler::peek_valid_set() {
     if (!grammar_active() || vocab_.empty()) {   // no grammar, or inside the gated reasoning
         cached_valid_ids_valid_ = false;
@@ -172,9 +181,8 @@ void Sampler::apply_repetition_penalty_sparse(std::vector<float>& sparse_logits,
     }
 }
 
-int GreedySampler::sample(std::vector<float>& logits,
-                          const std::vector<int32_t>& last_tokens,
-                          const std::vector<std::string>& token_strs) {
+int GreedySampler::constrained_argmax(std::vector<float>& logits, const std::vector<int32_t>& last_tokens,
+                                      const std::vector<std::string>& token_strs) {
     if (logits.empty()) throw std::runtime_error("Cannot sample from empty logits");
     apply_vocab_pruning(logits);
     if (grammar_ && !token_strs.empty())
@@ -182,6 +190,18 @@ int GreedySampler::sample(std::vector<float>& logits,
     apply_repetition_penalty(logits, last_tokens);
     auto max_it = std::max_element(logits.begin(), logits.end());
     return static_cast<int>(std::distance(logits.begin(), max_it));
+}
+
+int GreedySampler::sample(std::vector<float>& logits,
+                          const std::vector<int32_t>& last_tokens,
+                          const std::vector<std::string>& token_strs) {
+    return constrained_argmax(logits, last_tokens, token_strs);
+}
+
+TokenDist GreedySampler::final_distribution(std::vector<float>& logits,
+                                            const std::vector<int32_t>& last_tokens,
+                                            const std::vector<std::string>& token_strs) {
+    return {{constrained_argmax(logits, last_tokens, token_strs)}, {1.0f}};
 }
 
 int32_t GreedySampler::sample_sparse(std::vector<float>& sparse_logits,
@@ -282,9 +302,8 @@ void TemperatureSampler::apply_repetition_penalty(std::vector<float>& logits,
     }
 }
 
-int TemperatureSampler::sample(std::vector<float>& logits,
-                               const std::vector<int32_t>& last_tokens,
-                               const std::vector<std::string>& token_strs) {
+void TemperatureSampler::constrain(std::vector<float>& logits, const std::vector<int32_t>& last_tokens,
+                                   const std::vector<std::string>& token_strs) {
     if (logits.empty()) throw std::runtime_error("Cannot sample from empty logits");
 
     apply_vocab_pruning(logits);
@@ -293,12 +312,9 @@ int TemperatureSampler::sample(std::vector<float>& logits,
         apply_grammar_constraints(logits, last_tokens, token_strs);
 
     apply_repetition_penalty(logits, last_tokens);
+}
 
-    if (temperature_ <= 0.0f) {
-        auto max_it = std::max_element(logits.begin(), logits.end());
-        return static_cast<int>(std::distance(logits.begin(), max_it));
-    }
-
+TokenDist TemperatureSampler::shape(std::vector<float>& logits) const {
     const size_t vocab_size = logits.size();
     for (size_t i = 0; i < vocab_size; ++i)
         logits[i] /= temperature_;
@@ -333,17 +349,44 @@ int TemperatureSampler::sample(std::vector<float>& logits,
 
     const float max_l = sorted[0].second;
     float sum_exp = 0.0f;
-    std::vector<float> probs;
-    probs.reserve(sorted.size());
+    TokenDist d;
+    d.ids.reserve(sorted.size());
+    d.probs.reserve(sorted.size());
     for (const auto& p : sorted) {
         float e = expf(p.second - max_l);
-        probs.push_back(e);
+        d.ids.push_back(p.first);
+        d.probs.push_back(e);
         sum_exp += e;
     }
-    for (float& p : probs) p /= sum_exp;
+    for (float& p : d.probs) p /= sum_exp;
+    return d;
+}
 
-    std::discrete_distribution<> dist(probs.begin(), probs.end());
-    return sorted[dist(gen_)].first;
+int TemperatureSampler::sample(std::vector<float>& logits,
+                               const std::vector<int32_t>& last_tokens,
+                               const std::vector<std::string>& token_strs) {
+    constrain(logits, last_tokens, token_strs);
+
+    if (temperature_ <= 0.0f) {
+        auto max_it = std::max_element(logits.begin(), logits.end());
+        return static_cast<int>(std::distance(logits.begin(), max_it));
+    }
+
+    const TokenDist d = shape(logits);
+    std::discrete_distribution<> dist(d.probs.begin(), d.probs.end());
+    return d.ids[dist(gen_)];
+}
+
+TokenDist TemperatureSampler::final_distribution(std::vector<float>& logits,
+                                                 const std::vector<int32_t>& last_tokens,
+                                                 const std::vector<std::string>& token_strs) {
+    constrain(logits, last_tokens, token_strs);
+
+    if (temperature_ <= 0.0f) {
+        auto max_it = std::max_element(logits.begin(), logits.end());
+        return {{static_cast<int32_t>(std::distance(logits.begin(), max_it))}, {1.0f}};
+    }
+    return shape(logits);
 }
 
 int32_t TemperatureSampler::sample_sparse(std::vector<float>& sparse_logits,

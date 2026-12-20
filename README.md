@@ -102,6 +102,24 @@ Treat them as private.
   1.2× on short tasks. It takes about 0.45 GB of memory plus 57 MB per slot, and drafts
   only while one reply is decoding. The drafter GGUF must carry
   `dflash.target_feature_tap`.
+- `--speculative mtp` on Qwen 4 is `suffix` plus the model's own trained
+  draft head (the NextN block in the GGUF) for the steps copying has nothing
+  for. It needs no extra file. Memory: the head's cache and residual ring,
+  about 3 KB per token of context plus 128 MB per slot (about 0.4 GB per slot
+  at 128 K). Prefill takes about 6% longer (the head sees every token), and
+  it drafts only while one reply is decoding. `--mtp-max-draft` is its depth
+  (default 2 on Qwen 4, 1 on Qwen 3.6). Saved conversations (`--conv-store`)
+  then also hold the head's rows, so a store written with `mtp` and one
+  written without it are separate (neither reads the other's nodes).
+- `--draft-sampling match|sampled` (default `match`; with `--speculative dflash`
+  or, on Qwen 4, `mtp`): `match` keeps a guess when the sampler draws it;
+  `sampled` lets the drafter draw its guess from its own distribution and keeps
+  it with probability min(1, p/q). Both give the output distribution of plain
+  decoding; with `sampled` the same seed gives different text than `match`
+  (a request with a `seed` repeats its text on a fresh server while it is the only
+  one decoding: the drafter's draws have a generator per slot, seeded from it. A
+  repeat that takes the warm cached-prefix path can differ, with `match` too).
+  At temperature 0 and for copied text nothing changes.
 - `--persistent-graph` reuses the decode graph between steps (Qwen 3.5 and
   later, Gemma 3).
 - `--flash-attn` fuses attention into one kernel: 5–32% faster decode depending

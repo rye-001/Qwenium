@@ -189,6 +189,7 @@ Qwen4ForwardPass::Qwen4ForwardPass(const Model& model, const ModelMetadata* meta
         std::cout << "[qwen4] KV cache F16 (QSA attention; --kv-type q8_0 also accepted)" << std::endl;
     }
 
+    kv_type_ = kv_type;
     kv_layer_map_.assign(n_main_layers_, -1);
     dn_layer_map_.assign(n_main_layers_, -1);
     int n_kv = 0, n_dn = 0;
@@ -557,6 +558,7 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
         cur = build_qwen35_ffn(lc, f.mixed, blk, decode ? Phase::Decode : Phase::Prefill, il);
         res = build_hc_combine(ctx, res, cur, f.inject, static_cast<int>(il));
     }
+    if (mtp_ring_) mtp_write_ring(gf, res, n_tok, slot_idx, decode);
     return res;
 }
 

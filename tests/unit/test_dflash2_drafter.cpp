@@ -5,6 +5,7 @@
 
 #include <cmath>
 #include <functional>
+#include <random>
 #include <stdexcept>
 #include <string>
 
@@ -19,6 +20,65 @@ TEST(WalkSelector, FollowsThePredecessorItChose) {
     EXPECT_EQ(g.tokens, (std::vector<int32_t>{11, 20}));
     EXPECT_NEAR(g.probs[0], 1.0f / (1.0f + std::exp(-2.0f)), 1e-6f);
     EXPECT_NEAR(g.probs[1], 1.0f / (1.0f + std::exp(-3.0f)), 1e-6f);
+}
+
+// ── Drawn selector walk ─────────────────────────────────────────────────────
+
+namespace {
+// 3 candidates, 2 positions; the second position's row depends on the predecessor.
+const std::vector<int32_t> kCand{10, 11, 12, 20, 21, 22};
+const std::vector<float> kScores{
+    1.0f, 0.0f, -1.0f,  1.0f, 0.0f, -1.0f,  1.0f, 0.0f, -1.0f,      // position 0
+    3.0f, 0.0f, 0.0f,   0.0f, 3.0f, 0.0f,   0.0f, 0.0f, 3.0f};      // position 1, by predecessor
+}  // namespace
+
+TEST(WalkSelectorDrawn, PlanIsTheBestPathsProbabilityAndTokensComeFromTheSpread) {
+    std::mt19937_64 rng(5);
+    const SelectorDraw draw{&rng, 1.0f};
+    const DraftGuess best = walk_selector(kCand, kScores, 3, 2);
+    const DraftGuess g = walk_selector(kCand, kScores, 3, 2, &draw);
+    ASSERT_EQ(g.spread.size(), 2u);
+    ASSERT_EQ(g.plan.size(), 2u);
+    EXPECT_EQ(g.plan, best.probs);          // what the match walk would carry
+    for (std::size_t i = 0; i < 2; ++i) {
+        EXPECT_GT(qinf::dist_prob(g.spread[i], g.tokens[i]), 0.0);
+        EXPECT_NEAR(g.probs[i], qinf::dist_prob(g.spread[i], g.tokens[i]), 1e-6);
+    }
+}
+
+TEST(WalkSelectorDrawn, EachSpreadFollowsTheTokenDrawnBeforeIt) {
+    for (uint64_t seed = 1; seed <= 40; ++seed) {
+        std::mt19937_64 rng(seed);
+        const SelectorDraw draw{&rng, 1.0f};
+        const DraftGuess g = walk_selector(kCand, kScores, 3, 2, &draw);
+        const int pred = static_cast<int>(g.tokens[0] - 10);
+        const float* row = kScores.data() + 9 + pred * 3;
+        const qinf::TokenDist want = qinf::softmax_dist(kCand.data() + 3, row, 3, 1.0f);
+        EXPECT_EQ(g.spread[1].ids, want.ids);
+        for (std::size_t k = 0; k < 3; ++k) EXPECT_NEAR(g.spread[1].probs[k], want.probs[k], 1e-6);
+    }
+}
+
+TEST(WalkSelectorDrawn, FirstTokenFrequenciesFollowTheSpreadAtTheRequestsTemperature) {
+    for (float temperature : {1.0f, 0.5f}) {
+        std::mt19937_64 rng(77);
+        const SelectorDraw draw{&rng, temperature};
+        const qinf::TokenDist want = qinf::softmax_dist(kCand.data(), kScores.data(), 3, temperature);
+        double count[3] = {};
+        const int n = 60000;
+        for (int i = 0; i < n; ++i) count[walk_selector(kCand, kScores, 3, 2, &draw).tokens[0] - 10] += 1;
+        double chi2 = 0;
+        for (int k = 0; k < 3; ++k) chi2 += (count[k] - n * want.probs[k]) * (count[k] - n * want.probs[k]) / (n * want.probs[k]);
+        EXPECT_LT(chi2, 13.8) << "temperature " << temperature;   // 2 degrees of freedom, 0.001
+    }
+}
+
+TEST(WalkSelectorDrawn, ADrawWithoutAGeneratorOrTemperatureIsRefused) {
+    const SelectorDraw no_rng{nullptr, 1.0f};
+    EXPECT_THROW(walk_selector(kCand, kScores, 3, 2, &no_rng), std::runtime_error);
+    std::mt19937_64 rng(1);
+    const SelectorDraw cold{&rng, 0.0f};
+    EXPECT_THROW(walk_selector(kCand, kScores, 3, 2, &cold), std::runtime_error);
 }
 
 TEST(WalkSelector, WrongSizesAreRefused) {

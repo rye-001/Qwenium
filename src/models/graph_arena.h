@@ -36,6 +36,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "ggml.h"
@@ -62,6 +63,15 @@ public:
     GraphArena& operator=(GraphArena&&)      = delete;
 
     ggml_context* ctx() const { return ctx_; }
+
+    // Exchange contexts, buffers and generations. Lets a second graph family
+    // (the MTP head's) build in its own arena through the recipe's helpers
+    // without resetting the first one's retained graph. Swap back to restore.
+    void swap(GraphArena& o) {
+        buffer_.swap(o.buffer_);
+        std::swap(ctx_, o.ctx_);
+        std::swap(generation_, o.generation_);
+    }
 
     // Free and re-init over the SAME buffer. Every tensor built since the last
     // reset is invalid afterwards.

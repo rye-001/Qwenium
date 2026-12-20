@@ -18,11 +18,14 @@
 
 class FeatureTapRowsInput : public GraphInput {
 public:
-    FeatureTapRowsInput(uint32_t ring_rows, uint32_t prefill_slot, uint32_t prefill_first_row)
-        : ring_rows_(ring_rows), slot_id_(prefill_slot), row0_(prefill_first_row) {}
+    // `name`: the graph tensor this fills. A second ring (the MTP head's
+    // residuals) takes its own name so both can live in one graph.
+    FeatureTapRowsInput(uint32_t ring_rows, uint32_t prefill_slot, uint32_t prefill_first_row,
+                        const char* name = slot_)
+        : ring_rows_(ring_rows), slot_id_(prefill_slot), row0_(prefill_first_row), name_(name) {}
 
     void set_input(const StepContext& step) override;
-    const char* slot_name() const override { return slot_; }
+    const char* slot_name() const override { return name_; }
 
     // The columns for `step` (the last ring_rows of them). Public for the test.
     std::vector<int64_t> columns(const StepContext& step) const;
@@ -31,4 +34,5 @@ public:
 
 private:
     uint32_t ring_rows_, slot_id_, row0_;
+    const char* name_;
 };

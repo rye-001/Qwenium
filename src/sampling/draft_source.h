@@ -8,6 +8,7 @@
 #include <string>
 
 #include "prompt_lookup.h"
+#include "token_dist.h"
 #include "suffix_decoding.h"
 
 namespace qinf {
@@ -47,6 +48,10 @@ struct DraftContext {
     // first-token guard, or -1 if unavailable. PLD ignores it; MTP seeds its
     // recursion with it.
     int32_t  next_token = -1;
+
+    // The request's temperature, set only where guesses may be drawn from a
+    // spread (copy_step with sampled verification). 0 = the match rule.
+    float    temperature = 0.0f;
 };
 
 class IDraftSource {
@@ -60,6 +65,17 @@ public:
     // source holds no state between calls (any per-draft scratch — e.g. the
     // NextN head's private KV — lives and dies inside one propose()).
     virtual std::vector<int32_t> propose(const DraftContext& ctx) = 0;
+
+    // A draft whose tokens may have been DRAWN from a spread per position.
+    // spread[j] is the distribution token j was drawn from; empty spread = every
+    // token is a certain guess (copy drafts, the match rule). Only a source that
+    // draws overrides this. Its length and source must not depend on the drawn
+    // tokens themselves (hybrid_draft.h).
+    struct DrawnDraft {
+        std::vector<int32_t>  tokens;
+        std::vector<TokenDist> spread;
+    };
+    virtual DrawnDraft propose_drawn(const DraftContext& ctx) { return {propose(ctx), {}}; }
 
     // A draft with, per token, the probability that it and every token before
     // it are accepted: what choosing lengths across several slots needs

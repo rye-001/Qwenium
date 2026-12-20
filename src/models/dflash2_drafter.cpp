@@ -162,22 +162,40 @@ Dflash2Config probe_dflash2(const std::string& path, const ModelMetadata& target
 }
 
 DraftGuess walk_selector(const std::vector<int32_t>& cand, const std::vector<float>& scores,
-                         uint32_t top_k, uint32_t n_pos) {
+                         uint32_t top_k, uint32_t n_pos, const SelectorDraw* draw) {
     if (top_k == 0 || cand.size() != static_cast<size_t>(top_k) * n_pos ||
         scores.size() != static_cast<size_t>(top_k) * top_k * n_pos)
         refuse("selector sizes (cand, scores)",
                std::to_string(top_k * n_pos) + ", " + std::to_string(top_k * top_k * n_pos),
                std::to_string(cand.size()) + ", " + std::to_string(scores.size()));
+    if (draw && (!draw->rng || !(draw->temperature > 0.0f)))
+        refuse("selector draw (generator, temperature)", "a generator and temperature > 0",
+               std::string(draw->rng ? "a generator" : "no generator") + ", temperature " + std::to_string(draw->temperature));
     DraftGuess g;
-    uint32_t prev = 0;
+    uint32_t prev = 0;        // the predecessor the best path chose
+    uint32_t prev_drawn = 0;  // the predecessor the drawn path chose
     for (uint32_t i = 0; i < n_pos; ++i) {
         const float* row = scores.data() + static_cast<size_t>(i) * top_k * top_k + static_cast<size_t>(prev) * top_k;
         const uint32_t best = static_cast<uint32_t>(std::max_element(row, row + top_k) - row);
         float sum = 0.0f;
         for (uint32_t k = 0; k < top_k; ++k) sum += std::exp(row[k] - row[best]);
-        g.tokens.push_back(cand[static_cast<size_t>(i) * top_k + best]);
-        g.probs.push_back(1.0f / sum);
+        const int32_t* ids = cand.data() + static_cast<size_t>(i) * top_k;
+        if (!draw) {
+            g.tokens.push_back(ids[best]);
+            g.probs.push_back(1.0f / sum);
+            prev = best;
+            continue;
+        }
+        g.plan.push_back(1.0f / sum);
         prev = best;
+        const float* drow = scores.data() + static_cast<size_t>(i) * top_k * top_k + static_cast<size_t>(prev_drawn) * top_k;
+        qinf::TokenDist q = qinf::softmax_dist(ids, drow, top_k, draw->temperature);
+        const int32_t token = qinf::dist_draw(q, qinf::uniform01(*draw->rng));
+        g.tokens.push_back(token);
+        g.probs.push_back(static_cast<float>(qinf::dist_prob(q, token)));
+        for (uint32_t k = 0; k < top_k; ++k)
+            if (ids[k] == token) { prev_drawn = k; break; }
+        g.spread.push_back(std::move(q));
     }
     return g;
 }
@@ -383,7 +401,8 @@ ggml_tensor* Dflash2Drafter::convolve(ggml_context* ctx, ggml_tensor* x, ggml_te
     return out;
 }
 
-DraftGuess Dflash2Drafter::draft(uint32_t slot, int32_t pending, uint32_t pos, FeatureRing& features) {
+DraftGuess Dflash2Drafter::draft(uint32_t slot, int32_t pending, uint32_t pos, FeatureRing& features,
+                                 const SelectorDraw* draw) {
     if (slot >= n_slots_ || slot >= features.n_slots())
         refuse("parameter 'slot'", "< " + std::to_string(n_slots_), std::to_string(slot));
     if (features.n_layers() != cfg_.target_layers.size())
@@ -519,7 +538,7 @@ DraftGuess Dflash2Drafter::draft(uint32_t slot, int32_t pending, uint32_t pos, F
     std::vector<float> s(static_cast<size_t>(K * K * P));
     ggml_backend_tensor_get(cand, c.data(), 0, c.size() * sizeof(int32_t));
     ggml_backend_tensor_get(score, s.data(), 0, s.size() * sizeof(float));
-    DraftGuess out = walk_selector(c, s, static_cast<uint32_t>(K), static_cast<uint32_t>(P));
+    DraftGuess out = walk_selector(c, s, static_cast<uint32_t>(K), static_cast<uint32_t>(P), draw);
     timing_.block_s = seconds_since(t0);
     return out;
 }

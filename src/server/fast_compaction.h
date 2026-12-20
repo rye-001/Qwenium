@@ -352,6 +352,9 @@ public:
         return out;
     }
 
+    // The token the opening forces for the next emitted token, or -1 while it forces none.
+    int32_t forced_next() const { return (!done_ && forced_ != nullptr) ? (*forced_)[at_] : -1; }
+
     // True once the opening is written, and whether the model would have
     // written something else.
     bool opened() const { return done_ && forced_ != nullptr; }

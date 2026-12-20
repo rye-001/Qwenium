@@ -18,12 +18,14 @@
 
 #include "i_feature_taps.h"
 #include "../engine/model.h"
+#include "draft_guess.h"
 
 #include "ggml.h"
 #include "ggml-backend.h"
 
 #include <cstdint>
 #include <memory>
+#include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -55,17 +57,12 @@ Dflash2Config check_dflash2(const ModelMetadata& meta, const DraftTargetShape& t
 // names the file.
 Dflash2Config probe_dflash2(const std::string& path, const ModelMetadata& target);
 
-struct DraftGuess {
-    std::vector<int32_t> tokens;
-    std::vector<float>   probs;   // the selector's probability of each, given the ones before
-};
-
-// The selector's best path. `cand` holds n_pos × top_k token ids, `scores`
+// The selector's best path (or, with `draw`, a path drawn from its spread). `cand` holds n_pos × top_k token ids, `scores`
 // n_pos × top_k (predecessor) × top_k (candidate), candidate fastest. At the
 // first position every predecessor row is the same (its predecessor is the
 // pending token, not a candidate).
 DraftGuess walk_selector(const std::vector<int32_t>& cand, const std::vector<float>& scores,
-                         uint32_t top_k, uint32_t n_pos);
+                         uint32_t top_k, uint32_t n_pos, const SelectorDraw* draw = nullptr);
 
 class Dflash2Drafter {
 public:
@@ -82,7 +79,8 @@ public:
 
     // Guesses for the tokens after `pending`, which sits at position `pos`, from
     // the rows of `features` below pos. Projects the rows not yet projected.
-    DraftGuess draft(uint32_t slot, int32_t pending, uint32_t pos, FeatureRing& features);
+    DraftGuess draft(uint32_t slot, int32_t pending, uint32_t pos, FeatureRing& features,
+                     const SelectorDraw* draw = nullptr);
 
     // Allocate the compute buffer for the largest passes now, so startup either
     // has the memory or fails, and compute_bytes() is final. Call before the

@@ -738,6 +738,248 @@ void test_copy_batch_declines_without_a_draft() {
     PASS();
 }
 
+static int32_t sample_plain(TemperatureSampler& sampler, int32_t last) {
+    std::vector<float> l = toy_row(last);
+    return (int32_t)sampler.sample(l, {}, {});
+}
+
+// ============================================================================
+// Sampled guesses: a drafter DRAWS its guess x from a spread q, copy_step keeps
+// it with probability min(1, p/q) and otherwise draws from max(0, p - q). The
+// emitted stream must follow the toy model's law (as filtered by the request's
+// sampler) whatever q is and however long the drafts are, as long as a draft's
+// length depends only on spreads and earlier draws.
+// ============================================================================
+
+enum class QKind { Close, Far, Disjoint };
+// Fixed: always 3 guesses. Causal: guess j+1 is drafted only if the spread it
+// would be drawn from (given the guess before it) is peaked: a rule that reads
+// earlier draws and the spread, and is exact. DropUnlikely: a drawn guess is
+// dropped, and the draft ends, when q gave it under 0.3: the trap; biased.
+enum class LenRule { Fixed, Causal, DropUnlikely };
+
+static TokenDist toy_spread(QKind kind, int32_t prev, int p_top_k) {
+    std::vector<float> w(kV);
+    for (int i = 0; i < kV; ++i) {
+        switch (kind) {
+            case QKind::Close: w[i] = 0.85f * kP[prev][i] + 0.15f * 0.25f; break;
+            case QKind::Far: w[i] = kP[prev][kV - 1 - i]; break;
+            case QKind::Disjoint: w[i] = 0.0f; break;
+        }
+    }
+    if (kind == QKind::Disjoint) {
+        // Mass only on tokens the request's top_k leaves out.
+        std::vector<int> order(kV);
+        for (int i = 0; i < kV; ++i) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return kP[prev][a] > kP[prev][b]; });
+        for (int r = p_top_k; r < kV; ++r) w[order[r]] = 1.0f + static_cast<float>(r);
+    }
+    float sum = 0;
+    for (float x : w) sum += x;
+    TokenDist d;
+    for (int i = 0; i < kV; ++i)
+        if (w[i] > 0) { d.ids.push_back(i); d.probs.push_back(w[i] / sum); }
+    return d;
+}
+
+struct DrawingDrafter : IDraftSource {
+    QKind kind; LenRule rule; int p_top_k; int n_max;
+    std::mt19937_64 rng{2024};
+    int drawn_calls = 0, plain_calls = 0;
+    DrawingDrafter(QKind k, LenRule r, int top_k, int n = 5) : kind(k), rule(r), p_top_k(top_k), n_max(n) {}
+    std::vector<int32_t> propose(const DraftContext&) override { plain_calls++; return {}; }
+    DrawnDraft propose_drawn(const DraftContext& ctx) override {
+        drawn_calls++;
+        DrawnDraft out;
+        int32_t prev = ctx.generated_tokens.back();
+        for (int j = 0; j < n_max; ++j) {
+            TokenDist q = toy_spread(kind, prev, p_top_k);
+            if (rule == LenRule::Causal && j > 0 &&
+                *std::max_element(q.probs.begin(), q.probs.end()) < 0.45f) break;   // before drawing j
+            if (rule == LenRule::Fixed && j == 3) break;
+            const int32_t x = dist_draw(q, uniform01(rng));
+            if (rule == LenRule::DropUnlikely && dist_prob(q, x) < 0.3) break;       // after drawing j
+            out.tokens.push_back(x);
+            out.spread.push_back(std::move(q));
+            prev = x;
+        }
+        return out;
+    }
+    bool needs_hidden_state() const override { return false; }
+};
+
+struct SampledRun {
+    std::vector<int32_t> out;
+    int draft_steps = 0;
+    int64_t drafted = 0, accepted = 0;
+};
+
+static SampledRun toy_generate_sampled(TemperatureSampler& sampler, int n, IDraftSource* src, uint32_t cap,
+                                       float verify_temperature = 1.0f) {
+    SampledRun r;
+    SpeculativeDecoder dec(std::unique_ptr<IDraftSource>(src), kV);
+    r.out = {0};
+    auto emit = [&](int32_t t) { r.out.push_back(t); return (int)r.out.size() <= n; };
+    auto sample = [&](std::vector<float>& row) { return (int32_t)sampler.sample(row, {}, {}); };
+    SpeculativeDecoder::SampledVerify sv;
+    sv.temperature = verify_temperature;
+    sv.dist = [&](std::vector<float>& row) { return sampler.final_distribution(row, {}, {}); };
+    sv.uniform = [&] { return sampler.uniform01(); };
+    std::vector<int32_t> prompt;
+    while ((int)r.out.size() <= n) {
+        auto verify = [&](const std::vector<int32_t>& toks) {
+            std::vector<float> logits;
+            for (int32_t t : toks) { auto row = toy_row(t); logits.insert(logits.end(), row.begin(), row.end()); }
+            return logits;
+        };
+        if (dec.copy_step(prompt, r.out, cap, verify, [](uint32_t) {}, sample, emit, 0, &sv)) { r.draft_steps++; continue; }
+        if (!emit(sample_plain(sampler, r.out.back()))) break;
+    }
+    r.drafted = dec.stats().tokens_drafted;
+    r.accepted = dec.stats().tokens_accepted;
+    return r;
+}
+
+// Chi-square of the transitions against the law the request's sampler defines.
+static double transition_chi2(const SampledRun& r, int top_k, bool* off_support) {
+    TemperatureSampler ref(1.0f, 1.0f, 64, top_k, 1.0f);
+    double count[kV][kV] = {}, total[kV] = {};
+    for (size_t i = 1; i < r.out.size(); ++i) { count[r.out[i - 1]][r.out[i]]++; total[r.out[i - 1]]++; }
+    double chi2 = 0;
+    *off_support = false;
+    for (int a = 0; a < kV; ++a) {
+        std::vector<float> row = toy_row(a);
+        const TokenDist law = ref.final_distribution(row, {}, {});
+        for (int b = 0; b < kV; ++b) {
+            const double e = total[a] * dist_prob(law, b);
+            if (e <= 0) { if (count[a][b] > 0) *off_support = true; continue; }
+            chi2 += (count[a][b] - e) * (count[a][b] - e) / e;
+        }
+    }
+    return chi2;
+}
+
+static SampledRun run_case(QKind kind, LenRule rule, int top_k, uint32_t cap, int n = 200000) {
+    TemperatureSampler s(1.0f, 1.0f, 64, top_k, 1.0f);
+    s.seed(31337);
+    return toy_generate_sampled(s, n, new DrawingDrafter(kind, rule, top_k), cap);
+}
+
+void test_sampled_law_exact() {
+    TEST("sampled guesses: stream follows the request's law (q close, far, disjoint; fixed and causal lengths)");
+    struct C { const char* name; QKind k; int top_k; };
+    const C cases[] = {{"close", QKind::Close, 0}, {"far", QKind::Far, 0}, {"disjoint(top_k=2)", QKind::Disjoint, 2},
+                       {"far(top_k=3)", QKind::Far, 3}};
+    for (const C& c : cases)
+        for (LenRule rule : {LenRule::Fixed, LenRule::Causal}) {
+            const SampledRun r = run_case(c.k, rule, c.top_k, 16);
+            bool off = false;
+            const double chi2 = transition_chi2(r, c.top_k, &off);
+            std::cout << c.name << (rule == LenRule::Fixed ? "/fixed" : "/causal") << " chi2=" << chi2
+                      << " accept=" << (double)r.accepted / std::max<int64_t>(1, r.drafted) << "; ";
+            assert(r.draft_steps > 10000);
+            assert(!off);
+            assert(chi2 < 32.9);   // 12 degrees of freedom, 0.001 critical value
+        }
+    PASS();
+}
+
+void test_sampled_control_drop_unlikely_fails() {
+    TEST("sampled guesses: negative control (dropping an unlikely draw) fails the same test");
+    double worst_pass = 0, best_fail = 1e18;
+    for (auto [k, top_k] : {std::pair<QKind, int>{QKind::Close, 0}, {QKind::Far, 0}, {QKind::Far, 3}}) {
+        const SampledRun good = run_case(k, LenRule::Causal, top_k, 16);
+        const SampledRun bad = run_case(k, LenRule::DropUnlikely, top_k, 16);
+        bool off = false;
+        worst_pass = std::max(worst_pass, transition_chi2(good, top_k, &off));
+        const double c = transition_chi2(bad, top_k, &off);
+        best_fail = std::min(best_fail, off ? 1e9 : c);
+    }
+    std::cout << "exact max chi2=" << worst_pass << " biased min chi2=" << best_fail << " ";
+    assert(worst_pass < 32.9);
+    assert(best_fail > 10 * 32.9);
+    PASS();
+}
+
+void test_sampled_length_cap() {
+    TEST("sampled guesses: a length cap shortens spreads with the draft and keeps the law");
+    const SampledRun r = run_case(QKind::Far, LenRule::Fixed, 0, 2, 100000);
+    bool off = false;
+    const double chi2 = transition_chi2(r, 0, &off);
+    assert(!off && chi2 < 32.9);
+    assert(r.drafted <= (int64_t)r.draft_steps * 2);   // never more than the cap per step
+    PASS();
+}
+
+void test_sampled_off_paths() {
+    TEST("sampled guesses: temperature 0, no spread, and a null request leave today's paths alone");
+    // Temperature 0 in the request: the drawing source is never asked.
+    {
+        auto* src = new DrawingDrafter(QKind::Close, LenRule::Fixed, 0);
+        TemperatureSampler s(1.0f, 1.0f, 64, 0, 1.0f);
+        SpeculativeDecoder dec(std::unique_ptr<IDraftSource>(src), kV);
+        SpeculativeDecoder::SampledVerify sv;
+        sv.temperature = 0.0f;
+        sv.dist = [](std::vector<float>&) -> TokenDist { assert(false); return {}; };
+        sv.uniform = []() -> double { assert(false); return 0; };
+        std::vector<int32_t> gen{0};
+        const bool did = dec.copy_step({}, gen, 16, [](auto&) { return std::vector<float>(); }, [](uint32_t) {},
+                                       [](std::vector<float>&) { return 0; }, [](int32_t) { return true; }, 0, &sv);
+        assert(!did);   // plain propose() gave nothing
+        assert(src->plain_calls == 1 && src->drawn_calls == 0);
+    }
+    // A draft with no spread (a copy draft) is checked by the match rule: sample() runs, dist() never.
+    {
+        struct CertainDraft : IDraftSource {
+            std::vector<int32_t> propose(const DraftContext&) override { return {1, 2}; }
+            DrawnDraft propose_drawn(const DraftContext&) override { return {{1, 2}, {}}; }
+            bool needs_hidden_state() const override { return false; }
+        };
+        SpeculativeDecoder dec(std::make_unique<CertainDraft>(), 4);
+        SpeculativeDecoder::SampledVerify sv;
+        sv.temperature = 1.0f;
+        sv.dist = [](std::vector<float>&) -> TokenDist { assert(false); return {}; };
+        sv.uniform = []() -> double { assert(false); return 0; };
+        int sampled = 0;
+        std::vector<int32_t> gen{0}, emitted;
+        auto verify = [](const std::vector<int32_t>& t) { return std::vector<float>(t.size() * 4, 0.0f); };
+        const bool did = dec.copy_step({}, gen, 16, verify, [](uint32_t) {},
+                                       [&](std::vector<float>&) { return (int32_t)(sampled++ == 0 ? 1 : 3); },
+                                       [&](int32_t t) { emitted.push_back(t); return true; }, 0, &sv);
+        assert(did && sampled == 2);
+        assert((emitted == std::vector<int32_t>{1, 3}));
+    }
+    PASS();
+}
+
+void test_sampled_request_with_all_mass_on_one_token() {
+    TEST("sampled guesses: a p that is all on one token emits it (forced token)");
+    struct One : IDraftSource {
+        std::vector<int32_t> propose(const DraftContext&) override { return {}; }
+        DrawnDraft propose_drawn(const DraftContext&) override {
+            return {{2, 2}, {TokenDist{{2, 3}, {0.5f, 0.5f}}, TokenDist{{2, 3}, {0.5f, 0.5f}}}};
+        }
+        bool needs_hidden_state() const override { return false; }
+    };
+    SpeculativeDecoder dec(std::make_unique<One>(), 4);
+    TemperatureSampler s(1.0f, 1.0f, 64, 0, 1.0f);
+    s.seed(4);
+    SpeculativeDecoder::SampledVerify sv;
+    sv.temperature = 1.0f;
+    sv.dist = [](std::vector<float>&) { return TokenDist{{1}, {1.0f}}; };   // forced: always token 1
+    sv.uniform = [&] { return s.uniform01(); };
+    std::vector<int32_t> gen{0}, emitted;
+    uint32_t keep = 0;
+    auto verify = [](const std::vector<int32_t>& t) { return std::vector<float>(t.size() * 4, 0.0f); };
+    const bool did = dec.copy_step({}, gen, 16, verify, [&](uint32_t k) { keep = k; },
+                                   [](std::vector<float>&) { return 0; },
+                                   [&](int32_t t) { emitted.push_back(t); return true; }, 0, &sv);
+    assert(did);
+    assert((emitted == std::vector<int32_t>{1}));   // guess 2 has p = 0: replaced, the rest is dropped
+    assert(keep == 1);
+    PASS();
+}
+
 int main() {
     std::cout << "\n=== PromptLookup Tests ===\n" << std::endl;
     test_lookup_basic_match();
@@ -764,6 +1006,13 @@ int main() {
     test_copy_batch_sampling_law();
     test_copy_batch_stop_and_finish();
     test_copy_batch_declines_without_a_draft();
+
+    std::cout << "\n=== sampled guesses ===\n" << std::endl;
+    test_sampled_law_exact();
+    test_sampled_control_drop_unlikely_fails();
+    test_sampled_length_cap();
+    test_sampled_off_paths();
+    test_sampled_request_with_all_mass_on_one_token();
 
     std::cout << "\n=== Results: " << tests_passed << "/" << tests_total
               << " passed ===" << std::endl;

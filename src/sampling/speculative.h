@@ -12,6 +12,7 @@
 #include "prompt_lookup.h"
 #include "draft_source.h"
 #include "draft_value.h"
+#include "token_dist.h"
 
 namespace qinf {
 
@@ -323,14 +324,35 @@ public:
     // and nothing after it is emitted).
     using EmitFunc      = std::function<bool(int32_t token)>;
 
+    // Sampled verification (optional, temperature > 0 only). A drafter that DRAWS
+    // its guesses from a spread q hands the spread along; row i is then checked
+    // against the request's final distribution p instead of being sampled: the
+    // guess x is kept with probability min(1, p(x)/q(x)), otherwise the token is
+    // drawn from max(0, p - q), normalised; after a full accept the bonus token is
+    // drawn from p. The emitted tokens are distributed as plain decode's. Copy
+    // drafts carry no spread and keep the match rule above.
+    struct SampledVerify {
+        float temperature = 0.0f;                             // > 0 asks the source for drawn guesses
+        // p for one logit row (a scratch copy). Called once per emitted token,
+        // after the token before it was emitted.
+        std::function<TokenDist(std::vector<float>& row)> dist;
+        // Uniform [0, 1) draws from the request's own generator.
+        std::function<double()> uniform;
+        // Optional: each token chosen here, before it is emitted (where the
+        // caller advances what sample() would have advanced).
+        std::function<void(int32_t token)> accept;
+    };
+
     // Returns false, having touched nothing, when there is no draft: the
     // caller runs its ordinary decode step. max_draft caps the draft to what
-    // the recipe's verify and the KV cache can take.
+    // the recipe's verify and the KV cache can take. `sampled` (optional) turns
+    // on drawn guesses for temperature > 0; null = today's behaviour exactly.
     bool copy_step(const std::vector<int32_t>& prompt_tokens,
                    const std::vector<int32_t>& generated_tokens,
                    uint32_t max_draft,
                    const VerifyAllFunc& verify, const CommitFunc& commit,
-                   const SampleFunc& sample, const EmitFunc& emit, uint32_t slot = 0)
+                   const SampleFunc& sample, const EmitFunc& emit, uint32_t slot = 0,
+                   const SampledVerify* sampled = nullptr)
     {
         assert(vocab_size_ > 0 && "Must set vocab_size before calling");
         if (generated_tokens.empty())
@@ -339,8 +361,29 @@ public:
         stats_.drafts_attempted++;
         static const std::vector<float> no_hidden;
         DraftContext ctx{prompt_tokens, generated_tokens, no_hidden, slot, 0, -1};
-        std::vector<int32_t> draft = draft_source_->propose(ctx);
-        if (draft.size() > max_draft) draft.resize(max_draft);
+        const bool drawn_ok = sampled && sampled->temperature > 0.0f;
+        if (drawn_ok) {
+            if (!sampled->dist || !sampled->uniform)
+                throw std::runtime_error("copy_step: sampled verification expected 'dist' and 'uniform', actual one empty");
+            ctx.temperature = sampled->temperature;
+        }
+        std::vector<int32_t> draft;
+        std::vector<TokenDist> spread;
+        if (drawn_ok) {
+            IDraftSource::DrawnDraft d = draft_source_->propose_drawn(ctx);
+            draft = std::move(d.tokens);
+            spread = std::move(d.spread);
+            if (!spread.empty() && spread.size() != draft.size())
+                throw std::runtime_error("copy_step: draft 'spread' expected one per token (" + std::to_string(draft.size()) +
+                                         "), actual " + std::to_string(spread.size()));
+        } else {
+            draft = draft_source_->propose(ctx);
+        }
+        // The cap depends on memory, not on any drawn token.
+        if (draft.size() > max_draft) {
+            draft.resize(max_draft);
+            if (!spread.empty()) spread.resize(max_draft);
+        }
         if (draft.empty()) {
             stats_.normal_decodes++;
             return false;
@@ -361,7 +404,8 @@ public:
 
         // Rows 0..i were fed up to the last emitted token, which was not.
         const int64_t accepted_before = stats_.tokens_accepted;
-        const uint32_t keep = walk(logits, 0, draft, sample, emit);
+        const uint32_t keep = spread.empty() ? walk(logits, 0, draft, sample, emit)
+                                             : walk_drawn(logits, 0, draft, spread, *sampled, emit);
         note_draft(slot, draft.size(), stats_.tokens_accepted - accepted_before);
         commit(keep);
         return true;
@@ -475,6 +519,32 @@ private:
             std::copy_n(logits.begin() + static_cast<std::ptrdiff_t>((row0 + i) * vocab_size_), vocab_size_, row.begin());
             const int32_t t = sample(row);
             const bool hit = i < draft.size() && t == draft[i];
+            const bool more = emit(t);
+            if (hit) stats_.tokens_accepted++;
+            if (!hit) stats_.bonus_tokens++;
+            if (!hit || !more) break;
+        }
+        return static_cast<uint32_t>(i + 1);
+    }
+
+    // walk() for a drawn draft: each row is checked against p, not sampled.
+    uint32_t walk_drawn(const std::vector<float>& logits, std::size_t row0, const std::vector<int32_t>& draft,
+                        const std::vector<TokenDist>& spread, const SampledVerify& sv, const EmitFunc& emit) {
+        std::vector<float> row(static_cast<std::size_t>(vocab_size_));
+        std::size_t i = 0;
+        for (;; ++i) {
+            std::copy_n(logits.begin() + static_cast<std::ptrdiff_t>((row0 + i) * vocab_size_), vocab_size_, row.begin());
+            const TokenDist p = sv.dist(row);
+            int32_t t;
+            bool hit = false;
+            if (i < draft.size()) {
+                const GuessVerdict v = verify_drawn_guess(p, spread[i], draft[i], sv.uniform);
+                t = v.token;
+                hit = v.kept;
+            } else {
+                t = dist_draw(p, sv.uniform());
+            }
+            if (sv.accept) sv.accept(t);
             const bool more = emit(t);
             if (hit) stats_.tokens_accepted++;
             if (!hit) stats_.bonus_tokens++;

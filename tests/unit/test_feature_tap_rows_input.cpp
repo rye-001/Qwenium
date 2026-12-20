@@ -44,3 +44,10 @@ TEST(FeatureTapRowsInput, MismatchedSlotsAreRefused) {
     step.positions = &positions;
     EXPECT_THROW(in.columns(step), std::runtime_error);
 }
+
+TEST(FeatureTapRowsInput, ASecondRingHasItsOwnGraphSlot) {
+    FeatureTapRowsInput a(8, 0, 0);
+    FeatureTapRowsInput b(8, 0, 0, "mtp_ring_rows");
+    EXPECT_STREQ(a.slot_name(), "feature_tap_rows");
+    EXPECT_STREQ(b.slot_name(), "mtp_ring_rows");
+}
