@@ -32,6 +32,7 @@
 #include <string>
 
 #include "backend_latch.h"
+#include "expert_read_latch.h"
 #include "ggml-backend.h"
 
 // KNOWN GAP, accepted 2026-12-16: on Metal the status comes one compute late.
@@ -58,6 +59,14 @@ inline const char* ggml_status_name(ggml_status st) {
 // Throw unless the compute succeeded. `site` names the caller (e.g.
 // "decode_step", "run_prefill") so the message says which pass died.
 inline void require_compute_success(ggml_status st, const char* site) {
+    // A failed expert read (--expert-cache-gb) comes first: ggml reports SUCCESS
+    // for a pass whose eval callback gave up, and that pass's output is not the
+    // model's (engine/expert_store.h, expert_read_latch.h).
+    if (const auto err = expert_read_error()) {
+        throw std::runtime_error(std::string(site) + ": slot \"expert_read\" expected every expert read to succeed, actual: " +
+                                 *err + " — the expert cache may hold a partial expert, so every later compute "
+                                 "fails too. Refusing rather than decoding from it.");
+    }
     if (st == GGML_STATUS_SUCCESS) return;
 
     std::string msg = std::string(site) +

@@ -25,6 +25,7 @@
 #include "fast_compaction.h"
 #include "slot_checkpoints.h"
 #include "engine/backend_latch.h"
+#include "engine/expert_read_latch.h"
 #include "session/conv_store.h"
 
 namespace qinf {
@@ -1413,6 +1414,10 @@ public:
         }
         if (const auto cause = engine::backend_latched_cause())
             return "the GPU backend failed: " + *cause + "; restart the server";
+        // --expert-cache-gb: a read of expert weights failed. The cache may hold a partial
+        // expert, so like a dead backend this does not recover (engine/expert_read_latch.h).
+        if (const auto cause = engine::expert_read_error())
+            return "an expert read failed: " + *cause + "; restart the server";
         return std::nullopt;
     }
 
@@ -1975,9 +1980,9 @@ private:
         const size_t end = node.tokens.size();
         // A failed GPU step is noticed one compute late (engine/graph_compute.h),
         // so a node copied just before may hold its damaged state.
-        if (engine::backend_latched_cause()) {
+        if (engine::backend_latched_cause() || engine::expert_read_error()) {
             std::cerr << "[conv-store] warning: slot " << slot_id << ": node at " << end
-                      << " dropped, not written: the GPU backend has failed" << std::endl;
+                      << " dropped, not written: the GPU backend or an expert read has failed" << std::endl;
             return false;
         }
         const double mb = static_cast<double>(node.pieces.rows.size() + node.pieces.state.size()) / 1e6;

@@ -53,6 +53,7 @@
 #include "session/slot_snapshot.h"
 #include "session/conv_store.h"
 #include "health.h"
+#include "engine/expert_streaming.h"      // --expert-cache-gb
 #include "listen_address.h"
 
 // Speculative decoding (--speculative [pld|mtp|suffix|dflash]): reuses the CLI's
@@ -207,7 +208,8 @@ public:
                           ggml_type kv_type = GGML_TYPE_F32,
                           bool gguf_sampling = true,
                           const std::string& draft_model_path = "",
-                          bool want_mtp_head = false)
+                          bool want_mtp_head = false,
+                          qinf::engine::ExpertStreamingRequest* expert_streaming = nullptr)
         : max_ctx_per_slot_(max_ctx_per_slot),
           max_slots_(max_slots < 1 ? 1 : (max_slots > MAX_SLOTS ? MAX_SLOTS : max_slots)),
           kv_type_(kv_type) {
@@ -242,6 +244,16 @@ public:
         std::optional<Dflash2Config> draft_config;
         if (!draft_model_path.empty())
             draft_config = probe_dflash2(draft_model_path, model_.get_metadata());
+
+        // --expert-cache-gb: every refusal, with the numbers, before any weights load.
+        if (expert_streaming) {
+            expert_streaming->ctx_per_slot = static_cast<uint32_t>(max_ctx_per_slot_);
+            expert_streaming->slots = static_cast<uint32_t>(max_slots_);
+            expert_streaming->kv_type = kv_type_;
+            if (const std::string refusal = qinf::engine::expert_streaming_prepare(model_, *expert_streaming);
+                !refusal.empty())
+                throw std::runtime_error(refusal);
+        }
 
         model_.load_tensors();
 
@@ -410,6 +422,58 @@ public:
                   << " slot(s)" << std::endl;
     }
 
+    // --expert-cache-gb: once everything the server allocates at start exists (every slot, the
+    // main scheduler's reserve, the persistent graph's scheduler, copy drafting's staging), refuse
+    // to serve when a scheduler that can run a MoE graph was not attached to the store, or when
+    // the real total is over the cap. Call after enable_persistent_graph and enable_speculative.
+    // False = print was done, the caller exits. True without a store.
+    bool check_expert_streaming() {
+        qinf::engine::ExpertStore* store = model_.expert_store();
+        if (!store) return true;
+        std::vector<ggml_backend_sched_t> scheds{scheduler_};
+        if (graph_cache_) scheds.push_back(graph_cache_->scheduler());
+        // Every other scheduler this server can build is refused with the flag (--speculative mtp
+        // and dflash, --draft-model, --mmproj); one that is not attached would read past the cache.
+        for (ggml_backend_sched_t sc : scheds)
+            if (!store->is_attached(sc)) {
+                std::cerr << "--expert-cache-gb: expected every scheduler that runs a MoE graph attached to the "
+                             "expert store, actual: one is not (refusing to serve)" << std::endl;
+                return false;
+            }
+        if (copy_speculation_) forward_pass_->reserve_verify_staging();   // counted now, not at the first verify
+        qinf::engine::ExpertStreamingTotals totals;
+        totals.ctx_per_slot = static_cast<uint32_t>(max_ctx_per_slot_);
+        totals.slots = static_cast<uint32_t>(max_slots_);
+        totals.kv_type = kv_type_;
+        totals.schedulers = scheds;
+        if (const std::string over = qinf::engine::expert_streaming_check_total(model_, totals); !over.empty()) {
+            std::cerr << over << std::endl;
+            return false;
+        }
+        std::cout << qinf::engine::expert_streaming_start_line(model_) << std::endl;
+        return true;
+    }
+
+    // --expert-cache-gb: after a prefill pass the store fills each layer's cache with the experts
+    // the pass used (the next turn of that conversation then starts warm). While ANOTHER slot is
+    // busy those caches belong to its decode: a long prompt's pass would replace the experts it
+    // decodes with. Fill only when this prefill is the only busy slot. Under model_mutex_.
+    void apply_expert_fill_rule() {
+        qinf::engine::ExpertStore* store = model_.expert_store();
+        if (!store) return;
+        const bool others_busy = active_slots_ && active_slots_->load() > 1;
+        store->set_fill_from_passes(!others_busy);
+    }
+
+    // The store's counters, for the log (the stats line of --persistent-graph's kind).
+    void log_expert_stats() {
+        std::lock_guard<std::mutex> lock(model_mutex_);
+        std::string line;
+        const std::string bad = qinf::engine::expert_streaming_report(model_, &line);
+        if (!line.empty()) std::cout << line << std::endl;
+        if (!bad.empty()) std::cerr << bad << std::endl;
+    }
+
     // --fast-compaction (fast_compaction.h). Qwen4 only: its compaction replay is
     // the one measured. Refused by name otherwise.
     bool enable_fast_compaction() {
@@ -467,6 +531,7 @@ public:
 
     ~QweniumServerIntegration() {
         log_persistent_graph_stats();
+        log_expert_stats();
         if (mtp_sched_) ggml_backend_sched_free(mtp_sched_);
     }
 
@@ -758,6 +823,7 @@ public:
     bool drafter_enabled() const { return hybrid_ != nullptr; }
 
     void configure_server(qinf::InferenceServer& server) {
+        active_slots_ = &server.stats().active_slots;   // the expert fill rule reads it (apply_expert_fill_rule)
         server.set_tokenize([this](const std::string& text) {
             // Model-aware single user-turn template (F6). System prompt is
             // handled separately via caching.
@@ -792,6 +858,7 @@ public:
         server.set_prepare_slot([this](int slot_id, const qinf::InferenceRequest& req) {
             prepare_slot(slot_id, req);
             if (copy_speculation_) log_speculative_stats();
+            if (model_.expert_store()) log_expert_stats();   // totals since start, as above
         });
 
         // A slot with a constrained-output grammar is done once that grammar
@@ -1228,6 +1295,7 @@ private:
                 throw std::runtime_error("slot " + std::to_string(slot_) +
                     ": prefill step expected a pending action, actual: the job already finished");
             std::lock_guard<std::mutex> lock(owner_->model_mutex_);
+            owner_->apply_expert_fill_rule();
             run_saves();
             const pp::Action a = plan_[next_++];
             ForwardPassBase& fp = *owner_->forward_pass_;
@@ -1322,6 +1390,7 @@ private:
                     const std::vector<size_t>* cuts = nullptr, size_t base = 0,
                     std::vector<size_t>* saved = nullptr) {
         std::lock_guard<std::mutex> lock(model_mutex_);
+        apply_expert_fill_rule();
 
         check_fresh_slot(slot_id, start_pos);
 
@@ -1811,6 +1880,7 @@ private:
     // token_strs and used to build each grammar slot's trie.
     std::vector<std::string> vocab_;
     ggml_backend_sched_t scheduler_;
+    const std::atomic<uint64_t>* active_slots_ = nullptr;   // InferenceServer's busy-slot count (null before configure_server)
     std::mutex model_mutex_;  // Protects all model operations
     // --persistent-graph: the retained batched decode graph (null = per-step rebuild).
     // Declared after forward_pass_ and model_, destroyed before them.
@@ -3116,6 +3186,8 @@ int main(int argc, char* argv[]) {
     bool gguf_sampling = true;           // --no-gguf-sampling clears it: ignore the GGUF's general.sampling.* defaults
     bool flash_attn = false;             // opt-in: flash attention on prefill and decode
     bool persistent_graph = false;       // opt-in: reuse one batched decode graph across steps
+    double expert_cache_gb = 0.0;        // --expert-cache-gb N: MoE experts on the SSD, N GB of GPU memory for them
+    bool expert_cache_set = false;
     // --kv-type <f32|f16|q8_0|q4_0> (--kv-f16 is the kept alias). Quantized
     // types are flash-only; see state/kv_cache_simple.h.
     ggml_type kv_type = GGML_TYPE_F32;
@@ -3271,6 +3343,18 @@ int main(int argc, char* argv[]) {
             flash_attn = true;
         } else if (arg == "--persistent-graph") {
             persistent_graph = true;
+        } else if (arg == "--expert-cache-gb") {
+            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
+            const std::string v = argv[++i];
+            try {
+                size_t used = 0;
+                expert_cache_gb = std::stod(v, &used);
+                if (used != v.size() || !(expert_cache_gb > 0.0)) throw std::invalid_argument(v);
+            } catch (const std::exception&) {
+                std::cerr << "--expert-cache-gb: expected a number of GB > 0, actual '" << v << "'" << std::endl;
+                return 1;
+            }
+            expert_cache_set = true;
         } else if (arg == "--kv-f16") {
             kv_type = GGML_TYPE_F16;   // alias, kept so existing invocations work
         } else if (arg == "--kv-type") {
@@ -3409,6 +3493,12 @@ int main(int argc, char* argv[]) {
                          "and after any prefill chunk). Qwen4: exact width, bit-identical "
                          "to the default; Qwen3.5/3.6 + Gemma3: n_kv bucketed, token-"
                          "stable. Costs one extra decode compute buffer on the GPU\n"
+                      << "  --expert-cache-gb N       Opt-in: MoE models bigger than RAM. The experts stay on the SSD; "
+                         "N GB (2^30 bytes) of GPU memory hold a per-layer expert cache and two whole-layer "
+                         "buffers (all slots share it). Same logits as resident, bit for bit; slower the less "
+                         "is cached. The whole process is held to 65% of RAM (checked before the load and "
+                         "after the reservations). Metal, MoE models only; refused with --speculative mtp/"
+                         "dflash, --draft-model, --mmproj, --embed\n"
                       << "  --speculative [pld|mtp|suffix|dflash]  Opt-in: speculative "
                          "decoding; bare/pld = Prompt Lookup, mtp = trained "
                          "NextN head (MTP GGUFs only; qwen4exp: copy first, else the head), suffix = session-scoped "
@@ -3498,6 +3588,7 @@ int main(int argc, char* argv[]) {
             {kv_type != GGML_TYPE_F32,        "--kv-type / --kv-f16"},
             {slots_set,                       "--slots"},
             {persistent_graph,                "--persistent-graph"},
+            {expert_cache_set,                "--expert-cache-gb"},
         };
         for (const Conflict& c : conflicts)
             if (c.set) {
@@ -3609,12 +3700,25 @@ int main(int argc, char* argv[]) {
         httplib::Server http;
         if (!bind_or_report(http, listen_on, port)) return 1;
 
+        // --expert-cache-gb: the refusals that depend on the other flags (the model's own are
+        // decided inside, between its metadata and its weights).
+        qinf::engine::ExpertStreamingRequest expert_request;
+        if (expert_cache_set) {
+            expert_request.gb = expert_cache_gb;
+            expert_request.flags.speculative = speculative;
+            expert_request.flags.speculative_mode = speculative_mode;
+            expert_request.flags.draft_model = !draft_model_path.empty();
+            expert_request.flags.images = !mmproj_path.empty();
+            // The server has no --mmap-weights flag: the mapped buffer is never asked for.
+        }
+
         // Initialize model integration
         QweniumServerIntegration integration(model_path, max_ctx, max_slots, mmproj_path,
                                           image_embed_cache_dir, image_prefix_cache_dir,
                                           prefix_cache_dir, kv_type, gguf_sampling,
                                           draft_model_path,
-                                          speculative && speculative_mode == "mtp");
+                                          speculative && speculative_mode == "mtp",
+                                          expert_cache_set ? &expert_request : nullptr);
         if (flash_attn && !integration.enable_flash_attn()) return 1;
         if (persistent_graph && !integration.enable_persistent_graph()) return 1;
         integration.set_multi_speculation(multi_speculation);
@@ -3635,6 +3739,8 @@ int main(int argc, char* argv[]) {
                 suffix_max_match_len, suffix_min_match_len, suffix_max_draft,
                 suffix_max_indexed_tokens, mtp_max_draft, suffix_length, draft_sampling))
             return 1;
+        // Everything the server allocates at start exists now: the real total against the cap.
+        if (!integration.check_expert_streaming()) return 1;
 
         // Create inference server
         qinf::InferenceServer::Config config;

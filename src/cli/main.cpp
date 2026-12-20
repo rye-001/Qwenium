@@ -11,6 +11,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 
+#include "expert_cache_cli.h"
 #include "complete.h"
 #include "chat.h"
 #include "session_mode.h"
@@ -72,6 +73,9 @@ void print_usage(const char* program_name) {
     std::cout << "  --suffix-length value|tau  qwen4exp copy drafting: length by expected value (default) or probability cut\n";
     std::cout << "  --persistent-graph      Reuse one decode graph across steps (measured 1.32x on Qwen3.6); token-stable, not byte-identical; Qwen3.5/3.6 + Gemma3. Qwen4: exact-width reuse, bit-identical\n";
     std::cout << "  --mmap-weights          Back weights with the GGUF's mmap'd pages instead of copying them in; byte-identical, removes the ~2x load peak\n";
+    std::cout << "  --expert-cache-gb N     MoE models bigger than RAM: keep the experts on the SSD and give them N GB (2^30 bytes) of GPU memory\n";
+    std::cout << "                          (per-layer caches + two whole-layer buffers; output identical to a resident run). The whole process stays\n";
+    std::cout << "                          within 65% of RAM, or the run is refused. Not with --mmap-weights, --speculative mtp, images or a dense model\n";
     std::cout << "  --flash-attn            Flash attention on prefill AND decode (one fused kernel per attention layer); token-stable, not byte-identical; no attention receipts; all recipes\n";
     std::cout << "  --kv-type <t>           Attention KV cache element type: f32|f16|q8_0|q4_0 (default f32); token-stable, not byte-identical. q8_0/q4_0 REQUIRE --flash-attn\n";
     std::cout << "  --kv-f16                Alias for --kv-type f16 (halves KV memory)\n";
@@ -212,6 +216,10 @@ bool parse_args(int argc, char** argv, CliArgs& args) {
             args.suffix_length = argv[++i];
         } else if (arg == "--mmap-weights") {
             args.mmap_weights = true;
+        } else if (arg == "--expert-cache-gb") {
+            if (i + 1 >= argc) return missing_value(arg, argv[0]);
+            args.expert_cache_set = true;
+            args.expert_cache_gb = std::stod(argv[++i]);
         } else if (arg == "--persistent-graph") {
             args.persistent_graph = true;
         } else if (arg == "--kv-f16") {
@@ -377,6 +385,11 @@ int main(int argc, char** argv) {
         // image-placeholder tokens instead of refusing it as multimodal-only.
         model.load_metadata(args.model_path, /*allow_multimodal=*/!args.mmproj_path.empty());
         model.print_metadata();
+        // --expert-cache-gb: every refusal with its numbers, before any weights load.
+        if (const std::string refusal = expert_cache_prepare(model, args); !refusal.empty()) {
+            std::cerr << refusal << std::endl;
+            return 1;
+        }
         model.load_tensors();
     } catch (const GGUFLoadError& e) {
         std::cerr << "Error loading model: " << e.what() << std::endl;
@@ -487,17 +500,22 @@ int main(int argc, char** argv) {
         if (args.embed) {
             return run_embed(model, args);
         }
+        int rc = 0;
         if (!args.load_session_path.empty() || !args.save_session_path.empty()) {
-            return run_session(model, args, grammar, log_token);
-        }
-
-        if (args.chat_mode) {
+            rc = run_session(model, args, grammar, log_token);
+        } else if (args.chat_mode) {
             run_chat(model, args, grammar, spec.get(), use_speculative, log_token, log_tokens);
         } else if (!args.prompt.empty()) {
-            return run_complete(model, args, grammar, spec.get(), use_speculative, log_token, log_tokens);
+            rc = run_complete(model, args, grammar, spec.get(), use_speculative, log_token, log_tokens);
         } else {
             std::cout << "\nModel loaded successfully. Provide a prompt to start generation.";
         }
+        // --expert-cache-gb: what the store did, and that its memory is what it allocated.
+        if (const std::string bad = expert_cache_report(model); !bad.empty()) {
+            std::cerr << bad << std::endl;
+            return 1;
+        }
+        return rc;
     } catch (const std::exception& e) {
         std::cerr << "\nError during generation: " << e.what() << std::endl;
         return 1;

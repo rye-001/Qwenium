@@ -2192,6 +2192,22 @@ add_test(NAME server-rejects-dflash-with-tau
 set_tests_properties(server-rejects-dflash-with-tau PROPERTIES
     PASS_REGULAR_EXPRESSION "--suffix-length: expected 'value' with --speculative dflash.*actual 'tau'")
 
+# --expert-cache-gb on the server (docs/plan-expert-streaming.md stage 3): the refusals that need no model.
+# The ones that read the model's metadata (a dense model, --speculative mtp/dflash, --draft-model, --mmproj) are
+# decided between its metadata and its weights and are checked live (docs/plan-expert-streaming.md, stage 3 report).
+add_test(NAME server-rejects-expert-cache-with-embed
+         COMMAND qwenium-server --model /nonexistent-model.gguf --embed --expert-cache-gb 8)
+set_tests_properties(server-rejects-expert-cache-with-embed PROPERTIES
+    PASS_REGULAR_EXPRESSION "--embed: expected no --expert-cache-gb.*actual: --expert-cache-gb given")
+add_test(NAME server-rejects-a-bad-expert-cache-value
+         COMMAND qwenium-server --model /nonexistent-model.gguf --expert-cache-gb abc)
+set_tests_properties(server-rejects-a-bad-expert-cache-value PROPERTIES
+    PASS_REGULAR_EXPRESSION "--expert-cache-gb: expected a number of GB > 0, actual 'abc'")
+add_test(NAME server-rejects-a-zero-expert-cache
+         COMMAND qwenium-server --model /nonexistent-model.gguf --expert-cache-gb 0)
+set_tests_properties(server-rejects-a-zero-expert-cache PROPERTIES
+    PASS_REGULAR_EXPRESSION "--expert-cache-gb: expected a number of GB > 0, actual '0'")
+
 # --embed --image needs the embedding model's image tower (docs/plan-embed-image.md G6).
 add_test(NAME cli-embed-image-needs-mmproj
          COMMAND qwenium-cli /nonexistent-model.gguf --embed --image x.png)
@@ -2294,6 +2310,56 @@ add_executable(hybrid-draft-tests unit/test_hybrid_draft.cpp)
 target_link_libraries(hybrid-draft-tests PRIVATE GTest::gtest_main sampling)
 target_compile_features(hybrid-draft-tests PRIVATE cxx_std_17)
 gtest_discover_tests(hybrid-draft-tests)
+
+# Expert streaming (--expert-cache-gb, docs/plan-expert-streaming.md, stages 1-2):
+# the per-layer LRU, the uncached read pool and the store with a real MoELayer on
+# the CPU backend (bit-identical to resident weights; cache and whole-layer paths;
+# truncated file, forced read error, wrong place). No GPU, no model file.
+add_executable(expert-lru-tests unit/test_expert_lru.cpp)
+target_link_libraries(expert-lru-tests PRIVATE GTest::gtest_main)
+target_compile_features(expert-lru-tests PRIVATE cxx_std_17)
+target_include_directories(expert-lru-tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+gtest_discover_tests(expert-lru-tests)
+
+add_executable(read-pool-tests unit/test_read_pool.cpp ${PROJECT_SOURCE_DIR}/src/engine/read_pool.cpp)
+target_link_libraries(read-pool-tests PRIVATE GTest::gtest_main Threads::Threads)
+target_compile_features(read-pool-tests PRIVATE cxx_std_17)
+gtest_discover_tests(read-pool-tests)
+
+add_executable(expert-store-tests unit/test_expert_store.cpp)
+target_link_libraries(expert-store-tests PRIVATE GTest::gtest_main qinf-engine qinf-layers ggml)
+target_compile_features(expert-store-tests PRIVATE cxx_std_17)
+gtest_discover_tests(expert-store-tests)
+
+# Expert streaming, step 1: expert use per token and the cost of a GPU stop per layer.
+add_executable(expert-probe
+    perf/expert_probe.cpp
+)
+target_link_libraries(expert-probe PRIVATE
+    qinf-models
+    qinf-loader
+    qinf-engine
+    qinf-orchestration
+    sampling
+    ggml
+)
+target_compile_features(expert-probe PRIVATE cxx_std_17)
+
+# Expert streaming gate (stages 1-2): graph dump, logits to/from a file, bit-for-bit compare.
+# Builds against the baseline engine too (without EXPERT_GATE_HAS_STORE).
+add_executable(expert-gate
+    perf/expert_gate.cpp
+)
+target_link_libraries(expert-gate PRIVATE
+    qinf-models
+    qinf-loader
+    qinf-engine
+    qinf-orchestration
+    sampling
+    ggml
+)
+target_compile_definitions(expert-gate PRIVATE EXPERT_GATE_HAS_STORE EXPERT_GATE_STAGE2)
+target_compile_features(expert-gate PRIVATE cxx_std_17)
 
 # --speculative dflash against copy alone, as the server runs them. Needs the GGUFs.
 add_executable(hybrid-gate

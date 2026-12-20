@@ -27,6 +27,7 @@
 // Reference: llama.cpp qwen35moe.cpp; Mixtral MoE pattern.
 // Unit test: tests/unit/test_moe.cpp
 
+#include "expert_banks.h"
 #include "layer.h"
 #include "routing_trace.h"
 #include "ggml.h"
@@ -58,6 +59,30 @@ ggml_tensor* moe_build_expert_idx(ggml_context* ctx,
                                   RoutingSource routing,
                                   int           il);
 
+// Expert banks (--expert-cache-gb, layers/expert_banks.h). Both MoE builders use
+// these two free functions, for the same reason they share moe_build_expert_idx:
+// the dependency the store needs is one thing, decided once.
+//
+// moe_build_slot_idx: without banks it is `expert_idx` itself and adds no node.
+//   With banks it is "moe_slot.<il>", a real contiguous copy (ggml_cont) of the
+//   router's ids. The store stops the graph after that node, reads the real ids
+//   from it and OVERWRITES them with cache places; the router's own ids
+//   (moe_idx.<il>) stay untouched because the gate weights are still gathered
+//   with them. The copy must be a real node that ggml_mul_mat_id reads, so that
+//   no scheduler reorder can run the experts before the load.
+// moe_expert_operand: `w` itself without banks, else the bank's operand for a
+//   pass routing `n_ids` ids. Fail-loud if banks are present but do not serve
+//   layer `il` (the model's stub tensor has no data to read).
+ggml_tensor* moe_build_slot_idx(ggml_context* ctx,
+                                ggml_cgraph*  gf,
+                                ggml_tensor*  expert_idx,
+                                const qinf::layers::IExpertBanks* banks,
+                                int           il);
+ggml_tensor* moe_expert_operand(const qinf::layers::IExpertBanks* banks,
+                                int           il,
+                                ggml_tensor*  w,
+                                int64_t       n_ids);
+
 class MoELayer {
 public:
     struct Hparams {
@@ -84,7 +109,10 @@ public:
         // Replay = the top-k operand becomes a graph input named
         // "moe_routing.<il>", filled by RoutingReplayInput. The router matmul
         // still runs: its logits are what the gate weights are gathered from.
-        RoutingSource routing = RoutingSource::Router);
+        RoutingSource routing = RoutingSource::Router,
+        // Non-null = the expert tensors above are shape-only stubs and the
+        // banks supply the operands (see moe_build_slot_idx). Null = today's graph.
+        const qinf::layers::IExpertBanks* banks = nullptr);
 
     // Build the MoE subgraph. Phase is accepted for interface uniformity;
     // MoE has one graph shape (no prefill/decode distinction).
@@ -107,4 +135,5 @@ private:
     ggml_tensor*  w_sh_norm_;
     Hparams       hp_;
     RoutingSource routing_;
+    const qinf::layers::IExpertBanks* banks_;
 };

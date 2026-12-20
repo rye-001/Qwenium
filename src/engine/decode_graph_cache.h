@@ -31,6 +31,7 @@
 #include "../models/decode_shape_key.h"
 
 class Model;
+namespace qinf::engine { class ExpertStore; }
 class ForwardPassBase;
 struct ggml_cgraph;
 
@@ -92,6 +93,7 @@ private:
     ForwardPassBase*     fp_;
     ggml_backend_sched_t sched_ = nullptr;
     bool                 owns_sched_ = false;
+    qinf::engine::ExpertStore* store_ = nullptr;   // --expert-cache-gb: the store this scheduler is attached to
     std::vector<ggml_backend_t> backends_;   // the scheduler's backends, for compute_buffer_bytes
 
     // The retained graph and the key it was built for.

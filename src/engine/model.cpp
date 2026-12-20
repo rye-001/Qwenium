@@ -3,6 +3,7 @@
 #include "../loader/tokenizer.h"
 #include "../loader/multimodal_check.h"
 #include "../models/model_registry.h"
+#include "expert_store.h"
 #include "ggml-cpu.h"
 #ifdef GGML_USE_METAL
 #include "ggml-metal.h"
@@ -73,6 +74,10 @@ Model::Model()
 Model::~Model()
 {
     // Free resources in reverse order of creation
+    expert_store_.reset();   // its buffers belong to backend_metal_
+    if (expert_stub_context_) {
+        ggml_free(expert_stub_context_);
+    }
     if (model_context_) {
         ggml_free(model_context_);
     }
@@ -146,6 +151,9 @@ void Model::load_tensors(uint32_t max_blocks, bool keep_output_head)
     // Path B: Backend-based (new, for GPU offloading preparation)
 
     if (!backend_metal_) {
+        if (expert_cache_bytes_ > 0)
+            throw GGUFLoadError("Model::load_tensors: expert streaming expected a Metal backend (the caches live in GPU "
+                                "memory), actual CPU only — refusing rather than loading every expert resident");
         // ===== PATH A: CPU-ONLY (Original behavior) =====
         std::cout << "[Load Path] Using CPU-only mode (original)" << std::endl;
         
@@ -197,9 +205,25 @@ void Model::load_tensors(uint32_t max_blocks, bool keep_output_head)
                                     "\" expected in the GGUF, actual absent");
         }
 
+        // Expert streaming: the expert tensors stay out of the weights buffer
+        // too (they are left to the ExpertStore); the model keeps stubs.
+        qinf::engine::ExpertDiscovery experts;
+        std::unordered_set<std::string> exclude_set = host_set;
+        if (expert_cache_bytes_ > 0) {
+            if (mmap_weights_)
+                throw GGUFLoadError("Model::load_tensors: expert streaming expected no mmap-weights, actual both set");
+            if (partial)
+                throw GGUFLoadError("Model::load_tensors: expert streaming expected a full load, actual a partial load");
+            experts = discover_experts();
+            if (experts.layers.empty())
+                throw GGUFLoadError(metadata_.architecture + ": expert streaming expected a MoE model "
+                                    "(expert tensors in the GGUF), actual none");
+            exclude_set.insert(experts.stub_names.begin(), experts.stub_names.end());
+        }
+
         std::unordered_map<std::string, ggml_tensor *> tensors;
         loader_->load_tensor_metadata(model_context_, tensors, loaded_blocks, keep_output_head,
-                                      host_set.empty() ? nullptr : &host_set);
+                                      exclude_set.empty() ? nullptr : &exclude_set);
         std::cout << "Loaded metadata for " << tensors.size() << " tensors"
                   << (partial ? " (partial load: " + std::to_string(loaded_blocks) + "/" +
                                 std::to_string(metadata_.block_count) + " blocks)" : "")
@@ -363,7 +387,45 @@ void Model::load_tensors(uint32_t max_blocks, bool keep_output_head)
                       << host_bytes / (1024 * 1024) << " MB (not copied to Metal)" << std::endl;
         }
 
+        // Expert stubs: tensors with shape and type but no buffer and no data. A
+        // graph that read one would fail at scheduling, never decode garbage;
+        // MoE builders replace them by the store's operands.
+        if (expert_cache_bytes_ > 0) {
+            struct ggml_init_params sp = {
+                .mem_size   = experts.stub_names.size() * ggml_tensor_overhead() + 1024,
+                .mem_buffer = NULL,
+                .no_alloc   = true,
+            };
+            expert_stub_context_ = ggml_init(sp);
+            if (!expert_stub_context_)
+                throw GGUFLoadError("expert streaming: ggml_init expected a context, got null");
+            for (const std::string& name : experts.stub_names) {
+                const TensorMetadata& meta = loader_->get_tensor_metadata(name);
+                std::vector<int64_t> shape(meta.shape.begin(), meta.shape.end());
+                ggml_tensor* t = ggml_new_tensor(expert_stub_context_, meta.type,
+                                                 static_cast<int>(shape.size()), shape.data());
+                ggml_set_name(t, name.c_str());
+                tensors[name] = t;
+                for (auto& L : experts.layers)
+                    for (auto& et : L.tensors)
+                        if (et.name == name) et.stub = t;
+            }
+            std::cout << "Expert streaming: " << experts.stub_names.size()
+                      << " expert tensor(s) left on disk (shape-only stubs, not loaded)" << std::endl;
+        }
+
         assign_tensor_pointers(tensors, loaded_blocks);
+        if (expert_cache_bytes_ > 0) {
+            const qinf::engine::ExpertPlan plan =
+                qinf::engine::plan_expert_memory(experts.layers, expert_cache_bytes_);
+            expert_store_ = std::make_unique<qinf::engine::ExpertStore>(
+                backend_metal_, std::move(experts.layers), plan);
+            expert_store_->attach(sched_);
+            std::cout << "Expert store: " << plan.places << " experts per layer cached, "
+                      << expert_store_->allocated_bytes() / (1024 * 1024) << " MB allocated ("
+                      << plan.cache_bytes / (1024 * 1024) << " MB caches + "
+                      << plan.layer_buffer_bytes * qinf::engine::kExpertLayerBuffers / (1024 * 1024) << " MB two layer buffers)" << std::endl;
+        }
         // keep_output_head asked for the final norm on a partial load; the
         // optional lookup above must then have found it (the output weight
         // itself may legitimately be absent — a tied model reads token_embd).
@@ -394,6 +456,58 @@ void Model::load_tensors(uint32_t max_blocks, bool keep_output_head)
     TokenizerConfig tok_cfg = lookup_tokenizer_config(metadata_.architecture);
     tokenizer_ = std::make_unique<Tokenizer>(&metadata_, tok_cfg);
     std::cout << "Tokenizer initialized." << std::endl;
+}
+
+qinf::engine::ExpertDiscovery Model::discover_experts() const
+{
+    if (!is_loaded_)
+        throw GGUFLoadError("Model::discover_experts: metadata expected loaded, actual not loaded");
+    qinf::engine::ExpertDiscovery d = qinf::engine::discover_expert_tensors(metadata_);
+    for (auto& L : d.layers) {
+        for (auto& t : L.tensors) {
+            const GGUFLoader::TensorFileLocation loc = loader_->tensor_file_location(t.name);
+            t.file = loc.path;
+            t.file_offset = loc.offset;
+        }
+    }
+    return d;
+}
+
+const qinf::layers::IExpertBanks* Model::expert_banks() const
+{
+    return expert_store_.get();
+}
+
+size_t Model::weights_buffer_bytes() const
+{
+    return weights_buffer_ ? ggml_backend_buffer_get_size(weights_buffer_) : 0;
+}
+
+size_t Model::resident_weight_bytes() const
+{
+    if (!is_loaded_)
+        throw GGUFLoadError("Model::resident_weight_bytes: metadata expected loaded, actual not loaded");
+    // Not resident: the experts left to the store, and the host-mapped tensors
+    // (read in place from the mapped file, evictable page cache; Qwen4's n-gram table).
+    std::unordered_set<std::string> left_out;
+    {
+        const std::vector<std::string> hm = has_host_mapped_override_ ? host_mapped_override_
+                                                                      : lookup_host_mapped_tensors(metadata_.architecture);
+        left_out.insert(hm.begin(), hm.end());
+    }
+    if (expert_cache_bytes_ > 0) {
+        const auto d = qinf::engine::discover_expert_tensors(metadata_);
+        left_out.insert(d.stub_names.begin(), d.stub_names.end());
+    }
+    size_t total = 0;
+    for (const auto& [name, tm] : metadata_.tensor_inventory) {
+        if (left_out.count(name)) continue;
+        size_t elems = 1;
+        for (uint64_t d : tm.shape) elems *= static_cast<size_t>(d);
+        total += ggml_row_size(tm.type, static_cast<int64_t>(tm.shape.empty() ? 1 : tm.shape[0])) *
+                 (elems / static_cast<size_t>(tm.shape.empty() ? 1 : tm.shape[0]));
+    }
+    return total;
 }
 
 void Model::assign_tensor_pointers(const std::unordered_map<std::string, ggml_tensor*>& tensors,

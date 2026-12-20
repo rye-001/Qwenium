@@ -6,6 +6,9 @@
 add_library(qinf-engine STATIC
     model.cpp
     decode_graph_cache.cpp
+    read_pool.cpp
+    expert_store.cpp
+    expert_streaming.cpp
     # These two live in src/session/ (they are session-persistence services) but
     # build here: qinf-session is deliberately dependency-free so it stays
     # unit-testable in isolation, and persistent_image_embedding_store needs

@@ -126,6 +126,9 @@ public:
 
     bool supports_copy_speculation() const override { return true; }
     uint32_t max_verify_tokens() const override { return kMaxVerify; }
+    // Allocate the staging buffers a verify pass needs now (they are otherwise created by the
+    // first verify), so a front end that checks memory at start counts them.
+    void reserve_verify_staging() override;
     std::vector<float> verify_tokens(const std::vector<int32_t>& tokens, uint32_t slot,
                                      ggml_backend_sched_t scheduler) override;
     void commit_verified(uint32_t keep, uint32_t slot, ggml_backend_sched_t scheduler) override;

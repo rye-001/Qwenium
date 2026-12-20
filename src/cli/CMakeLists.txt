@@ -3,6 +3,7 @@ add_executable(qwenium-cli
     complete.cpp
     chat.cpp
     embed_mode.cpp
+    expert_cache_cli.cpp
     chat_input.cpp
     main.cpp
     session_mode.cpp

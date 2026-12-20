@@ -82,6 +82,11 @@ struct CliArgs {
     // (persistent-capable recipes).
     bool persistent_graph = false;  // --persistent-graph
     bool mmap_weights = false;      // --mmap-weights
+    // Expert streaming (engine/expert_store.h, docs/plan-expert-streaming.md):
+    // MoE experts stay on the SSD; this many GB (2^30 bytes) of GPU memory hold
+    // the per-layer expert caches and both whole-layer buffers. Off by default.
+    bool   expert_cache_set = false;   // --expert-cache-gb was given
+    double expert_cache_gb = 0.0;      // --expert-cache-gb N
     // Attention KV cache element type. F32 (default) is the byte-identical
     // historical behaviour; F16 halves KV memory and is token-stable but not
     // byte-identical, so receipts baselines are per-kv-type. Recurrent

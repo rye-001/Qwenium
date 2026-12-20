@@ -139,7 +139,8 @@ static ggml_tensor* build_moe_layer(
     const TransformerBlock& blk,
     const MoELayer::Hparams& hp,
     int il,
-    RoutingSource routing)
+    RoutingSource routing,
+    const qinf::layers::IExpertBanks* banks)
 {
     MoELayer moe(
         blk.moe_router_weight,
@@ -151,7 +152,8 @@ static ggml_tensor* build_moe_layer(
         blk.moe_shexp_down_weight,
         blk.moe_shexp_gate,
         hp,
-        routing);
+        routing,
+        banks);
     return moe.build(ctx, gf, cur, Phase::Prefill, il);
 }
 
@@ -278,7 +280,9 @@ ggml_cgraph* Qwen36ForwardPass::build_prefill_graph(
     const Qwen35LayerCommon lc{
         arena_.ctx(), gf, &cfg_, &meta_, kv_cache_.get(), dn_state_.get(),
         &moe_hp_, use_flash_attn_prefill(),
-        policy_.routing_source(), DeltaNetOutGate::Silu, prefill_mask};
+        policy_.routing_source(), DeltaNetOutGate::Silu, prefill_mask,
+        /*dn_fused_gates=*/false, /*dn_staged=*/false, /*dn_stage_group=*/0, /*dn_stage_row0=*/0,
+        expert_banks_};
 
     for (uint32_t il = 0; il < n_layers; ++il) {
         const bool ssm = cfg_.is_ssm_layer(il);
@@ -417,7 +421,9 @@ ggml_cgraph* Qwen36ForwardPass::build_decoding_graph(
     const Qwen35LayerCommon lc{
         arena_.ctx(), gf, &cfg_, &meta_, kv_cache_.get(), dn_state_.get(),
         &moe_hp_, use_flash_attn(),
-        policy_.routing_source()};
+        policy_.routing_source(), DeltaNetOutGate::Silu, /*prefill_mask=*/nullptr,
+        /*dn_fused_gates=*/false, /*dn_staged=*/false, /*dn_stage_group=*/0, /*dn_stage_row0=*/0,
+        expert_banks_};
 
     for (uint32_t il = 0; il < n_main_layers_; ++il) {
         const bool ssm = cfg_.is_ssm_layer(il);
@@ -511,7 +517,7 @@ ggml_cgraph* Qwen36ForwardPass::build_mtp_graph(uint32_t n_past)
     ggml_tensor* ffn_inp = cur;
     cur = build_norm(gf, cur, blk.ffn_norm_weight, il);
     cur = build_moe_layer(arena_.ctx(), gf, cur, blk, moe_hp_, static_cast<int>(il),
-                              policy_.routing_source());
+                              policy_.routing_source(), expert_banks_);
     cur = ggml_add(arena_.ctx(), cur, ffn_inp);
 
     // shared_head_norm → chained hidden out; then the SHARED output head.

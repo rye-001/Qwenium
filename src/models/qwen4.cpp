@@ -431,7 +431,7 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
         ctx, gf, &cfg_.base, &meta_, kv_cache_.get(), dn_state_.get(),
         &moe_hp_, /*use_flash=*/false, policy_.routing_source(), DeltaNetOutGate::Sigmoid,
         /*prefill_mask=*/nullptr, /*dn_fused_gates=*/!reads_intermediates(),
-        /*dn_staged=*/staging_};
+        /*dn_staged=*/staging_, /*dn_stage_group=*/0, /*dn_stage_row0=*/0, expert_banks_};
     const NgramShape sh = ngram_shape();
     const int64_t hc_dim = static_cast<int64_t>(cfg_.hc) * meta_.embedding_length;
 
@@ -679,6 +679,12 @@ void Qwen4ForwardPass::require_committed(const std::vector<uint32_t>& slots, con
                                          " expected no uncommitted verify, actual " + std::to_string(p.n) +
                                          " tokens awaiting commit");
     }
+}
+
+void Qwen4ForwardPass::reserve_verify_staging()
+{
+    dn_state_->enable_staging(kMaxVerify, kMaxVerifySlots);
+    ngram_state_->enable_staging(kMaxVerify, kMaxVerifySlots);
 }
 
 std::vector<float> Qwen4ForwardPass::verify_tokens(const std::vector<int32_t>& tokens, uint32_t slot,

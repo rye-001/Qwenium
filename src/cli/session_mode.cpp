@@ -1,3 +1,4 @@
+#include "expert_cache_cli.h"
 #include "session_mode.h"
 
 #include <functional>
@@ -67,6 +68,12 @@ int run_session(Model& model, const CliArgs& args,
                   << "\" expected feed_tokens support (L1 restore is "
                      "feed_tokens(span)+resume), got unsupported.\n";
         return 2;
+    }
+
+    // --expert-cache-gb: reserve, then check the real total against the cap again.
+    if (const std::string over = expert_cache_after_reserve(model, *fp, sched, args); !over.empty()) {
+        std::cerr << over << std::endl;
+        return 1;
     }
 
     // Sampler + grammar mirror complete.cpp's setup so the session decodes on

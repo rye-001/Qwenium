@@ -88,6 +88,32 @@ ggml_tensor* moe_build_expert_idx(ggml_context* ctx,
     return idx;
 }
 
+ggml_tensor* moe_build_slot_idx(ggml_context* ctx,
+                                ggml_cgraph*  gf,
+                                ggml_tensor*  expert_idx,
+                                const qinf::layers::IExpertBanks* banks,
+                                int           il)
+{
+    if (!banks) return expert_idx;
+    ggml_tensor* slot = ggml_cont(ctx, expert_idx);
+    moe_set_name(gf, slot, "moe_slot", il);
+    return slot;
+}
+
+ggml_tensor* moe_expert_operand(const qinf::layers::IExpertBanks* banks,
+                                int           il,
+                                ggml_tensor*  w,
+                                int64_t       n_ids)
+{
+    if (!banks) return w;
+    if (!banks->serves(il))
+        throw std::runtime_error(
+            "moe_expert_operand: layer " + std::to_string(il) +
+            " expected served by the expert banks, actual not served (its expert tensor '" +
+            std::string(w->name) + "' has no data)");
+    return banks->operand(il, w, n_ids);
+}
+
 MoELayer::MoELayer(
     ggml_tensor* w_router,
     ggml_tensor* w_exp_gate,
@@ -98,7 +124,8 @@ MoELayer::MoELayer(
     ggml_tensor* w_sh_down,
     ggml_tensor* w_sh_norm,
     const Hparams& hp,
-    RoutingSource routing)
+    RoutingSource routing,
+    const qinf::layers::IExpertBanks* banks)
     : w_router_(w_router)
     , w_exp_gate_(w_exp_gate)
     , w_exp_up_(w_exp_up)
@@ -109,6 +136,7 @@ MoELayer::MoELayer(
     , w_sh_norm_(w_sh_norm)
     , hp_(hp)
     , routing_(routing)
+    , banks_(banks)
 {
     if (hp_.has_shared_expert) {
         if (!w_sh_gate_ || !w_sh_up_ || !w_sh_down_) {
@@ -175,13 +203,22 @@ ggml_tensor* MoELayer::build(
     // This aligns b->ne[2] with ids->ne[1] (n_tokens).
     ggml_tensor* input_3d = ggml_reshape_3d(ctx, input, n_embd, 1, n_tokens);
 
+    // With expert banks the ids are cache places the store writes after the
+    // router has chosen, and the weights are the bank's tensors; without banks
+    // both are what they always were (no node added).
+    const int64_t n_ids = static_cast<int64_t>(top_k) * n_tokens;
+    ggml_tensor* slot_idx = moe_build_slot_idx(ctx, gf, expert_idx, banks_, il);
+    ggml_tensor* w_exp_gate = moe_expert_operand(banks_, il, w_exp_gate_, n_ids);
+    ggml_tensor* w_exp_up   = moe_expert_operand(banks_, il, w_exp_up_,   n_ids);
+    ggml_tensor* w_exp_down = moe_expert_operand(banks_, il, w_exp_down_, n_ids);
+
     // Gate projection: each token × its top_k expert gate weights
-    ggml_tensor* exp_gate_out = ggml_mul_mat_id(ctx, w_exp_gate_, input_3d, expert_idx);
+    ggml_tensor* exp_gate_out = ggml_mul_mat_id(ctx, w_exp_gate, input_3d, slot_idx);
     moe_set_name(gf, exp_gate_out, "moe_exp_gate", il);
     // [ffn_dim, top_k, n_tokens]
 
     // Up projection
-    ggml_tensor* exp_up_out = ggml_mul_mat_id(ctx, w_exp_up_, input_3d, expert_idx);
+    ggml_tensor* exp_up_out = ggml_mul_mat_id(ctx, w_exp_up, input_3d, slot_idx);
     moe_set_name(gf, exp_up_out, "moe_exp_up", il);
 
     // SwiGLU activation: silu(gate) * up
@@ -195,7 +232,7 @@ ggml_tensor* MoELayer::build(
     // We reshape exp_act to treat each (token, topk) independently:
     // ggml_mul_mat_id with w_exp_down [ffn_dim, n_embd, n_exp], input [ffn_dim, top_k, n_tokens]
     // This correctly picks the down-weight for each expert per token.
-    ggml_tensor* exp_down_out = ggml_mul_mat_id(ctx, w_exp_down_, exp_act, expert_idx);
+    ggml_tensor* exp_down_out = ggml_mul_mat_id(ctx, w_exp_down, exp_act, slot_idx);
     moe_set_name(gf, exp_down_out, "moe_exp_down", il);
     // [n_embd, top_k, n_tokens]
 

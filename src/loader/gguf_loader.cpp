@@ -705,6 +705,27 @@ void GGUFLoader::pin_mapping_for(const std::string& tensor_name)
     sh.pinned = true;
 }
 
+GGUFLoader::TensorFileLocation GGUFLoader::tensor_file_location(const std::string& tensor_name) const
+{
+    if (!is_loaded_)
+        throw GGUFLoadError("tensor_file_location: model expected loaded, actual not loaded (tensor \"" +
+                            tensor_name + "\")");
+    const auto it = metadata_.tensor_inventory.find(tensor_name);
+    if (it == metadata_.tensor_inventory.end())
+        throw GGUFLoadError("tensor_file_location: tensor \"" + tensor_name + "\" expected in the GGUF, actual absent");
+    const TensorMetadata& meta = it->second;
+    TensorFileLocation loc;
+    if (meta.split_idx == 0) {
+        loc.path   = model_path_;
+        loc.offset = tensor_data_offset_ + meta.offset;
+    } else {
+        const Shard& sh = extra_shards_.at(meta.split_idx - 1);
+        loc.path   = sh.path;
+        loc.offset = sh.data_offset + meta.offset;
+    }
+    return loc;
+}
+
 const std::byte* GGUFLoader::tensor_bytes(const TensorMetadata& meta, size_t nbytes) const
 {
     const FileMapper* map = nullptr;

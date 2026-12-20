@@ -175,7 +175,11 @@ std::unique_ptr<ForwardPassBase> create_forward_pass(
         }
         factory = it->second.factory;
     }
-    return factory(model, metadata, context_len, max_batch_size, kv_type);
+    std::unique_ptr<ForwardPassBase> fp = factory(model, metadata, context_len, max_batch_size, kv_type);
+    // Expert streaming (--expert-cache-gb): null unless the model was loaded with
+    // an expert store, in which case every MoE builder asks it for its operands.
+    fp->set_expert_banks(model.expert_banks());
+    return fp;
 }
 
 void register_builtin_models()

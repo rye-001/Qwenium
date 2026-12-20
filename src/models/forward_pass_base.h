@@ -11,6 +11,7 @@
 #include "engine/model.h"
 #include "../state/kv_cache_simple.h"
 #include "../graph_inputs/graph_input.h"
+#include "../layers/expert_banks.h"
 #include "../engine/graph_compute.h"
 #include "graph_arena.h"
 #include "decode_policy.h"
@@ -332,6 +333,9 @@ public:
         std::vector<int32_t> tokens;
     };
     virtual uint32_t max_verify_slots() const { return 1; }
+    // Allocate what a verify pass needs, now instead of at the first one (so a memory check at
+    // start counts it). Default: nothing to allocate.
+    virtual void reserve_verify_staging() {}
     virtual std::vector<float> verify_batch(const std::vector<VerifyRequest>& /*requests*/,
                                             ggml_backend_sched_t /*scheduler*/) {
         throw std::runtime_error("verify_batch: max_verify_slots expected > 1, actual 1");
@@ -975,7 +979,16 @@ public:
     // assert on the pass's mode rather than poll five getters.
     const DecodePolicy& decode_policy() const { return policy_; }
 
+    // Expert banks (--expert-cache-gb): where the MoE layers get their expert
+    // weights when those do not all live in GPU memory. Null (the default) is
+    // today's graph, node for node. Set by create_forward_pass from the Model;
+    // must be set before the first graph is built.
+    void set_expert_banks(const qinf::layers::IExpertBanks* b) { expert_banks_ = b; }
+    const qinf::layers::IExpertBanks* expert_banks() const { return expert_banks_; }
+
 protected:
+    const qinf::layers::IExpertBanks* expert_banks_ = nullptr;
+
     // One salt per (prefill, decode) implementation pair, not per phase: the
     // three reachable configurations (materialized, flash-prefill-only, flash
     // everywhere) each produce a different KV cache, and a snapshot must not
