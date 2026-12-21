@@ -586,7 +586,7 @@ server, off by default, stage 3, 2026-12-20).** Design and decisions:
   weights, K/V, compute buffers and rings and the head's bytes and `IMtpHead::mtp_compute_bytes`
   (`ExpertStreamingTotals::extra_bytes`). The server logs which schedulers are left unattached and why, and
   refuses to serve when the head's experts are not in a buffer. The start-up of draft costs is unchanged
-  (`HybridDraft` constants measured resident); the stats line now carries `drafter_calls` and
+  (`HybridDraft` constants measured resident, re-measured streamed 2026-12-21 and kept, §5); the stats line now carries `drafter_calls` and
   `drafter_ms_per_call` and the cache report the signalled / plain / spun stops. Measurements: the plan.
 - **Limits (decision D2).** Whole process within **65% of RAM**, no flag to raise
   it; checked before the weights load (weights + KV estimate + `N`, also against
@@ -1060,6 +1060,14 @@ forked or rewound slot kept the drafter's acceptance (0.55–0.56 against
 0.55–0.58) at about 9% fewer tokens per step; a slot restored from disk,
 0.53–0.57 at 2.2–2.3 tokens per step against 2.4–2.6.
 
+
+**Under `--expert-cache-gb` (measured 2026-12-21, M5 Pro, 103 experts per layer, `tests/perf/hybrid_gate`
+`cost` and `run`, option `--expert-cache-gb N`): the resident constants stay.** A plain step is ~40 ms
+instead of ~17; a DFlash2 pass is 0.13 plain steps (resident 0.30), an MTP pass 0.07 / 0.12 at depth 1 / 2
+(0.16 / 0.28), and a verify pass of 8 / 16 tokens costs 2.2–2.7 / 4.2–4.9 plain steps (resident 2.05 / 3.40
+in the table). Re-valuing with those numbers moved neither the gate (dflash 1.55x over copy against 1.57x
+with the resident ones; mtp 1.375x against 1.377x) nor the server (greedy text identical; tok/s 3–5% lower),
+so `HybridDraftConfig` takes no streaming parameter. The mechanism that was tried is not kept.
 
 ### MTP head drafter and sampled guesses (Qwen4, 2026-12-19; `--speculative mtp`, `--draft-sampling`, default off)
 

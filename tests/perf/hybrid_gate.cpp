@@ -6,7 +6,7 @@
 // Prints and stores counts and times only, never a token id or a text. The
 // conversation store is read with open(O_RDONLY) and never written.
 //
-//   hybrid-gate chains <target> <drafter>
+//   hybrid-gate [--expert-cache-gb N] chains <target> <drafter>
 //       chain count and lengths
 //   hybrid-gate dump <target> <drafter> <dir>
 //       pick set C as the DFlash2 gate's bench.py does (newest first, common
@@ -23,6 +23,13 @@
 //       plain steps), depth (mtp guesses), deepen (mtp: first confidence for a second
 //       pass), table (shipped, or a file of 21 values)
 //       Summarize with tests/perf/hybrid_gate_sum.py.
+//   hybrid-gate [--expert-cache-gb N] cost <target> <drafter>
+//       what one step costs: a plain step, a drafter pass (DFlash2, MTP depth 1 and 2) and a verify pass
+//       of each width, in ms and in plain steps, on the first prompt of HG_SETS' first set
+//
+// --expert-cache-gb N (before the mode): the target's experts stream from the SSD through the store
+// with N GB of cache, set up with engine/expert_streaming.h as the server does (prepare before the
+// weights load, check_total once both lanes are reserved). Without it the experts are resident.
 //
 // Lanes: "off" has neither drafter's writes (arm copy); "on" has the DFlash2
 // taps and the MTP head's residual ring, so the four drafter arms pay the same
@@ -34,6 +41,7 @@
 // HG_CALIB (output prefix), HG_LIMIT (prompts per set, for a smoke).
 
 #include "engine/decode_graph_cache.h"
+#include "engine/expert_streaming.h"
 #include "engine/model.h"
 #include "engine/worst_case_reserve.h"
 #include "loader/tokenizer.h"
@@ -222,9 +230,22 @@ struct Engine {
     Lane off, on;
     ggml_backend_sched_t sched = nullptr;
 
-    void load(const std::string& target, const std::string& draft) {
+    void load(const std::string& target, const std::string& draft, double expert_gb) {
         register_builtin_models();
         model.load_metadata(target);
+        if (expert_gb > 0.0) {
+            qinf::engine::ExpertStreamingRequest req;
+            req.gb = expert_gb;
+            req.ctx_per_slot = kCtx;
+            req.slots = 2;                      // the two lanes
+            req.kv_type = GGML_TYPE_F32;        // the lanes' forward passes use the default
+            req.flags.speculative = true;       // both drafters, as the server with --speculative mtp --draft-model
+            req.flags.speculative_mode = "mtp";
+            req.flags.draft_model = true;
+            req.flags.drafters_supported = true;
+            if (const std::string r = qinf::engine::expert_streaming_prepare(model, req); !r.empty())
+                throw std::runtime_error(r);
+        }
         model.load_tensors();
         drafter = std::make_unique<Dflash2Drafter>(draft, model, 1);
         sched = model.get_scheduler();
@@ -244,6 +265,19 @@ struct Engine {
             qinf::engine::reserve_decode_headroom(*l->fp, l->cache->scheduler(), 1, kCtx);
             l->cache->invalidate();
             l->fp->clear_slot(0);
+        }
+        if (expert_gb > 0.0) {
+            qinf::engine::ExpertStreamingTotals t;
+            t.ctx_per_slot = kCtx;
+            t.slots = 2;
+            t.kv_type = GGML_TYPE_F32;
+            t.schedulers = {sched, off.cache->scheduler(), on.cache->scheduler()};
+            t.extra_bytes = drafter->weight_bytes() + drafter->kv_bytes() + drafter->compute_bytes() +
+                            (on.fp->feature_ring() ? on.fp->feature_ring()->bytes() : 0) +
+                            on.fp->mtp_head_bytes() + on.fp->mtp_compute_bytes();
+            if (const std::string over = qinf::engine::expert_streaming_check_total(model, t); !over.empty())
+                throw std::runtime_error(over);
+            std::printf("%s\n", qinf::engine::expert_streaming_start_line(model).c_str());
         }
     }
 };
@@ -565,17 +599,113 @@ static Result generate(Engine& e, Start& start, const Tokens& prompt, const ArmS
     return r;
 }
 
+
+// ── Cost of one step, in plain steps ─────────────────────────────────────────
+// Pass 1 is greedy plain steps (it also records the tokens); then each width k runs the same
+// tokens as verify passes, all accepted, from the same start. Real tokens, so a streamed run
+// routes as it does in use. The first kWarm tokens of every pass are left out.
+static int32_t argmax(const std::vector<float>& v) { return static_cast<int32_t>(std::max_element(v.begin(), v.end()) - v.begin()); }
+
+static int run_cost(Engine& e, const Prompt& pr) {
+    constexpr int kN = 200, kWarm = 40;
+    Lane& lane = e.on;
+    Qwen4ForwardPass& fp = *lane.fp;
+    Start st;
+    st.prepare(e, lane, pr.ids);
+    Tokens T;
+    const auto restore = [&] {
+        std::vector<float> first = st.run_up(e, pr.ids);
+        lane.cache->invalidate();
+        return first;
+    };
+    const auto plain_pass = [&](bool record, double& ms, int& n) {
+        std::vector<float> first = restore();
+        if (record) T = {argmax(first)};
+        ms = 0; n = 0;
+        int32_t cur = T[0];
+        for (int i = 0; i < kN; ++i) {
+            const uint32_t rows = fp.get_cache_pos(0);
+            const auto t = Clock::now();
+            ggml_cgraph* gf = lane.cache->step({cur}, {0u}, {static_cast<int32_t>(rows)});
+            std::vector<float> logits = fp.get_output_logits_for_slot(gf, 0);
+            fp.advance_cache(1, 0);
+            const double d = ms_since(t);
+            if (i >= kWarm) { ms += d; ++n; }
+            if (record) T.push_back(argmax(logits));
+            cur = T[i + 1];
+        }
+    };
+    double pms, pms2, d1 = 0, d2 = 0, dm1 = 0, dm2 = 0;
+    int pn, pn2, dn = 0;
+    plain_pass(true, pms, pn);
+    const double plain = pms / pn;
+    std::printf("cost: prompt %s %zu tokens; plain step %.2f ms (%d steps)\n", pr.name.c_str(), pr.ids.size(), plain, pn);
+
+    // Drafter passes: the pending token at each position of the recorded run, at the state before it.
+    {
+        restore();
+        MtpDrafterConfig m1; m1.max_depth = 1; m1.deepen_prob = 0.85f;
+        MtpDrafterConfig m2; m2.max_depth = 2; m2.deepen_prob = 1e-6f;
+        MtpHeadDrafter mtp1(fp, m1), mtp2(fp, m2);
+        for (int i = 0; i < kN; ++i) {
+            const uint32_t rows = fp.get_cache_pos(0);
+            ggml_cgraph* gf = lane.cache->step({T[i]}, {0u}, {static_cast<int32_t>(rows)});
+            fp.get_output_logits_for_slot(gf, 0);
+            fp.advance_cache(1, 0);
+            if (i < kWarm || i % 2) continue;
+            auto t = Clock::now();
+            e.drafter->draft(0, T[i + 1], fp.get_cache_pos(0), *fp.feature_ring());
+            d1 += ms_since(t);
+            t = Clock::now(); mtp1.draft(0, T[i + 1]); dm1 += ms_since(t);
+            t = Clock::now(); mtp2.draft(0, T[i + 1]); dm2 += ms_since(t);
+            ++dn;
+        }
+        d2 = 0;
+    }
+    std::printf("cost: drafter pass  dflash2 %.2f ms = %.3f plain   mtp depth1 %.2f ms = %.3f   mtp depth2 %.2f ms = %.3f  (%d calls)\n",
+                d1 / dn, d1 / dn / plain, dm1 / dn, dm1 / dn / plain, dm2 / dn, dm2 / dn / plain, dn);
+
+    for (int k : {2, 3, 4, 6, 8, 12, 16}) {
+        restore();
+        double ms = 0;
+        int n = 0, steps = 0;
+        const uint32_t base = fp.get_cache_pos(0);
+        for (int i = 0; i + k <= kN; i += k) {
+            Tokens tk(T.begin() + i, T.begin() + i + k);
+            const auto t = Clock::now();
+            fp.verify_tokens(tk, 0, e.sched);
+            fp.commit_verified(static_cast<uint32_t>(k), 0, e.sched);
+            const double d = ms_since(t);
+            if (i >= kWarm) { ms += d; ++steps; }
+        }
+        (void)base; (void)n;
+        std::printf("cost: verify k=%2d  %.2f ms = %.3f plain   (shipped %.2f)  (%d passes)\n", k, ms / steps, ms / steps / plain,
+                    dv::verify_cost(k), steps);
+        std::fflush(stdout);
+    }
+    plain_pass(false, pms2, pn2);
+    std::printf("cost: plain step again %.2f ms (drift %.1f%%)\n", pms2 / pn2, 100.0 * (pms2 / pn2 / plain - 1.0));
+    st.release();
+    return 0;
+}
+
 static void jlist(std::ostream& o, const char* k, const long* v) { o << ",\"" << k << "\":[" << v[0] << "," << v[1] << "," << v[2] << "]"; }
 
 int main(int argc, char** argv) {
+    double expert_gb = 0.0;
+    if (argc >= 3 && std::string(argv[1]) == "--expert-cache-gb") {
+        expert_gb = std::stod(argv[2]);
+        argv += 2;
+        argc -= 2;
+    }
     if (argc < 4) {
-        std::fprintf(stderr, "usage: hybrid-gate chains|dump|run <target> <drafter> [dir | out.jsonl arm...]\n");
+        std::fprintf(stderr, "usage: hybrid-gate [--expert-cache-gb N] chains|dump|run|cost <target> <drafter> [dir | out.jsonl arm...]\n");
         return 2;
     }
     const std::string mode = argv[1];
     try {
         Engine e;
-        e.load(argv[2], argv[3]);
+        e.load(argv[2], argv[3], expert_gb);
         Tokenizer& tok = *e.model.get_tokenizer();
         if (mode == "chains") {
             const auto chains = read_chains(tok, env("HG_STORE", ""));
@@ -602,7 +732,7 @@ int main(int argc, char** argv) {
             std::printf("\n");
             return 0;
         }
-        if (mode != "run" || argc < 6) throw std::runtime_error("hybrid-gate: expected 'run <target> <drafter> <out> <arm>...'");
+        if (mode != "cost" && (mode != "run" || argc < 6)) throw std::runtime_error("hybrid-gate: expected 'run <target> <drafter> <out> <arm>...'");
         const std::string sets = env("HG_SETS", "AB");
         const size_t limit = static_cast<size_t>(std::stoul(env("HG_LIMIT", "1000")));
         std::vector<Prompt> prompts;
@@ -625,6 +755,7 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (mode == "cost") return run_cost(e, prompts.at(0));
         const int max_tokens = std::stoi(env("HG_MAX", "600"));
         const std::vector<double> seeds = numbers(env("HG_SEEDS", "1,2"));
         std::vector<ArmSpec> arms;
