@@ -295,7 +295,7 @@ target_include_directories(embedding-service-tests PRIVATE ${PROJECT_SOURCE_DIR}
 target_compile_definitions(embedding-service-tests PRIVATE
     QINF_TEST_FIXTURES_DIR="${PROJECT_SOURCE_DIR}/tests/fixtures")
 target_link_libraries(embedding-service-tests PRIVATE
-    GTest::gtest_main nlohmann_json::nlohmann_json
+    GTest::gtest_main nlohmann_json::nlohmann_json httplib::httplib
     qinf-orchestration qinf-models qinf-engine qinf-server qinf-vision qinf-image ggml)
 target_compile_features(embedding-service-tests PRIVATE cxx_std_17)
 gtest_discover_tests(embedding-service-tests)
@@ -303,6 +303,7 @@ gtest_discover_tests(embedding-service-tests)
 # HTTP Server Integration Test (GTest)
 add_executable(http-server-test
     integration/test_http_server.cpp
+    unit/test_chat_request.cpp
 )
 
 target_link_libraries(http-server-test PRIVATE
@@ -394,8 +395,7 @@ target_include_directories(health-tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(health-tests PRIVATE
     httplib::httplib
     nlohmann_json::nlohmann_json
-    qinf-session
-    ggml
+    inference_server
     GTest::gtest_main
     Threads::Threads
 )
@@ -491,16 +491,17 @@ target_compile_features(image-embedding-section-tests PRIVATE cxx_std_17)
 gtest_discover_tests(image-embedding-section-tests)
 
 # Inference server warm chat-prefix routing (--chat-prefix-cache). Model-free —
-# inference_server.h is header-only (std + forward decls), so this links only
+# The scheduler drives a fake engine here, so this links only
 # gtest. Pins warm_prefix_pick: strict-prefix-append, longest-match, free-slot
 # eligibility. The model-on-Metal transparency gate is server_chat_cache_smoke.sh.
 add_executable(inference-server-tests
     unit/test_inference_server.cpp
+    unit/test_slot_choice.cpp
+    unit/test_request_trace.cpp
 )
 target_link_libraries(inference-server-tests PRIVATE
     GTest::gtest_main
-    qinf-session
-    ggml    # ggml_status, for engine/graph_compute.h
+    inference_server
 )
 target_include_directories(inference-server-tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_compile_features(inference-server-tests PRIVATE cxx_std_17)

@@ -32,7 +32,7 @@ one engine:
   mmap-backed weights (`--mmap-weights`, §5), session snapshots, and text
   embeddings from an embedding model (`--embed`, §6 *Text embeddings*);
 - an **HTTP server** (`qwenium-server` binary, CMake target `qwenium-server`;
-  source `src/server/http_server.cpp`, which keeps the generic file name):
+  `main()` in `src/server/http_server.cpp`, which keeps the generic file name):
   OpenAI-compatible `/v1/completions` and
   `/v1/chat/completions`, serving up to ~10 concurrent requests by batching
   them into one forward pass; opt-in `--persistent-graph` reuses the batched
@@ -221,7 +221,7 @@ Qwen and one Gemma recipe before it counts as done.
                        ┌──────────────────────────────────────────────┐
                        │                 front ends                   │
                        │  src/cli/ (chat, complete, session_mode)     │
-                       │  src/server/ (http_server → inference_server)│
+                       │  src/server/ (routes → inference_server)     │
                        └──────────────┬───────────────────────────────┘
                                       │ callbacks: prefill / batched_decode /
                                       │ clear_slot / tokenize / ... (slot_id + tokens)
@@ -367,7 +367,7 @@ Every directory in `src/` is concept-named; each module's unit test lives at
 | `src/engine/` | The loaded model, and the orchestration of one step over it | `model` (owns weights/backend/scheduler; the load path), `decode_plan`/`decode_step` (batched decode orchestration), `decode_graph_cache` (opt-in persistent decode graph — reuse one built+allocated graph across steps on a dedicated scheduler while {slot set, the recipe's `decode_shape_key`, arena generation} hold, §5), `multimodal_prefill`, `readout` (one prefill or decode step with what a client reads back — taps, logits, MoE routing — every override scoped to the call; the client seam, §6), `worst_case_reserve` (size the scheduler once for the deepest decode batch and the largest prefill — one copy for every server; `reserve_worst_decode` / `reserve_decode_headroom` are its decode half, used for the persistent graph's dedicated scheduler), `embed` (one embedding: frame BOS/EOS, run an `IEmbeddingOutput` recipe, pool, L2-normalise; an `EmbedInput` can carry one image span armed through Seam B — §6), `graph_compute` (the one place a compute status is checked — fail-loud on backend failure; also throws a latched expert read error), `backend_latch.h` (the process-wide "backend is dead" record that a `GGML_STATUS_FAILED` sets, §6), and expert streaming (`--expert-cache-gb`, CLI and server, §5): `expert_streaming` (what both front ends share: prepare + refusals, the real-total check, the start line and the end report), `expert_store` (owns the GPU memory of the per-layer expert caches and the whole-layer buffers, the open GGUF shards, the eval callback and the node hook that serves the cache path, the plan of what N buys and the memory limits), `expert_lru` (which expert is in which cache place; pure), `expert_stop_rule.h` (spin or sleep while the signal stop waits for the GPU; pure, 2026-12-20), `read_pool` (8 threads for the SSD reads, `pread` with `F_NOCACHE`, and a second pool of 2 for the memcpy of the cache fill; a batch can be started and waited for later, a job can be a memcpy), `expert_read_latch.h` (the process-wide "an expert read failed" record) |
 | `src/vision/` | Image → soft tokens (§7) | `i_vision_encoder` (Seam A), `siglip_encoder` (Gemma 3, 27-layer ViT), `gemma4uv_encoder` (Gemma 4, blockless), `qwen3vl_encoder` (Qwen 3.5 family, ViT + 2×2 merger, in-ViT M-RoPE), `gemma4v_encoder` (EmbeddingGemma-2's ViT: Gemma blocks, 2-D learned positions + 2-D RoPE, 3×3 pool), `vision_profile` (projector → encoder+recipe dispatch), `image_preprocess` (preprocessing recipes; a `resample` parameter: align-corners bilinear by default, Pillow bicubic for gemma4v), `vision_loader` (4 projectors: `gemma3`, `gemma4uv`, `gemma4v` — vision tensors only, its audio tower is never loaded — and `qwen3vl_merger`), `vision_model`, `bitmap` |
 | `src/session/` | Persisting and reusing session state | The **format**: `snapshot_io`, `session_manifest`, `compat_header`, `section_ids` — versioned, sectioned, fail-loud on mismatch (built as `qinf-session`, deliberately dependency-free so it unit-tests in isolation). The **services** on top of it: `slot_snapshot` (extract/restore a slot, and `capture_span` / `load_span`: the rows of a token range plus the recurrent state), `prefix_library` (disk warm-KV blobs, hash-keyed, version-gated), `conv_store` (the conversation store's tree of nodes on disk, §6; pure std, in `qinf-session`), `image_embedding_cache` + `persistent_image_embedding_store`. The services that need `models/`/`graph_inputs/` build into `qinf-engine` or `qinf-snapshot` rather than into `qinf-session` — directory is the concept, target is the layering (see `session/CMakeLists.txt`). As of 2026-08-30 every one of them has exactly one home: `image_embedding_cache` is pure std so it joined `qinf-session`; `slot_snapshot` needs the model, so it is `qinf-snapshot`. |
-| `src/server/` | HTTP serving (§6) | `sampled_verify.h` (a slot's sampler and snapshot opener as the verifier's distribution, draws and per-token hook under `--draft-sampling sampled`, 2026-12-19), `inference_server.h` (slots, queues, batching, warm paths — the engine-agnostic core), `slot_checkpoints.h` (the per-slot recurrent-checkpoint set: placement, cap, eviction — pure, 2026-12-11), `fast_compaction.h` (`--fast-compaction`: is a request a client's compaction, which slot holds its history, what to append — pure, 2026-12-17), `prefill_plan.h` (the engine-call list of one text prefill, for interleaved prefill — pure, 2026-12-11), `http_server.cpp` (`main()` and the model adapter `QweniumServerIntegration`; `--expert-cache-gb`: the model-dependent refusals, the real-total check, the fill rule and the counters in the log, §5), `routes` (the generation endpoints, SSE and the OpenAI mapping; they see the model only through `IRouteModel`, so `tests/integration/test_http_server.cpp` serves the real routes over a fake model, 2026-12-21; its own library `qinf-routes`. The `--embed` routes stay in `http_server.cpp`), `server_options` (the command line as one flag table: range, help text, needs, excludes, allowed with `--embed`; library `qinf-server-options`, §6), `health.h` (the status half of `/health`: 200 `ok`, or 503 `failed` with the cause, §6), `server_vision` (image input on chat; its accessors also serve the lens server's image verdict), `embedding_service` (`/v1/embeddings` under `--embed`, §6), `image_data_uri` and `tool_request` (both in `qinf-server`. `image_data_uri` was the library's only source after the lens and the image verdict moved to qemmi-lens-server on 2026-10-03. `tool_request` holds the chat request's tool contract: tool requests parsed into a `ToolChat`, every unserved field refused by name, the reply message and the tool_choice check, §6; `tool_stream` (2026-12-06) streams a tool reply: reasoning and content live, calls whole after the parse, §6), `reply_end.h` (how an ended reply is told to the client: the `/v1/completions` stream tail and the cut-off note — pure, 2026-12-13), `stream_heartbeat.h` (the chunk a silent stream sends and the wait that sends it and notices a departed client, §6 — model-free, 2026-12-13) |
+| `src/server/` | HTTP serving (§6) | `sampled_verify.h` (a slot's sampler and snapshot opener as the verifier's distribution, draws and per-token hook under `--draft-sampling sampled`, 2026-12-19), **the scheduler** (static library `inference_server`, engine-agnostic: it sees the model only through callbacks): `inference_server.{h,cpp}` (queue, inference loop, placement carry-out, warm paths, decode steps; `end_request` is the one place a request ends), `inference_request.h` (request, queues, slot, counters), `slot_choice.{h,cpp}` (the pure picks and `place`, which decides a request's route and slot), `slot_store.{h,cpp}` (`--conv-store`: held nodes, saves, restore), `request_trace.{h,cpp}` (the `--request-trace` and `--token-log` lines), `slot_checkpoints.h` (the per-slot recurrent-checkpoint set: placement, cap, eviction — pure, 2026-12-11), `fast_compaction.h` (`--fast-compaction`: is a request a client's compaction, which slot holds its history, what to append — pure, 2026-12-17), `prefill_plan.h` (the engine-call list of one text prefill, for interleaved prefill — pure, 2026-12-11), `http_server.cpp` (`main()` only: options, load, wire, run), `engine_adapter.{h,cpp}` (the model adapter `QweniumServerIntegration`: load, prefill, decode, checkpoints; `--expert-cache-gb`: the model-dependent refusals, the real-total check, the fill rule and the counters in the log, §5), `speculation_setup.cpp` (the adapter's members that build the drafter from the options), `routes` (the generation endpoints and the non-streamed replies; they see the model only through `IRouteModel`, so `tests/integration/test_http_server.cpp` serves the real routes over a fake model, 2026-12-21), `chat_request.{h,cpp}` (a POST body to an `InferenceRequest`: the one copy of the JSON, stop and sampling handling, and `--fast-compaction`'s only hook outside the scheduler), `reply_stream.{h,cpp}` (both endpoints' SSE over one stream loop); the last three are library `qinf-routes`. The `--embed` routes are in `embedding_service.cpp`. `server_options` (the command line as one flag table: range, help text, needs, excludes, allowed with `--embed`; library `qinf-server-options`, §6), `health.h` (the status half of `/health`: 200 `ok`, or 503 `failed` with the cause, §6), `server_vision` (image input on chat; its accessors also serve the lens server's image verdict), `embedding_service` (`/v1/embeddings` under `--embed`, §6), `image_data_uri` and `tool_request` (both in `qinf-server`. `image_data_uri` was the library's only source after the lens and the image verdict moved to qemmi-lens-server on 2026-10-03. `tool_request` holds the chat request's tool contract: tool requests parsed into a `ToolChat`, every unserved field refused by name, the reply message and the tool_choice check, §6; `tool_stream` (2026-12-06) streams a tool reply: reasoning and content live, calls whole after the parse, §6), `reply_end.h` (how an ended reply is told to the client: the `/v1/completions` stream tail and the cut-off note — pure, 2026-12-13), `stream_heartbeat.h` (the chunk a silent stream sends and the wait that sends it and notices a departed client, §6 — model-free, 2026-12-13) |
 | `src/image/` | Host-side image pipeline (IO, not encoding) | `image_loader` (decode/resample/normalize → `Bitmap`; the encoder is content-blind, and the preprocessing *recipe* it applies lives in `vision/image_preprocess`), `image_prompt` (token-level marker expansion → the soft-token span). Both front ends consume these, which is why they are not in `cli/`. |
 | `src/cli/` | Terminal front end | `main` (flag parsing, wiring), `chat`/`complete`, `session_mode`, `speculative-bridge`, `expert_cache_cli` (`--expert-cache-gb`: maps the CLI flags onto `engine/expert_streaming`; the server does the same in `http_server.cpp`) |
 | `src/qinf_error.h` | The fail-loud error contract: errors name the slot/parameter, expected, then actual | `QINF_ASSERT`. The format is the rule, not the macro — most errors are written by hand, e.g. `assign_tensor_pointers`' `require()` |
@@ -1161,6 +1161,15 @@ on a flag's value (dflash and `--draft-model`, a quantized `--kv-type` and
 `--flash-attn`) are written out after the table. Checks that need the GGUF stay
 in the model adapter.
 
+**Life of a request in the scheduler (2026-12-21).** Placement is two steps.
+*Decide*: `slot_choice::place` (pure: the slots' token streams, checkpoints,
+ages) names the route and the slot; the server then lets the conversation store
+override it with a longer chain on disk. *Carry out*: one short `carry_*`
+function per route. Every accepted request ends in one place,
+`InferenceServer::end_request` (finish reason, log and trace lines, token queue,
+counter); `deliver_token` alone decides that a reply is complete, so a new
+completion rule (a bound at the context edge) goes there.
+
 The server is two classes of thread with exactly two lock boundaries:
 
 - **N HTTP threads** (httplib): parse the request, push it onto a
@@ -1395,7 +1404,7 @@ the rest. The decision is the pure `InferenceServer::slot_fork_pick`:
   destination is the cold/superseded pick, so it is the cheapest slot to lose.
 - *Seam.* `InferenceServer::set_slot_fork(ForkSlotFunc, SaveBoundaryFunc,
   kv_only)`. `ForkSlotFunc(src, dst, rows, ForkFrom, pos)`: `rows` = leading BOS +
-  tokens, `pos` = the BOS-free position of the checkpoint to restore. The integration (`http_server.cpp`) clones the KV rows of every
+  tokens, `pos` = the BOS-free position of the checkpoint to restore. The integration (`engine_adapter.cpp`) clones the KV rows of every
   cache with `ForwardPassBase::clone_slot` (which also copies the source's
   *current* recurrent state, mid-decode and wrong), then overwrites each
   recurrent state with the source's chosen checkpoint through
@@ -1536,7 +1545,7 @@ but never yielded. Now the prefill is a resumable **job**:
   `PrefillJob` whose `step()` is one engine call — a head-less
   `feed_tokens` chunk, a checkpoint save followed by one, or the last chunk with
   the LM head and the first-token sample — taken under `model_mutex_` and
-  released again (`ChunkedPrefill` in `http_server.cpp`). The calls and their
+  released again (`ChunkedPrefill` in `engine_adapter.cpp`). The calls and their
   chunk offsets are written once, as data, in `src/server/prefill_plan.h`:
   head-less spans split at the checkpoint cuts, each counted in 2048-token
   chunks from the span's own start, the last span's final chunk with the head.
@@ -1788,7 +1797,7 @@ changes the client. The decisions are pure (`server/fast_compaction.h`, test
   replies write `<summary>` there instead, with or without the flag's empty think
   block. So in every recognised compaction reply, also one served as sent, the
   tokens of `<state_snapshot>` follow the first `</analysis>` whatever the sampler
-  picked (`SnapshotOpener`). It sits in `pick_token` (`http_server.cpp`), the one
+  picked (`SnapshotOpener`). It sits in `pick_token` (`engine_adapter.cpp`), the one
   place all of Qwen4's decode paths sample through, so drafts are verified against
   it. Nothing changes where the model writes the tag itself; the log says which.
   Reading, matching and the closing tag are untouched, and a reply without an
@@ -2507,7 +2516,7 @@ head, no sampling. Two bounds: elision is *token*-level (a forced string with
 multiple tokenizations still branches at the token level, so it falls back to
 a normal step), and it is **CLI-only today** — the server decode loop needs a
 batch-aware `decode_step` variant that doesn't exist yet (TODO at the top of
-the server's decode path in `http_server.cpp`).
+the server's decode path in `engine_adapter.cpp`).
 
 Two known bugs are documented in the code and bounded **safe-by-direction**
 (only ever too permissive, never blocking a legal token); the correct fix for
@@ -3209,10 +3218,12 @@ Current, verified against the tree at time of writing:
   conditionally. Two clearly-named classes over a shared config, layer body and
   input set is the better side of that judgment.
 
-- **`server/inference_server.h` is a ~3,800-line header-only class.** Past what a
-  header should carry, but header-only on purpose: it is what lets the slot and
-  queue logic be unit-tested against fake engines with no model, which is a real
-  design win. Recorded as a known shape, not a defect.
+- **`InferenceServer` is still one large class** (~1,000-line header, ~1,900
+  lines of `inference_server.cpp`) after the 2026-12-21 split: queue, placement
+  carry-out, warm paths and three decode paths share its slot state. The pure
+  picks, the conversation store and the trace files are their own units. Tests
+  drive it with fake engines through its ~25 callbacks; turning those into an
+  engine interface waits for a second real user of that seam.
 - Thinking-model token budgets: the thought channel spends `max_tokens`, so a
   visible answer can be cut with a clean `"length"` — no
   `max_completion_tokens` split yet.

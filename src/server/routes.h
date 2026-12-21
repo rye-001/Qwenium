@@ -49,6 +49,10 @@ public:
     virtual bool fast_compaction() const = 0;
 };
 
+// Binds `http` before anything else starts; false, with the reason printed, when
+// the address is taken or cannot be bound.
+bool bind_or_report(httplib::Server& http, const std::string& address, int port);
+
 // Registers the endpoints. `http`, `inference` and `model` must outlive the
 // server's listen loop.
 void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, IRouteModel& model);
