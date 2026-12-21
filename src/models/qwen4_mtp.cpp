@@ -167,6 +167,15 @@ void Qwen4ForwardPass::enable_mtp_head(uint32_t ring_rows)
               << ring_rows << " rows a slot)" << std::endl;
 }
 
+size_t Qwen4ForwardPass::mtp_compute_bytes() const
+{
+    if (!mtp_sched_) return 0;
+    size_t n = 0;
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(mtp_sched_); ++i)
+        n += ggml_backend_sched_get_buffer_size(mtp_sched_, ggml_backend_sched_get_backend(mtp_sched_, i));
+    return n;
+}
+
 size_t Qwen4ForwardPass::mtp_head_bytes() const
 {
     if (!mtp_ring_) return 0;
@@ -340,7 +349,8 @@ void Qwen4ForwardPass::mtp_run(const MtpPass& ps, std::vector<float>* logits, st
     const Qwen35LayerCommon lc{
         ctx, gf, &cfg_.base, &meta_, mtp_kv_.get(), dn_state_.get(),
         &moe_hp_, /*use_flash=*/false, policy_.routing_source(), DeltaNetOutGate::Sigmoid,
-        /*prefill_mask=*/nullptr, /*dn_fused_gates=*/true, /*dn_staged=*/false};
+        /*prefill_mask=*/nullptr, /*dn_fused_gates=*/true, /*dn_staged=*/false, /*dn_stage_group=*/0,
+        /*dn_stage_row0=*/0, /*expert_banks=*/nullptr};   // the head's experts are resident: never the banks
 
     HcMix a = build_hc_mix(ctx, res, hc_view(mtp_layer_.hc_attn), eps, il);
     ggml_tensor* cur = build_qsa_attention(ctx, gf, a.mixed, mtp_layer_.qsa, qsa_params(),
@@ -361,6 +371,13 @@ void Qwen4ForwardPass::mtp_run(const MtpPass& ps, std::vector<float>* logits, st
         HcMix head = build_hc_mix(ctx, ggml_reshape_3d(ctx, last, n_embd, hc, 1), hc_view(mtp_head_hc_), eps, -1);
         build_output_head_prenormed(gf, head.mixed);
     }
+
+    // The head's scheduler is not attached to the expert store: a moe_slot node here would stop at
+    // nobody and read past a cache. Its experts are resident (stage 5b), so there must be none.
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i)
+        if (std::strncmp(ggml_graph_node(gf, i)->name, "moe_slot", 8) == 0)
+            refuse("the head's graph", "no moe_slot node (its experts are resident)",
+                   std::string("node ") + ggml_graph_node(gf, i)->name);
 
     ggml_backend_sched_reset(mtp_sched_);
     if (ps.reserve_only) {

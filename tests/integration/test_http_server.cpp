@@ -1,7 +1,8 @@
 // test_http_server.cpp
 // Integration tests for the HTTP inference server
 //
-// These tests use a mock inference backend to verify:
+// These tests serve the REAL routes (server/routes.cpp) over a fake model and a
+// mock inference backend, to verify:
 // 1. HTTP endpoint correctness
 // 2. Request/response flow
 // 3. Streaming (SSE) behavior
@@ -10,6 +11,7 @@
 
 #include "gtest/gtest.h"
 #include "inference_server.h"
+#include "routes.h"
 
 // Include httplib in implementation mode for test client
 #define CPPHTTPLIB_OPENSSL_SUPPORT 0
@@ -343,6 +345,44 @@ TEST(SpeculativeDecoding, MultiSlotStillCorrect) {
 }
 
 // =============================================================================
+// Fake model: what the routes ask of the model adapter (routes.h). A ChatML
+// template and, when a test asks for tools, a real measured tool format.
+// =============================================================================
+class FakeRouteModel : public qinf::server::IRouteModel {
+public:
+    const qinf::SamplingDefaults& sampling_defaults() const override { return defaults_; }
+    const ChatTemplate* chat_template() const override { return &template_; }
+    std::string model_label() const override { return "arch='fake', name='fake'"; }
+    const qinf::tools::ToolFormat* tool_format() const override { return tool_format_; }
+    const std::string& tool_template_sha16() const override { return sha16_; }
+    int32_t special_token_id(const std::string&) const override { return -1; }
+    bool vision_enabled() const override { return false; }
+    const std::string& image_marker_prefix() const override { return sha16_; }
+    bool image_wants_thinking() const override { return false; }
+    size_t max_image_bytes() const override { return 0; }
+    bool text_prefix_cache_enabled() const override { return false; }
+    std::string render_system_user_turn(const std::string& system, const std::string& user) const override {
+        return template_.render({ChatMessage{"system", system}, ChatMessage{"user", user}}, true);
+    }
+    std::string render_system_prefix(const std::string& system,
+                                     std::optional<bool> enable_thinking) const override {
+        return template_.render({ChatMessage{"system", system}}, false, enable_thinking);
+    }
+    bool fast_compaction() const override { return false; }
+
+    void use_tool_format(const std::string& sha16) {
+        sha16_ = sha16;
+        tool_format_ = qinf::tools::lookup_tool_format(sha16);
+    }
+
+private:
+    qinf::SamplingDefaults defaults_ = qinf::make_sampling_defaults({}, true);
+    QwenChatTemplate template_;
+    const qinf::tools::ToolFormat* tool_format_ = nullptr;
+    std::string sha16_;
+};
+
+// =============================================================================
 // Test Fixture
 // =============================================================================
 class HttpServerTest : public ::testing::Test {
@@ -350,6 +390,9 @@ protected:
     static constexpr int TEST_PORT = 18080;
     static constexpr auto STARTUP_DELAY = std::chrono::milliseconds(100);
     static constexpr auto SHUTDOWN_DELAY = std::chrono::milliseconds(50);
+
+    // Small by default, so the fail-loud tests can exceed it.
+    virtual size_t max_context() const { return 64; }
 
     void SetUp() override {
         mock_ = std::make_unique<MockInferenceBackend>();
@@ -360,7 +403,7 @@ protected:
         qinf::InferenceServer::Config config;
         config.max_slots = 4;
         config.max_queue_depth = 10;
-        config.max_context = 64;  // small ceiling so the fail-loud test can exceed it
+        config.max_context = max_context();
         config.request_timeout = std::chrono::seconds(5);
 
         server_ = std::make_unique<qinf::InferenceServer>(config);
@@ -373,7 +416,7 @@ protected:
 
         // Start HTTP server thread
         http_server_ = std::make_unique<httplib::Server>();
-        setup_test_routes();
+        qinf::server::setup_routes(*http_server_, *server_, model_);
 
         http_thread_ = std::thread([this]() {
             http_server_->listen("127.0.0.1", TEST_PORT);
@@ -398,121 +441,11 @@ protected:
         std::this_thread::sleep_for(SHUTDOWN_DELAY);
     }
 
-    void setup_test_routes() {
-        // Health endpoint (mirrors production setup_routes)
-        http_server_->Get("/health", [this](const httplib::Request&, httplib::Response& res) {
-            json response = {
-                {"status", "ok"},
-                {"active_slots", server_->stats().active_slots.load()},
-                {"queue_depth", server_->queue_depth()},
-                {"requests_received", server_->stats().requests_received.load()},
-                {"requests_completed", server_->stats().requests_completed.load()},
-                {"requests_cancelled", server_->stats().requests_cancelled.load()},
-                {"requests_timed_out", server_->stats().requests_timed_out.load()},
-                {"requests_repetition", server_->stats().requests_repetition.load()},
-                {"requests_failed", server_->stats().requests_failed.load()},
-                {"tokens_generated", server_->stats().tokens_generated.load()}
-            };
-            res.set_content(response.dump(), "application/json");
-        });
-
-        // Completions endpoint
-        http_server_->Post("/v1/completions", [this](const httplib::Request& req, httplib::Response& res) {
-            json body;
-            try {
-                body = json::parse(req.body);
-            } catch (...) {
-                res.status = 400;
-                res.set_content(R"({"error": "Invalid JSON"})", "application/json");
-                return;
-            }
-
-            std::string prompt = body.value("prompt", "");
-            if (prompt.empty()) {
-                res.status = 400;
-                res.set_content(R"({"error": "Missing prompt"})", "application/json");
-                return;
-            }
-
-            auto inf_req = std::make_shared<qinf::InferenceRequest>();
-            inf_req->prompt = prompt;
-            inf_req->max_tokens = body.value("max_tokens", 256);
-
-            if (body.contains("stop")) {
-                const auto& stop = body["stop"];
-                if (stop.is_string()) {
-                    inf_req->stop.push_back(stop.get<std::string>());
-                } else if (stop.is_array()) {
-                    for (const auto& s : stop) {
-                        if (s.is_string()) inf_req->stop.push_back(s.get<std::string>());
-                    }
-                }
-            }
-
-            bool stream = body.value("stream", false);
-
-            if (!server_->submit(inf_req)) {
-                res.status = 503;
-                res.set_content(R"({"error": "Queue full"})", "application/json");
-                return;
-            }
-
-            if (stream) {
-                res.set_header("Content-Type", "text/event-stream");
-                res.set_header("Cache-Control", "no-cache");
-
-                res.set_chunked_content_provider(
-                    "text/event-stream",
-                    [inf_req, this](size_t, httplib::DataSink& sink) {
-                        while (true) {
-                            int token_id = inf_req->token_queue->pop_blocking();
-                            if (token_id == qinf::TokenQueue::QUEUE_END) {
-                                sink.write("data: [DONE]\n\n", 14);
-                                sink.done();
-                                return false;
-                            }
-                            std::string token_text = server_->decode_token(token_id);
-                            json chunk = {{"choices", {{{"text", token_text}}}}};
-                            std::string sse = "data: " + chunk.dump() + "\n\n";
-                            sink.write(sse.c_str(), sse.size());
-                        }
-                        return true;
-                    },
-                    [inf_req](bool success) {
-                        if (!success) inf_req->cancelled = true;
-                    }
-                );
-            } else {
-                // Mirror production: the server owns the canonical output_text,
-                // token counts, and finish_reason. Drain only to wait for the end.
-                while (inf_req->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {
-                }
-                if (!inf_req->error_message.empty()) {
-                    res.status = 413;
-                    res.set_content(json({{"error", inf_req->error_message}}).dump(),
-                                    "application/json");
-                    return;
-                }
-                json response = {
-                    {"choices", {{
-                        {"text", inf_req->output_text},
-                        {"finish_reason", inf_req->finish_reason}
-                    }}},
-                    {"usage", {
-                        {"prompt_tokens", inf_req->prompt_tokens},
-                        {"completion_tokens", inf_req->completion_tokens},
-                        {"total_tokens", inf_req->prompt_tokens + inf_req->completion_tokens}
-                    }}
-                };
-                res.set_content(response.dump(), "application/json");
-            }
-        });
-    }
-
     httplib::Client get_client() {
         return httplib::Client("127.0.0.1", TEST_PORT);
     }
 
+    FakeRouteModel model_;
     std::unique_ptr<MockInferenceBackend> mock_;
     std::unique_ptr<qinf::InferenceServer> server_;
     std::unique_ptr<httplib::Server> http_server_;
@@ -889,6 +822,87 @@ TEST_F(HttpServerTest, PromptFillingTheContextIsRefused) {
     auto fits = post(63);
     ASSERT_TRUE(fits);
     EXPECT_EQ(fits->status, 200) << fits->body;
+}
+
+// =============================================================================
+// Chat and the other endpoints, with room for a rendered chat template.
+// =============================================================================
+class HttpServerChatTest : public HttpServerTest {
+protected:
+    size_t max_context() const override { return 4096; }
+
+    httplib::Result post_chat(json body) {
+        if (!body.contains("messages"))
+            body["messages"] = json::array({{{"role", "user"}, {"content", "hi"}}});
+        return get_client().Post("/v1/chat/completions", body.dump(), "application/json");
+    }
+    void expect_refused(const json& body, const std::string& named) {
+        auto res = post_chat(body);
+        ASSERT_TRUE(res);
+        EXPECT_EQ(res->status, 400) << res->body;
+        EXPECT_NE(res->body.find(named), std::string::npos) << res->body;
+    }
+};
+
+TEST_F(HttpServerChatTest, ChatCompletion) {
+    auto res = post_chat({{"model", "m"}, {"enable_thinking", false}});
+    ASSERT_TRUE(res);
+    ASSERT_EQ(res->status, 200) << res->body;
+    const auto body = json::parse(res->body);
+    EXPECT_EQ(body["object"], "chat.completion");
+    EXPECT_EQ(body["model"], "m");
+    EXPECT_EQ(body["choices"][0]["message"]["content"], "Hello!");
+    EXPECT_EQ(body["choices"][0]["finish_reason"], "stop");
+}
+
+TEST_F(HttpServerChatTest, ChatStream) {
+    auto res = post_chat({{"stream", true}, {"stream_options", {{"include_usage", true}}}});
+    ASSERT_TRUE(res);
+    ASSERT_EQ(res->status, 200);
+    EXPECT_NE(res->body.find("\"role\":\"assistant\""), std::string::npos) << res->body;
+    EXPECT_NE(res->body.find("\"finish_reason\":\"stop\""), std::string::npos) << res->body;
+    EXPECT_NE(res->body.find("\"usage\""), std::string::npos) << res->body;
+    EXPECT_NE(res->body.find("data: [DONE]"), std::string::npos) << res->body;
+}
+
+TEST_F(HttpServerChatTest, RefusalsNameTheField) {
+    expect_refused({{"messages", json::array()}}, "messages");
+    expect_refused({{"functions", json::array()}}, "functions");
+    expect_refused({{"response_format", {{"type", "json_object"}}}}, "response_format");
+    expect_refused({{"temperature", "x"}}, "temperature");
+    expect_refused({{"stop", 3}}, "stop");
+    expect_refused({{"stream_options", {{"include_usage", true}}}}, "stream_options");
+    expect_refused({{"messages", json::array({{{"role", "user"}, {"content", json::array(
+        {{{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AAAA"}}}}})}}})}},
+        "--mmproj");
+    expect_refused({{"tools", json::array({{{"type", "function"}, {"function", {{"name", "f"}}}}})}},
+                   "measured tool format");
+}
+
+TEST_F(HttpServerChatTest, ToolCallReplyBecomesToolCalls) {
+    model_.use_tool_format("7f0e529032c25183");  // Qwen3.5: qwen-xml
+    ASSERT_NE(model_.tool_format(), nullptr);
+    mock_->set_response_text("<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n"
+                             "</parameter>\n</function>\n</tool_call>");
+    auto res = post_chat({{"enable_thinking", false}, {"max_tokens", 200},
+        {"tools", json::array({{{"type", "function"}, {"function", {{"name", "get_weather"},
+            {"parameters", {{"type", "object"}, {"properties", {{"city", {{"type", "string"}}}}}}}}}}})}});
+    ASSERT_TRUE(res);
+    ASSERT_EQ(res->status, 200) << res->body;
+    const auto choice = json::parse(res->body)["choices"][0];
+    EXPECT_EQ(choice["finish_reason"], "tool_calls");
+    EXPECT_EQ(choice["message"]["tool_calls"][0]["function"]["name"], "get_weather");
+}
+
+TEST_F(HttpServerChatTest, ModelsAndConversationFlush) {
+    auto client = get_client();
+    auto models = client.Get("/v1/models");
+    ASSERT_TRUE(models);
+    EXPECT_EQ(json::parse(models->body)["data"][0]["id"], "qwen-local");
+    auto flush = client.Delete("/v1/conversations");
+    ASSERT_TRUE(flush);
+    EXPECT_EQ(flush->status, 200) << flush->body;
+    EXPECT_EQ(json::parse(flush->body)["flushed"], 0);
 }
 
 // =============================================================================

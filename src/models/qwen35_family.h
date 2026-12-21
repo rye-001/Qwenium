@@ -82,6 +82,9 @@ struct Qwen35LayerCommon {
     // Which part of the staging this call's slot uses (a multi-slot pass).
     uint32_t                 dn_stage_group = 0;
     uint32_t                 dn_stage_row0  = 0;
+    // Expert banks (--expert-cache-gb): where a MoE layer's expert weights
+    // come from when they are not all resident. Null = today's graph.
+    const qinf::layers::IExpertBanks* banks = nullptr;
 };
 
 // ── Typed graph inputs ──────────────────────────────────────────────────────

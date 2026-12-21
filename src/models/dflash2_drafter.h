@@ -57,6 +57,11 @@ Dflash2Config check_dflash2(const ModelMetadata& meta, const DraftTargetShape& t
 // names the file.
 Dflash2Config probe_dflash2(const std::string& path, const ModelMetadata& target);
 
+// GPU bytes the drafter file will hold before its compute buffers are known (its weights as the file
+// stores them, K/V for `n_slots`, and the target's feature rings it needs). Reads the file's tensor
+// table only, so it can run before the target's weights load (the --expert-cache-gb memory check).
+uint64_t estimate_dflash2_bytes(const std::string& path, const ModelMetadata& target, uint32_t n_slots);
+
 // The selector's best path (or, with `draw`, a path drawn from its spread). `cand` holds n_pos × top_k token ids, `scores`
 // n_pos × top_k (predecessor) × top_k (candidate), candidate fastest. At the
 // first position every predecessor row is the same (its predecessor is the

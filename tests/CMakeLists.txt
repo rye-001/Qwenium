@@ -295,7 +295,7 @@ target_include_directories(embedding-service-tests PRIVATE ${PROJECT_SOURCE_DIR}
 target_compile_definitions(embedding-service-tests PRIVATE
     QINF_TEST_FIXTURES_DIR="${PROJECT_SOURCE_DIR}/tests/fixtures")
 target_link_libraries(embedding-service-tests PRIVATE
-    GTest::gtest_main nlohmann_json::nlohmann_json
+    GTest::gtest_main nlohmann_json::nlohmann_json httplib::httplib
     qinf-orchestration qinf-models qinf-engine qinf-server qinf-vision qinf-image ggml)
 target_compile_features(embedding-service-tests PRIVATE cxx_std_17)
 gtest_discover_tests(embedding-service-tests)
@@ -303,9 +303,11 @@ gtest_discover_tests(embedding-service-tests)
 # HTTP Server Integration Test (GTest)
 add_executable(http-server-test
     integration/test_http_server.cpp
+    unit/test_chat_request.cpp
 )
 
 target_link_libraries(http-server-test PRIVATE
+    qinf-routes
     inference_server
     httplib::httplib
     nlohmann_json::nlohmann_json
@@ -353,6 +355,14 @@ target_link_libraries(tool-stream-tests PRIVATE qinf-server GTest::gtest_main)
 target_compile_features(tool-stream-tests PRIVATE cxx_std_17)
 gtest_discover_tests(tool-stream-tests)
 
+# qwenium-server's flag table (server/server_options.h). No model.
+add_executable(server-options-tests
+    unit/test_server_options.cpp
+)
+target_link_libraries(server-options-tests PRIVATE qinf-server-options GTest::gtest_main)
+target_compile_features(server-options-tests PRIVATE cxx_std_17)
+gtest_discover_tests(server-options-tests)
+
 # How an ended reply reaches the client (server/reply_end.h): the
 # /v1/completions stream's finish_reason, the cut-off note.
 add_executable(reply-end-tests
@@ -385,8 +395,7 @@ target_include_directories(health-tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(health-tests PRIVATE
     httplib::httplib
     nlohmann_json::nlohmann_json
-    qinf-session
-    ggml
+    inference_server
     GTest::gtest_main
     Threads::Threads
 )
@@ -482,16 +491,17 @@ target_compile_features(image-embedding-section-tests PRIVATE cxx_std_17)
 gtest_discover_tests(image-embedding-section-tests)
 
 # Inference server warm chat-prefix routing (--chat-prefix-cache). Model-free —
-# inference_server.h is header-only (std + forward decls), so this links only
+# The scheduler drives a fake engine here, so this links only
 # gtest. Pins warm_prefix_pick: strict-prefix-append, longest-match, free-slot
 # eligibility. The model-on-Metal transparency gate is server_chat_cache_smoke.sh.
 add_executable(inference-server-tests
     unit/test_inference_server.cpp
+    unit/test_slot_choice.cpp
+    unit/test_request_trace.cpp
 )
 target_link_libraries(inference-server-tests PRIVATE
     GTest::gtest_main
-    qinf-session
-    ggml    # ggml_status, for engine/graph_compute.h
+    inference_server
 )
 target_include_directories(inference-server-tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_compile_features(inference-server-tests PRIVATE cxx_std_17)
@@ -2192,6 +2202,22 @@ add_test(NAME server-rejects-dflash-with-tau
 set_tests_properties(server-rejects-dflash-with-tau PROPERTIES
     PASS_REGULAR_EXPRESSION "--suffix-length: expected 'value' with --speculative dflash.*actual 'tau'")
 
+# --expert-cache-gb on the server (docs/plan-expert-streaming.md stage 3): the refusals that need no model.
+# The ones that read the model's metadata (a dense model, --speculative mtp/dflash, --draft-model, --mmproj) are
+# decided between its metadata and its weights and are checked live (docs/plan-expert-streaming.md, stage 3 report).
+add_test(NAME server-rejects-expert-cache-with-embed
+         COMMAND qwenium-server --model /nonexistent-model.gguf --embed --expert-cache-gb 8)
+set_tests_properties(server-rejects-expert-cache-with-embed PROPERTIES
+    PASS_REGULAR_EXPRESSION "--embed: expected no --expert-cache-gb.*actual: --expert-cache-gb given")
+add_test(NAME server-rejects-a-bad-expert-cache-value
+         COMMAND qwenium-server --model /nonexistent-model.gguf --expert-cache-gb abc)
+set_tests_properties(server-rejects-a-bad-expert-cache-value PROPERTIES
+    PASS_REGULAR_EXPRESSION "--expert-cache-gb: expected a number of GB > 0, actual 'abc'")
+add_test(NAME server-rejects-a-zero-expert-cache
+         COMMAND qwenium-server --model /nonexistent-model.gguf --expert-cache-gb 0)
+set_tests_properties(server-rejects-a-zero-expert-cache PROPERTIES
+    PASS_REGULAR_EXPRESSION "--expert-cache-gb: expected a number of GB > 0, actual '0'")
+
 # --embed --image needs the embedding model's image tower (docs/plan-embed-image.md G6).
 add_test(NAME cli-embed-image-needs-mmproj
          COMMAND qwenium-cli /nonexistent-model.gguf --embed --image x.png)
@@ -2294,6 +2320,72 @@ add_executable(hybrid-draft-tests unit/test_hybrid_draft.cpp)
 target_link_libraries(hybrid-draft-tests PRIVATE GTest::gtest_main sampling)
 target_compile_features(hybrid-draft-tests PRIVATE cxx_std_17)
 gtest_discover_tests(hybrid-draft-tests)
+
+# Expert streaming (--expert-cache-gb, docs/plan-expert-streaming.md, stages 1-2):
+# the per-layer LRU, the uncached read pool and the store with a real MoELayer on
+# the CPU backend (bit-identical to resident weights; cache and whole-layer paths;
+# truncated file, forced read error, wrong place). No GPU, no model file.
+add_executable(expert-lru-tests unit/test_expert_lru.cpp)
+target_link_libraries(expert-lru-tests PRIVATE GTest::gtest_main)
+target_compile_features(expert-lru-tests PRIVATE cxx_std_17)
+target_include_directories(expert-lru-tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+gtest_discover_tests(expert-lru-tests)
+
+add_executable(read-pool-tests unit/test_read_pool.cpp ${PROJECT_SOURCE_DIR}/src/engine/read_pool.cpp)
+target_link_libraries(read-pool-tests PRIVATE GTest::gtest_main Threads::Threads)
+target_compile_features(read-pool-tests PRIVATE cxx_std_17)
+gtest_discover_tests(read-pool-tests)
+
+add_executable(expert-store-tests unit/test_expert_store.cpp)
+target_link_libraries(expert-store-tests PRIVATE GTest::gtest_main qinf-engine qinf-layers ggml)
+target_compile_features(expert-store-tests PRIVATE cxx_std_17)
+gtest_discover_tests(expert-store-tests)
+
+# The spin or sleep rule of the signal stop (pure).
+add_executable(expert-stop-rule-tests unit/test_expert_stop_rule.cpp)
+target_link_libraries(expert-stop-rule-tests PRIVATE GTest::gtest_main)
+target_compile_features(expert-stop-rule-tests PRIVATE cxx_std_17)
+target_include_directories(expert-stop-rule-tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+gtest_discover_tests(expert-stop-rule-tests)
+
+# ggml patch 0009 (the Metal node hook) on small synthetic graphs. No model file; skips without Metal.
+add_executable(metal-node-hook-tests unit/test_metal_node_hook.cpp)
+target_link_libraries(metal-node-hook-tests PRIVATE GTest::gtest_main ggml Threads::Threads)
+if(GGML_USE_METAL)
+    target_link_libraries(metal-node-hook-tests PRIVATE ggml-metal)
+endif()
+target_compile_features(metal-node-hook-tests PRIVATE cxx_std_17)
+gtest_discover_tests(metal-node-hook-tests)
+
+# Expert streaming, step 1: expert use per token and the cost of a GPU stop per layer.
+add_executable(expert-probe
+    perf/expert_probe.cpp
+)
+target_link_libraries(expert-probe PRIVATE
+    qinf-models
+    qinf-loader
+    qinf-engine
+    qinf-orchestration
+    sampling
+    ggml
+)
+target_compile_features(expert-probe PRIVATE cxx_std_17)
+
+# Expert streaming gate (stages 1-2): graph dump, logits to/from a file, bit-for-bit compare.
+# Builds against the baseline engine too (without EXPERT_GATE_HAS_STORE).
+add_executable(expert-gate
+    perf/expert_gate.cpp
+)
+target_link_libraries(expert-gate PRIVATE
+    qinf-models
+    qinf-loader
+    qinf-engine
+    qinf-orchestration
+    sampling
+    ggml
+)
+target_compile_definitions(expert-gate PRIVATE EXPERT_GATE_HAS_STORE EXPERT_GATE_STAGE2)
+target_compile_features(expert-gate PRIVATE cxx_std_17)
 
 # --speculative dflash against copy alone, as the server runs them. Needs the GGUFs.
 add_executable(hybrid-gate

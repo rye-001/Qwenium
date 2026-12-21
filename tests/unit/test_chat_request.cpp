@@ -1,0 +1,84 @@
+// Unit tests for parse_completion_request / parse_chat_request
+// (src/server/chat_request): what a body becomes, and what is refused. No server
+// and no model; the rendered chat paths run in test_http_server.cpp.
+
+#include <gtest/gtest.h>
+
+#include "../../src/server/chat_request.h"
+
+namespace {
+
+using namespace qinf::server;
+
+// The completion path reads only the sampling defaults and the two renderers.
+class FakeModel final : public IRouteModel {
+public:
+    const qinf::SamplingDefaults& sampling_defaults() const override { return defaults_; }
+    const ChatTemplate* chat_template() const override { return nullptr; }
+    std::string model_label() const override { return "fake"; }
+    const qinf::tools::ToolFormat* tool_format() const override { return nullptr; }
+    const std::string& tool_template_sha16() const override { return empty_; }
+    int32_t special_token_id(const std::string&) const override { return -1; }
+    bool vision_enabled() const override { return false; }
+    const std::string& image_marker_prefix() const override { return empty_; }
+    bool image_wants_thinking() const override { return false; }
+    size_t max_image_bytes() const override { return 0; }
+    bool text_prefix_cache_enabled() const override { return true; }
+    std::string render_system_user_turn(const std::string& s, const std::string& u) const override {
+        return "[" + s + "][" + u + "]";
+    }
+    std::string render_system_prefix(const std::string& s, std::optional<bool>) const override {
+        return "[" + s + "]";
+    }
+    bool fast_compaction() const override { return false; }
+
+private:
+    qinf::SamplingDefaults defaults_{};
+    std::string empty_;
+};
+
+TEST(ChatRequest, ACompletionBodyFillsTheRequest) {
+    CompletionCall call;
+    const auto bad = parse_completion_request(
+        R"({"prompt":"hi","system_prompt":"sys","stop":["a","b"],"max_tokens":3,"stream":true})",
+        FakeModel(), call);
+    ASSERT_FALSE(bad) << bad->message;
+    EXPECT_TRUE(call.stream);
+    EXPECT_EQ(call.req->prompt, "[sys][hi]");
+    EXPECT_TRUE(call.req->skip_template);
+    EXPECT_EQ(call.req->cacheable_prefix_text, "[sys]");
+    EXPECT_EQ(call.req->stop, (std::vector<std::string>{"a", "b"}));
+    EXPECT_EQ(call.req->max_tokens, 3);
+}
+
+TEST(ChatRequest, BothEndpointsRefuseTheSameBadStopAndJson) {
+    CompletionCall c;
+    ChatCall h;
+    const auto a = parse_completion_request("{", FakeModel(), c);
+    const auto b = parse_chat_request("{", FakeModel(), h);
+    ASSERT_TRUE(a && b);
+    EXPECT_EQ(a->status, 400);
+    EXPECT_EQ(a->message, b->message);
+    const auto s = parse_completion_request(R"({"prompt":"x","stop":3})", FakeModel(), c);
+    ASSERT_TRUE(s);
+    EXPECT_EQ(s->message, "'stop' must be a string or array of strings");
+}
+
+TEST(ChatRequest, AnEmptyMessagesArrayIsRefused) {
+    ChatCall call;
+    const auto bad = parse_chat_request(R"({"messages":[]})", FakeModel(), call);
+    ASSERT_TRUE(bad);
+    EXPECT_EQ(bad->message, "Missing or empty 'messages' array");
+}
+
+TEST(ChatRequest, AToolRequestWithoutAMeasuredFormatNamesTheModel) {
+    ChatCall call;
+    const auto bad = parse_chat_request(
+        R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"f"}}]})",
+        FakeModel(), call);
+    ASSERT_TRUE(bad);
+    EXPECT_EQ(bad->status, 400);
+    EXPECT_NE(bad->message.find("actual: fake"), std::string::npos) << bad->message;
+}
+
+}  // namespace

@@ -66,6 +66,12 @@ designed for contexts up to about 10K.
 
 ¹ Plus an 11.5 GB table that is read in place from the file, not copied to the GPU.
 
+**Bigger than memory.** `--expert-cache-gb N` (MoE models, Metal) leaves the
+experts on the SSD and keeps N GB of them cached on the GPU; the whole process
+stays within 65% of RAM. Qwen 4 at Q8_0 (38 GB plus a 22 GB table) runs on a
+48 GB Mac at 25–32 tok/s with a 17–18 GB cache; prefill is about 800 tok/s,
+limited by the SSD. Not with images.
+
 ## What it does
 
 **Serving**

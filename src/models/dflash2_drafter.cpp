@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
@@ -45,6 +46,15 @@ std::vector<uint32_t> read_layers(const ModelMetadata& meta) {
         }
         return out;
     }
+}
+
+// The drafter's scheduler is not attached to the expert store and its weights are dense: a
+// "moe_slot" node would stop at nobody and read past a cache (--expert-cache-gb, stage 5b).
+void refuse_streamed_nodes(const ggml_cgraph* gf) {
+    for (int i = 0; i < ggml_graph_n_nodes(const_cast<ggml_cgraph*>(gf)); ++i)
+        if (std::strncmp(ggml_graph_node(const_cast<ggml_cgraph*>(gf), i)->name, "moe_slot", 8) == 0)
+            refuse("the drafter's graph", "no moe_slot node (it has no experts)",
+                   std::string("node ") + ggml_graph_node(const_cast<ggml_cgraph*>(gf), i)->name);
 }
 
 }  // namespace
@@ -156,6 +166,30 @@ Dflash2Config probe_dflash2(const std::string& path, const ModelMetadata& target
         ModelMetadata meta;
         loader.extract_metadata(meta);
         return check_dflash2(meta, draft_target_shape(target));
+    } catch (const std::exception& e) {
+        throw std::runtime_error("drafter file '" + path + "': " + e.what());
+    }
+}
+
+uint64_t estimate_dflash2_bytes(const std::string& path, const ModelMetadata& target, uint32_t n_slots) {
+    try {
+        GGUFLoader loader;
+        loader.load_model(path, /*validate_as_text_model=*/false);
+        ModelMetadata meta;
+        loader.extract_metadata(meta);
+        const Dflash2Config c = check_dflash2(meta, draft_target_shape(target));
+        uint64_t weights = 0;
+        for (const auto& [name, tm] : meta.tensor_inventory) {
+            uint64_t elems = 1;
+            for (uint64_t d : tm.shape) elems *= d;
+            const uint64_t row = tm.shape.empty() ? 1 : tm.shape[0];
+            weights += ggml_row_size(tm.type, static_cast<int64_t>(row)) * (elems / row);
+        }
+        const uint64_t ring_rows = c.window + 256;                       // Dflash2Drafter::ring_rows()
+        const uint64_t kv_rows = ring_rows + c.block;
+        const uint64_t kv = 2ull * c.n_layers * static_cast<uint64_t>(c.head_dim) * c.n_head_kv * kv_rows * n_slots * 2;  // F16 K and V
+        const uint64_t features = static_cast<uint64_t>(c.target_layers.size()) * target.embedding_length * ring_rows * n_slots * 2;  // F16
+        return weights + kv + features;
     } catch (const std::exception& e) {
         throw std::runtime_error("drafter file '" + path + "': " + e.what());
     }
@@ -362,6 +396,7 @@ void Dflash2Drafter::project(uint32_t slot, uint32_t first, uint32_t end, const 
         d[r] = static_cast<int64_t>(slot) * kv_rows_ + at % ring_rows_;
         p[r] = static_cast<int32_t>(at);
     }
+    refuse_streamed_nodes(g.gf);
     ggml_backend_sched_reset(sched_);
     if (!ggml_backend_sched_alloc_graph(sched_, g.gf)) refuse("projection graph allocation", "ok", "failed");
     ggml_backend_tensor_set(src, s.data(), 0, m * sizeof(int32_t));
@@ -525,6 +560,7 @@ DraftGuess Dflash2Drafter::draft(uint32_t slot, int32_t pending, uint32_t pos, F
     for (int64_t i = 0; i < n; ++i)
         for (int64_t b = 0; b <= i; ++b) m[static_cast<size_t>(i * R + ring_rows_ + b)] = keep;
 
+    refuse_streamed_nodes(g.gf);
     ggml_backend_sched_reset(sched_);
     if (!ggml_backend_sched_alloc_graph(sched_, g.gf)) refuse("block graph allocation", "ok", "failed");
     ggml_backend_tensor_set(tokens, in_tokens.data(), 0, n * sizeof(int32_t));

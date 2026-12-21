@@ -1,7 +1,7 @@
 // test_inference_server.cpp — warm chat-prefix slot routing and stop with
 // requests in flight, model-free.
 //
-// Exercises InferenceServer::warm_prefix_pick — the pure prefix-aware slot
+// Exercises slot_choice::warm_prefix_pick — the pure prefix-aware slot
 // selector behind --chat-prefix-cache (docs/plan-chat-prefix-cache.md). The rest
 // of the warm path (KV retain/clear, suffix prefill at the engine position) is a
 // model-on-Metal concern covered by tests/smoke/server_chat_cache_smoke.sh; this
@@ -40,7 +40,9 @@
 #include "../../src/server/inference_server.h"
 
 using qinf::InferenceServer;
-using Pick = InferenceServer::WarmPick;
+namespace slot_choice = qinf::slot_choice;
+namespace request_trace = qinf::request_trace;
+using Pick = slot_choice::WarmPick;
 using Tokens = std::vector<int32_t>;
 
 namespace {
@@ -53,14 +55,14 @@ std::vector<char> all_free(size_t n) { return std::vector<char>(n, 0); }
 TEST(WarmPrefixPick, NoFreeSlotReturnsMinusOne) {
     std::vector<Tokens> residents = {{1, 2}, {3, 4}};
     std::vector<char> active = {1, 1};  // both busy
-    Pick p = InferenceServer::warm_prefix_pick(residents, active, {1, 2, 3});
+    Pick p = slot_choice::warm_prefix_pick(residents, active, {1, 2, 3});
     EXPECT_EQ(p.slot_id, -1);
     EXPECT_EQ(p.lcp, 0u);
 }
 
 TEST(WarmPrefixPick, AllFreeNoResidentsPicksFirstCold) {
     std::vector<Tokens> residents = {{}, {}, {}};
-    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(3), {1, 2, 3});
+    Pick p = slot_choice::warm_prefix_pick(residents, all_free(3), {1, 2, 3});
     EXPECT_EQ(p.slot_id, 0);
     EXPECT_EQ(p.lcp, 0u);  // cold
 }
@@ -68,7 +70,7 @@ TEST(WarmPrefixPick, AllFreeNoResidentsPicksFirstCold) {
 TEST(WarmPrefixPick, StrictPrefixIsAWarmHit) {
     // slot 1 holds [10,20,30], the request is [10,20,30,40] → reuse all 3.
     std::vector<Tokens> residents = {{}, {10, 20, 30}, {}};
-    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(3),
+    Pick p = slot_choice::warm_prefix_pick(residents, all_free(3),
                                                {10, 20, 30, 40});
     EXPECT_EQ(p.slot_id, 1);
     EXPECT_EQ(p.lcp, 3u);
@@ -78,7 +80,7 @@ TEST(WarmPrefixPick, LongestMatchWins) {
     // Both slot 0 ([10,20]) and slot 2 ([10,20,30]) are prefixes of the request;
     // slot 2 reuses more KV, so it wins.
     std::vector<Tokens> residents = {{10, 20}, {99}, {10, 20, 30}};
-    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(3),
+    Pick p = slot_choice::warm_prefix_pick(residents, all_free(3),
                                                {10, 20, 30, 40, 50});
     EXPECT_EQ(p.slot_id, 2);
     EXPECT_EQ(p.lcp, 3u);
@@ -89,7 +91,7 @@ TEST(WarmPrefixPick, ExactEqualIsNotReused) {
     // (A warm hit must leave a non-empty suffix to prefill and a final token to
     // sample; an exact match has neither.)
     std::vector<Tokens> residents = {{10, 20, 30}};
-    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(1),
+    Pick p = slot_choice::warm_prefix_pick(residents, all_free(1),
                                                {10, 20, 30});
     EXPECT_EQ(p.slot_id, 0);
     EXPECT_EQ(p.lcp, 0u);  // cold
@@ -99,7 +101,7 @@ TEST(WarmPrefixPick, DivergenceIsNotReused) {
     // resident [10,20,30] shares [10,20] with the request but diverges at idx 2
     // (30 vs 99). Strict-prefix-append refuses it — reusing would need a rewind.
     std::vector<Tokens> residents = {{10, 20, 30}};
-    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(1),
+    Pick p = slot_choice::warm_prefix_pick(residents, all_free(1),
                                                {10, 20, 99, 40});
     EXPECT_EQ(p.slot_id, 0);
     EXPECT_EQ(p.lcp, 0u);  // cold (the slot's stale KV will be cleared)
@@ -108,7 +110,7 @@ TEST(WarmPrefixPick, DivergenceIsNotReused) {
 TEST(WarmPrefixPick, ResidentLongerThanRequestIsNotReused) {
     // resident is longer than the request → cannot be a prefix of it → cold.
     std::vector<Tokens> residents = {{10, 20, 30, 40, 50}};
-    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(1),
+    Pick p = slot_choice::warm_prefix_pick(residents, all_free(1),
                                                {10, 20, 30});
     EXPECT_EQ(p.slot_id, 0);
     EXPECT_EQ(p.lcp, 0u);
@@ -119,7 +121,7 @@ TEST(WarmPrefixPick, ActiveMatchingSlotIsSkipped) {
     // resident → cold on slot 1 (we never reuse an active slot's live KV).
     std::vector<Tokens> residents = {{10, 20, 30}, {}};
     std::vector<char> active = {1, 0};  // slot 0 busy, slot 1 free
-    Pick p = InferenceServer::warm_prefix_pick(residents, active,
+    Pick p = slot_choice::warm_prefix_pick(residents, active,
                                                {10, 20, 30, 40});
     EXPECT_EQ(p.slot_id, 1);
     EXPECT_EQ(p.lcp, 0u);
@@ -131,7 +133,7 @@ TEST(WarmPrefixPick, NoFreeMatchFallsBackToAFreeSlot) {
     // empty slot 2 goes before slot 1, which still holds a warm prefix.
     std::vector<Tokens> residents = {{10, 20, 30}, {7, 7}, {}};
     std::vector<char> active = {1, 0, 0};
-    Pick p = InferenceServer::warm_prefix_pick(residents, active,
+    Pick p = slot_choice::warm_prefix_pick(residents, active,
                                                {10, 20, 30, 40});
     EXPECT_EQ(p.slot_id, 2);  // empty and free, not the busy match
     EXPECT_EQ(p.lcp, 0u);
@@ -144,7 +146,7 @@ TEST(WarmPrefixPick, NoFreeMatchFallsBackToAFreeSlot) {
 TEST(WarmPrefixPick, AColdSideRequestDoesNotEvictTheRecentConversation) {
     std::vector<Tokens> residents = {{1, 2, 3, 4, 5, 6}, {9, 9}};
     std::vector<uint64_t> keep_score = {7, 3};  // slot 0 the costlier to lose
-    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(2), {50, 51, 52},
+    Pick p = slot_choice::warm_prefix_pick(residents, all_free(2), {50, 51, 52},
                                                {}, keep_score);
     EXPECT_EQ(p.slot_id, 1);
     EXPECT_EQ(p.lcp, 0u);
@@ -157,7 +159,7 @@ TEST(WarmPrefixPick, AColdSideRequestDoesNotEvictTheRecentConversation) {
 TEST(WarmPrefixPick, AColdNearCopyOverwritesItsOldVersion) {
     std::vector<Tokens> residents = {{4, 4}, {1, 2, 3, 4, 5, 6}, {70, 71, 72, 73, 74, 75}};
     std::vector<uint64_t> keep_score = {5, 2, 9};  // slot 1 scores lowest
-    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(3),
+    Pick p = slot_choice::warm_prefix_pick(residents, all_free(3),
                                                {70, 71, 72, 73, 99, 98, 97},
                                                {}, keep_score);
     EXPECT_EQ(p.slot_id, 2);
@@ -168,11 +170,11 @@ TEST(WarmPrefixPick, AColdNearCopyOverwritesItsOldVersion) {
 // the choice stays with cold_slot_pick. A busy near-copy is never taken.
 TEST(SupersededSlotPick, HalfTheRequestOrNoPick) {
     const std::vector<Tokens> res = {{1, 2, 3, 9}, {1, 2, 8}, {}};
-    EXPECT_EQ(InferenceServer::superseded_slot_pick(res, all_free(3), {1, 2, 3, 4, 5, 6}), 0);  // 3 of 6
-    EXPECT_EQ(InferenceServer::superseded_slot_pick(res, all_free(3), {1, 2, 3, 4, 5, 6, 7}), -1); // 3 of 7
-    EXPECT_EQ(InferenceServer::superseded_slot_pick(res, {1, 0, 0}, {1, 2, 3, 4, 5, 6}), -1);  // 0 busy, 1 shares 2
-    EXPECT_EQ(InferenceServer::superseded_slot_pick(res, {1, 0, 0}, {1, 2, 8, 4}), 1);
-    EXPECT_EQ(InferenceServer::superseded_slot_pick(res, all_free(3), {5, 6}), -1);
+    EXPECT_EQ(slot_choice::superseded_slot_pick(res, all_free(3), {1, 2, 3, 4, 5, 6}), 0);  // 3 of 6
+    EXPECT_EQ(slot_choice::superseded_slot_pick(res, all_free(3), {1, 2, 3, 4, 5, 6, 7}), -1); // 3 of 7
+    EXPECT_EQ(slot_choice::superseded_slot_pick(res, {1, 0, 0}, {1, 2, 3, 4, 5, 6}), -1);  // 0 busy, 1 shares 2
+    EXPECT_EQ(slot_choice::superseded_slot_pick(res, {1, 0, 0}, {1, 2, 8, 4}), 1);
+    EXPECT_EQ(slot_choice::superseded_slot_pick(res, all_free(3), {5, 6}), -1);
 }
 
 // The live misfire (2026-12-08): a 20-token side request shares an 11-token
@@ -183,12 +185,12 @@ TEST(SupersededSlotPick, AHeaderShareDoesNotSupersedeALongerConversation) {
     Tokens conv(36), side(20);
     for (int i = 0; i < 36; ++i) conv[i] = i + 1;
     for (int i = 0; i < 20; ++i) side[i] = i < 11 ? i + 1 : 500 + i;
-    EXPECT_EQ(InferenceServer::superseded_slot_pick({conv}, all_free(1), side), -1);
-    EXPECT_EQ(InferenceServer::superseded_slot_pick({conv}, all_free(1), side, {36}), -1);
+    EXPECT_EQ(slot_choice::superseded_slot_pick({conv}, all_free(1), side), -1);
+    EXPECT_EQ(slot_choice::superseded_slot_pick({conv}, all_free(1), side, {36}), -1);
     Tokens short_prev(conv.begin(), conv.begin() + 18);
-    EXPECT_EQ(InferenceServer::superseded_slot_pick({short_prev}, all_free(1), side), 0);
+    EXPECT_EQ(slot_choice::superseded_slot_pick({short_prev}, all_free(1), side), 0);
     // A checkpoint short of the stream's end is the prompt that counts.
-    EXPECT_EQ(InferenceServer::superseded_slot_pick({conv}, all_free(1), side, {20}), 0);
+    EXPECT_EQ(slot_choice::superseded_slot_pick({conv}, all_free(1), side, {20}), 0);
 }
 
 // GreedyDual-Size, replayed from the live trace (2026-12-08): the 80.7 K
@@ -198,7 +200,7 @@ TEST(SupersededSlotPick, AHeaderShareDoesNotSupersedeALongerConversation) {
 TEST(ColdSlotPick, ACheapSideSlotGoesBeforeTheConversation) {
     const std::vector<Tokens> warm3 = {{1}, {2}, {3}};
     const std::vector<uint64_t> score = {0 + 80742, 0 + 22067, 0 + 21258};
-    EXPECT_EQ(InferenceServer::cold_slot_pick(warm3, all_free(3), score), 2);
+    EXPECT_EQ(slot_choice::cold_slot_pick(warm3, all_free(3), score), 2);
 }
 
 // The clock is what ages an expensive prefix nobody returns to. Applying the
@@ -212,7 +214,7 @@ TEST(ColdSlotPick, AStaleExpensiveSlotAgesOut) {
     uint64_t clock = 0;
     int evictions_before_slot0 = 0;
     for (int i = 0; i < 100; ++i) {
-        const int s = InferenceServer::cold_slot_pick(warm3, all_free(3), score);
+        const int s = slot_choice::cold_slot_pick(warm3, all_free(3), score);
         clock = std::max(clock, score[static_cast<size_t>(s)]);
         if (s == 0) break;
         score[static_cast<size_t>(s)] = clock + 1000;  // the side request's release
@@ -225,11 +227,11 @@ TEST(ColdSlotPick, AStaleExpensiveSlotAgesOut) {
 TEST(ColdSlotPick, EmptyFirstThenLowestKeepScore) {
     using qinf::InferenceServer;
     const std::vector<Tokens> warm3 = {{1}, {2}, {3}};
-    EXPECT_EQ(InferenceServer::cold_slot_pick(warm3, all_free(3), {5, 2, 9}), 1);
-    EXPECT_EQ(InferenceServer::cold_slot_pick({{1}, {}, {3}}, all_free(3), {1, 9, 2}), 1);  // empty wins
-    EXPECT_EQ(InferenceServer::cold_slot_pick(warm3, {0, 1, 0}, {5, 1, 9}), 0);              // busy skipped
-    EXPECT_EQ(InferenceServer::cold_slot_pick(warm3, all_free(3)), 0);                       // no ticks: first free
-    EXPECT_EQ(InferenceServer::cold_slot_pick(warm3, {1, 1, 1}, {1, 2, 3}), -1);             // none free
+    EXPECT_EQ(slot_choice::cold_slot_pick(warm3, all_free(3), {5, 2, 9}), 1);
+    EXPECT_EQ(slot_choice::cold_slot_pick({{1}, {}, {3}}, all_free(3), {1, 9, 2}), 1);  // empty wins
+    EXPECT_EQ(slot_choice::cold_slot_pick(warm3, {0, 1, 0}, {5, 1, 9}), 0);              // busy skipped
+    EXPECT_EQ(slot_choice::cold_slot_pick(warm3, all_free(3)), 0);                       // no ticks: first free
+    EXPECT_EQ(slot_choice::cold_slot_pick(warm3, {1, 1, 1}, {1, 2, 3}), -1);             // none free
 }
 
 // ── Prompt-end checkpoint rewind (P5, 2026-12-06) ────────────────────────────
@@ -242,7 +244,7 @@ TEST(WarmPrefixPick, CheckpointRewindsPastADivergentReply) {
     // next turn re-sends the reply re-tokenized as [70,71] — the stream
     // diverges at 3, but the prompt still prefixes the request.
     std::vector<Tokens> residents = {{10, 20, 30, 77, 78}};
-    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(1),
+    Pick p = slot_choice::warm_prefix_pick(residents, all_free(1),
                                                {10, 20, 30, 70, 71, 40}, {3});
     EXPECT_EQ(p.slot_id, 0);
     EXPECT_EQ(p.lcp, 3u);
@@ -253,7 +255,7 @@ TEST(WarmPrefixPick, WholeStreamHitNeedsNoRewind) {
     // The reply re-tokenized identically: the whole stream is a prefix, longer
     // than the checkpoint → append, no restore.
     std::vector<Tokens> residents = {{10, 20, 30, 77, 78}};
-    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(1),
+    Pick p = slot_choice::warm_prefix_pick(residents, all_free(1),
                                                {10, 20, 30, 77, 78, 40}, {3});
     EXPECT_EQ(p.lcp, 5u);
     EXPECT_FALSE(p.rewind);
@@ -262,7 +264,7 @@ TEST(WarmPrefixPick, WholeStreamHitNeedsNoRewind) {
 TEST(WarmPrefixPick, NoCheckpointKeepsDivergenceCold) {
     // Same divergence, no checkpoint recorded (0) → cold, as before P5.
     std::vector<Tokens> residents = {{10, 20, 30, 77, 78}};
-    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(1),
+    Pick p = slot_choice::warm_prefix_pick(residents, all_free(1),
                                                {10, 20, 30, 70, 71, 40}, {0});
     EXPECT_EQ(p.lcp, 0u);
     EXPECT_FALSE(p.rewind);
@@ -271,7 +273,7 @@ TEST(WarmPrefixPick, NoCheckpointKeepsDivergenceCold) {
 TEST(WarmPrefixPick, CheckpointNotAPrefixIsCold) {
     // The request edits the prompt itself (30 → 31): nothing to rewind to.
     std::vector<Tokens> residents = {{10, 20, 30, 77}};
-    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(1),
+    Pick p = slot_choice::warm_prefix_pick(residents, all_free(1),
                                                {10, 20, 31, 70}, {3});
     EXPECT_EQ(p.lcp, 0u);
 }
@@ -279,7 +281,7 @@ TEST(WarmPrefixPick, CheckpointNotAPrefixIsCold) {
 TEST(WarmPrefixPick, CheckpointEqualToRequestIsNotReused) {
     // The request IS the old prompt (a retry): no suffix left to prefill → cold.
     std::vector<Tokens> residents = {{10, 20, 30, 77}};
-    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(1),
+    Pick p = slot_choice::warm_prefix_pick(residents, all_free(1),
                                                {10, 20, 30}, {3});
     EXPECT_EQ(p.lcp, 0u);
 }
@@ -287,7 +289,7 @@ TEST(WarmPrefixPick, CheckpointEqualToRequestIsNotReused) {
 TEST(WarmPrefixPick, LongestReuseWinsAcrossRewindAndAppend) {
     // Slot 0: whole-stream hit of 2. Slot 1: checkpoint hit of 3 → slot 1.
     std::vector<Tokens> residents = {{10, 20}, {10, 20, 30, 77}};
-    Pick p = InferenceServer::warm_prefix_pick(residents, all_free(2),
+    Pick p = slot_choice::warm_prefix_pick(residents, all_free(2),
                                                {10, 20, 30, 70, 40}, {0, 3});
     EXPECT_EQ(p.slot_id, 1);
     EXPECT_EQ(p.lcp, 3u);
@@ -306,13 +308,13 @@ using Route = InferenceServer::ConvRoute;
 // busy slots included; -1 when none shares even the first token.
 TEST(ClosestResidentPrefix, LongestSharedPrefixAcrossAllSlots) {
     const std::vector<std::vector<int32_t>> res = {{1, 2, 9}, {1, 2, 3, 4, 7}, {}};
-    auto m = InferenceServer::closest_resident_prefix(res, {1, 2, 3, 4, 5, 6});
+    auto m = slot_choice::closest_resident_prefix(res, {1, 2, 3, 4, 5, 6});
     EXPECT_EQ(m.slot_id, 1);
     EXPECT_EQ(m.matched, 4u);
-    m = InferenceServer::closest_resident_prefix(res, {1, 2});  // request shorter
+    m = slot_choice::closest_resident_prefix(res, {1, 2});  // request shorter
     EXPECT_EQ(m.slot_id, 0);
     EXPECT_EQ(m.matched, 2u);
-    m = InferenceServer::closest_resident_prefix(res, {8, 1, 2});
+    m = slot_choice::closest_resident_prefix(res, {8, 1, 2});
     EXPECT_EQ(m.slot_id, -1);
     EXPECT_EQ(m.matched, 0u);
 }
@@ -963,16 +965,16 @@ TEST(RequestTrace, PrefixBlockHashesAgreeExactlyOverTheSharedBlocks) {
     std::vector<int32_t> a(700), b(700);
     for (int i = 0; i < 700; ++i) a[i] = b[i] = i * 7 + 1;
     b[600] = 99999;  // differ inside the third block
-    const auto ha = InferenceServer::prefix_block_hashes(a, a.size(), 256);
-    const auto hb = InferenceServer::prefix_block_hashes(b, b.size(), 256);
+    const auto ha = request_trace::prefix_block_hashes(a, a.size(), 256);
+    const auto hb = request_trace::prefix_block_hashes(b, b.size(), 256);
     ASSERT_EQ(ha.size(), 2u);  // 700 tokens = 2 full blocks
     EXPECT_EQ(ha, hb);         // the edit at 600 is past both
     b[300] = 5;
-    const auto hc = InferenceServer::prefix_block_hashes(b, b.size(), 256);
+    const auto hc = request_trace::prefix_block_hashes(b, b.size(), 256);
     EXPECT_EQ(hc[0], ha[0]);
     EXPECT_NE(hc[1], ha[1]);
-    EXPECT_NE(InferenceServer::prompt_hash(a, 700), InferenceServer::prompt_hash(b, 700));
-    EXPECT_EQ(InferenceServer::prompt_hash(a, 700), InferenceServer::prompt_hash(a, 700));
+    EXPECT_NE(request_trace::prompt_hash(a, 700), request_trace::prompt_hash(b, 700));
+    EXPECT_EQ(request_trace::prompt_hash(a, 700), request_trace::prompt_hash(a, 700));
 }
 
 TEST(RequestTrace, OneLinePerFinishedRequestWithoutContent) {
@@ -1457,7 +1459,7 @@ TEST(AwakeTimeout, TheDefaultClockIsMonotonicAndAdvances) {
 
 namespace {
 
-using Fork = InferenceServer::ForkSource;
+using Fork = slot_choice::ForkSource;
 using ForkFrom = InferenceServer::ForkFrom;
 
 Tokens seq_from(int32_t base, size_t n) {
@@ -1485,7 +1487,7 @@ TEST(SlotForkPick, AHybridForksAtTheReuseBoundaryWhenTheRequestDivergesThere) {
     // shares the history up to 3000 and then differs.
     const Tokens src = seq_from(10, 4000);
     const Tokens req = concat(seq_from(10, 3000), seq_from(90000, 600));
-    const auto p = InferenceServer::slot_fork_pick(
+    const auto p = slot_choice::slot_fork_pick(
         {fork_source(src, 3996, 3000), Fork{}}, /*dst=*/1, req, /*kv_only=*/false, kMin);
     EXPECT_EQ(p.src, 0);
     EXPECT_EQ(p.at, 3000u);
@@ -1496,7 +1498,7 @@ TEST(SlotForkPick, AHybridForksAtTheReuseBoundaryWhenTheRequestDivergesThere) {
 TEST(SlotForkPick, AHybridPrefersThePromptEndWhenTheRequestSharesIt) {
     const Tokens src = seq_from(10, 4000);
     const Tokens req = concat(seq_from(10, 3996), seq_from(90000, 50));
-    const auto p = InferenceServer::slot_fork_pick(
+    const auto p = slot_choice::slot_fork_pick(
         {fork_source(src, 3996, 3000), Fork{}}, 1, req, false, kMin);
     EXPECT_EQ(p.src, 0);
     EXPECT_EQ(p.at, 3996u);
@@ -1508,7 +1510,7 @@ TEST(SlotForkPick, AHybridNeverForksBetweenCheckpoints) {
     // no recurrent state saved, so the fork is at 3000, not 3500.
     const Tokens src = seq_from(10, 4000);
     const Tokens req = concat(seq_from(10, 3500), seq_from(90000, 50));
-    const auto p = InferenceServer::slot_fork_pick(
+    const auto p = slot_choice::slot_fork_pick(
         {fork_source(src, 3996, 3000)}, 1, req, false, kMin);
     EXPECT_EQ(p.at, 3000u);
     EXPECT_EQ(p.matched, 3500u);
@@ -1517,15 +1519,15 @@ TEST(SlotForkPick, AHybridNeverForksBetweenCheckpoints) {
 TEST(SlotForkPick, AHybridWithoutACheckpointDoesNotFork) {
     const Tokens src = seq_from(10, 4000);
     const Tokens req = concat(seq_from(10, 3500), seq_from(90000, 50));
-    EXPECT_EQ(InferenceServer::slot_fork_pick({fork_source(src, 0, 0)}, 1, req, false, kMin).src, -1);
+    EXPECT_EQ(slot_choice::slot_fork_pick({fork_source(src, 0, 0)}, 1, req, false, kMin).src, -1);
     // A checkpoint past the shared part is no help either.
-    EXPECT_EQ(InferenceServer::slot_fork_pick({fork_source(src, 3996, 3800)}, 1, req, false, kMin).src, -1);
+    EXPECT_EQ(slot_choice::slot_fork_pick({fork_source(src, 3996, 3800)}, 1, req, false, kMin).src, -1);
 }
 
 TEST(SlotForkPick, AKvOnlyRecipeForksAtTheWholeSharedLength) {
     const Tokens src = seq_from(10, 4000);
     const Tokens req = concat(seq_from(10, 3500), seq_from(90000, 50));
-    const auto p = InferenceServer::slot_fork_pick(
+    const auto p = slot_choice::slot_fork_pick(
         {fork_source(src, 0, 0)}, 1, req, /*kv_only=*/true, kMin);
     EXPECT_EQ(p.src, 0);
     EXPECT_EQ(p.at, 3500u);
@@ -1537,31 +1539,31 @@ TEST(SlotForkPick, ASuffixAlwaysRemains) {
     // it (the last prompt token is prefilled to sample the first one).
     const Tokens src = seq_from(10, 4000);
     const Tokens req = seq_from(10, 3500);
-    const auto p = InferenceServer::slot_fork_pick({fork_source(src, 0, 0)}, 1, req, true, kMin);
+    const auto p = slot_choice::slot_fork_pick({fork_source(src, 0, 0)}, 1, req, true, kMin);
     EXPECT_EQ(p.at, 3499u);
     // A checkpoint at the request's own length cannot be used either.
-    const auto q = InferenceServer::slot_fork_pick({fork_source(src, 3500, 0)}, 1, req, false, kMin);
+    const auto q = slot_choice::slot_fork_pick({fork_source(src, 3500, 0)}, 1, req, false, kMin);
     EXPECT_EQ(q.src, -1);
 }
 
 TEST(SlotForkPick, BelowTheMinimumIsNotWorthACopy) {
     const Tokens src = seq_from(10, 4000);
     const Tokens req = concat(seq_from(10, 2047), seq_from(90000, 50));
-    EXPECT_EQ(InferenceServer::slot_fork_pick({fork_source(src, 3996, 2047)}, 1, req, false, kMin).src, -1);
-    EXPECT_EQ(InferenceServer::slot_fork_pick({fork_source(src, 3996, 2047)}, 1, req, true, kMin).src, -1);
-    EXPECT_EQ(InferenceServer::slot_fork_pick({fork_source(src, 3996, 2047)}, 1, req, false, 2047).src, 0);
+    EXPECT_EQ(slot_choice::slot_fork_pick({fork_source(src, 3996, 2047)}, 1, req, false, kMin).src, -1);
+    EXPECT_EQ(slot_choice::slot_fork_pick({fork_source(src, 3996, 2047)}, 1, req, true, kMin).src, -1);
+    EXPECT_EQ(slot_choice::slot_fork_pick({fork_source(src, 3996, 2047)}, 1, req, false, 2047).src, 0);
 }
 
 TEST(SlotForkPick, NoFreeSlotMeansNoFork) {
     const Tokens src = seq_from(10, 4000);
     const Tokens req = concat(seq_from(10, 3000), seq_from(90000, 600));
-    EXPECT_EQ(InferenceServer::slot_fork_pick({fork_source(src, 3996, 3000)}, -1, req, false, kMin).src, -1);
+    EXPECT_EQ(slot_choice::slot_fork_pick({fork_source(src, 3996, 3000)}, -1, req, false, kMin).src, -1);
 }
 
 TEST(SlotForkPick, TheLongestForkAmongSourcesWins) {
     const Tokens a = seq_from(10, 4000), b = seq_from(10, 5000), c = seq_from(500000, 5000);
     const Tokens req = concat(seq_from(10, 4800), seq_from(90000, 50));
-    const auto p = InferenceServer::slot_fork_pick(
+    const auto p = slot_choice::slot_fork_pick(
         {fork_source(a, 3996, 3000), fork_source(b, 4996, 4500), fork_source(c, 4996, 4500), Fork{}},
         3, req, false, kMin);
     EXPECT_EQ(p.src, 1);
@@ -1579,7 +1581,7 @@ TEST(SlotForkPick, OnlyThePromptOfTheSourceCounts) {
     Fork f = fork_source(src, 0, 0);
     f.len = prompt;
     const Tokens req = concat(seq_from(10, 3000), Tokens{777, 778, 779, 780});
-    EXPECT_EQ(InferenceServer::slot_fork_pick({f}, 1, req, true, kMin).at, 3000u);
+    EXPECT_EQ(slot_choice::slot_fork_pick({f}, 1, req, true, kMin).at, 3000u);
 }
 
 namespace {
@@ -1798,12 +1800,12 @@ TEST(WarmPickSet, RestoresTheDeepestCheckpointAtOrBelowTheCommonPrefix) {
     const std::vector<Tokens> residents{res};
     const std::vector<char> idle{0};
     const std::vector<std::vector<size_t>> sets{{3000, 16384, 32768, 39996}};
-    const auto p = InferenceServer::warm_prefix_pick_set(residents, idle, req, sets, {39996});
+    const auto p = slot_choice::warm_prefix_pick_set(residents, idle, req, sets, {39996});
     EXPECT_EQ(p.slot_id, 0);
     EXPECT_EQ(p.lcp, 16384u);
     EXPECT_TRUE(p.rewind);
     // Under the legacy single checkpoint the same request is a miss.
-    const auto q = InferenceServer::warm_prefix_pick(residents, idle, req, {39996});
+    const auto q = slot_choice::warm_prefix_pick(residents, idle, req, {39996});
     EXPECT_EQ(q.lcp, 0u);
 }
 
@@ -1814,13 +1816,13 @@ TEST(WarmPickSet, ACheckpointAtTheCommonPrefixOrAtTheRequestEndRules) {
     const std::vector<std::vector<size_t>> sets{{3000, 16384}};
     // Diverges exactly at a checkpoint: usable (the suffix starts there).
     const Tokens at = concat(seq_from(10, 16384), seq_from(900000, 10));
-    EXPECT_EQ(InferenceServer::warm_prefix_pick_set(residents, idle, at, sets).lcp, 16384u);
+    EXPECT_EQ(slot_choice::warm_prefix_pick_set(residents, idle, at, sets).lcp, 16384u);
     // One token earlier: the 16384 state follows a token the request does not have.
     const Tokens before = concat(seq_from(10, 16383), seq_from(900000, 10));
-    EXPECT_EQ(InferenceServer::warm_prefix_pick_set(residents, idle, before, sets).lcp, 3000u);
+    EXPECT_EQ(slot_choice::warm_prefix_pick_set(residents, idle, before, sets).lcp, 3000u);
     // A request that is itself a strict prefix keeps one token to prefill.
     const Tokens prefix = seq_from(10, 16384);
-    EXPECT_EQ(InferenceServer::warm_prefix_pick_set(residents, idle, prefix, sets).lcp, 3000u);
+    EXPECT_EQ(slot_choice::warm_prefix_pick_set(residents, idle, prefix, sets).lcp, 3000u);
 }
 
 TEST(WarmPickSet, AWholeStreamHitBeatsACheckpointAndTheDeeperSlotWins) {
@@ -1830,12 +1832,12 @@ TEST(WarmPickSet, AWholeStreamHitBeatsACheckpointAndTheDeeperSlotWins) {
     const std::vector<Tokens> residents{a, b};
     const std::vector<char> idle{0, 0};
     const std::vector<std::vector<size_t>> sets{{4996}, {3000, 29996}};
-    const auto p = InferenceServer::warm_prefix_pick_set(residents, idle, req, sets);
+    const auto p = slot_choice::warm_prefix_pick_set(residents, idle, req, sets);
     EXPECT_EQ(p.slot_id, 1);
     EXPECT_EQ(p.lcp, 30000u);    // slot 1's whole stream, not its 29996 checkpoint
     EXPECT_FALSE(p.rewind);
     // An active slot is never picked.
-    const auto q = InferenceServer::warm_prefix_pick_set(residents, {0, 1}, req, sets);
+    const auto q = slot_choice::warm_prefix_pick_set(residents, {0, 1}, req, sets);
     EXPECT_EQ(q.slot_id, 0);
     EXPECT_EQ(q.lcp, 5000u);
 }
@@ -1844,8 +1846,8 @@ TEST(WarmPickSet, TheLegacySignatureIsTheSetWithOneEntryPerSlot) {
     const Tokens res = seq_from(10, 4000);
     const Tokens req = concat(seq_from(10, 3996), seq_from(900000, 50));
     const std::vector<Tokens> residents{res};
-    const auto legacy = InferenceServer::warm_prefix_pick(residents, {0}, req, {3996});
-    const auto set = InferenceServer::warm_prefix_pick_set(residents, {0}, req, {{3996}}, {3996});
+    const auto legacy = slot_choice::warm_prefix_pick(residents, {0}, req, {3996});
+    const auto set = slot_choice::warm_prefix_pick_set(residents, {0}, req, {{3996}}, {3996});
     EXPECT_EQ(legacy.lcp, set.lcp);
     EXPECT_EQ(legacy.rewind, set.rewind);
     EXPECT_EQ(legacy.slot_id, set.slot_id);
@@ -1861,7 +1863,7 @@ TEST(WarmPickSet, AHeadOnlyMatchDoesNotRewindALongConversationWhileASlotIsEmpty)
     const Tokens req = concat(seq_from(10, 1890), seq_from(900000, 4000));
     const std::vector<Tokens> residents{conv, {}};
     const std::vector<std::vector<size_t>> sets{{1890, 29996}, {}};
-    const auto p = InferenceServer::warm_prefix_pick_set(residents, {0, 0}, req, sets);
+    const auto p = slot_choice::warm_prefix_pick_set(residents, {0, 0}, req, sets);
     EXPECT_EQ(p.slot_id, 1);
     EXPECT_EQ(p.lcp, 0u);
     EXPECT_FALSE(p.rewind);
@@ -1874,7 +1876,7 @@ TEST(WarmPickSet, AHeadOnlyMatchStillRewindsASmallSlotOverEvictingABigOne) {
     const Tokens req = concat(seq_from(10, 1890), seq_from(900000, 4000));
     const std::vector<Tokens> residents{big, small};
     const std::vector<std::vector<size_t>> sets{{1890}, {1890}};
-    const auto p = InferenceServer::warm_prefix_pick_set(residents, {0, 0}, req, sets, {}, {30000, 2990});
+    const auto p = slot_choice::warm_prefix_pick_set(residents, {0, 0}, req, sets, {}, {30000, 2990});
     EXPECT_EQ(p.slot_id, 1);
     EXPECT_EQ(p.lcp, 1890u);
     EXPECT_TRUE(p.rewind);
@@ -1886,7 +1888,7 @@ TEST(WarmPickSet, ADeepCheckpointOfAConversationIsStillWorthItsSlot) {
     const Tokens req = concat(seq_from(10, 16400), seq_from(900000, 500));
     const std::vector<Tokens> residents{conv, {}};
     const std::vector<std::vector<size_t>> sets{{1890, 16384}, {}};
-    const auto p = InferenceServer::warm_prefix_pick_set(residents, {0, 0}, req, sets);
+    const auto p = slot_choice::warm_prefix_pick_set(residents, {0, 0}, req, sets);
     EXPECT_EQ(p.slot_id, 0);
     EXPECT_EQ(p.lcp, 16384u);
     EXPECT_TRUE(p.rewind);
@@ -1895,7 +1897,7 @@ TEST(WarmPickSet, ADeepCheckpointOfAConversationIsStillWorthItsSlot) {
 TEST(WarmPickSet, AWholeStreamHitIsNeverOverriddenByTheColdOption) {
     const Tokens res = seq_from(10, 3000);
     const Tokens req = concat(res, seq_from(900000, 50));
-    const auto p = InferenceServer::warm_prefix_pick_set({res, {}}, {0, 0}, req, {{}, {}});
+    const auto p = slot_choice::warm_prefix_pick_set({res, {}}, {0, 0}, req, {{}, {}});
     EXPECT_EQ(p.slot_id, 0);
     EXPECT_EQ(p.lcp, 3000u);
     EXPECT_FALSE(p.rewind);
@@ -1909,7 +1911,7 @@ TEST(WarmPickSet, ANearCopyOfASlotIsStillTakenInsteadOfARewindElsewhere) {
     const Tokens req = concat(seq_from(10, 5645), seq_from(900000, 76));
     const std::vector<Tokens> residents{earlier, conv};
     const std::vector<std::vector<size_t>> sets{{1890, 2543, 5645}, {1890, 29996}};
-    const auto p = InferenceServer::warm_prefix_pick_set(residents, {0, 0}, req, sets);
+    const auto p = slot_choice::warm_prefix_pick_set(residents, {0, 0}, req, sets);
     EXPECT_EQ(p.slot_id, 0);
     EXPECT_EQ(p.lcp, 5645u);
     EXPECT_TRUE(p.rewind);
@@ -1923,7 +1925,7 @@ TEST(WarmPickSet, ADeadSlotIsTheOneALiveConversationIsSparedFor) {
     const Tokens b = concat(head, seq_from(200000, 24876));
     const Tokens req = concat(head, seq_from(900000, 3000));
     const std::vector<std::vector<size_t>> sets{{1890, 5124}, {1890, 5124}};
-    const auto p = InferenceServer::warm_prefix_pick_set({a, b}, {0, 0}, req, sets, {}, {30000, 30000}, {5.0, 900.0});
+    const auto p = slot_choice::warm_prefix_pick_set({a, b}, {0, 0}, req, sets, {}, {30000, 30000}, {5.0, 900.0});
     EXPECT_EQ(p.slot_id, 1);
     EXPECT_EQ(p.lcp, 5124u);
     EXPECT_TRUE(p.rewind);
@@ -1934,12 +1936,12 @@ TEST(WarmPickSet, ALiveConversationIsNotRewoundForAHeadWorthUnderAFifthOfIt) {
     const Tokens head = seq_from(10, 5124);
     const Tokens a = concat(head, seq_from(100000, 24876));
     const Tokens req = concat(head, seq_from(900000, 3000));
-    const auto p = InferenceServer::warm_prefix_pick_set({a, {}}, {0, 0}, req, {{1890, 5124}, {}}, {}, {}, {5.0, 5.0});
+    const auto p = slot_choice::warm_prefix_pick_set({a, {}}, {0, 0}, req, {{1890, 5124}, {}}, {}, {}, {5.0, 5.0});
     EXPECT_EQ(p.slot_id, 1);
     EXPECT_EQ(p.lcp, 0u);
     // The same head against a 12 K stream is worth the rewind.
     const Tokens small = concat(head, seq_from(100000, 6876));
-    const auto q = InferenceServer::warm_prefix_pick_set({small, {}}, {0, 0}, req, {{1890, 5124}, {}}, {}, {}, {5.0, 5.0});
+    const auto q = slot_choice::warm_prefix_pick_set({small, {}}, {0, 0}, req, {{1890, 5124}, {}}, {}, {}, {5.0, 5.0});
     EXPECT_EQ(q.slot_id, 0);
     EXPECT_EQ(q.lcp, 5124u);
 }
@@ -1948,11 +1950,11 @@ TEST(WarmPickSet, AnUnrelatedRequestTakesTheDeadSlotBeforeTheLiveOne) {
     const Tokens live = seq_from(10, 10000);
     const Tokens dead = seq_from(500000, 12000);
     const Tokens req = seq_from(900000, 3000);
-    const auto p = InferenceServer::warm_prefix_pick_set({live, dead}, {0, 0}, req, {{}, {}}, {}, {10000, 12000}, {5.0, 600.0});
+    const auto p = slot_choice::warm_prefix_pick_set({live, dead}, {0, 0}, req, {{}, {}}, {}, {10000, 12000}, {5.0, 600.0});
     EXPECT_EQ(p.slot_id, 1);
     EXPECT_EQ(p.lcp, 0u);
     // Without idle times it is the lower keep score, as before.
-    const auto q = InferenceServer::warm_prefix_pick_set({live, dead}, {0, 0}, req, {{}, {}}, {}, {10000, 12000});
+    const auto q = slot_choice::warm_prefix_pick_set({live, dead}, {0, 0}, req, {{}, {}}, {}, {10000, 12000});
     EXPECT_EQ(q.slot_id, 0);
 }
 
@@ -1967,7 +1969,7 @@ struct SchedSim {
     int serve(const Tokens& req, size_t last_msg_start) {
         std::vector<size_t> pe(residents.size(), 0);
         const std::vector<char> idle(residents.size(), 0);
-        const auto p = InferenceServer::warm_prefix_pick_set(residents, idle, req, sets, pe, keep);
+        const auto p = slot_choice::warm_prefix_pick_set(residents, idle, req, sets, pe, keep);
         const size_t s = static_cast<size_t>(p.slot_id);
         std::vector<size_t> kept;
         if (p.lcp > 0)
@@ -2030,7 +2032,7 @@ TEST(SlotForkPick, AnyCheckpointOfTheSourcesSetIsAForkPoint) {
     const Tokens req = concat(seq_from(10, 20000), seq_from(900000, 600));
     Fork f = fork_source(src, 39996, 0);
     f.checkpoints = {3000, 16384, 32768, 39996};
-    const auto p = InferenceServer::slot_fork_pick({f}, 1, req, false, kMin);
+    const auto p = slot_choice::slot_fork_pick({f}, 1, req, false, kMin);
     EXPECT_EQ(p.src, 0);
     EXPECT_EQ(p.at, 16384u);
     EXPECT_EQ(p.from, ForkFrom::Checkpoint);
@@ -2042,7 +2044,7 @@ TEST(SlotForkPick, ATieKeepsTheNamedKindOfCheckpoint) {
     const Tokens req = concat(seq_from(10, 3996), seq_from(900000, 50));
     Fork f = fork_source(src, 3996, 3996);
     f.checkpoints = {3996};
-    const auto p = InferenceServer::slot_fork_pick({f}, 1, req, false, kMin);
+    const auto p = slot_choice::slot_fork_pick({f}, 1, req, false, kMin);
     EXPECT_EQ(p.at, 3996u);
     EXPECT_EQ(p.from, ForkFrom::ReuseBoundary);   // as before the set existed
 }
@@ -2596,14 +2598,14 @@ TEST(PrefillInterleave, TheShorterPrefillIsServedFirstWhateverTheArrivalOrder) {
 }
 
 TEST(PrefillPick, FewestTokensLeftWinsAndTheOlderJobWinsATie) {
-    using C = InferenceServer::PrefillCandidate;
-    EXPECT_EQ(InferenceServer::prefill_pick({}), -1);
-    EXPECT_EQ(InferenceServer::prefill_pick({C{2, 9000, 0}}), 2);
-    EXPECT_EQ(InferenceServer::prefill_pick({C{0, 9000, 0}, C{1, 300, 1}, C{2, 5000, 2}}), 1);
+    using C = slot_choice::PrefillCandidate;
+    EXPECT_EQ(slot_choice::prefill_pick({}), -1);
+    EXPECT_EQ(slot_choice::prefill_pick({C{2, 9000, 0}}), 2);
+    EXPECT_EQ(slot_choice::prefill_pick({C{0, 9000, 0}, C{1, 300, 1}, C{2, 5000, 2}}), 1);
     // equal remaining: the one assigned earlier (lower order), whatever its slot
-    EXPECT_EQ(InferenceServer::prefill_pick({C{0, 4096, 7}, C{1, 4096, 3}, C{2, 4096, 5}}), 1);
+    EXPECT_EQ(slot_choice::prefill_pick({C{0, 4096, 7}, C{1, 4096, 3}, C{2, 4096, 5}}), 1);
     // a long job that has waited loses to a shorter newcomer (the starvation trade-off)
-    EXPECT_EQ(InferenceServer::prefill_pick({C{0, 40000, 0}, C{1, 100, 99}}), 1);
+    EXPECT_EQ(slot_choice::prefill_pick({C{0, 40000, 0}, C{1, 100, 99}}), 1);
 }
 
 TEST(PrefillInterleave, KDecodeStepsRunBetweenChunks) {
@@ -3009,15 +3011,15 @@ TEST(RequestTrace, EachRequestCarriesItsOwnSpeculationCounts) {
 }
 
 TEST(RequestTrace, DrafterCountsAppearOnlyWithADrafter) {
-    qinf::InferenceServer::TraceLine t;
+    qinf::request_trace::TraceLine t;
     t.route = "cold";
     t.drafter_steps = 2;
     t.drafter_drafted = 9;
     t.drafter_accepted = 4;
-    const std::string off = qinf::InferenceServer::format_trace_line(t);
+    const std::string off = qinf::request_trace::format_trace_line(t);
     EXPECT_EQ(off.find("drafter"), std::string::npos) << off;
     t.drafter = true;
-    const std::string on = qinf::InferenceServer::format_trace_line(t);
+    const std::string on = qinf::request_trace::format_trace_line(t);
     EXPECT_NE(on.find("\"multi_slot_passes\":0,\"drafter_steps\":2,\"drafter_drafted\":9,"
                       "\"drafter_accepted\":4,"), std::string::npos) << on;
 }

@@ -153,6 +153,16 @@ public:
     // duplicate-tensor shard fails loud naming the shard.
     uint32_t split_count() const { return split_count_; }
 
+    // Where a tensor's bytes sit on disk: the file (the shard of a split GGUF) and
+    // the absolute byte offset of its first byte. Needs no live mapping, so it
+    // still answers after release_file_mapping(); ExpertStore reads experts
+    // with pread() from exactly these places (--expert-cache-gb).
+    struct TensorFileLocation {
+        std::string path;
+        uint64_t    offset = 0;
+    };
+    TensorFileLocation tensor_file_location(const std::string& tensor_name) const;
+
     // Keep the mapping that holds `tensor_name` alive through
     // release_file_mapping(): for a tensor the model reads straight from the
     // mapped file (Model's host-mapped tensors) instead of copying it.

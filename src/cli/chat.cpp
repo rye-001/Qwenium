@@ -1,3 +1,4 @@
+#include "expert_cache_cli.h"
 #include <algorithm>
 #include <chrono>
 #include <functional>
@@ -94,6 +95,29 @@ for (size_t i = 0; i < raw_vocab.size(); ++i) {
             model, &chat_meta, args.context_length, 2,
             args.kv_type);
         ggml_backend_sched_t scheduler = model.get_scheduler();
+        // The persistent decode graph's cache, built before the first prefill so that
+        // --expert-cache-gb can size its scheduler with the main one (decode-only
+        // state: prefill does not read the KV write mode).
+        std::unique_ptr<DecodeGraphCache> graph_cache;
+        if (args.persistent_graph) {
+            if (!forward_pass->supports_persistent_decode()) {
+                std::cerr << "--persistent-graph: architecture '"
+                          << model.get_metadata().architecture << "' is not "
+                          << "persistent-capable (supported: qwen35/qwen36/qwen4exp/gemma3)\n";
+                return 1;
+            }
+            enable_persistent_decode(forward_pass.get());
+            graph_cache = std::make_unique<DecodeGraphCache>(model, forward_pass.get());
+        }
+
+        // --expert-cache-gb: reserve the scheduler for the largest graphs, then check
+        // the real process total against the cap again (engine/expert_store.h).
+        // Before the first prefill: the reservation clears the slots it builds on.
+        if (const std::string over = expert_cache_after_reserve(model, *forward_pass, scheduler, args, graph_cache.get()); !over.empty()) {
+            std::cerr << over << std::endl;
+            return 1;
+        }
+
         std::vector<ChatMessage> chat_history;
 
         // Opt-in warm-prefix KV cache (--prefix-cache): a recurring system prompt
@@ -336,18 +360,6 @@ for (size_t i = 0; i < raw_vocab.size(); ++i) {
                 return 1;
             }
             forward_pass->set_attn_impl(ForwardPassBase::AttnImpl::Flash);
-        }
-
-        std::unique_ptr<DecodeGraphCache> graph_cache;
-        if (args.persistent_graph) {
-            if (!forward_pass->supports_persistent_decode()) {
-                std::cerr << "--persistent-graph: architecture '"
-                          << model.get_metadata().architecture << "' is not "
-                          << "persistent-capable (supported: qwen35/qwen36/qwen4exp/gemma3)\n";
-                return 1;
-            }
-            enable_persistent_decode(forward_pass.get());
-            graph_cache = std::make_unique<DecodeGraphCache>(model, forward_pass.get());
         }
 
         while (true) {

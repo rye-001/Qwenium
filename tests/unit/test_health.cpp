@@ -5,6 +5,7 @@
 
 #include "gtest/gtest.h"
 
+#include "engine/expert_read_latch.h"
 #include "engine/graph_compute.h"
 #include "server/health.h"
 #include "server/inference_server.h"
@@ -55,4 +56,40 @@ TEST(Health, OkUntilTheServerCannotAnswerThen503WithTheCause) {
     http.stop();
     server.join();
     qinf::engine::reset_backend_latch_for_test();
+}
+
+// --expert-cache-gb: a failed expert read is a server failure like a dead backend: 503 "failed" with
+// the cause (the pass that hit it throws the same text through require_compute_success).
+TEST(Health, AFailedExpertReadTurnsHealthTo503WithTheCause) {
+    qinf::engine::reset_backend_latch_for_test();
+    qinf::engine::reset_expert_read_latch_for_test();
+    qinf::InferenceServer::Config c;
+    c.max_slots = 1;
+    qinf::InferenceServer inference(c);
+    EXPECT_FALSE(inference.failure());
+
+    qinf::engine::note_expert_read_error("expert_store: layer 39: reading 3 expert(s) into the cache: file 'x.gguf' truncated");
+    const auto why = inference.failure();
+    ASSERT_TRUE(why);
+    EXPECT_NE(why->find("an expert read failed"), std::string::npos) << *why;
+    EXPECT_NE(why->find("layer 39"), std::string::npos) << *why;
+    EXPECT_NE(why->find("restart the server"), std::string::npos) << *why;
+
+    httplib::Response res;
+    qinf::server::set_health_reply(res, {{"queue_depth", 0}}, why);
+    EXPECT_EQ(res.status, 503);
+    const json body = json::parse(res.body);
+    EXPECT_EQ(body["status"], "failed");
+    EXPECT_EQ(body["error"], *why);
+
+    // The compute that follows throws the named error, not success.
+    EXPECT_THROW(qinf::engine::require_compute_success(GGML_STATUS_SUCCESS, "decode_step"), std::runtime_error);
+
+    // A submitted request is refused with the cause and 503.
+    auto req = std::make_shared<qinf::InferenceRequest>();
+    EXPECT_FALSE(inference.submit(req));
+    EXPECT_EQ(req->error_status, 503);
+    EXPECT_EQ(req->error_message, *why);
+    qinf::engine::reset_expert_read_latch_for_test();
+    EXPECT_FALSE(inference.failure());
 }

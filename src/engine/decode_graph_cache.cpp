@@ -5,6 +5,7 @@
 #include <string>
 
 #include "model.h"
+#include "expert_store.h"
 #include "../models/forward_pass_base.h"
 
 #include "ggml.h"
@@ -41,9 +42,13 @@ DecodeGraphCache::DecodeGraphCache(Model& model, ForwardPassBase* fp) : fp_(fp) 
             "DecodeGraphCache: ggml_backend_sched_new expected a scheduler, "
             "got null");
     owns_sched_ = true;
+    // Expert streaming (--expert-cache-gb): this scheduler runs MoE graphs too, so
+    // it must stop at every moe_slot node like the main one.
+    if (qinf::engine::ExpertStore* store = model.expert_store()) { store->attach(sched_); store_ = store; }
 }
 
 DecodeGraphCache::~DecodeGraphCache() {
+    if (store_ && sched_) store_->detach(sched_);
     if (owns_sched_ && sched_) ggml_backend_sched_free(sched_);
 }
 

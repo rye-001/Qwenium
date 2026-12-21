@@ -1,5 +1,7 @@
 #include "embedding_service.h"
 
+#include "httplib.h"
+
 #include "engine/embed.h"
 #include "engine/model.h"
 #include "loader/tokenizer.h"
@@ -257,6 +259,35 @@ HttpReply EmbeddingService::handle(const std::string& request_body)
         vision_ ? &image_fns : nullptr);
     if (reply.status == 200) ++requests_served_;
     return reply;
+}
+
+// --embed: an embedding model's server. Only these routes exist; the generation
+// routes are not registered (404), because the encoder has no generation path.
+void setup_embedding_routes(httplib::Server& http, EmbeddingService& service) {
+    http.Get("/health", [&](const httplib::Request&, httplib::Response& res) {
+        json response = {
+            {"status", "ok"},
+            {"mode", "embedding"},
+            {"requests_completed", service.requests_served()},
+        };
+        res.set_content(response.dump(), "application/json");
+    });
+    http.Post("/v1/embeddings", [&](const httplib::Request& req, httplib::Response& res) {
+        const HttpReply reply = service.handle(req.body);
+        res.status = reply.status;
+        res.set_content(reply.body.dump(), "application/json");
+    });
+    http.Get("/v1/models", [&](const httplib::Request&, httplib::Response& res) {
+        json response = {
+            {"object", "list"},
+            {"data", {{
+                {"id", service.model_id()},
+                {"object", "model"},
+                {"owned_by", "local"}
+            }}}
+        };
+        res.set_content(response.dump(), "application/json");
+    });
 }
 
 }  // namespace qinf::server

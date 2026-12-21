@@ -36,6 +36,8 @@
 
 class GGUFLoader;
 class Tokenizer;
+namespace qinf::engine { class ExpertStore; struct ExpertDiscovery; }
+namespace qinf::layers { class IExpertBanks; }
 
 struct TensorMetadata {
     std::string name;
@@ -243,6 +245,31 @@ public:
     const std::vector<std::string>& host_mapped_tensors() const { return host_mapped_; }
 
 
+    // Expert streaming (--expert-cache-gb, engine/expert_store.h). Both must be
+    // called/decided BEFORE load_tensors(). set_expert_cache_bytes(N > 0): the
+    // expert weight tensors of the file are NOT loaded — the model keeps
+    // shape-only stubs for them — and an ExpertStore of N bytes (caches + the
+    // whole-layer buffers) is allocated instead and attached to the model's
+    // scheduler. Metal path only; refused together with --mmap-weights.
+    // discover_experts() (after load_metadata) lists the expert tensors with
+    // their files and offsets, so the caller can plan and check memory before
+    // anything loads. expert_banks() is null when streaming is off.
+    void set_expert_cache_bytes(size_t bytes) { expert_cache_bytes_ = bytes; }
+    size_t expert_cache_bytes() const { return expert_cache_bytes_; }
+    // --speculative mtp on qwen4exp with an expert cache: the NextN block's experts load as ordinary
+    // resident weights (the head's graph reads them directly, never the banks). Decide before
+    // discover_experts() / load_tensors(); off = they are stubs, never loaded.
+    void set_expert_nextn_resident(bool on) { expert_nextn_resident_ = on; }
+    qinf::engine::ExpertDiscovery discover_experts() const;
+    qinf::engine::ExpertStore* expert_store() const { return expert_store_.get(); }
+    const qinf::layers::IExpertBanks* expert_banks() const;
+    // Bytes of the main weights buffer (0 before load_tensors).
+    size_t weights_buffer_bytes() const;
+    // Weights this model will hold resident, in bytes: every tensor except the
+    // ones left to the store (when expert streaming is requested) and the
+    // host-mapped ones, from the inventory — callable before load_tensors().
+    size_t resident_weight_bytes() const;
+
     // Total trainable parameters, summed from the tensor inventory (every
     // tensor the GGUF ships, MoE experts and any NextN head included). This is
     // the real count for whatever file was loaded -- it does not guess from
@@ -294,6 +321,13 @@ private:
     std::vector<std::string>           host_mapped_;
     ggml_context*                      host_context_ = nullptr;
     std::vector<ggml_backend_buffer_t> host_buffers_;
+
+    // Expert streaming: shape-only stubs for the expert tensors (own no_alloc
+    // context, never given a buffer) and the store that serves them.
+    size_t                                   expert_cache_bytes_ = 0;
+    bool                                     expert_nextn_resident_ = false;
+    ggml_context*                            expert_stub_context_ = nullptr;
+    std::unique_ptr<qinf::engine::ExpertStore> expert_store_;
 
     // Every loaded weight by name (find_tensor).
     std::unordered_map<std::string, ggml_tensor*> tensors_by_name_;

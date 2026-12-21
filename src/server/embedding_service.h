@@ -47,6 +47,8 @@
 class Model;
 class ForwardPassBase;
 
+namespace httplib { class Server; }
+
 namespace qinf::server {
 
 constexpr size_t kMaxInputs = 2048;   // OpenAI's own per-request ceiling
@@ -112,5 +114,9 @@ private:
     std::atomic<uint64_t>            requests_served_{0};   // read by /health, unlocked
     std::mutex                       mu_;
 };
+
+// --embed: the embedding server's routes. `http` and `service` must outlive the
+// server's listen loop.
+void setup_embedding_routes(httplib::Server& http, EmbeddingService& service);
 
 }  // namespace qinf::server

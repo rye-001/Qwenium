@@ -303,6 +303,9 @@ ggml_tensor* Gemma4ForwardPass::require_tensor(uint32_t il, const char* suffix) 
     char name[128];
     std::snprintf(name, sizeof(name), "blk.%u.%s", il, suffix);
     ggml_tensor* t = ggml_get_tensor(model_.get_context(), name);
+    // Expert streaming (--expert-cache-gb): the expert tensors are shape-only
+    // stubs that live outside the weights context (Model::find_tensor has them).
+    if (!t) t = model_.find_tensor(name);
     if (!t) {
         throw std::runtime_error(
             std::string("Gemma4ForwardPass: tensor '") + name +
@@ -363,21 +366,29 @@ ggml_tensor* Gemma4ForwardPass::build_moe_geglu(
     //    expert's gate-half and up-half remain at the same in-buffer
     //    offsets the original tensor places them at, so ggml_mul_mat_id
     //    can resolve them via the existing per-expert nb[2] stride.
-    ggml_tensor* w_gate = ggml_view_3d(arena_.ctx(), w.moe_gate_up_exps,
-        n_embd, ffn_dim, n_exp,
-        w.moe_gate_up_exps->nb[1], w.moe_gate_up_exps->nb[2], 0);
-    ggml_tensor* w_up   = ggml_view_3d(arena_.ctx(), w.moe_gate_up_exps,
-        n_embd, ffn_dim, n_exp,
-        w.moe_gate_up_exps->nb[1], w.moe_gate_up_exps->nb[2],
-        static_cast<size_t>(ffn_dim) * w.moe_gate_up_exps->nb[1]);
+    //
+    //    With expert banks the fused tensor is the bank's operand (the cache or
+    //    the whole-layer buffer), whose expert count is NOT config_.n_experts:
+    //    the views take it from the tensor they view (ne[2]).
+    const int64_t n_ids = static_cast<int64_t>(top_k) * n_tokens;
+    ggml_tensor* gate_up_exps = moe_expert_operand(expert_banks_, static_cast<int>(il), w.moe_gate_up_exps, n_ids);
+    ggml_tensor* down_exps    = moe_expert_operand(expert_banks_, static_cast<int>(il), w.moe_down_exps,    n_ids);
+    ggml_tensor* slot_idx     = moe_build_slot_idx(arena_.ctx(), gf, expert_idx, expert_banks_, static_cast<int>(il));
+    ggml_tensor* w_gate = ggml_view_3d(arena_.ctx(), gate_up_exps,
+        n_embd, ffn_dim, gate_up_exps->ne[2],
+        gate_up_exps->nb[1], gate_up_exps->nb[2], 0);
+    ggml_tensor* w_up   = ggml_view_3d(arena_.ctx(), gate_up_exps,
+        n_embd, ffn_dim, gate_up_exps->ne[2],
+        gate_up_exps->nb[1], gate_up_exps->nb[2],
+        static_cast<size_t>(ffn_dim) * gate_up_exps->nb[1]);
 
     // 4. Expert dispatch: for each token, run its top-k experts.
     //    input_3d: [n_embd, 1, n_tokens] aligns with mul_mat_id's expected
     //    "b" tensor shape (n_embd, ?, n_tokens).
     ggml_tensor* input_3d = ggml_reshape_3d(arena_.ctx(), expert_in, n_embd, 1, n_tokens);
 
-    ggml_tensor* gate_out = ggml_mul_mat_id(arena_.ctx(), w_gate, input_3d, expert_idx);
-    ggml_tensor* up_out   = ggml_mul_mat_id(arena_.ctx(), w_up,   input_3d, expert_idx);
+    ggml_tensor* gate_out = ggml_mul_mat_id(arena_.ctx(), w_gate, input_3d, slot_idx);
+    ggml_tensor* up_out   = ggml_mul_mat_id(arena_.ctx(), w_up,   input_3d, slot_idx);
     set_tensor_name(gf, gate_out, "moe_exp_gate", static_cast<int>(il));
     set_tensor_name(gf, up_out,   "moe_exp_up",   static_cast<int>(il));
 
@@ -386,8 +397,8 @@ ggml_tensor* Gemma4ForwardPass::build_moe_geglu(
     ggml_tensor* exp_act = ggml_mul(arena_.ctx(), ggml_gelu(arena_.ctx(), gate_out), up_out);
 
     // 6. Down projection: [n_embd, top_k, n_tokens]
-    ggml_tensor* exp_down = ggml_mul_mat_id(arena_.ctx(), w.moe_down_exps,
-                                             exp_act, expert_idx);
+    ggml_tensor* exp_down = ggml_mul_mat_id(arena_.ctx(), down_exps,
+                                             exp_act, slot_idx);
     set_tensor_name(gf, exp_down, "moe_exp_down", static_cast<int>(il));
 
     // 7. Weighted sum across the top_k axis → [n_embd, n_tokens].

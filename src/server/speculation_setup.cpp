@@ -1,0 +1,234 @@
+// speculation_setup.cpp — what --speculative and --draft-model build at start:
+// the draft source and verifier, the DFlash2 drafter, the MTP head. These are
+// members of the model adapter (engine_adapter.h).
+
+#include "engine_adapter.h"
+
+void QweniumServerIntegration::load_mtp_head() {
+    head_ = dynamic_cast<IMtpHead*>(forward_pass_.get());
+    if (!head_)
+        throw std::runtime_error("--speculative mtp: architecture '" + model_.get_metadata().architecture +
+                                 "' expected to offer an MTP head (IMtpHead), actual: it does not");
+    if (!head_->has_mtp_head())
+        throw std::runtime_error("--speculative mtp: field '" + model_.get_metadata().architecture +
+                                 ".nextn_predict_layers' expected >= 1, actual 0 -- this GGUF carries no "
+                                 "NextN head");
+    head_->enable_mtp_head(kMtpRingRows);
+    std::cout << "MTP head ON (--speculative mtp): " << (head_->mtp_head_bytes() >> 20) << " MiB for "
+              << max_slots_ << " slot(s) at " << max_ctx_per_slot_ << " tokens (caches and a residual ring of "
+              << kMtpRingRows << " rows a slot); the head follows every prefill chunk." << std::endl;
+}
+
+void QweniumServerIntegration::load_drafter(const std::string& path, const Dflash2Config& config) {
+    auto* taps = dynamic_cast<IFeatureTaps*>(forward_pass_.get());
+    if (!taps || !taps->supports_feature_tap(config.tap))
+        throw std::runtime_error("--draft-model: architecture '" + model_.get_metadata().architecture +
+                                 "' expected to offer the attn_input feature tap, actual: it does not");
+    drafter_ = std::make_unique<Dflash2Drafter>(path, model_, static_cast<uint32_t>(max_slots_));
+    taps->enable_feature_taps(config.tap, config.target_layers, drafter_->ring_rows());
+    features_ = taps->feature_ring();
+    drafter_->reserve(*features_);
+    const auto mib = [](size_t bytes) { return static_cast<size_t>((bytes + (1u << 19)) >> 20); };
+    std::cout << "Drafter (--draft-model " << path << "): " << config.n_layers << " layers, taps on layers ";
+    for (size_t i = 0; i < config.target_layers.size(); ++i)
+        std::cout << (i ? "," : "") << config.target_layers[i];
+    std::cout << ". Memory: weights " << mib(drafter_->weight_bytes()) << " MiB, compute "
+              << mib(drafter_->compute_bytes()) << " MiB, K/V " << mib(drafter_->kv_bytes())
+              << " MiB and feature rings " << mib(features_->bytes()) << " MiB for " << max_slots_
+              << " slot(s)" << std::endl;
+}
+
+bool QweniumServerIntegration::enable_speculative(const std::string& mode, int pld_ngram, int pld_max_draft,
+                        int suffix_max_match, int suffix_min_match,
+                        int suffix_max_draft, size_t suffix_max_indexed,
+                        int mtp_max_draft, const std::string& suffix_length,
+                        const std::string& draft_sampling) {
+    const auto& meta = model_.get_metadata();
+    if (forward_pass_->supports_copy_speculation()) {
+        if (mode != "suffix" && mode != "dflash" && mode != "mtp") {
+            std::cerr << "--speculative: architecture '" << meta.architecture
+                      << "' speculates by copy drafting only: expected 'suffix', 'dflash' or 'mtp', actual '"
+                      << mode << "'" << std::endl;
+            return false;
+        }
+        if (mode == "mtp" && !head_) {
+            std::cerr << "--speculative mtp: expected the MTP head loaded for architecture '" << meta.architecture
+                      << "', actual: not loaded" << std::endl;
+            return false;
+        }
+        if (!draft_sampling.empty() && mode != "dflash" && mode != "mtp") {
+            std::cerr << "--draft-sampling: expected --speculative dflash or mtp, actual --speculative " << mode
+                      << std::endl;
+            return false;
+        }
+        const int depth = mtp_max_draft < 0 ? 2 : mtp_max_draft;   // qwen4exp: 2, from the gate's tuning
+        if (mode == "mtp" && (depth < 1 || depth > 4)) {
+            std::cerr << "--mtp-max-draft: expected 1..4 for qwen4exp, actual " << depth << std::endl;
+            return false;
+        }
+        try {
+            qinf::SuffixPathConfig cfg = qinf::suffix_path_config_from_flags(
+                suffix_max_match, suffix_min_match, suffix_max_draft, suffix_max_indexed,
+                forward_pass_->max_verify_tokens() - 1, meta.stop_token_ids);
+            qinf::set_suffix_length(cfg, suffix_length, meta.id_to_token);
+            const bool dflash = mode == "dflash", mtp = mode == "mtp";
+            if ((dflash || mtp) && !cfg.by_value)
+                throw std::runtime_error("--suffix-length: expected 'value' with --speculative " + mode +
+                                         " (it chooses between copy and the drafter by value), actual 'tau'");
+            if (dflash && !drafter_)
+                throw std::runtime_error("--speculative dflash: expected --draft-model, actual: not given");
+            const std::string length = cfg.by_value
+                ? std::string(", length by expected value per region (--suffix-length value)")
+                : ", tau " + std::to_string(cfg.tau) + " (--suffix-length tau)";
+            std::cout << "Copy speculation ON (--speculative " << mode << "): suffix match "
+                      << cfg.min_match << ".." << cfg.max_match << ", draft <= " << cfg.max_draft
+                      << length << ". One pass per step; batched decode when no draft is "
+                         "worth verifying. Token-stable, not byte-identical, vs speculation off."
+                      << std::endl;
+            // Several slots need lengths chosen by value (--suffix-length value).
+            multi_speculation_ = multi_speculation_ && cfg.by_value &&
+                                 forward_pass_->max_verify_slots() > 1;
+            std::cout << "Copy speculation over several decoding slots: "
+                      << (multi_speculation_
+                              ? "ON, one pass for 2.." + std::to_string(forward_pass_->max_verify_slots()) +
+                                " slots (--no-multi-speculation turns it off)"
+                              : std::string("OFF, a sole decoding slot only")) << std::endl;
+            std::unique_ptr<qinf::IDraftSource> source =
+                std::make_unique<qinf::SuffixPathDraft>(std::move(cfg));
+            if (dflash || mtp) {
+                const bool sampled = draft_sampling == "sampled";
+                qinf::HybridDraftConfig hc = dflash ? qinf::HybridDraftConfig::for_dflash(sampled)
+                                                    : qinf::HybridDraftConfig::for_mtp_head(sampled);
+                if (mtp) {
+                    mtp_drafter_ = std::make_unique<MtpHeadDrafter>(*head_, MtpDrafterConfig{
+                        static_cast<uint32_t>(depth), 0.85f, 20});
+                    if (depth == 1) hc.drafter_cost = 0.127;   // one pass of 2.3 ms in 17.6
+                }
+                auto hybrid = std::make_unique<qinf::HybridDraft>(
+                    std::move(source),
+                    [this](uint32_t slot, int32_t pending) { return draft_guess(slot, pending); }, hc);
+                if (sampled) {
+                    hybrid->enable_sampled_guesses(
+                        [this](uint32_t slot, int32_t pending, float temperature, std::mt19937_64& rng) {
+                            return draft_guess_drawn(slot, pending, temperature, rng);
+                        }, std::random_device{}());
+                    draft_sampled_ = true;
+                }
+                hybrid_ = hybrid.get();
+                source = std::move(hybrid);
+                std::cout << (mtp ? "MTP head drafter" : "Drafter") << " ON: it drafts when the copy draft is worth "
+                          << "under " << hc.theta << " plain steps, on a sole decoding slot only; grammar and "
+                             "banned-token slots do not speculate. Guesses: "
+                          << (sampled ? "drawn from the drafter's spread and kept with probability min(1, p/q) "
+                                        "(--draft-sampling sampled; the output distribution is the same, the "
+                                        "text for a seed is not)"
+                                      : "the drafter's best, kept when the sampler draws them (--draft-sampling "
+                                        "match)")
+                          << (mtp ? ", depth " + std::to_string(depth) : std::string()) << "." << std::endl;
+            }
+            spec_ = std::make_unique<qinf::SpeculativeDecoder>(std::move(source), (int)meta.vocab_size);
+        } catch (const std::exception& e) {
+            std::cerr << "--speculative " << mode << ": " << e.what() << std::endl;
+            return false;
+        }
+        copy_speculation_ = true;
+        speculative_mode_ = mode;
+        return true;
+    }
+    if (mode == "dflash") {
+        std::cerr << "--speculative dflash: expected an architecture that speculates by copy drafting, "
+                     "actual '" << meta.architecture << "'" << std::endl;
+        return false;
+    }
+    if (!draft_sampling.empty()) {
+        std::cerr << "--draft-sampling: expected --speculative dflash, or mtp on qwen4exp; actual --speculative "
+                  << mode << " on '" << meta.architecture << "'" << std::endl;
+        return false;
+    }
+    if (mtp_max_draft < 0) mtp_max_draft = 1;
+    if (!suffix_length.empty()) {
+        std::cerr << "--suffix-length: expected an architecture that speculates by copy drafting, "
+                     "actual '" << meta.architecture << "'" << std::endl;
+        return false;
+    }
+    if (mode == "pld") {
+        qinf::PromptLookupConfig cfg;
+        cfg.ngram_size = pld_ngram;
+        cfg.max_draft = pld_max_draft;
+        spec_ = std::make_unique<qinf::SpeculativeDecoder>(cfg, (int)meta.vocab_size);
+    } else if (mode == "suffix") {
+        try {
+            qinf::SuffixDecodingConfig cfg = qinf::suffix_decoding_config_from_flags(
+                suffix_max_match, suffix_min_match, suffix_max_draft, suffix_max_indexed);
+            spec_ = std::make_unique<qinf::SpeculativeDecoder>(
+                std::make_unique<qinf::SuffixDecodingDraft>(cfg), (int)meta.vocab_size);
+        } catch (const std::exception& e) {
+            std::cerr << "--speculative suffix: " << e.what() << std::endl;
+            return false;
+        }
+    } else if (mode == "mtp") {
+        // Same two-failure split as cli/complete.cpp: the recipe never
+        // implements IMtpDraftable, vs. it does but this GGUF carries no
+        // head (nextn_predict_layers == 0).
+        auto* mtp_cap = dynamic_cast<IMtpDraftable*>(forward_pass_.get());
+        const uint32_t nextn = meta.nextn_predict_layers();
+        if (!mtp_cap) {
+            std::cerr << "--speculative mtp: MTP drafting expected implemented "
+                         "by the recipe for architecture '" << meta.architecture
+                      << "', actual not implemented (no IMtpDraftable)";
+            if (nextn > 0) {
+                std::cerr << " -- note this GGUF does carry a NextN head ("
+                          << meta.architecture << ".nextn_predict_layers=" << nextn
+                          << "): the head is loaded and held out of the decode "
+                             "stack, but no recipe-side draft path exists to use it";
+            }
+            std::cerr << std::endl;
+            return false;
+        }
+        if (!mtp_cap->mtp_supported()) {
+            std::cerr << "--speculative mtp: field '" << meta.architecture
+                      << ".nextn_predict_layers' expected > 0, actual " << nextn
+                      << " -- this GGUF carries no NextN head; use an "
+                         "MTP-converted GGUF for architecture '"
+                      << meta.architecture << "'" << std::endl;
+            return false;
+        }
+        forward_pass_->set_output_hidden(true);
+        // Dedicated scheduler: the head's graph shape must not share
+        // galloc state with the main graphs (server-image-multirequest-
+        // bug.md precedent, same reasoning cli/complete.cpp applies).
+        if (model_.has_metal_backend()) {
+            ggml_backend_t backends[] = {model_.get_backend_metal(),
+                                         model_.get_backend_cpu()};
+            mtp_sched_ = ggml_backend_sched_new(backends, nullptr, 2,
+                                                FP_GRAPH_SIZE, true, false);
+        } else {
+            ggml_backend_t backends[] = {model_.get_backend_cpu()};
+            mtp_sched_ = ggml_backend_sched_new(backends, nullptr, 1,
+                                                FP_GRAPH_SIZE, false, false);
+        }
+        auto bridge_fn = [mtp_cap, sched = mtp_sched_](
+                uint32_t slot, const std::vector<float>& h, int32_t t, int p,
+                uint32_t k) {
+            return mtp_cap->mtp_draft(slot, h, t, p, k, sched);
+        };
+        spec_ = std::make_unique<qinf::SpeculativeDecoder>(
+            std::make_unique<qinf::MtpDraft>(bridge_fn, mtp_max_draft),
+            (int)meta.vocab_size);
+    } else {
+        std::cerr << "--speculative: expected one of pld|mtp|suffix, got '"
+                  << mode << "'" << std::endl;
+        return false;
+    }
+    speculative_mode_ = mode;
+    std::cout << "Speculative decoding ON (--speculative " << mode << "): "
+                 "engages only when exactly one slot is active (server's "
+                 "batch axis is slots, speculation's is draft positions -- "
+                 "they don't compose under the decode-graph node-count "
+                 "ceiling); falls back to batched decode otherwise, and on "
+                 "any slot running a per-request grammar (matches the CLI, "
+                 "which disables speculative decoding outright under "
+                 "--grammar-file). Token-stable, not byte-identical, vs "
+                 "speculation off." << std::endl;
+    return true;
+}
