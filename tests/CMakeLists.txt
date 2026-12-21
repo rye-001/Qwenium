@@ -2331,6 +2331,22 @@ target_link_libraries(expert-store-tests PRIVATE GTest::gtest_main qinf-engine q
 target_compile_features(expert-store-tests PRIVATE cxx_std_17)
 gtest_discover_tests(expert-store-tests)
 
+# The spin or sleep rule of the signal stop (pure).
+add_executable(expert-stop-rule-tests unit/test_expert_stop_rule.cpp)
+target_link_libraries(expert-stop-rule-tests PRIVATE GTest::gtest_main)
+target_compile_features(expert-stop-rule-tests PRIVATE cxx_std_17)
+target_include_directories(expert-stop-rule-tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+gtest_discover_tests(expert-stop-rule-tests)
+
+# ggml patch 0009 (the Metal node hook) on small synthetic graphs. No model file; skips without Metal.
+add_executable(metal-node-hook-tests unit/test_metal_node_hook.cpp)
+target_link_libraries(metal-node-hook-tests PRIVATE GTest::gtest_main ggml Threads::Threads)
+if(GGML_USE_METAL)
+    target_link_libraries(metal-node-hook-tests PRIVATE ggml-metal)
+endif()
+target_compile_features(metal-node-hook-tests PRIVATE cxx_std_17)
+gtest_discover_tests(metal-node-hook-tests)
+
 # Expert streaming, step 1: expert use per token and the cost of a GPU stop per layer.
 add_executable(expert-probe
     perf/expert_probe.cpp

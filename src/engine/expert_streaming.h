@@ -38,6 +38,12 @@ struct ExpertStreamingRequest {
     uint32_t slots = 1;              // KV is sized for every slot
     ggml_type kv_type = GGML_TYPE_F32;
     ExpertCacheRequest flags;        // the refusals (model_is_moe is filled in here)
+    // Drafters (server): GPU bytes of what they add that the weights and KV above do not
+    // count, estimated before the weights load (DFlash2: its file's tensors, K/V, the target's
+    // feature rings; MTP head: its two caches and residual ring; compute buffers are only known
+    // after the reserve and are counted by expert_streaming_check_total). The NextN experts of the
+    // head are weights: counted in resident_weight_bytes when `flags` asks for the MTP head.
+    uint64_t drafter_bytes = 0;
 };
 
 // Before Model::load_tensors(): refuse (non-empty message, with the numbers) or arm

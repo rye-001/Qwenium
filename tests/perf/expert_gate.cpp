@@ -12,7 +12,11 @@
 //   --persistent         decode through DecodeGraphCache (--persistent-graph)
 //   --places S           (store builds only) expert streaming with S experts cached per layer
 //   --break-place        (control, store builds only) after the store has served layer 20's decode ids,
-//                        send one id to a wrong place: the logits MUST then differ
+//                        send one id to a wrong place: the logits MUST then differ (works with every
+//                        --stop, and with --persistent: it hooks the store's after-serve seam)
+//   --stop MODE          (store builds only) how the cache path stops: plain (the scheduler's stop),
+//                        signal (the node hook, spin or sleep by the rule: the default on Metal),
+//                        sleep, spin (the node hook, forced)
 //   --second N           after the decode steps, a second prefill of N more prompt tokens on the same
 //                        slot (a second turn), then 8 more teacher-forced steps; all of it is compared
 //   --bench              timing: prefill seconds and tok/s, then the first 64 decode steps (tok/s and the
@@ -113,13 +117,12 @@ static void dump_graph(FILE* out, const char* title, ggml_cgraph* gf) {
 
 #ifdef EXPERT_GATE_HAS_STORE
 static bool g_break = false;
-static bool broken_callback(ggml_tensor* t, bool ask, void* ud) {
-    const bool r = qinf::engine::ExpertStore::eval_callback(t, ask, ud);
-    if (!ask && g_break && std::strcmp(t->name, "moe_slot.20") == 0 && ggml_nelements(t) <= 16) {
+// The control: called by the store after it has served a moe_slot node, on whichever thread served it.
+static void break_one_place(ggml_tensor* t) {
+    if (g_break && std::strcmp(t->name, "moe_slot.20") == 0 && ggml_nelements(t) <= 16) {
         int32_t* ids = static_cast<int32_t*>(t->data);
         ids[0] = (ids[0] + 1) % 16;   // one id to another place
     }
-    return r;
 }
 #endif
 
@@ -274,6 +277,7 @@ int main(int argc, char** argv) {
         std::string scenario, scenario_out, scenario_in;
         int n_prefill = 2600, n_steps = 80, ctx = 4096, places = 0, second = 0, short_tokens = -1, warm = 0;
         bool persistent = false, brk = false, bench = false, no_fill = false;
+        std::string stop_name;
         for (int i = 2; i < argc; ++i) {
             const std::string a = argv[i];
             auto val = [&]() -> std::string {
@@ -298,6 +302,7 @@ int main(int argc, char** argv) {
             else if (a == "--scenario-out") scenario_out = val();
             else if (a == "--scenario-in") scenario_in = val();
             else if (a == "--short-tokens") short_tokens = std::stoi(val());
+            else if (a == "--stop") stop_name = val();
             else throw std::runtime_error("expert-gate: unknown argument " + a);
         }
         if (prompt_file.empty()) throw std::runtime_error("expert-gate: --prompt expected a file");
@@ -318,6 +323,14 @@ int main(int argc, char** argv) {
         model.load_tensors();
 #if defined(EXPERT_GATE_HAS_STORE) && defined(EXPERT_GATE_STAGE2)
         if (auto* st = model.expert_store()) {
+            if (!stop_name.empty()) {
+                using qinf::engine::ExpertStopMode;
+                if (stop_name == "plain") st->set_stop_mode(ExpertStopMode::Plain);
+                else if (stop_name == "signal") st->set_stop_mode(ExpertStopMode::Signal);
+                else if (stop_name == "sleep") st->set_stop_mode(ExpertStopMode::Sleep);
+                else if (stop_name == "spin") st->set_stop_mode(ExpertStopMode::Spin);
+                else throw std::runtime_error("expert-gate: --stop expected plain, signal, sleep or spin, actual " + stop_name);
+            }
             if (no_fill) st->set_fill_from_passes(false);
             if (short_tokens >= 0) st->set_short_pass_tokens(short_tokens);
         }
@@ -340,8 +353,8 @@ int main(int argc, char** argv) {
         }
 #ifdef EXPERT_GATE_HAS_STORE
         if (brk) {
-            if (persistent) throw std::runtime_error("expert-gate: --break-place expected without --persistent");
-            ggml_backend_sched_set_eval_callback(sched, broken_callback, model.expert_store());
+            if (!model.expert_store()) throw std::runtime_error("expert-gate: --break-place expected --places, actual none");
+            model.expert_store()->set_after_serve_for_test(break_one_place);
             g_break = false;   // armed only for the decode steps below
         }
 #endif
@@ -418,7 +431,9 @@ int main(int argc, char** argv) {
                        (unsigned long long)st.stops, (unsigned long long)st.ids, (unsigned long long)st.misses, (unsigned long long)st.layer_loads,
                        (unsigned long long)st.short_stops, (unsigned long long)st.short_cached, (unsigned long long)st.short_read, (unsigned long long)st.fill_copies,
                        (unsigned long long)st.bytes_read / (1024 * 1024), s->allocated_bytes(), s->measure_bytes());
-                if (s->allocated_bytes() != s->measure_bytes()) rc = 1;
+                printf("stops: mode=%s hooked=%d signalled=%llu plain=%llu spin=%llu unserved=[%s]\n", qinf::engine::expert_stop_mode_name(s->stop_mode()), s->hooked() ? 1 : 0,
+                       (unsigned long long)st.signalled_stops, (unsigned long long)st.plain_stops, (unsigned long long)st.spin_stops, s->unserved_report().c_str());
+                if (s->allocated_bytes() != s->measure_bytes() || !s->unserved_report().empty()) rc = 1;
             }
 #endif
             return rc;
@@ -581,7 +596,9 @@ int main(int argc, char** argv) {
                    (unsigned long long)st.short_stops, (unsigned long long)st.short_cached, (unsigned long long)st.short_read,
                    (unsigned long long)st.fill_copies, st.wait_seconds);
 #endif
-            if (s->allocated_bytes() != s->measure_bytes()) rc = 1;
+            printf("stops: mode=%s hooked=%d signalled=%llu plain=%llu spin=%llu unserved=[%s]\n", qinf::engine::expert_stop_mode_name(s->stop_mode()), s->hooked() ? 1 : 0,
+                   (unsigned long long)st.signalled_stops, (unsigned long long)st.plain_stops, (unsigned long long)st.spin_stops, s->unserved_report().c_str());
+            if (s->allocated_bytes() != s->measure_bytes() || !s->unserved_report().empty()) rc = 1;
             printf("footprint: %llu MB\n", (unsigned long long)qinf::engine::process_footprint_bytes() / (1024 * 1024));
         }
 #endif

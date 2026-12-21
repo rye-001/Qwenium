@@ -149,6 +149,7 @@ public:
     void enable_mtp_head(uint32_t ring_rows) override;
     bool mtp_head_enabled() const override { return mtp_ring_ != nullptr; }
     size_t mtp_head_bytes() const override;
+    size_t mtp_compute_bytes() const override;
     uint32_t mtp_valid_rows(uint32_t slot) const override;
     uint32_t mtp_lag(uint32_t slot) const override;
     void mtp_catch_up(uint32_t slot) override;

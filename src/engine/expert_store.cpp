@@ -3,6 +3,10 @@
 #include "expert_read_latch.h"
 #include "model.h"
 
+#ifdef GGML_USE_METAL
+#include "ggml-metal.h"
+#endif
+
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -40,9 +44,19 @@ constexpr size_t kChunkBytes = size_t(8) << 20;
 
 }  // namespace
 
+const char* expert_stop_mode_name(ExpertStopMode m) {
+    switch (m) {
+        case ExpertStopMode::Plain:  return "plain";
+        case ExpertStopMode::Signal: return "signal";
+        case ExpertStopMode::Sleep:  return "sleep";
+        case ExpertStopMode::Spin:   return "spin";
+    }
+    return "unknown";
+}
+
 // ── discovery ────────────────────────────────────────────────────────────────
 
-ExpertDiscovery discover_expert_tensors(const ModelMetadata& meta) {
+ExpertDiscovery discover_expert_tensors(const ModelMetadata& meta, bool nextn_resident) {
     static const std::regex re(R"(^blk\.(\d+)\.ffn_(gate|up|down|gate_up)_exps\.weight$)");
     const uint32_t nextn = meta.nextn_predict_layers();
     if (nextn >= meta.block_count && meta.block_count != 0)
@@ -55,9 +69,12 @@ ExpertDiscovery discover_expert_tensors(const ModelMetadata& meta) {
     for (const auto& [name, tm] : meta.tensor_inventory) {
         std::smatch m;
         if (!std::regex_match(name, m, re)) continue;
-        d.stub_names.push_back(name);
         const int il = std::stoi(m[1].str());
-        if (il >= n_main) continue;   // an MTP block's: no data, never served
+        if (il >= n_main) {           // an MTP block's: never served; a stub unless the head runs
+            if (!nextn_resident) d.stub_names.push_back(name);
+            continue;
+        }
+        d.stub_names.push_back(name);
         if (tm.shape.size() != 3)
             throw std::runtime_error("discover_expert_tensors: tensor '" + name +
                                      "' expected 3 dimensions [in, out, n_experts], actual " +
@@ -259,11 +276,16 @@ std::string expert_cache_refusal(const ExpertCacheRequest& req) {
     if (req.mmap_weights)
         return "--expert-cache-gb: expected no --mmap-weights (the mapped weights buffer would hold the experts "
                "the cache exists to keep out of memory), actual both given";
-    if (req.speculative && (req.speculative_mode == "mtp" || req.speculative_mode == "dflash"))
+    if (req.speculative && (req.speculative_mode == "mtp" || req.speculative_mode == "dflash") &&
+        !req.drafters_supported)
         return "--expert-cache-gb: expected no --speculative " + req.speculative_mode +
-               " (MTP and DFlash2 are not supported with an expert cache yet), actual both given";
-    if (req.draft_model)
-        return "--expert-cache-gb: expected no DFlash2 drafter (not supported with an expert cache yet), actual one given";
+               " in this front end (only the server runs drafters with an expert cache), actual both given";
+    if (req.speculative && req.speculative_mode == "mtp" && !req.arch_has_mtp_head)
+        return "--expert-cache-gb: expected --speculative mtp on a qwen4exp model (the only recipe whose MTP head "
+               "runs with an expert cache), actual another model";
+    if (req.draft_model && !req.drafters_supported)
+        return "--expert-cache-gb: expected no DFlash2 drafter in this front end (only the server runs it with an "
+               "expert cache), actual one given";
     if (req.images)
         return "--expert-cache-gb: expected no --image / --mmproj (images are not supported with an expert cache), actual given";
     return "";
@@ -385,6 +407,11 @@ ExpertStore::ExpertStore(ggml_backend_t backend, std::vector<ExpertLayerInfo> la
         if (allocated_bytes_ > plan.total_bytes())
             throw std::runtime_error("ExpertStore: allocation expected within the plan (" + std::to_string(plan.total_bytes()) +
                                      " bytes), actual " + std::to_string(allocated_bytes_));
+        announced_.assign(layers_.size(), 0);
+        served_.reset(new std::atomic<uint32_t>[layers_.size()]);
+        for (size_t i = 0; i < layers_.size(); ++i) served_[i].store(0);
+        // A Metal backend serves the cache path through the node hook; any other backend keeps the plain stop.
+        set_stop_mode(ExpertStopMode::Signal);
     } catch (...) {
         cleanup();
         throw;
@@ -392,6 +419,9 @@ ExpertStore::ExpertStore(ggml_backend_t backend, std::vector<ExpertLayerInfo> la
 }
 
 ExpertStore::~ExpertStore() {
+    // Unhook first: it waits for the service thread, which may still be inside serve(), and no hook
+    // may outlive the buffers it writes into.
+    remove_hook();
     settle();   // a read-ahead of an abandoned pass must not write into freed memory
     for (LayerBank& L : layers_) if (L.cache_buf) ggml_backend_buffer_free(L.cache_buf);
     for (ggml_backend_buffer_t b : layer_buf_) if (b) ggml_backend_buffer_free(b);
@@ -449,11 +479,134 @@ bool ExpertStore::is_attached(ggml_backend_sched_t sched) const {
 }
 
 bool ExpertStore::eval_callback(ggml_tensor* t, bool ask, void* user_data) {
-    // Called for every node, twice: keep the question cheap.
-    if (ask) return t->name[0] == 'm' && std::strncmp(t->name, "moe_slot.", 9) == 0;
+    // Called for every node: keep the question cheap.
+    if (ask) {
+        if (t->name[0] != 'm' || std::strncmp(t->name, "moe_slot.", 9) != 0) return false;
+        ExpertStore* self = static_cast<ExpertStore*>(user_data);
+        if (!self || !self->hooked_ || !self->hook_serves(t)) return true;   // a plain stop
+        // The hook serves it: no split here. Remember that it must be, and check the last pass did.
+        const auto it = self->layer_index_.find(std::atoi(t->name + 9));
+        const size_t i = it->second;   // hook_serves found it
+        if (!expert_read_error() && self->served_[i].load() != self->announced_[i])
+            note_expert_read_error("expert_store: layer " + std::to_string(self->layers_[i].info.il) + ": slot '" + std::string(t->name) +
+                                   "' expected served by the node hook once in the last pass, actual announced " +
+                                   std::to_string(self->announced_[i]) + " times and served " + std::to_string(self->served_[i].load()) +
+                                   " (the node ran on a backend without the hook?)");
+        ++self->announced_[i];
+        return false;
+    }
     // Never false: ggml would read it as "done, success" and carry on with the
     // rest of the graph anyway. A failure is latched and the ids made safe.
-    return static_cast<ExpertStore*>(user_data)->serve(t);
+    ExpertStore* self = static_cast<ExpertStore*>(user_data);
+    const bool r = self->serve(t);
+    ++self->stats_.plain_stops;
+    if (self->after_serve_) self->after_serve_(t);
+    return r;
+}
+
+// ── the node hook (stage 5) ──────────────────────────────────────────────────
+
+bool ExpertStore::hook_serves(const ggml_tensor* t) const {
+    if (!hooked_) return false;
+    if (t->view_src) return false;   // a view inherits its source's name; the node is the source
+    if (t->name[0] != 'm' || std::strncmp(t->name, "moe_slot.", 9) != 0) return false;
+    // Runs on the hooked backend iff its output sits in that backend's buffer type (the scheduler
+    // allocates a node's output on the backend it assigns the node to).
+    if (!t->buffer || ggml_backend_buffer_get_type(t->buffer) != ggml_backend_get_default_buffer_type(backend_)) return false;
+    const auto it = layer_index_.find(std::atoi(t->name + 9));
+    if (it == layer_index_.end()) return false;   // the plain stop reports the unknown layer by name
+    return uses_cache(layers_[it->second].info.il, static_cast<int64_t>(ggml_nelements(t)));
+}
+
+bool ExpertStore::hook_match(const ggml_tensor* t, void* user_data) {
+    // Once per node of every graph the backend computes while the hook is registered.
+    if (t->name[0] != 'm') return false;
+    return static_cast<const ExpertStore*>(user_data)->hook_serves(t);
+}
+
+void ExpertStore::hook_run(ggml_tensor* t, void* user_data) {
+    // On the backend's service thread. Nothing may throw into the Objective-C caller.
+    ExpertStore* self = static_cast<ExpertStore*>(user_data);
+    try {
+        self->serve(t);
+        ++self->stats_.signalled_stops;
+        if (self->last_wait_was_spin_) ++self->stats_.spin_stops;
+        if (self->after_serve_) self->after_serve_(t);
+    } catch (const std::exception& e) {
+        note_expert_read_error(std::string("expert_store: slot 'node hook' expected serve() not to throw, actual: ") + e.what());
+    } catch (...) {
+        note_expert_read_error("expert_store: slot 'node hook' expected serve() not to throw, actual: unknown exception");
+    }
+    const auto it = self->layer_index_.find(std::atoi(t->name + 9));
+    if (it != self->layer_index_.end()) self->served_[it->second].fetch_add(1);
+}
+
+bool ExpertStore::hook_spin(void* user_data) {
+    ExpertStore* self = static_cast<ExpertStore*>(user_data);
+    switch (self->mode_) {
+        case ExpertStopMode::Spin:  self->last_wait_was_spin_ = true; break;
+        case ExpertStopMode::Sleep: self->last_wait_was_spin_ = false; break;
+        default:                    self->last_wait_was_spin_ = self->stop_rule_.spin(); break;
+    }
+    return self->last_wait_was_spin_;
+}
+
+void ExpertStore::set_stop_mode(ExpertStopMode mode) {
+    if (mode == ExpertStopMode::Plain) {
+        remove_hook();
+        mode_ = mode;
+        return;
+    }
+    mode_ = mode;
+    install_hook();
+}
+
+void ExpertStore::install_hook() {
+    if (hooked_) return;
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend_);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (!reg || std::strcmp(ggml_backend_reg_name(reg), "MTL") != 0   /* GGML_METAL_NAME */) {
+        // Not Metal (the unit tests' CPU backend): the plain stop is the only one there is. Asked for
+        // by name, that is an error; as the default it is the design.
+        if (mode_ != ExpertStopMode::Signal)
+            throw std::runtime_error(std::string("ExpertStore::set_stop_mode: mode '") + expert_stop_mode_name(mode_) +
+                                     "' expected a Metal backend, actual " + (reg ? ggml_backend_reg_name(reg) : "none"));
+        mode_ = ExpertStopMode::Plain;
+        return;
+    }
+#ifdef GGML_USE_METAL
+    set_hook_fn_ = ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_set_node_hook");
+    if (!set_hook_fn_)
+        throw std::runtime_error("ExpertStore: slot 'ggml_backend_metal_set_node_hook' expected exported by the Metal backend, actual missing "
+                                 "(ggml patch patches/0009-metal-node-hook.patch is not applied to this ggml)");
+    ggml_backend_metal_node_hook h{};
+    h.match = &ExpertStore::hook_match;
+    h.run = &ExpertStore::hook_run;
+    h.spin = &ExpertStore::hook_spin;
+    h.user_data = this;
+    reinterpret_cast<ggml_backend_metal_set_node_hook_t>(set_hook_fn_)(backend_, &h);
+    hooked_ = true;
+#else
+    throw std::runtime_error("ExpertStore::set_stop_mode: expected a build with GGML_USE_METAL, actual without");
+#endif
+}
+
+void ExpertStore::remove_hook() {
+    if (!hooked_) return;
+#ifdef GGML_USE_METAL
+    // Waits for the graphs in flight: the service thread is not inside serve() after this returns.
+    reinterpret_cast<ggml_backend_metal_set_node_hook_t>(set_hook_fn_)(backend_, nullptr);
+#endif
+    hooked_ = false;
+}
+
+std::string ExpertStore::unserved_report() const {
+    std::string out;
+    for (size_t i = 0; i < layers_.size(); ++i)
+        if (served_[i].load() != announced_[i])
+            out += (out.empty() ? "" : "; ") + std::string("layer ") + std::to_string(layers_[i].info.il) + " announced " +
+                   std::to_string(announced_[i]) + " served " + std::to_string(served_[i].load());
+    return out;
 }
 
 void ExpertStore::fail(const LayerBank& L, const std::string& what) {
@@ -538,6 +691,7 @@ bool ExpertStore::serve(ggml_tensor* t) {
 
 bool ExpertStore::serve_cache(LayerBank& L, int32_t* ids, size_t n) {
     L.lru->assign(ids, n, places_scratch_, misses_scratch_);
+    stop_rule_.observe(!misses_scratch_.empty());
     stats_.ids += n;
     stats_.misses += misses_scratch_.size();
     std::vector<ReadJob> jobs;

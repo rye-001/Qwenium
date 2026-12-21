@@ -15,8 +15,14 @@ std::string expert_streaming_prepare(::Model& model, const ExpertStreamingReques
     if (!model.has_metal_backend())
         return "--expert-cache-gb: expected a Metal backend (the caches live in GPU memory), actual CPU only";
     try {
-        const ExpertDiscovery d = model.discover_experts();
+        // --speculative mtp (qwen4exp): the head's experts load resident, never as stubs. Decided
+        // before discovery, which lists the stubs.
+        const ModelMetadata& meta = model.get_metadata();
         ExpertCacheRequest flags = req.flags;
+        flags.arch_has_mtp_head = meta.architecture == "qwen4exp" && meta.nextn_predict_layers() >= 1;
+        model.set_expert_nextn_resident(flags.drafters_supported && flags.arch_has_mtp_head &&
+                                        flags.speculative && flags.speculative_mode == "mtp");
+        const ExpertDiscovery d = model.discover_experts();
         flags.model_is_moe = !d.layers.empty();
         if (const std::string r = expert_cache_refusal(flags); !r.empty()) return r;
 
@@ -28,12 +34,14 @@ std::string expert_streaming_prepare(::Model& model, const ExpertStreamingReques
         in.weights_bytes = model.resident_weight_bytes();
         in.kv_bytes = estimate_kv_bytes(model.get_metadata(), req.ctx_per_slot, req.kv_type) * req.slots;
         in.expert_bytes = plan.total_bytes();
+        in.other_bytes = req.drafter_bytes;
         check_expert_memory(in, query_expert_memory_limits(), "before the weights load");
         std::ostringstream o;
         o << "[expert-cache] " << plan.places << " experts per layer (" << plan.cache_bytes / (1024 * 1024)
           << " MB) + two layer buffers " << plan.layer_buffer_bytes * kExpertLayerBuffers / (1024 * 1024)
           << " MB; weights " << in.weights_bytes / (1024 * 1024) << " MB, KV estimate "
           << in.kv_bytes / (1024 * 1024) << " MB for " << req.slots << " slot(s)";
+        if (req.drafter_bytes) o << ", drafter " << req.drafter_bytes / (1024 * 1024) << " MB (estimate)";
         std::cout << o.str() << std::endl;
     } catch (const std::exception& e) {
         return e.what();
@@ -114,7 +122,8 @@ std::string expert_streaming_report(::Model& model, std::string* line) {
     o << "[expert-cache] stops " << s.stops << ", ids " << s.ids << ", experts read " << s.misses
       << " (hit rate " << (s.ids ? 100.0 * (1.0 - static_cast<double>(s.misses) / static_cast<double>(s.ids)) : 0.0)
       << "%), whole layers read " << s.layer_loads << ", short-path stops " << s.short_stops << " ("
-      << s.short_cached << " experts from the cache, " << s.short_read << " read), fill copies " << s.fill_copies
+      << s.short_cached << " experts from the cache, " << s.short_read << " read), signalled stops " << s.signalled_stops
+      << " (" << s.spin_stops << " spun), plain stops " << s.plain_stops << ", fill copies " << s.fill_copies
       << ", " << s.bytes_read / (1024 * 1024) << " MB read; expert memory " << at_start << " bytes at start, "
       << at_end << " at end";
     if (line) *line = o.str();

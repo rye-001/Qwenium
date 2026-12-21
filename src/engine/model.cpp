@@ -462,7 +462,7 @@ qinf::engine::ExpertDiscovery Model::discover_experts() const
 {
     if (!is_loaded_)
         throw GGUFLoadError("Model::discover_experts: metadata expected loaded, actual not loaded");
-    qinf::engine::ExpertDiscovery d = qinf::engine::discover_expert_tensors(metadata_);
+    qinf::engine::ExpertDiscovery d = qinf::engine::discover_expert_tensors(metadata_, expert_nextn_resident_);
     for (auto& L : d.layers) {
         for (auto& t : L.tensors) {
             const GGUFLoader::TensorFileLocation loc = loader_->tensor_file_location(t.name);
@@ -496,7 +496,7 @@ size_t Model::resident_weight_bytes() const
         left_out.insert(hm.begin(), hm.end());
     }
     if (expert_cache_bytes_ > 0) {
-        const auto d = qinf::engine::discover_expert_tensors(metadata_);
+        const auto d = qinf::engine::discover_expert_tensors(metadata_, expert_nextn_resident_);
         left_out.insert(d.stub_names.begin(), d.stub_names.end());
     }
     size_t total = 0;

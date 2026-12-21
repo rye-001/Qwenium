@@ -250,6 +250,24 @@ public:
             expert_streaming->ctx_per_slot = static_cast<uint32_t>(max_ctx_per_slot_);
             expert_streaming->slots = static_cast<uint32_t>(max_slots_);
             expert_streaming->kv_type = kv_type_;
+            // Drafters (stage 5b): what they add to the pre-load estimate. The head's experts are
+            // weights (prepare loads them resident), counted there.
+            expert_streaming->drafter_bytes = 0;
+            if (draft_config) {
+                expert_streaming->drafter_bytes +=
+                    estimate_dflash2_bytes(draft_model_path, model_.get_metadata(), static_cast<uint32_t>(max_slots_));
+            }
+            if (want_mtp_head && model_.get_metadata().architecture == "qwen4exp") {
+                const GGUFKVBag& kv = model_.get_metadata().raw_kv;
+                const auto& md = model_.get_metadata();
+                const uint64_t n_ctx = static_cast<uint64_t>(max_ctx_per_slot_);
+                const uint64_t kvd = static_cast<uint64_t>(md.attention_head_count_kv) * md.attention_key_length;
+                const uint64_t idx_dim = kv.get_uint32("qwen4exp.attention.indexer.key_length");
+                const uint64_t hc = kv.get_uint32("qwen4exp.hyper_connection.count");
+                const uint64_t elem = ggml_type_size(kv_type_) / ggml_blck_size(kv_type_);   // blck 1 for F32/F16
+                expert_streaming->drafter_bytes += static_cast<uint64_t>(max_slots_) *
+                    (n_ctx * 2 * kvd * elem + n_ctx * 2 * idx_dim * 4 + uint64_t(kMtpRingRows) * hc * md.embedding_length * 4);
+            }
             if (const std::string refusal = qinf::engine::expert_streaming_prepare(model_, *expert_streaming);
                 !refusal.empty())
                 throw std::runtime_error(refusal);
@@ -432,8 +450,27 @@ public:
         if (!store) return true;
         std::vector<ggml_backend_sched_t> scheds{scheduler_};
         if (graph_cache_) scheds.push_back(graph_cache_->scheduler());
-        // Every other scheduler this server can build is refused with the flag (--speculative mtp
-        // and dflash, --draft-model, --mmproj); one that is not attached would read past the cache.
+        // Every scheduler that can run a MoE graph over the banks must be attached; one that is not
+        // would read past the cache. Two schedulers are NOT attached, on purpose, because none of
+        // their graphs reads a streamed tensor: the DFlash2 drafter's (dense weights, no experts;
+        // its graph builders refuse a moe_slot node) and the MTP head's (its experts are loaded
+        // resident and its MoE build gets no banks; its graph builder refuses a moe_slot node).
+        // --mmproj is still refused with the flag.
+        std::string unattached;
+        if (drafter_) unattached += "DFlash2 drafter (dense)";
+        if (head_) {
+            const uint32_t n_main = model_.get_metadata().block_count - model_.get_metadata().nextn_predict_layers();
+            const ggml_tensor* e = model_.find_tensor("blk." + std::to_string(n_main) + ".ffn_gate_exps.weight");
+            if (!e || !e->buffer) {
+                std::cerr << "--expert-cache-gb: expected the MTP head's experts resident (blk." << n_main
+                          << ".ffn_gate_exps.weight in a buffer), actual: " << (e ? "a stub" : "absent") << std::endl;
+                return false;
+            }
+            unattached += std::string(unattached.empty() ? "" : ", ") + "MTP head (experts resident)";
+        }
+        if (!unattached.empty())
+            std::cout << "[expert-cache] schedulers not attached to the store (no streamed tensor in their graphs): "
+                      << unattached << std::endl;
         for (ggml_backend_sched_t sc : scheds)
             if (!store->is_attached(sc)) {
                 std::cerr << "--expert-cache-gb: expected every scheduler that runs a MoE graph attached to the "
@@ -446,6 +483,9 @@ public:
         totals.slots = static_cast<uint32_t>(max_slots_);
         totals.kv_type = kv_type_;
         totals.schedulers = scheds;
+        if (drafter_) totals.extra_bytes += drafter_->weight_bytes() + drafter_->kv_bytes() + drafter_->compute_bytes() +
+                                            (features_ ? features_->bytes() : 0);
+        if (head_) totals.extra_bytes += head_->mtp_head_bytes() + head_->mtp_compute_bytes();
         if (const std::string over = qinf::engine::expert_streaming_check_total(model_, totals); !over.empty()) {
             std::cerr << over << std::endl;
             return false;
@@ -1681,17 +1721,23 @@ private:
     // The hybrid source's bridge to the drafter. Runs inside copy_step, under
     // model_mutex_.
     qinf::DrafterGuess draft_guess(uint32_t slot, int32_t pending) {
+        const auto t0 = std::chrono::steady_clock::now();
         DraftGuess g = mtp_drafter_
             ? mtp_drafter_->draft(slot, pending)
             : drafter_->draft(slot, pending, forward_pass_->get_cache_pos(slot), *features_);
+        drafter_calls_++;
+        drafter_seconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         return {std::move(g.tokens), std::move(g.probs), std::move(g.spread), std::move(g.plan)};
     }
     // The same, drawn from the drafter's spread at the request's temperature.
     qinf::DrafterGuess draft_guess_drawn(uint32_t slot, int32_t pending, float temperature, std::mt19937_64& rng) {
         const SelectorDraw draw{&rng, temperature};
+        const auto t0 = std::chrono::steady_clock::now();
         DraftGuess g = mtp_drafter_
             ? mtp_drafter_->draft(slot, pending, &draw)
             : drafter_->draft(slot, pending, forward_pass_->get_cache_pos(slot), *features_, &draw);
+        drafter_calls_++;
+        drafter_seconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         return {std::move(g.tokens), std::move(g.probs), std::move(g.spread), std::move(g.plan)};
     }
     // A head that lags too far would lose rows to the ring: catch up now and then.
@@ -1747,7 +1793,8 @@ private:
                   << " multi_slot_passes=" << spec_->batch_passes();
         if (hybrid_)
             std::cout << " drafter_steps=" << drafter_steps_ << " drafter_drafted=" << drafter_drafted_
-                      << " drafter_accepted=" << drafter_accepted_;
+                      << " drafter_accepted=" << drafter_accepted_ << " drafter_calls=" << drafter_calls_
+                      << " drafter_ms_per_call=" << (drafter_calls_ ? 1e3 * drafter_seconds_ / static_cast<double>(drafter_calls_) : 0.0);
         std::cout << std::endl;
     }
 
@@ -1863,7 +1910,8 @@ private:
     // last of them (the head's next input), so a rewind or a fork goes on without a gap.
     std::vector<std::map<size_t, std::pair<uint32_t, std::vector<float>>>> slot_checkpoint_resid_;
     std::vector<bool>  from_drafter_;   // per slot: the last step's draft was the drafter's
-    uint64_t drafter_steps_ = 0, drafter_drafted_ = 0, drafter_accepted_ = 0;
+    uint64_t drafter_steps_ = 0, drafter_drafted_ = 0, drafter_accepted_ = 0, drafter_calls_ = 0;
+    double drafter_seconds_ = 0.0;   // wall time inside the drafter's draft() (head catch-up included)
     std::unique_ptr<Tokenizer> tokenizer_;
     // Per-slot samplers (index = slot_id). Greedy by default; rebuilt per request
     // by prepare_slot(). Each slot's TemperatureSampler owns its own RNG, so a
@@ -3709,6 +3757,7 @@ int main(int argc, char* argv[]) {
             expert_request.flags.speculative_mode = speculative_mode;
             expert_request.flags.draft_model = !draft_model_path.empty();
             expert_request.flags.images = !mmproj_path.empty();
+            expert_request.flags.drafters_supported = true;   // DFlash2 and the qwen4exp MTP head (stage 5b)
             // The server has no --mmap-weights flag: the mapped buffer is never asked for.
         }
 

@@ -36,6 +36,30 @@
 //   Stopping at each layer changes no bit (measured, ~/qwenium-traces/
 //   moe-expert-streaming-step1.md); the same kernels read the same bytes.
 //
+// Two ways to stop (stage 5, ggml patch 0009). The PLAIN stop is the scheduler's: it drains the GPU at
+//   every moe_slot node (about 200 us each), calls the eval callback on the caller's thread and goes on.
+//   On a Metal backend the CACHE path uses the SIGNAL stop instead: the store registers a node hook on
+//   the backend (patches/0009-metal-node-hook.patch; ggml-metal.h says what the backend promises). The
+//   scheduler does not split at the node, the GPU signals an event after it, a service thread of the
+//   backend runs serve() and replies, and the GPU waits for the reply just before the first node that
+//   reads the ids. SHORT and LONG keep the plain stop: their read-ahead relies on the GPU being
+//   drained. `hook_serves` is the one question both sides ask — "does the hook serve this node?" —
+//   answered false by the eval callback's `ask` (so the scheduler does not split) and true by the
+//   hook's `match`; a node is served exactly once. Every announced node is counted, and the next pass
+//   fails loud if one was not served.
+//   How the service thread waits for the GPU's signal (spin or sleep) is timing only; ExpertStopRule
+//   chooses it from the recent share of stops with a miss.
+//
+// Threads. In the signal stop serve() runs on the backend's service thread while the caller's thread
+//   is inside ggml_backend_sched_graph_compute or between that and the synchronize that follows it;
+//   ggml_backend_synchronize joins the service thread (every serve() of earlier graphs has returned and
+//   its writes are visible). The caller's thread must therefore not call stats(), drain(), lru(),
+//   set_fill_from_passes() or the destructor in that window; all of them are called between passes
+//   (the compute entry points synchronize before they return, ggml_backend_sched_graph_compute does),
+//   and the destructor unhooks first, which joins. A pass never mixes the two threads on one store
+//   member: the plain stops of a pass (SHORT, LONG, a CPU split) run on the caller's thread after a
+//   synchronize, the signal stops on the service thread, and the scheduler synchronizes between them.
+//
 // Layer buffer bookkeeping: holds_[b] = the layer (position in the served list)
 //   whose WHOLE bytes buffer b holds, or -1 (nothing, partial, or a load in
 //   flight). It is set only when a load has been waited for and succeeded, and
@@ -59,8 +83,10 @@
 // Slots: one store serves every slot of a server; a batched step's ids are the union of its
 //   slots' (the ids tensor is per token, so nothing here knows a slot).
 //
-// Unit tests: tests/unit/test_expert_lru.cpp, test_read_pool.cpp, test_expert_store.cpp
+// Unit tests: tests/unit/test_expert_lru.cpp, test_read_pool.cpp, test_expert_store.cpp, test_expert_stop_rule.cpp;
+//   the node hook on a synthetic graph: tests/unit/test_metal_node_hook.cpp
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -73,6 +99,7 @@
 #include "ggml-backend.h"
 
 #include "expert_lru.h"
+#include "expert_stop_rule.h"
 #include "read_pool.h"
 #include "../layers/expert_banks.h"
 
@@ -133,7 +160,10 @@ struct ExpertDiscovery {
     std::vector<std::string>   stub_names;
     std::vector<ExpertLayerInfo> layers;
 };
-ExpertDiscovery discover_expert_tensors(const ModelMetadata& meta);
+// `nextn_resident`: the NextN (MTP) block's expert tensors are NOT stubs, so the model loads them
+// like any weight (--speculative mtp: the head's graph reads them directly, never the banks). They
+// are never in `layers` either way.
+ExpertDiscovery discover_expert_tensors(const ModelMetadata& meta, bool nextn_resident = false);
 
 // ── Where a layer sits in a layer buffer ─────────────────────────────────────
 
@@ -239,10 +269,25 @@ struct ExpertCacheRequest {
     std::string speculative_mode;           // "pld" | "mtp" | "suffix" | "dflash"
     bool   draft_model = false;             // a DFlash2 drafter was asked for
     bool   images = false;                  // --image / --mmproj
+    // Drafters (stage 5b, server only): a front end that runs them sets `drafters_supported`
+    // (they own dense weights and their own schedulers, none of which reads the store). The MTP
+    // head also needs a model whose recipe drives one (qwen4exp), which prepare fills in.
+    bool   drafters_supported = false;
+    bool   arch_has_mtp_head = false;
 };
 std::string expert_cache_refusal(const ExpertCacheRequest& req);
 
 // ── The store ────────────────────────────────────────────────────────────────
+
+// How the cache path stops. Signal is the default on a Metal backend; the others are for the gate tool
+// and tests (a CPU backend only has Plain).
+enum class ExpertStopMode {
+    Plain,    // the scheduler's stop: drain the GPU, call back
+    Signal,   // the node hook; spin or sleep by ExpertStopRule
+    Sleep,    // the node hook; always sleep
+    Spin,     // the node hook; always spin
+};
+const char* expert_stop_mode_name(ExpertStopMode m);
 
 class ExpertStore final : public qinf::layers::IExpertBanks {
 public:
@@ -300,6 +345,10 @@ public:
         uint64_t fill_copies = 0;     // experts copied from a layer buffer into a cache
         uint64_t bytes_read = 0;
         double   wait_seconds = 0;    // time a callback spent waiting for a layer load
+        // stops = signalled_stops + plain_stops
+        uint64_t signalled_stops = 0; // served by the node hook (cache path, Metal)
+        uint64_t plain_stops = 0;     // served by the scheduler's callback (all paths)
+        uint64_t spin_stops = 0;      // signalled stops whose wait was a spin
     };
     const Stats& stats() const { return stats_; }
 
@@ -309,6 +358,25 @@ public:
     void set_short_pass_tokens(int tokens) { short_tokens_ = tokens; }
     void set_fill_from_passes(bool fill) { fill_ = fill; }
     int  short_pass_tokens() const { return short_tokens_; }
+
+    // How the cache path stops (see "Two ways to stop"). Before any pass, from the thread that runs
+    // them. Signal needs a Metal backend with ggml patch 0009: a Metal backend without it is a
+    // fail-loud error naming the patch, never a silent fallback to Plain.
+    void set_stop_mode(ExpertStopMode mode);
+    ExpertStopMode stop_mode() const { return mode_; }
+    // Is the node hook registered on the backend?
+    bool hooked() const { return hooked_; }
+
+    // Does the node hook serve this node (a "moe_slot.<il>" on the hooked backend, cache path)? The
+    // scheduler's `ask` and the hook's `match` both call this and nothing else.
+    bool hook_serves(const ggml_tensor* t) const;
+    // Empty when every moe_slot node the scheduler was told the hook serves was served; otherwise what
+    // is missing. Between passes.
+    std::string unserved_report() const;
+
+    // Test only: called with each moe_slot node after the store has served it, on the thread that served it
+    // (before the GPU is released). The gate's --break-place control.
+    void set_after_serve_for_test(std::function<void(ggml_tensor*)> fn) { after_serve_ = std::move(fn); }
 
     // Wait for the background batch (a read-ahead and/or the cache fill) of the last
     // stop. Callbacks and the destructor do it themselves; a caller that reads the
@@ -338,6 +406,11 @@ private:
     };
 
     bool serve(ggml_tensor* t);
+    static bool hook_match(const ggml_tensor* t, void* user_data);
+    static void hook_run(ggml_tensor* t, void* user_data);
+    static bool hook_spin(void* user_data);
+    void install_hook();
+    void remove_hook();
     bool serve_cache(LayerBank& L, int32_t* ids, size_t n);
     bool serve_short(LayerBank& L, const int32_t* ids, size_t n);
     bool serve_long(LayerBank& L, const int32_t* ids, size_t n);
@@ -376,6 +449,17 @@ private:
     std::vector<ExpertLru::Miss> misses_scratch_;
     std::vector<ExpertLru::Miss> fill_scratch_;
     std::vector<int32_t> distinct_scratch_;
+
+    // The node hook (stage 5). Written between passes, read by the service thread during one.
+    ExpertStopMode mode_ = ExpertStopMode::Plain;
+    bool hooked_ = false;
+    void* set_hook_fn_ = nullptr;                  // ggml_backend_metal_set_node_hook, from the backend's proc address
+    ExpertStopRule stop_rule_;                     // service thread (and the caller's, for a plain stop) only
+    bool last_wait_was_spin_ = false;              // service thread only
+    std::function<void(ggml_tensor*)> after_serve_;
+    // Per layer (position in the served list): moe_slot nodes announced to the scheduler as hook-served, and served.
+    std::vector<uint32_t> announced_;              // caller's thread
+    std::unique_ptr<std::atomic<uint32_t>[]> served_;   // service thread
 };
 
 }  // namespace qinf::engine

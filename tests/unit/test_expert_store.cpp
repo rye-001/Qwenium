@@ -792,12 +792,21 @@ TEST(ExpertRefusal, EveryRefusalNamesTheFlag) {
 
     ExpertCacheRequest mtp = ok;    mtp.speculative = true; mtp.speculative_mode = "mtp";
     EXPECT_NE(expert_cache_refusal(mtp).find("--speculative mtp"), std::string::npos);
+    // The server (drafters_supported) runs MTP on a model whose recipe has a head, and nothing else.
+    mtp.drafters_supported = true;
+    EXPECT_NE(expert_cache_refusal(mtp).find("qwen4exp"), std::string::npos);
+    mtp.arch_has_mtp_head = true;
+    EXPECT_EQ(expert_cache_refusal(mtp), "");
 
     ExpertCacheRequest dfl = ok;    dfl.speculative = true; dfl.speculative_mode = "dflash";
     EXPECT_NE(expert_cache_refusal(dfl).find("--speculative dflash"), std::string::npos);
+    dfl.drafters_supported = true;
+    EXPECT_EQ(expert_cache_refusal(dfl), "");
 
     ExpertCacheRequest drafter = ok; drafter.draft_model = true;
     EXPECT_NE(expert_cache_refusal(drafter).find("DFlash2"), std::string::npos);
+    drafter.drafters_supported = true;
+    EXPECT_EQ(expert_cache_refusal(drafter), "");
 
     ExpertCacheRequest img = ok;    img.images = true;
     EXPECT_NE(expert_cache_refusal(img).find("--image"), std::string::npos);
@@ -834,6 +843,12 @@ TEST(ExpertDiscovery, ServedLayersAreTheMainStackAndTheMtpBlockIsOnlyAStub) {
     EXPECT_EQ(d.layers[0].n_experts, 16);
     EXPECT_EQ(d.layers[0].tensors[0].expert_bytes, size_t(8 * 6 * 4));
     for (const auto& n : d.stub_names) EXPECT_EQ(n.find(".scale"), std::string::npos);
+
+    // --speculative mtp: the MTP block's experts are ordinary resident weights, no stubs; same served layers.
+    const ExpertDiscovery r = discover_expert_tensors(m, /*nextn_resident=*/true);
+    EXPECT_EQ(r.stub_names.size(), 6u);
+    for (const auto& n : r.stub_names) EXPECT_EQ(n.find("blk.2."), std::string::npos);
+    EXPECT_EQ(r.layers.size(), 2u);
 }
 
 TEST(ExpertDiscovery, ADenseModelHasNoServedLayers) {
@@ -951,4 +966,52 @@ TEST(ExpertMemory, AvailableCountsFreePurgeableAndFileBackedPagesNotInactiveAnon
     // Capped at RAM.
     EXPECT_EQ(expert_available_from_pages(pages(40), pages(10), pages(40), page, ram), ram);
     EXPECT_EQ(expert_available_from_pages(0, 0, 0, page, ram), 0u);
+}
+
+// ── the stop method (stage 5a) ───────────────────────────────────────────────
+
+TEST_F(StoreTest, OnACpuBackendTheStopIsPlainEveryStopIsCountedAndNothingIsHooked) {
+    auto store = make_store(16, path_);
+    EXPECT_EQ(store->stop_mode(), ExpertStopMode::Plain);   // Signal was asked for by default; a CPU backend has no hook
+    EXPECT_FALSE(store->hooked());
+    run_moe(0, random_floats(size_t(N_EMBD) * 1, 7000), store.get());
+    run_moe(1, random_floats(size_t(N_EMBD) * 1, 7001), store.get());
+    EXPECT_GT(store->stats().stops, 0u);
+    EXPECT_EQ(store->stats().plain_stops, store->stats().stops);
+    EXPECT_EQ(store->stats().signalled_stops, 0u);
+    EXPECT_EQ(store->stats().spin_stops, 0u);
+    EXPECT_EQ(store->unserved_report(), "");
+}
+
+TEST_F(StoreTest, AHookModeAskedForOnACpuBackendIsRefusedByName) {
+    auto store = make_store(16, path_);
+    for (const ExpertStopMode m : {ExpertStopMode::Sleep, ExpertStopMode::Spin}) {
+        try {
+            store->set_stop_mode(m);
+            FAIL() << "expected a throw";
+        } catch (const std::runtime_error& e) {
+            EXPECT_NE(std::string(e.what()).find("expected a Metal backend"), std::string::npos) << e.what();
+            EXPECT_NE(std::string(e.what()).find(expert_stop_mode_name(m)), std::string::npos) << e.what();
+        }
+    }
+    EXPECT_NO_THROW(store->set_stop_mode(ExpertStopMode::Plain));
+}
+
+TEST_F(StoreTest, TheAfterServeSeamSeesEveryMoeSlotNodeOnce) {
+    auto store = make_store(16, path_);
+    std::vector<std::string> seen;
+    store->set_after_serve_for_test([&](ggml_tensor* t) { seen.push_back(t->name); });
+    run_chain({0, 1, 2}, random_floats(size_t(N_EMBD) * 1, 7002), store.get());
+    ASSERT_EQ(seen.size(), 3u);
+    EXPECT_EQ(seen[0], "moe_slot.0");
+    EXPECT_EQ(seen[2], "moe_slot.2");
+}
+
+TEST_F(StoreTest, AfterPlainStopsNothingIsUnservedAndNoErrorIsLatched) {
+    // (The fail-loud case, a node announced to the scheduler as hook-served and never served, needs a
+    // Metal backend: it is exercised by the live gates, see docs/plan-expert-streaming.md stage 5.)
+    auto store = make_store(16, path_);
+    run_chain({0, 1}, random_floats(size_t(N_EMBD) * 2, 7003), store.get());
+    EXPECT_EQ(store->unserved_report(), "");
+    EXPECT_FALSE(expert_read_error().has_value());
 }

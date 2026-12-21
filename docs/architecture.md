@@ -316,7 +316,9 @@ differentially tested against each other, and one backend change: `0001` is a
 sentinel, `0002`/`0003` add `deltanet_post_state` (CPU, Metal), `0004`/`0005`
 add `deltanet_pre_state` (CPU, Metal), `0006` caches ggml-metal's graph reorder
 (§10), `0007`/`0008` add `deltanet_gates` and the sigmoid form of
-`deltanet_post_state` (CPU, Metal; Qwen4, §10). Patch-not-fork was a
+`deltanet_post_state` (CPU, Metal; Qwen4, §10), and `0009` adds a per-backend
+**node hook** to ggml-metal (below, and the expert streaming stop, §5).
+Patch-not-fork was a
 deliberate call: reproducible builds, no merge treadmill, upstream optional.
 
 **Pinned at `b13175`** (`757b728aa`, bumped 2026-12-12 from `b12541`; upstream
@@ -362,7 +364,7 @@ Every directory in `src/` is concept-named; each module's unit test lives at
 | `src/state/` | What persists across tokens | `kv_cache_simple` (append semantics, O(1) truncate, per-slot batch axis, cross-layer KV sharing), `feature_ring` (a drafter's per-slot ring of the target's features, position-addressed, never saved, §9), `recurrent_state` + `deltanet_state` (overwrite semantics, checkpoint/restore), `token_sequence_section` |
 | `src/sampling/` | Decode-time algorithms | `sampling` (greedy/temperature+top-k/top-p/min-p/rep-penalty, sparse variants), `sampling_defaults` (request > GGUF `general.sampling.*` > built-in fallback, pure; §6), `grammar_vocab` (GBNF engine, §8), `token-trie` (candidate narrowing), `speculative` (the verify/rewind loop, `copy_step` and `copy_step_batch`, §5) + `draft_source` (draft-source seam: `IDraftSource`) + `prompt_lookup` (PLD) + `suffix_decoding` (SuffixDecoding: session-scoped, adaptive-length lookup, §5) + `suffix_path_draft` (copy drafting: a scored single path over this stream and a store of earlier outputs, Qwen4) + `draft_value` (how long that draft should be: region tracker, verify-cost and acceptance tables, and the joint choice over several slots — pure, 2026-12-13) + `hybrid_draft` (`--speculative dflash|mtp`: copy first, a drafter when copy is poor, §5) + `token_dist` (a distribution over a few tokens and the keep-or-replace step of sampled guesses: keep a drawn guess with probability min(1, p/q), else draw from max(0, p − q); header-only) + `draft_config` (the `--suffix-*` flags onto either suffix source, shared by both front ends), `sampling_snapshot` |
 | `src/loader/` | GGUF → live model | `gguf_loader` (mmap + metadata; `tensor_file_location` says which file and byte offset a tensor sits at, for the expert store; reads **split GGUFs** — a first shard declaring `split.count` N pulls in its `-0000i-of-N` siblings and merges their tensor tables, `TensorMetadata::split_idx` saying which file, 2026-12-05; and the three fail-loud gates: tensor **type** — is every ggml type id one this build knows, checked at parse because `ggml_type_size`'s own bounds check is a plain `assert` that Release removes; **architecture** — is `general.architecture` in the registry allow-list; **inventory** — does the file carry every tensor the recipe needs, correctly shaped), `tokenizer` (a `gemma4` vocabulary merges by **rank** in its merges list, as llama.cpp does — every Gemma 4 score is -1000; until 2026-10-07 it merged by score and mis-split common words, " result" → " re"+"su"+"lt"; a `qwen4` pre-tokenizer is Qwen 3.5 segmentation plus llama.cpp's `ignore_merges` — a pre-token that is already a vocab entry is one id, no BPE), `chat_template` (per-family prompt rendering; Qwen4 has its own, `Qwen4ChatTemplate` — the effort system turn and a generation prompt that opens `<think>`, so `opens_reasoning()` tells the server the reply starts inside its reasoning), `tool_format` (a tool request rendered in the checkpoint's own trained format. There are three dialects: hermes-json for Qwen3, qwen-xml for Qwen3.5/3.6/3.8 and Qwen4, and gemma4. Qwen4 keeps qwen-xml's call body — so its parser and grammar — but not the turn structure, so it is its own renderer, `Qwen4ToolFormat`, 2026-12-06. The format is chosen by the sha256 of the GGUF's chat template; only the 9 measured templates have one, each gated byte for byte against Hugging Face's renderer. It also parses the model's reply back into calls, typing Qwen-XML values by the schema and checking each call against the schema's top level; a failure throws `ToolCallError`. These are P1 and P2 of `docs/plan-tool-calling.md`, and P3 wired both into the chat route, §6. It is the reason `qinf-loader` links nlohmann_json), `channel_filter` (Gemma 4 thought/answer channel split), `multimodal_check`, `gguf_value` (generic GGUF scalar/array KV bag), `platform` (mmap wrapper) |
-| `src/engine/` | The loaded model, and the orchestration of one step over it | `model` (owns weights/backend/scheduler; the load path), `decode_plan`/`decode_step` (batched decode orchestration), `decode_graph_cache` (opt-in persistent decode graph — reuse one built+allocated graph across steps on a dedicated scheduler while {slot set, the recipe's `decode_shape_key`, arena generation} hold, §5), `multimodal_prefill`, `readout` (one prefill or decode step with what a client reads back — taps, logits, MoE routing — every override scoped to the call; the client seam, §6), `worst_case_reserve` (size the scheduler once for the deepest decode batch and the largest prefill — one copy for every server; `reserve_worst_decode` / `reserve_decode_headroom` are its decode half, used for the persistent graph's dedicated scheduler), `embed` (one embedding: frame BOS/EOS, run an `IEmbeddingOutput` recipe, pool, L2-normalise; an `EmbedInput` can carry one image span armed through Seam B — §6), `graph_compute` (the one place a compute status is checked — fail-loud on backend failure; also throws a latched expert read error), `backend_latch.h` (the process-wide "backend is dead" record that a `GGML_STATUS_FAILED` sets, §6), and expert streaming (`--expert-cache-gb`, CLI and server, §5): `expert_streaming` (what both front ends share: prepare + refusals, the real-total check, the start line and the end report), `expert_store` (owns the GPU memory of the per-layer expert caches and the whole-layer buffers, the open GGUF shards, the eval callback, the plan of what N buys and the memory limits), `expert_lru` (which expert is in which cache place; pure), `read_pool` (8 threads for the SSD reads, `pread` with `F_NOCACHE`, and a second pool of 2 for the memcpy of the cache fill; a batch can be started and waited for later, a job can be a memcpy), `expert_read_latch.h` (the process-wide "an expert read failed" record) |
+| `src/engine/` | The loaded model, and the orchestration of one step over it | `model` (owns weights/backend/scheduler; the load path), `decode_plan`/`decode_step` (batched decode orchestration), `decode_graph_cache` (opt-in persistent decode graph — reuse one built+allocated graph across steps on a dedicated scheduler while {slot set, the recipe's `decode_shape_key`, arena generation} hold, §5), `multimodal_prefill`, `readout` (one prefill or decode step with what a client reads back — taps, logits, MoE routing — every override scoped to the call; the client seam, §6), `worst_case_reserve` (size the scheduler once for the deepest decode batch and the largest prefill — one copy for every server; `reserve_worst_decode` / `reserve_decode_headroom` are its decode half, used for the persistent graph's dedicated scheduler), `embed` (one embedding: frame BOS/EOS, run an `IEmbeddingOutput` recipe, pool, L2-normalise; an `EmbedInput` can carry one image span armed through Seam B — §6), `graph_compute` (the one place a compute status is checked — fail-loud on backend failure; also throws a latched expert read error), `backend_latch.h` (the process-wide "backend is dead" record that a `GGML_STATUS_FAILED` sets, §6), and expert streaming (`--expert-cache-gb`, CLI and server, §5): `expert_streaming` (what both front ends share: prepare + refusals, the real-total check, the start line and the end report), `expert_store` (owns the GPU memory of the per-layer expert caches and the whole-layer buffers, the open GGUF shards, the eval callback and the node hook that serves the cache path, the plan of what N buys and the memory limits), `expert_lru` (which expert is in which cache place; pure), `expert_stop_rule.h` (spin or sleep while the signal stop waits for the GPU; pure, 2026-12-20), `read_pool` (8 threads for the SSD reads, `pread` with `F_NOCACHE`, and a second pool of 2 for the memcpy of the cache fill; a batch can be started and waited for later, a job can be a memcpy), `expert_read_latch.h` (the process-wide "an expert read failed" record) |
 | `src/vision/` | Image → soft tokens (§7) | `i_vision_encoder` (Seam A), `siglip_encoder` (Gemma 3, 27-layer ViT), `gemma4uv_encoder` (Gemma 4, blockless), `qwen3vl_encoder` (Qwen 3.5 family, ViT + 2×2 merger, in-ViT M-RoPE), `gemma4v_encoder` (EmbeddingGemma-2's ViT: Gemma blocks, 2-D learned positions + 2-D RoPE, 3×3 pool), `vision_profile` (projector → encoder+recipe dispatch), `image_preprocess` (preprocessing recipes; a `resample` parameter: align-corners bilinear by default, Pillow bicubic for gemma4v), `vision_loader` (4 projectors: `gemma3`, `gemma4uv`, `gemma4v` — vision tensors only, its audio tower is never loaded — and `qwen3vl_merger`), `vision_model`, `bitmap` |
 | `src/session/` | Persisting and reusing session state | The **format**: `snapshot_io`, `session_manifest`, `compat_header`, `section_ids` — versioned, sectioned, fail-loud on mismatch (built as `qinf-session`, deliberately dependency-free so it unit-tests in isolation). The **services** on top of it: `slot_snapshot` (extract/restore a slot, and `capture_span` / `load_span`: the rows of a token range plus the recurrent state), `prefix_library` (disk warm-KV blobs, hash-keyed, version-gated), `conv_store` (the conversation store's tree of nodes on disk, §6; pure std, in `qinf-session`), `image_embedding_cache` + `persistent_image_embedding_store`. The services that need `models/`/`graph_inputs/` build into `qinf-engine` or `qinf-snapshot` rather than into `qinf-session` — directory is the concept, target is the layering (see `session/CMakeLists.txt`). As of 2026-08-30 every one of them has exactly one home: `image_embedding_cache` is pure std so it joined `qinf-session`; `slot_snapshot` needs the model, so it is `qinf-snapshot`. |
 | `src/server/` | HTTP serving (§6) | `sampled_verify.h` (a slot's sampler and snapshot opener as the verifier's distribution, draws and per-token hook under `--draft-sampling sampled`, 2026-12-19), `inference_server.h` (slots, queues, batching, warm paths — the engine-agnostic core), `slot_checkpoints.h` (the per-slot recurrent-checkpoint set: placement, cap, eviction — pure, 2026-12-11), `fast_compaction.h` (`--fast-compaction`: is a request a client's compaction, which slot holds its history, what to append — pure, 2026-12-17), `prefill_plan.h` (the engine-call list of one text prefill, for interleaved prefill — pure, 2026-12-11), `http_server.cpp` (endpoints, SSE, OpenAI mapping; `--expert-cache-gb`: the model-dependent refusals, the real-total check, the fill rule and the counters in the log, §5), `health.h` (the status half of `/health`: 200 `ok`, or 503 `failed` with the cause, §6), `server_vision` (image input on chat; its accessors also serve the lens server's image verdict), `embedding_service` (`/v1/embeddings` under `--embed`, §6), `image_data_uri` and `tool_request` (both in `qinf-server`. `image_data_uri` was the library's only source after the lens and the image verdict moved to qemmi-lens-server on 2026-10-03. `tool_request` holds the chat request's tool contract: tool requests parsed into a `ToolChat`, every unserved field refused by name, the reply message and the tool_choice check, §6; `tool_stream` (2026-12-06) streams a tool reply: reasoning and content live, calls whole after the parse, §6), `reply_end.h` (how an ended reply is told to the client: the `/v1/completions` stream tail and the cut-off note — pure, 2026-12-13), `stream_heartbeat.h` (the chunk a silent stream sends and the wait that sends it and notices a departed client, §6 — model-free, 2026-12-13) |
@@ -454,11 +456,13 @@ server, off by default, stage 3, 2026-12-20).** Design and decisions:
   buffer and never copies it. The model keeps **shape-only stubs** (their own
   context, no buffer, no data) so recipes bind them as before; a graph that read
   a stub would fail at scheduling. The MTP block's experts are stubs too and are
-  never loaded. `discover_experts()` lists them with file and byte offset
+  never loaded — except under the server's `--speculative mtp` on qwen4exp, where they load
+  as ordinary resident weights (`Model::set_expert_nextn_resident`, 5b). `discover_experts()` lists them with file and byte offset
   (`GGUFLoader::tensor_file_location`) so the plan and the limits are checked
-  before anything loads. A dense model, `--mmap-weights`, `--speculative mtp`
-  (and DFlash2), `--draft-model` and images (`--image`, `--mmproj`) are **refused
-  by name**; the server also refuses `--embed`.
+  before anything loads. A dense model, `--mmap-weights` and images (`--image`,
+  `--mmproj`) are **refused by name**, and so are `--speculative mtp|dflash` and
+  `--draft-model` in the CLI (and `mtp` on any model but qwen4exp); the server runs them
+  (5b, below) and also refuses `--embed`.
 - **One decision for both front ends** (`engine/expert_streaming`, stage 3):
   `expert_streaming_prepare` (every refusal with its numbers, KV counted for every
   slot, before the weights load), `expert_streaming_check_total` (the real total
@@ -521,6 +525,69 @@ server, off by default, stage 3, 2026-12-20).** Design and decisions:
   MoE graph in the CLI: the main one, and `DecodeGraphCache`'s own (done in its
   constructor). Anything else that runs a MoE graph (a drafter's head) is
   refused, not attached.
+- **The signal stop (stage 5a, ggml patch `0009`, 2026-12-20).** The scheduler's
+  stop drains the GPU at every layer (about 200 us). On a Metal backend the CACHE
+  path now stops differently: the store registers a **node hook** on the backend
+  (`ggml_backend_metal_set_node_hook`, reached through the Metal reg's proc
+  address; a Metal ggml without it is a fail-loud error naming the patch).
+  `patches/0009-metal-node-hook.patch` is generic, nothing in it is about experts:
+  `match(node)` (main thread, while the graph is encoded), `run(node)` (a service
+  thread of the backend, when the node's result is readable; it may overwrite it)
+  and `spin()`. A graph with a matching node is encoded in its own way: command
+  buffers are cut right after each matched node, which signals the context's shared
+  event; the service thread (one serial queue per context, created with the first
+  hooked graph, freed in `ggml_metal_free`) waits for it, calls `run` and replies;
+  the buffer that starts at the first node that READS the matched one (any source,
+  through views) begins with a wait for the reply. A second matched node before
+  that reader gets the wait first (the event is one timeline, so the GPU must not
+  signal stop k + 1 before it has seen reply k). With no reader in the graph the
+  last stop gets a wait in a buffer of its own at the graph's end, so whatever the
+  GPU does next (a later graph, a get_tensor) is ordered after `run`. Fusion
+  groups are cut at a stop and at a wait. `run` is called for every matched node
+  whatever `n_cb`, the abort callback or a capture say (a graph with a matched
+  node ignores them); the one exception is a failed command buffer: the service
+  thread polls the buffers' status while it waits, and on a failure releases
+  every remaining wait WITHOUT calling `run`, so `ggml_metal_synchronize`
+  reports the failure as before. A slow `run` is not a failure (not timed; a 3 s
+  hook is a unit test). `ggml_metal_synchronize` joins the service queue after the
+  GPU is done, so `run`'s writes happen before whatever the caller does next.
+  Off, or a graph without a match: the old path, nothing else runs. Event values
+  are never reused; per-graph state lives in a heap job owned by the encoding and
+  the service thread. Test: `metal-node-hook-tests` (synthetic graphs).
+  *In the store:* `ExpertStore::hook_serves(node)` is the one question both sides
+  ask. The eval callback's `ask` answers false for a `moe_slot` node the hook will
+  serve (the scheduler then does not split there) and true for the others, `match`
+  answers true for exactly those; the hook serves a node iff it is not a view, its
+  output sits in the hooked backend's buffer type and the pass uses the cache.
+  SHORT and LONG keep the plain stop (their read-ahead needs the GPU drained), so
+  do the unit tests' CPU backend and a `moe_slot` node on a CPU split. Every
+  announced node is counted; the next pass fails loud (latched error) if one was
+  not served. The service thread runs `serve()` while the caller's thread is inside
+  `ggml_backend_sched_graph_compute`: the store's members the caller touches
+  between passes (`stats()`, `set_fill_from_passes`, `drain`, the destructor) are
+  safe because the compute entry points synchronize before they return; the
+  destructor unhooks first (which joins). Spin or sleep while the service thread
+  waits for the GPU's signal is timing only: `ExpertStopRule` (pure, a moving
+  average over the cache-path stops, spin below a third of them missing; sleep to
+  start) picks it. Gates and timings (M5 Pro, Qwen4 IQ4_XS) are in `~/qwenium-traces/expert-streaming-data/stage5/` and the
+  plan's stage 5 line (`expert-gate --bench`, 64 decode steps after a 1000-token prompt,
+  plain stop → signal stop: 21.1 → 23.6 tok/s at 102 experts a layer, 26.0 → 34.9 at 170).
+  A test switch (`set_stop_mode`: plain, signal, sleep, spin; `expert-gate --stop`)
+  forces one; there is no CLI flag.
+- **Drafters with the cache (stage 5b, 2026-12-21; server only).** `--speculative dflash --draft-model`
+  and `--speculative mtp` (qwen4exp) run with `--expert-cache-gb`; the CLI and any other model still refuse
+  them by name (`ExpertCacheRequest::drafters_supported`, `arch_has_mtp_head`). Neither drafter reads the
+  store: DFlash2 has dense weights and its own scheduler (both graph builders refuse a `moe_slot` node);
+  under mtp the NextN block's experts load resident (`Model::set_expert_nextn_resident`,
+  `discover_expert_tensors(meta, nextn_resident)`), the head's MoE build gets `expert_banks = nullptr` and its
+  graph refuses a `moe_slot` node. Memory: the pre-load check adds an estimate (`drafter_bytes`: the drafter
+  file's tensors + K/V + the target's feature rings, `estimate_dflash2_bytes`; the head's two caches and
+  residual ring; the head's experts are weights), and the after-reservation check adds the drafter's
+  weights, K/V, compute buffers and rings and the head's bytes and `IMtpHead::mtp_compute_bytes`
+  (`ExpertStreamingTotals::extra_bytes`). The server logs which schedulers are left unattached and why, and
+  refuses to serve when the head's experts are not in a buffer. The start-up of draft costs is unchanged
+  (`HybridDraft` constants measured resident); the stats line now carries `drafter_calls` and
+  `drafter_ms_per_call` and the cache report the signalled / plain / spun stops. Measurements: the plan.
 - **Limits (decision D2).** Whole process within **65% of RAM**, no flag to raise
   it; checked before the weights load (weights + KV estimate + `N`, also against
   available memory less 6 GB) and again after the scheduler is reserved
@@ -563,9 +630,11 @@ server, off by default, stage 3, 2026-12-20).** Design and decisions:
   it is over. It also asks the store whether every scheduler that can run a MoE
   graph is attached (`ExpertStore::is_attached`): the main one (attached by
   `Model`) and `DecodeGraphCache`'s (attached in its constructor, detached in its
-  destructor); every other scheduler the server could build (MTP's, DFlash2's, the
-  vision encoders') belongs to a mode that is refused with the flag, so none is
-  forgotten. Checkpoints are host RAM, not counted in the start check (their worst
+  destructor). Two schedulers are **deliberately not attached** (5b) because none of their
+  graphs reads a streamed tensor, and the server says so in its log: the DFlash2 drafter's
+  (dense weights; its graph builders refuse a `moe_slot` node) and the MTP head's (its experts
+  are resident and its MoE build gets `expert_banks = nullptr`; the head's graph builder
+  refuses a `moe_slot` node). The vision encoders' belong to `--mmproj`, which is refused. Checkpoints are host RAM, not counted in the start check (their worst
   case is printed with `--chat-prefix-cache`).
   *Slots:* one cache for all slots, a batched step loads the union; nothing per
   slot. A step of `slots × top_k <= S` ids stays on the cache path, more goes the

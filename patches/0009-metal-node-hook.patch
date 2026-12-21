@@ -1,0 +1,559 @@
+From: qwen-inference downstream
+Subject: [PATCH] metal: a per-backend node hook that does not drain the GPU
+
+A generic way for the host to run code on a node's result in the middle of a graph.
+ggml_backend_metal_set_node_hook (reached through the Metal reg's proc address) registers
+match(node), run(node) and spin(): the graph is cut right after each matched node, the GPU
+signals a shared event there, a service thread of the backend calls run() and replies, and
+the GPU waits for the reply just before the first node that reads the matched one. The
+scheduler's eval callback drains the GPU at every stop (about 200 us); this costs about
+100-160 us and keeps the queue full.
+
+Properties (docs/architecture.md, "ggml patches"):
+ - hook off, or a graph without a match: the existing graph_compute path, unchanged;
+ - run() is called for every matched node whatever n_cb, the abort callback or a capture say;
+ - fusion groups are cut at a stop and at a wait, never fused across them;
+ - ggml_metal_synchronize joins the service queue: run() of earlier graphs has returned;
+ - a failed command buffer releases every wait without calling run(); synchronize reports it
+   as before;
+ - event values are never reused; per-graph state is on the heap, owned by the service job.
+
+---
+diff --git a/ggml/include/ggml-metal.h b/ggml/include/ggml-metal.h
+index 433838f..f05cf03 100644
+--- a/ggml/include/ggml-metal.h
++++ b/ggml/include/ggml-metal.h
+@@ -46,6 +46,37 @@ GGML_BACKEND_API bool ggml_backend_is_metal(ggml_backend_t backend);
+ 
+ GGML_BACKEND_API void ggml_backend_metal_set_abort_callback(ggml_backend_t backend, ggml_abort_callback abort_callback, void * user_data);
+ 
++// qinf downstream patch (0009) - node hook.
++//
++// A generic way for the host to run code on a node's result in the middle of a graph, without draining the
++// GPU: the commands are cut right after each node the hook matches, the GPU signals a shared event there,
++// a service thread of the backend waits for the signal and calls run(), and the GPU waits for run() to
++// return just before the first node that reads the result.
++//
++//   match(node, ud)  main thread, while the graph is encoded, once per node. True = this node is hooked.
++//   run(node, ud)    service thread, once per hooked node, when its result is readable. It may overwrite
++//                    the node's data. It must not throw. The node (and its graph) stays valid until
++//                    ggml_backend_synchronize returns.
++//   spin(ud)         service thread, before it waits for the next hooked node's result: true = busy-wait
++//                    (a faster stop when run() has little to do, but the GPU then resumes late after a
++//                    slow run()), false = sleep. A choice of timing only.
++//
++// run() is called for every hooked node of every graph, whatever n_cb, the abort callback or a capture say
++// (they are not honoured for a graph that has a hooked node). The one exception is a failed command buffer:
++// then run() is not called, the waits are released and ggml_backend_synchronize reports the failure.
++// ggml_backend_synchronize returns only after every run() of earlier graphs has returned.
++//
++// Reached through ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_set_node_hook"), so a ggml
++// without this patch can be told apart at run time. NULL hook = off: the graph is encoded as before.
++struct ggml_backend_metal_node_hook {
++    bool (*match)(const struct ggml_tensor * node, void * user_data);
++    void (*run)  (struct ggml_tensor * node, void * user_data);
++    bool (*spin) (void * user_data);
++    void * user_data;
++};
++
++typedef void (*ggml_backend_metal_set_node_hook_t)(ggml_backend_t backend, const struct ggml_backend_metal_node_hook * hook);
++
+ // helper to check if the device supports a specific family
+ // ideally, the user code should be doing these checks
+ // ref: https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.h b/ggml/src/ggml-metal/ggml-metal-context.h
+index b538b1a..9a1a9cf 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.h
++++ b/ggml/src/ggml-metal/ggml-metal-context.h
+@@ -34,6 +34,10 @@ ggml_metal_event_t ggml_metal_get_ev_cpy(ggml_metal_t ctx);
+ void ggml_metal_set_n_cb            (ggml_metal_t ctx, int n_cb);
+ void ggml_metal_set_abort_callback  (ggml_metal_t ctx, ggml_abort_callback abort_callback, void * user_data);
+ 
++// qinf downstream patch (0009): the node hook of ggml-metal.h. NULL = off. Waits for earlier graphs first.
++struct ggml_backend_metal_node_hook;
++void ggml_metal_set_node_hook       (ggml_metal_t ctx, const struct ggml_backend_metal_node_hook * hook);
++
+ bool ggml_metal_supports_family     (ggml_metal_t ctx, int family);
+ void ggml_metal_capture_next_compute(ggml_metal_t ctx);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index 0bb39bd..64b084a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -1,5 +1,6 @@
+ #import "ggml-metal-context.h"
+ 
++#import "ggml-metal.h"
+ #import "ggml-impl.h"
+ #import "ggml-backend-impl.h"
+ 
+@@ -12,6 +13,10 @@
+ 
+ #import <Metal/Metal.h>
+ 
++#import <limits.h>
++#import <stdatomic.h>
++#import <time.h>
++
+ #undef MIN
+ #undef MAX
+ #define MIN(a, b) ((a) < (b) ? (a) : (b))
+@@ -84,8 +89,383 @@ struct ggml_metal {
+     // error state - set when a command buffer fails during synchronize
+     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
+     bool has_error;
++
++    // qinf downstream patch (0009) - node hook, see ggml-metal.h. match == NULL: off
++    struct ggml_backend_metal_node_hook hook;
++    id<MTLSharedEvent> hook_ev;     // one event for the life of the context, created with the first hooked graph
++    uint64_t           hook_ev_val; // the last event value handed out: values are never reused
++    dispatch_queue_t   hook_queue;  // the service queue: serial, created with the first hooked graph
++    bool               hook_open;   // service work was queued since the last join (main thread only)
+ };
+ 
++// ── qinf downstream patch (0009): node hook ──────────────────────────────────────────────────────────────────────
++//
++// How a hooked graph runs (see ggml-metal.h for what the host sees):
++//
++//   - The graph is encoded into command buffers that are cut right AFTER each hooked node ("stop k"); that command
++//     buffer ends with a signal of the context's shared event, value v0 + 2k + 1.
++//   - The service thread (a serial queue, one per context) waits for that value, calls hook.run(node) and then sets
++//     the event to v0 + 2k + 2 ("reply k").
++//   - The command buffer that starts with the first node that READS the hooked node begins with a wait for reply k.
++//     If another hooked node comes first, the wait goes before that one (cut at it): the event is one timeline, the GPU
++//     must not signal stop k + 1 before it has seen reply k, or the CPU's reply k would be a step backwards.
++//   - With no reader in this graph, the last stop gets its wait in a command buffer of its own at the end of the graph.
++//     Everything the GPU does after the graph (a later graph, a get/set of a tensor) is then ordered after run().
++//   - ggml_metal_synchronize joins the service queue after the GPU is done: run() has returned and its writes are
++//     visible to the caller.
++//
++// A failed command buffer never signals. The service thread polls the status of the buffers while it waits and, when one
++// failed, releases every remaining wait WITHOUT calling run(); synchronize then reports the failure as it always does.
++// A slow run() is not a failure: the service thread does not time it, the GPU just waits.
++
++struct ggml_metal_hook_job {
++    struct ggml_backend_metal_node_hook hook; // snapshot: the hook may be changed while the job is queued
++    id<MTLSharedEvent> ev;                    // retained
++    uint64_t v0;                              // stop k: the GPU signals v0 + 2k + 1, the CPU replies v0 + 2k + 2
++    int n_stops;
++    struct ggml_tensor ** nodes;              // [n_stops]
++    _Atomic int * cb_of_stop;                 // [n_stops] index in cbs of the buffer that signals stop k, INT_MAX until encoded
++    int cb_cap;
++    id<MTLCommandBuffer> * cbs;               // [cb_cap] retained; entries below n_cbs are valid
++    _Atomic int n_cbs;                        // committed buffers (release by the encoding thread)
++    _Atomic int refs;                         // the encoding thread and the service thread: the last one out frees the job
++};
++
++static void ggml_metal_hook_job_release(struct ggml_metal_hook_job * job) {
++    if (atomic_fetch_sub(&job->refs, 1) != 1) {
++        return;
++    }
++
++    for (int i = 0; i < atomic_load(&job->n_cbs); ++i) {
++        [job->cbs[i] release];
++    }
++    [job->ev release];
++    free(job->nodes);
++    free((void *) job->cb_of_stop);
++    free(job->cbs);
++    free(job);
++}
++
++// join the service queue: every run() of the graphs submitted so far has returned
++static void ggml_metal_hook_join(ggml_metal_t ctx) {
++    if (ctx->hook_open) {
++        dispatch_sync(ctx->hook_queue, ^{});
++        ctx->hook_open = false;
++    }
++}
++
++static uint64_t ggml_metal_hook_now_ns(void) {
++    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++}
++
++// Has a command buffer of the job failed, so that stop k's signal will never come?
++static bool ggml_metal_hook_dead(struct ggml_metal_hook_job * job, int k, uint64_t want) {
++    const int n = atomic_load_explicit(&job->n_cbs, memory_order_acquire);
++    for (int i = 0; i < n; ++i) {
++        if ([job->cbs[i] status] == MTLCommandBufferStatusError) {
++            return true;
++        }
++    }
++    // the buffer that carries the signal ran to its end and the event did not move
++    const int c = atomic_load_explicit(&job->cb_of_stop[k], memory_order_acquire);
++    if (c < n && [job->cbs[c] status] == MTLCommandBufferStatusCompleted && job->ev.signaledValue < want) {
++        return true;
++    }
++    return false;
++}
++
++// Wait until the event reaches `want`. true = reached, false = the job is dead.
++static bool ggml_metal_hook_wait(struct ggml_metal_hook_job * job, int k, uint64_t want, bool spin) {
++    id<MTLSharedEvent> ev = job->ev;
++
++    // spinning is a choice for a short wait: after 50 ms the GPU is not about to signal, sleep
++    const uint64_t t_spin_end = ggml_metal_hook_now_ns() + 50ull*1000*1000;
++
++    for (;;) {
++        if (spin && ggml_metal_hook_now_ns() < t_spin_end) {
++            for (int i = 0; i < 4096; ++i) {
++                if (ev.signaledValue >= want) {
++                    return true;
++                }
++#if defined(__aarch64__)
++                __asm__ volatile("yield");
++#endif
++            }
++        } else if ([ev waitUntilSignaledValue:want timeoutMS:10]) {
++            return true;
++        }
++
++        if (ev.signaledValue >= want) {
++            return true;
++        }
++        if (ggml_metal_hook_dead(job, k, want)) {
++            return false;
++        }
++    }
++}
++
++static void ggml_metal_hook_service(struct ggml_metal_hook_job * job) {
++    @autoreleasepool {
++        id<MTLSharedEvent> ev = job->ev;
++
++        for (int k = 0; k < job->n_stops; ++k) {
++            const uint64_t want = job->v0 + 2*(uint64_t) k + 1;
++
++            const bool spin = job->hook.spin ? job->hook.spin(job->hook.user_data) : false;
++
++            if (!ggml_metal_hook_wait(job, k, want, spin)) {
++                GGML_LOG_ERROR("%s: error: a command buffer failed before stop %d of %d was signalled; "
++                               "the hook is not called for the remaining stops\n", __func__, k, job->n_stops);
++
++                // release every wait of this job, the GPU side included: it is behind a failed buffer
++                const uint64_t last = job->v0 + 2*(uint64_t) job->n_stops;
++                if (ev.signaledValue < last) {
++                    ev.signaledValue = last;
++                }
++                break;
++            }
++
++            job->hook.run(job->nodes[k], job->hook.user_data);
++
++            // what run() wrote is visible to the GPU before it sees the reply
++            atomic_thread_fence(memory_order_seq_cst);
++            if (ev.signaledValue < want + 1) {
++                ev.signaledValue = want + 1;
++            }
++        }
++
++    }
++
++    ggml_metal_hook_job_release(job);
++}
++
++// does `n` read the data of `m`? (a view of m, however deep, counts: it is m's memory)
++static bool ggml_metal_hook_reads(const struct ggml_tensor * n, const struct ggml_tensor * m_root) {
++    if (ggml_op_is_empty(n->op)) {
++        return false; // a view does not touch the data; whoever reads the view is found by its own sources
++    }
++
++    for (int i = 0; i < GGML_MAX_SRC; ++i) {
++        const struct ggml_tensor * s = n->src[i];
++        if (!s) {
++            continue;
++        }
++        while (s->view_src) {
++            s = s->view_src;
++        }
++        if (s == m_root) {
++            return true;
++        }
++    }
++
++    return false;
++}
++
++// Encode and submit a graph that has hooked nodes. Returns false when it has none: the caller then runs its usual path.
++static bool ggml_metal_graph_compute_hooked(ggml_metal_t ctx, struct ggml_cgraph * gf, enum ggml_status * status) {
++    const int n = gf->n_nodes;
++
++    // the hooked nodes, ascending
++    int   n_stops = 0;
++    int * m = NULL;
++    for (int i = 0; i < n; ++i) {
++        if (ctx->hook.match(gf->nodes[i], ctx->hook.user_data)) {
++            if (n_stops == 0) {
++                m = malloc(sizeof(int) * (size_t) n);
++            }
++            m[n_stops++] = i;
++        }
++    }
++
++    if (n_stops == 0) {
++        return false;
++    }
++
++    // w[k]: the node whose command buffer starts with the wait for reply k: the first reader of m[k], or the next hooked
++    // node if that comes first, or -1 (the last stop only) when nothing in the graph reads it
++    int * w = malloc(sizeof(int) * (size_t) n_stops);
++    for (int k = 0; k < n_stops; ++k) {
++        const int end = k + 1 < n_stops ? m[k + 1] : n;
++
++        const struct ggml_tensor * root = gf->nodes[m[k]];
++        while (root->view_src) {
++            root = root->view_src;
++        }
++
++        w[k] = k + 1 < n_stops ? m[k + 1] : -1;
++        for (int i = m[k] + 1; i < end; ++i) {
++            if (ggml_metal_hook_reads(gf->nodes[i], root)) {
++                w[k] = i;
++                break;
++            }
++        }
++    }
++
++    ggml_metal_device_rsets_keep_alive(ctx->dev);
++
++    if (!ctx->hook_queue) {
++        ctx->hook_queue = dispatch_queue_create("ggml-metal-hook", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
++        ctx->hook_ev    = [(id<MTLDevice>) ggml_metal_device_get_obj(ctx->dev) newSharedEvent];
++        GGML_ASSERT(ctx->hook_queue && ctx->hook_ev);
++    }
++
++    // the job: stop k signals v0 + 2k + 1 and is answered with v0 + 2k + 2
++    struct ggml_metal_hook_job * job = calloc(1, sizeof(struct ggml_metal_hook_job));
++    job->hook       = ctx->hook;
++    job->ev         = [ctx->hook_ev retain];
++    job->v0         = ctx->hook_ev_val;
++    job->n_stops    = n_stops;
++    job->nodes      = malloc(sizeof(struct ggml_tensor *) * (size_t) n_stops);
++    job->cb_of_stop = malloc(sizeof(_Atomic int) * (size_t) n_stops);
++    // a buffer ends at a stop, starts at a wait, or after 256 nodes; plus the wait at the end of the graph
++    job->cb_cap     = 2*n_stops + n/256 + 4;
++    job->cbs        = malloc(sizeof(id<MTLCommandBuffer>) * (size_t) job->cb_cap);
++    atomic_init(&job->n_cbs, 0);
++    atomic_init(&job->refs, 2);
++    for (int k = 0; k < n_stops; ++k) {
++        job->nodes[k] = gf->nodes[m[k]];
++        atomic_init(&job->cb_of_stop[k], INT_MAX);
++    }
++    ctx->hook_ev_val += 2*(uint64_t) n_stops;
++
++    id<MTLSharedEvent> ev = ctx->hook_ev;
++
++    dispatch_async(ctx->hook_queue, ^{
++        ggml_metal_hook_service(job);
++    });
++    ctx->hook_open = true;
++
++    @autoreleasepool {
++        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
++
++        // the stop whose signal ends the buffer being built (next to signal), and the next wait to encode
++        int ks = 0;
++        int kw = 0;
++
++        const int n_nodes_chunk = 256;
++
++        for (int i0 = 0; i0 < n; ) {
++            id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
++            [cmd_buf retain];
++            [cmd_buf enqueue];
++
++            // the replies are in order on one timeline: waiting for the latest of those due here is enough
++            uint64_t wait_val = 0;
++            while (kw < n_stops && w[kw] == i0) {
++                wait_val = job->v0 + 2*(uint64_t) kw + 2;
++                ++kw;
++            }
++            if (wait_val) {
++                [cmd_buf encodeWaitForEvent:ev value:wait_val];
++            }
++
++            // the end of this buffer. a fusion group never reaches over a stop or a wait: it is cut there
++            int i1 = i0;
++            int signal_k = -1;
++            while (i1 < n && i1 - i0 < n_nodes_chunk) {
++                int end = i1 + ggml_metal_fusion_max(gf, i1);
++
++                if (ks < n_stops && m[ks] + 1 > i1 && m[ks] + 1 < end) {
++                    end = m[ks] + 1;
++                }
++                if (kw < n_stops && w[kw] > i1 && w[kw] < end) {
++                    end = w[kw];
++                }
++                i1 = MIN(end, n);
++
++                if (ks < n_stops && i1 == m[ks] + 1) {
++                    signal_k = ks++;
++                    break;
++                }
++                if (kw < n_stops && i1 == w[kw]) {
++                    break;
++                }
++            }
++
++            ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
++                    ctx->use_concurrency, false, ctx->debug_graph);
++
++            for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
++                const int res = ggml_metal_op_encode(ctx_op, idx);
++                if (res == 0) {
++                    break;
++                }
++
++                idx += res - 1;
++            }
++
++            ggml_metal_op_free(ctx_op);
++
++            if (signal_k >= 0) {
++                [cmd_buf encodeSignalEvent:ev value:job->v0 + 2*(uint64_t) signal_k + 1];
++            }
++
++            [cmd_buf commit];
++
++            // checked and released by ggml_metal_synchronize
++            [ctx->cmd_bufs_ext addObject:cmd_buf];
++            ctx->cmd_buf_last = cmd_buf;
++
++            // the service thread polls this buffer's status while it waits
++            const int c = atomic_load_explicit(&job->n_cbs, memory_order_relaxed);
++            GGML_ASSERT(c < job->cb_cap);
++            job->cbs[c] = [cmd_buf retain];
++            if (signal_k >= 0) {
++                atomic_store_explicit(&job->cb_of_stop[signal_k], c, memory_order_release);
++            }
++            atomic_store_explicit(&job->n_cbs, c + 1, memory_order_release);
++
++            i0 = i1;
++        }
++
++        GGML_ASSERT(ks == n_stops);
++
++        // nothing in the graph reads the last hooked node: the GPU still waits for the reply before it goes on, so a later
++        // graph or a get_tensor of this one cannot run ahead of run()
++        if (kw < n_stops) {
++            GGML_ASSERT(kw == n_stops - 1 && w[kw] == -1);
++
++            id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
++            [cmd_buf retain];
++            [cmd_buf enqueue];
++            [cmd_buf encodeWaitForEvent:ev value:job->v0 + 2*(uint64_t) kw + 2];
++            [cmd_buf commit];
++
++            [ctx->cmd_bufs_ext addObject:cmd_buf];
++            ctx->cmd_buf_last = cmd_buf;
++
++            const int c = atomic_load_explicit(&job->n_cbs, memory_order_relaxed);
++            GGML_ASSERT(c < job->cb_cap);
++            job->cbs[c] = [cmd_buf retain];
++            atomic_store_explicit(&job->n_cbs, c + 1, memory_order_release);
++        }
++    }
++
++    ggml_metal_hook_job_release(job);
++
++    free(m);
++    free(w);
++
++    *status = GGML_STATUS_SUCCESS;
++    return true;
++}
++
++void ggml_metal_set_node_hook(ggml_metal_t ctx, const struct ggml_backend_metal_node_hook * hook) {
++    // the hook of a graph in flight is its own snapshot, but the caller expects run() to be over when this returns
++    ggml_metal_synchronize(ctx);
++
++    if (!hook || !hook->match) {
++        memset(&ctx->hook, 0, sizeof(ctx->hook));
++        return;
++    }
++
++    if (!hook->run) {
++        GGML_ABORT("%s: parameter 'hook->run' expected a function, actual NULL\n", __func__);
++    }
++
++    ctx->hook = *hook;
++}
++
+ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
+     GGML_LOG_INFO("%s: allocating\n", __func__);
+ 
+@@ -249,6 +629,17 @@ void ggml_metal_free(ggml_metal_t ctx) {
+ 
+     ggml_metal_order_cache_free(ctx->order_cache);
+ 
++    // qinf downstream patch (0009)
++    if (ctx->hook_queue) {
++        ggml_metal_hook_join(ctx);
++        dispatch_release(ctx->hook_queue);
++        ctx->hook_queue = NULL;
++    }
++    if (ctx->hook_ev) {
++        [ctx->hook_ev release];
++        ctx->hook_ev = nil;
++    }
++
+     free(ctx);
+ }
+ 
+@@ -263,6 +654,10 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
+         ctx->cmd_buf_last = nil;
+     }
+ 
++    // qinf downstream patch (0009): the service thread of earlier graphs has finished too, so everything
++    // a hook wrote happens before whatever the caller does next
++    ggml_metal_hook_join(ctx);
++
+     // check status of all command buffers
+     {
+         const int n_cb = ctx->n_cb;
+@@ -486,6 +881,15 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+         return GGML_STATUS_SUCCESS;
+     }
+ 
++    // qinf downstream patch (0009): a graph with a hooked node takes its own path, whatever n_cb, the abort callback and
++    // a capture say; a graph without one, or no hook at all, takes the path below as before
++    if (ctx->hook.match) {
++        enum ggml_status status;
++        if (ggml_metal_graph_compute_hooked(ctx, gf, &status)) {
++            return status;
++        }
++    }
++
+     // number of nodes encoded by the main thread (empirically determined)
+     const int n_main = MAX(64, 0.1*gf->n_nodes);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
+index bcd70c7..c83355a 100644
+--- a/ggml/src/ggml-metal/ggml-metal.cpp
++++ b/ggml/src/ggml-metal/ggml-metal.cpp
+@@ -737,6 +737,15 @@ void ggml_backend_metal_capture_next_compute(ggml_backend_t backend) {
+     ggml_metal_capture_next_compute(ctx);
+ }
+ 
++// qinf downstream patch (0009): reached through the proc address, see ggml-metal.h
++static void ggml_backend_metal_set_node_hook(ggml_backend_t backend, const struct ggml_backend_metal_node_hook * hook) {
++    GGML_ASSERT(ggml_backend_is_metal(backend));
++
++    ggml_metal_t ctx = (ggml_metal_t)backend->context;
++
++    ggml_metal_set_node_hook(ctx, hook);
++}
++
+ // backend device
+ 
+ static const char * ggml_backend_metal_device_get_name(ggml_backend_dev_t dev) {
+@@ -1021,6 +1030,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const
+     if (strcmp(name, "ggml_backend_get_features") == 0) {
+         return (void *)ggml_backend_metal_get_features;
+     }
++    if (strcmp(name, "ggml_backend_metal_set_node_hook") == 0) {
++        return (void *)ggml_backend_metal_set_node_hook;
++    }
+     if (strcmp(name, "ggml_backend_metal_tuning_set_fa_vec_override") == 0) {
+         return (void *)ggml_backend_metal_tuning_set_fa_vec_override;
+     }

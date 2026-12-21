@@ -45,6 +45,9 @@ public:
     virtual bool mtp_head_enabled() const = 0;
     // Device bytes the enabled head holds (caches, ring), for the startup log.
     virtual size_t mtp_head_bytes() const = 0;
+    // Device bytes of the head's own scheduler's compute buffers (0 before enable). Counted by the
+    // expert-cache memory check, which sees the head's scheduler only through this.
+    virtual size_t mtp_compute_bytes() const { return 0; }
 
     // Rows of `slot` the head holds true inputs for. Lowered by every rewind,
     // clear and restore.

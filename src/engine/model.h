@@ -256,6 +256,10 @@ public:
     // anything loads. expert_banks() is null when streaming is off.
     void set_expert_cache_bytes(size_t bytes) { expert_cache_bytes_ = bytes; }
     size_t expert_cache_bytes() const { return expert_cache_bytes_; }
+    // --speculative mtp on qwen4exp with an expert cache: the NextN block's experts load as ordinary
+    // resident weights (the head's graph reads them directly, never the banks). Decide before
+    // discover_experts() / load_tensors(); off = they are stubs, never loaded.
+    void set_expert_nextn_resident(bool on) { expert_nextn_resident_ = on; }
     qinf::engine::ExpertDiscovery discover_experts() const;
     qinf::engine::ExpertStore* expert_store() const { return expert_store_.get(); }
     const qinf::layers::IExpertBanks* expert_banks() const;
@@ -321,6 +325,7 @@ private:
     // Expert streaming: shape-only stubs for the expert tensors (own no_alloc
     // context, never given a buffer) and the store that serves them.
     size_t                                   expert_cache_bytes_ = 0;
+    bool                                     expert_nextn_resident_ = false;
     ggml_context*                            expert_stub_context_ = nullptr;
     std::unique_ptr<qinf::engine::ExpertStore> expert_store_;
 
