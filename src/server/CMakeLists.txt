@@ -78,6 +78,42 @@ set_target_properties(qinf-server PROPERTIES
     CXX_STANDARD_REQUIRED ON
 )
 
+# The generation endpoints, apart from main() and the model adapter so that
+# http-server-test serves the real ones over a fake model (routes.h).
+add_library(qinf-routes STATIC
+    routes.cpp
+)
+
+target_link_libraries(qinf-routes PUBLIC
+    qinf-server
+    inference_server
+    httplib::httplib
+    sampling
+)
+
+set_target_properties(qinf-routes PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+)
+
+# The command line: one flag table (server_options.h). Model-free.
+add_library(qinf-server-options STATIC
+    server_options.cpp
+)
+
+target_link_libraries(qinf-server-options PUBLIC
+    inference_server
+    qinf-state
+    ggml
+)
+
+set_target_properties(qinf-server-options PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+)
+
 # =============================================================================
 # HTTP Server Executable
 # =============================================================================
@@ -89,6 +125,8 @@ add_executable(qwenium-server
 
 target_link_libraries(qwenium-server PRIVATE
     qinf-server
+    qinf-routes
+    qinf-server-options
     qinf-snapshot
     qinf-orchestration
     qinf-image

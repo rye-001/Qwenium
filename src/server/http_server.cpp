@@ -13,6 +13,8 @@
 // nothing — `qwenium-server` says whose server it is (src/server/CMakeLists.txt).
 
 #include "inference_server.h"
+#include "routes.h"
+#include "server_options.h"
 #include "prefill_plan.h"
 
 // You'll need these headers - they're header-only libraries
@@ -36,15 +38,11 @@
 // Vision (image input on /v1/chat/completions). The whole image pipeline lives
 // in ServerVision (server_vision.{h,cpp}) and is inert unless the server is
 // started with --mmproj: a text-only server never constructs one, and a
-// text-only request never touches it. http_server.cpp keeps only the data-URI
-// decode + capability gate it needs to route an image request.
+// text-only request never touches it. The data-URI decode and the capability
+// gate that route an image request are in routes.cpp.
 #include "image_data_uri.h"
 #include "server_vision.h"
 #include "embedding_service.h"
-#include "tool_request.h"
-#include "tool_stream.h"
-#include "reply_end.h"
-#include "stream_heartbeat.h"
 #include "loader/tool_format.h"
 // Text prefix cache (server §1 decision A follow-on): the shipped, transparent,
 // content-keyed L2 PrefixLibrary wired into the TEXT prefill path — a recurring
@@ -52,7 +50,6 @@
 #include "session/prefix_library.h"
 #include "session/slot_snapshot.h"
 #include "session/conv_store.h"
-#include "health.h"
 #include "engine/expert_streaming.h"      // --expert-cache-gb
 #include "listen_address.h"
 
@@ -195,8 +192,8 @@ std::string normalize_output(const std::string& output) {
 // =============================================================================
 // Integration layer: Wire up InferenceServer to your Qwen implementation
 // =============================================================================
-class QweniumServerIntegration {
-    static constexpr int MAX_SLOTS = 10;
+class QweniumServerIntegration final : public qinf::server::IRouteModel {
+    static constexpr int MAX_SLOTS = qinf::server::kMaxServerSlots;
 
 public:
     QweniumServerIntegration(const std::string& model_path, int max_ctx_per_slot = 2048,
@@ -535,7 +532,7 @@ public:
                   << std::endl;
         return true;
     }
-    bool fast_compaction() const { return turn_start_id_ >= 0; }
+    bool fast_compaction() const override { return turn_start_id_ >= 0; }
 
     // Only owns a raw resource when --speculative mtp built a dedicated
     // scheduler for the NextN head (mirrors cli/complete.cpp's own
@@ -1094,7 +1091,7 @@ public:
     }
     
     int max_ctx_per_slot() const { return max_ctx_per_slot_; }
-    const qinf::SamplingDefaults& sampling_defaults() const { return sampling_defaults_; }
+    const qinf::SamplingDefaults& sampling_defaults() const override { return sampling_defaults_; }
     int max_slots() const { return max_slots_; }
     // What one recurrent checkpoint costs in host RAM (all recurrent states of
     // one slot); 0 for a KV-only recipe, which saves positions but no state.
@@ -1105,33 +1102,33 @@ public:
         return cp_bytes;
     }
     bool kv_only_recipe() const { return forward_pass_->recurrent_states().empty(); }
-    const ChatTemplate* chat_template() const { return chat_template_; }
+    const ChatTemplate* chat_template() const override { return chat_template_; }
 
     // Tool calling: null when the model's chat template was never measured.
-    const qinf::tools::ToolFormat* tool_format() const { return tool_format_; }
+    const qinf::tools::ToolFormat* tool_format() const override { return tool_format_; }
     // The id of the special token spelled `text`, or -1 when it is not one.
-    int32_t special_token_id(const std::string& text) const {
+    int32_t special_token_id(const std::string& text) const override {
         const int32_t id = tokenizer_->get_special_token_id(text);
         const auto& vocab = model_.get_metadata().id_to_token;
         return (id >= 0 && static_cast<size_t>(id) < vocab.size() && vocab[id] == text) ? id : -1;
     }
-    const std::string& tool_template_sha16() const { return tool_template_sha16_; }
+    const std::string& tool_template_sha16() const override { return tool_template_sha16_; }
 
     // ── Vision (image input) capability surface, read by the chat route ──────
     // All delegate to ServerVision; the accessors below image_marker_prefix /
     // image_wants_thinking are only called after vision_enabled() gates true.
-    bool vision_enabled() const { return vision_ != nullptr; }
+    bool vision_enabled() const override { return vision_ != nullptr; }
     // The projector's image-marker string the route prepends to the user turn
     // (e.g. "\n\n<start_of_image>\n\n" / "<|image>").
-    const std::string& image_marker_prefix() const { return vision_->image_marker_prefix(); }
+    const std::string& image_marker_prefix() const override { return vision_->image_marker_prefix(); }
     // True when the image path must use the thinking branch (Gemma 4): a leading
     // system <|think|> turn + a generation prompt ending at "model\n". Gemma 3
     // keeps its no-think image path. See docs/server-image-multirequest-bug.md §5.
-    bool image_wants_thinking() const { return vision_->image_wants_thinking(); }
-    size_t max_image_bytes() const { return qinf::kDefaultMaxImageBytes; }
+    bool image_wants_thinking() const override { return vision_->image_wants_thinking(); }
+    size_t max_image_bytes() const override { return qinf::kDefaultMaxImageBytes; }
     // Human-readable identity for the fail-loud capability-gate error: the
     // loaded model's architecture + name.
-    std::string model_label() const {
+    std::string model_label() const override {
         const auto& m = model_.get_metadata();
         return "arch='" + m.architecture + "', name='" + m.model_name + "'";
     }
@@ -1145,7 +1142,7 @@ public:
     // A full (system, user) turn rendered together into one prompt — the
     // stateless replacement for the deleted system-prompt prefix cache. The
     // ChatTemplate maps the system role per family (e.g. Gemma → user turn).
-    std::string render_system_user_turn(const std::string& system, const std::string& user) const {
+    std::string render_system_user_turn(const std::string& system, const std::string& user) const override {
         return chat_template_->render({ChatMessage{"system", system}, ChatMessage{"user", user}},
                                       /*add_assistant_prompt=*/true);
     }
@@ -1153,7 +1150,7 @@ public:
     // ── Text prefix cache capability surface, read by both routes ────────────
     // True when --prefix-cache is wired. The route only populates a request's
     // cacheable_prefix_text when this holds (no cost otherwise).
-    bool text_prefix_cache_enabled() const { return text_prefix_lib_ != nullptr; }
+    bool text_prefix_cache_enabled() const override { return text_prefix_lib_ != nullptr; }
     // Render JUST the leading system-turn block (no user turn, NO assistant
     // prompt) — the cacheable prefix. It is a token-prefix of the matching
     // render_system_user_turn / render_chat output because every family delimits
@@ -1161,7 +1158,7 @@ public:
     // match the full render's so the prefix stays byte-aligned (Gemma 4 injects
     // <|think|> into the system turn when thinking is on).
     std::string render_system_prefix(const std::string& system,
-                                     std::optional<bool> enable_thinking = std::nullopt) const {
+                                     std::optional<bool> enable_thinking = std::nullopt) const override {
         return chat_template_->render({ChatMessage{"system", system}},
                                       /*add_assistant_prompt=*/false, enable_thinking);
     }
@@ -2079,1072 +2076,6 @@ private:
     ggml_backend_sched_t mtp_sched_ = nullptr;
 };
 
-// =============================================================================
-// Chat-completions helpers
-// =============================================================================
-
-// Extract a chat message's text. OpenAI allows `content` to be a string OR an
-// array of content parts ({type:"text", text:"..."}); join the text parts.
-static std::string chat_content_to_text(const json& content) {
-    if (content.is_string()) return content.get<std::string>();
-    if (content.is_array()) {
-        std::string out;
-        for (const auto& part : content) {
-            if (part.is_string()) out += part.get<std::string>();
-            else if (part.is_object() && part.value("type", "") == "text")
-                out += part.value("text", "");
-        }
-        return out;
-    }
-    return "";  // null / absent (e.g. an assistant tool-call message)
-}
-
-// Render an OpenAI messages[] array into the model's chat template (F6) via the
-// architecture's registered ChatTemplate — handles Qwen <|im_start|>, Gemma
-// <start_of_turn>, and Gemma-4's distinct markers, including per-family role
-// mapping (assistant→model, system handling).
-static std::string render_chat(const json& messages, const ChatTemplate* tmpl,
-                               std::optional<bool> enable_thinking) {
-    std::vector<ChatMessage> history;
-    history.reserve(messages.size());
-    for (const auto& msg : messages) {
-        history.push_back(ChatMessage{
-            msg.value("role", "user"),
-            chat_content_to_text(msg.contains("content") ? msg["content"] : json())});
-        // Read only by a template that re-renders past reasoning (Qwen4).
-        if (msg.contains("reasoning_content") && msg["reasoning_content"].is_string())
-            history.back().reasoning = msg["reasoning_content"].get<std::string>();
-    }
-    return tmpl->render(history, /*add_assistant_prompt=*/true, enable_thinking);
-}
-
-// A reply that starts INSIDE the reasoning block (the chat template's
-// generation prompt opened it — ChatTemplate::opens_reasoning, Qwen4): the
-// text up to the first "</think>" is reasoning_content, the rest the content.
-// Fed piece by piece for a stream; a "</think>" split across pieces is held
-// back until it resolves. With no closer (the reply hit max_tokens inside its
-// reasoning) everything is reasoning.
-struct ReasoningSplit {
-    bool inside = false;
-    std::string held;
-    // Appends this piece's reasoning and content parts to the two outputs.
-    void feed(const std::string& piece, std::string& reasoning, std::string& content) {
-        if (!inside) { content += piece; return; }
-        held += piece;
-        static const std::string closer = "</think>";
-        const size_t at = held.find(closer);
-        if (at != std::string::npos) {
-            reasoning += held.substr(0, at);
-            content += held.substr(at + closer.size());
-            held.clear();
-            inside = false;
-            return;
-        }
-        size_t keep = 0;   // the longest tail that is a prefix of the closer
-        for (size_t k = std::min(held.size(), closer.size() - 1); k > 0; --k)
-            if (held.compare(held.size() - k, k, closer, 0, k) == 0) { keep = k; break; }
-        reasoning += held.substr(0, held.size() - keep);
-        held.erase(0, held.size() - keep);
-    }
-    void finish(std::string& reasoning) { reasoning += held; held.clear(); }
-};
-
-// The non-streamed plain chat message: Gemma 4 channel framing stripped; a
-// reply that started inside its reasoning split into reasoning_content and
-// content, each trimmed (the template trims both when it re-renders them).
-static json plain_message(const std::string& output, bool reasoning_opened) {
-    const std::string text = ChannelFilter::strip(output);
-    if (!reasoning_opened) return {{"role", "assistant"}, {"content", text}};
-    const auto trim = [](const std::string& t) {
-        const size_t b = t.find_first_not_of(" \t\n\r");
-        return b == std::string::npos ? std::string() : t.substr(b, t.find_last_not_of(" \t\n\r") - b + 1);
-    };
-    ReasoningSplit split{true, {}};
-    std::string reasoning, content;
-    split.feed(text, reasoning, content);
-    split.finish(reasoning);
-    json m = {{"role", "assistant"}, {"content", trim(content)}};
-    if (!trim(reasoning).empty()) m["reasoning_content"] = trim(reasoning);
-    return m;
-}
-
-// Image-aware variant of render_chat. For every message carrying an image_url
-// content part, the projector's image marker (`image_marker_prefix`, e.g.
-// "\n\n<start_of_image>\n\n") is prepended to that turn's text and the decoded
-// image bytes are appended to `out_images` in order — the marker is what the
-// integration's expand_image_markers later turns into the soft-token span.
-// Throws (named param) via extract_images_from_content on a malformed image part.
-static std::string render_chat_with_images(
-    const json& messages, const ChatTemplate* tmpl,
-    std::optional<bool> enable_thinking, const std::string& image_marker_prefix,
-    size_t max_image_bytes, std::vector<std::vector<uint8_t>>& out_images,
-    bool wants_thinking) {
-    std::vector<ChatMessage> history;
-    history.reserve(messages.size() + 1);
-    // Gemma 4 image input requires the thinking branch: force it on and ensure a
-    // leading system turn exists (the template injects <|think|> into it). Gemma 3
-    // image input is unaffected (its template ignores enable_thinking and emits no
-    // <|think|>). See docs/server-image-multirequest-bug.md §5.
-    bool has_system = !messages.empty() &&
-                      messages.front().value("role", "user") == "system";
-    if (wants_thinking) {
-        enable_thinking = true;
-        if (!has_system) history.push_back(ChatMessage{"system", ""});
-    }
-    for (const auto& msg : messages) {
-        const json content = msg.contains("content") ? msg["content"] : json();
-        std::string text = chat_content_to_text(content);
-        if (qinf::content_has_image(content)) {
-            for (auto& img :
-                 qinf::extract_images_from_content(content, max_image_bytes))
-                out_images.push_back(std::move(img.bytes));
-            text = image_marker_prefix + text;  // marker before the user's text
-        }
-        history.push_back(ChatMessage{msg.value("role", "user"), std::move(text)});
-    }
-    return tmpl->render(history, /*add_assistant_prompt=*/true, enable_thinking);
-}
-
-// Extract an explicit thinking toggle from an OpenAI-style request body.
-// Honors a top-level "enable_thinking" and the vLLM/Qwen
-// "chat_template_kwargs": {"enable_thinking": bool} convention; nullopt means
-// the caller did not specify, so the template's family default applies (and
-// for Qwen, a "/no_think" soft-switch in the messages can still take effect).
-static std::optional<bool> extract_enable_thinking(const json& body) {
-    if (body.contains("enable_thinking") && body["enable_thinking"].is_boolean())
-        return body["enable_thinking"].get<bool>();
-    if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object()) {
-        const auto& kw = body["chat_template_kwargs"];
-        if (kw.contains("enable_thinking") && kw["enable_thinking"].is_boolean())
-            return kw["enable_thinking"].get<bool>();
-    }
-    return std::nullopt;
-}
-
-// --fast-compaction: marks a client's compaction request for the scheduler
-// (fast_compaction.h). A shared one (the normal prompt plus one instruction)
-// also starts its reply after an empty think block, so the reply is parsed as
-// one without reasoning.
-static void mark_compaction(const json& body, std::optional<qinf::server::ToolRequest>& tool_req,
-                            qinf::InferenceRequest& req, bool& reasoning_opened) {
-    namespace fc = qinf::compaction;
-    std::vector<fc::Message> messages;
-    for (const auto& m : body["messages"])
-        messages.push_back({m.value("role", "user"),
-                            chat_content_to_text(m.contains("content") ? m["content"] : json())});
-    static const std::string off = "<|im_start|>assistant\n<think></think>";
-    const bool thinking_off = req.prompt.size() >= off.size() &&
-                              req.prompt.compare(req.prompt.size() - off.size(), off.size(), off) == 0;
-    const bool has_tools = body.contains("tools") && body["tools"].is_array() && !body["tools"].empty();
-    const fc::Kind kind = fc::recognise(messages, has_tools, thinking_off);
-    if (kind == fc::Kind::Shared && fc::close_think(req.prompt)) {
-        req.compaction = kind;
-        reasoning_opened = false;
-        if (tool_req) {   // what the reply parser reads; the prompt is already rendered
-            tool_req->chat.enable_thinking = false;
-            tool_req->chat.reasoning_effort = "off";
-        }
-        std::cout << "[fast-compaction] shared request: the reply starts after an empty think block"
-                  << std::endl;
-    } else if (kind == fc::Kind::Cold) {
-        req.compaction = kind;
-        for (const auto& m : body["messages"]) {
-            if (m.value("role", "user") != "user" || !m.contains("content") || !m["content"].is_array())
-                continue;
-            std::vector<std::string> parts;
-            for (const auto& part : m["content"]) {
-                std::string text = chat_content_to_text(json::array({part}));
-                if (!text.empty()) parts.push_back(std::move(text));
-            }
-            if (parts.size() > 1) req.compaction_user_parts.push_back(std::move(parts));
-        }
-    }
-}
-
-// =============================================================================
-// HTTP Routes
-// =============================================================================
-// A body field that is absent or null counts as left out (nullopt); a present
-// field of the wrong type throws std::invalid_argument naming it.
-static std::optional<float> body_opt_float(const json& body, const char* key) {
-    const auto it = body.find(key);
-    if (it == body.end() || it->is_null()) return std::nullopt;
-    if (!it->is_number())
-        throw std::invalid_argument(std::string("parameter '") + key +
-                                    "': expected a number, actual " + it->dump());
-    return it->get<float>();
-}
-static std::optional<int> body_opt_int(const json& body, const char* key) {
-    const auto it = body.find(key);
-    if (it == body.end() || it->is_null()) return std::nullopt;
-    if (!it->is_number())
-        throw std::invalid_argument(std::string("parameter '") + key +
-                                    "': expected a number, actual " + it->dump());
-    return it->get<int>();
-}
-
-// Fill req's sampling fields from the body: request > GGUF > built-in. On a bad
-// value, answers 400 naming the parameter, the expected range and the actual
-// value, and returns false.
-static bool apply_sampling(const json& body, const qinf::SamplingDefaults& defaults,
-                           qinf::InferenceRequest& req, httplib::Response& res) {
-    try {
-        qinf::SamplingOverrides o;
-        o.temperature        = body_opt_float(body, "temperature");
-        o.top_k              = body_opt_int(body, "top_k");
-        o.top_p              = body_opt_float(body, "top_p");
-        o.min_p              = body_opt_float(body, "min_p");
-        o.repetition_penalty = body_opt_float(body, "repetition_penalty");
-        const qinf::SamplingParams p = qinf::resolve_sampling(o, defaults);
-        req.temperature        = p.temperature;
-        req.top_k              = p.top_k;
-        req.top_p              = p.top_p;
-        req.min_p              = p.min_p;
-        req.repetition_penalty = p.repetition_penalty;
-        return true;
-    } catch (const std::invalid_argument& e) {
-        res.status = 400;
-        res.set_content(json({{"error", e.what()}}).dump(), "application/json");
-        return false;
-    }
-}
-
-void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, QweniumServerIntegration& integration) {
-
-    // Health check
-    http.Get("/health", [&](const httplib::Request&, httplib::Response& res) {
-        json response = {
-            {"active_slots", inference.stats().active_slots.load()},
-            {"queue_depth", inference.queue_depth()},
-            {"requests_received", inference.stats().requests_received.load()},
-            {"requests_completed", inference.stats().requests_completed.load()},
-            {"requests_cancelled", inference.stats().requests_cancelled.load()},
-            {"requests_timed_out", inference.stats().requests_timed_out.load()},
-            {"requests_repetition", inference.stats().requests_repetition.load()},
-            {"requests_failed", inference.stats().requests_failed.load()},
-            {"tokens_generated", inference.stats().tokens_generated.load()},
-            {"tool_calls_unknown", qinf::server::undeclared_call_count()}
-        };
-        if (const auto* store = inference.conv_store()) {
-            const auto st = store->stats();
-            response["conv_store"] = {
-                {"nodes", st.nodes}, {"bytes", st.bytes}, {"written", st.written},
-                {"written_bytes", st.written_bytes}, {"skipped", st.skipped},
-                {"write_errors", st.write_errors}, {"evicted", st.evicted}, {"dropped", st.dropped}, {"expired", st.expired},
-                {"restores", inference.stats().conv_restores.load()},
-                {"restored_tokens", inference.stats().conv_restored_tokens.load()},
-                {"load_errors", inference.stats().conv_load_errors.load()},
-                {"capture_errors", inference.stats().conv_capture_errors.load()},
-                {"skipped_small", inference.stats().conv_skipped_small.load()}};
-        }
-        qinf::server::set_health_reply(res, std::move(response), inference.failure());
-    });
-
-    // OpenAI-compatible completions endpoint
-    http.Post("/v1/completions", [&](const httplib::Request& req, httplib::Response& res) {
-        json body;
-        try {
-            body = json::parse(req.body);
-        } catch (const json::parse_error& e) {
-            res.status = 400;
-            res.set_content(json({{"error", "Invalid JSON"}}).dump(), "application/json");
-            return;
-        }
-
-        // Extract parameters
-        std::string prompt = body.value("prompt", "");
-        if (prompt.empty()) {
-            res.status = 400;
-            res.set_content(json({{"error", "Missing 'prompt' field"}}).dump(), "application/json");
-            return;
-        }
-
-
-        auto inf_req = std::make_shared<qinf::InferenceRequest>();
-        inf_req->prompt = prompt;
-        inf_req->max_tokens = body.value("max_tokens", 256);
-        // Sampling controls: an absent (or null) field falls back to the GGUF's
-        // recommended value, then the built-in (sampling_defaults.h). An
-        // explicit temperature 0 is greedy. top_k/top_p/min_p are honored only
-        // when temperature > 0. `seed` (OpenAI) makes a stochastic run
-        // reproducible; omit for non-deterministic sampling.
-        if (!apply_sampling(body, integration.sampling_defaults(), *inf_req, res)) return;
-        inf_req->seed  = body.value("seed", static_cast<long long>(-1));
-        // Optional GBNF grammar for constrained (structured) output.
-        inf_req->grammar = body.value("grammar", "");
-
-        // Stop sequences: OpenAI allows a single string or an array of strings.
-        if (body.contains("stop")) {
-            const auto& stop = body["stop"];
-            if (stop.is_string()) {
-                inf_req->stop.push_back(stop.get<std::string>());
-            } else if (stop.is_array()) {
-                for (const auto& s : stop) {
-                    if (s.is_string()) inf_req->stop.push_back(s.get<std::string>());
-                }
-            } else {
-                res.status = 400;
-                res.set_content(json({{"error", "'stop' must be a string or array of strings"}}).dump(),
-                                "application/json");
-                return;
-            }
-        }
-
-        // A top-level system_prompt is rendered together with the user prompt
-        // into one fully-templated turn and prefilled whole. Requests without it
-        // are unchanged: the bare user prompt goes through set_tokenize's
-        // single-user-turn wrap.
-        std::string system_prompt = body.value("system_prompt", "");
-        if (!system_prompt.empty()) {
-            std::cout << "Received system prompt: " << system_prompt << std::endl;
-            inf_req->prompt = integration.render_system_user_turn(system_prompt, prompt);
-            inf_req->skip_template = true;  // already fully templated
-            // Mark the system-turn block as the cacheable prefix (no-op unless
-            // --prefix-cache is wired). It is a token-prefix of the full render,
-            // so a recurring system_prompt skips its prefill on a cache HIT.
-            if (integration.text_prefix_cache_enabled())
-                inf_req->cacheable_prefix_text =
-                    integration.render_system_prefix(system_prompt);
-        }
-
-        bool stream = body.value("stream", false);
-
-        // Submit request
-        if (!inference.submit(inf_req)) {
-            res.status = 503;
-            res.set_content(json({{"error", inf_req->error_message.empty()
-                                                ? "Server overloaded, queue full"
-                                                : inf_req->error_message}}).dump(),
-                            "application/json");
-            return;
-        }
-
-        if (stream) {
-            // SSE streaming response
-            res.set_header("Cache-Control", "no-cache");
-            res.set_header("Connection", "keep-alive");
-            res.set_header("X-Accel-Buffering", "no");  // Disable nginx buffering
-
-            res.set_chunked_content_provider(
-                "text/event-stream",
-                [inf_req, &inference](size_t /*offset*/, httplib::DataSink& sink) {
-                    // One stateful channel filter per stream (mirrors the CLI's
-                    // per-turn instance): the <|channel> thought-channel span lives
-                    // across tokens, so it must be fed token-by-token, not stripped
-                    // per token. Inert for non-Gemma-4 models.
-                    ChannelFilter channel_filter;
-                    // Bytes of a character not yet complete: a token can end
-                    // inside one (an emoji spans byte tokens), and a JSON string
-                    // must not — dump() throws, and uncaught on this HTTP thread
-                    // it terminated the server (found 2026-12-06).
-                    std::string utf8_carry;
-                    qinf::server::StreamPulse pulse;
-                    const auto pop = [&](std::chrono::milliseconds wait) {
-                        return inf_req->token_queue->pop_for(wait);
-                    };
-                    const auto alive = [&] { return sink.is_writable(); };
-                    const auto beat = [&] {
-                        const std::string s = qinf::server::completion_heartbeat();
-                        return sink.write(s.c_str(), s.size());
-                    };
-                    while (true) {
-                        const std::optional<int> next =
-                            pulse.next(pop, alive, beat, inf_req->cancelled);
-                        if (!next) return false;   // the client left
-                        const int token_id = *next;
-
-                        if (token_id == qinf::TokenQueue::QUEUE_END) {
-                            // The reply's size, not its text (it carries the client's content).
-                            std::cout << "[server-response] completion_tokens=" << inf_req->completion_tokens
-                                      << " chars=" << inf_req->output_text.size() << std::endl;
-                            // finish_reason (or the named error), then [DONE]
-                            const std::string tail = qinf::server::completion_stream_tail(
-                                qinf::client_finish_reason(inf_req->finish_reason),
-                                inf_req->error_message, inf_req->error_status);
-                            sink.write(tail.c_str(), tail.size());
-                            sink.done();
-                            return false;  // Stop
-                        }
-
-                        utf8_carry += inference.decode_token(token_id);
-                        const size_t whole = utf8_carry.size() - qinf::server::utf8_incomplete_tail(utf8_carry);
-                        if (whole == 0) continue;
-                        std::string token_text = channel_filter.feed(utf8_carry.substr(0, whole));
-                        utf8_carry.erase(0, whole);
-                        if (token_text.empty()) continue;  // suppressed (thought / marker)
-
-                        json chunk = {
-                            {"object", "text_completion"},
-                            {"choices", {{
-                                {"text", token_text},
-                                {"index", 0},
-                                {"finish_reason", nullptr}
-                            }}}
-                        };
-                        
-                        std::string sse = "data: " + chunk.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
-                        if (!sink.write(sse.c_str(), sse.size())) {
-                            // Client disconnected
-                            inf_req->cancelled = true;
-                            return false;
-                        }
-                        pulse.wrote();
-                    }
-                    return true;
-                },
-                [inf_req](bool success) {
-                    if (!success) {
-                        inf_req->cancelled = true;
-                    }
-                }
-            );
-        } else {
-            // Non-streaming: block until the inference thread signals completion.
-            // The server owns the canonical (stop-truncated) output_text, token
-            // counts, and finish_reason; drain the queue only to wait for the end.
-            while (inf_req->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {
-                // tokens are folded into output_text on the inference thread
-            }
-
-            // Fail-loud: a named rejection (e.g. oversized prompt) ends the
-            // request with no slot and a populated error_message.
-            if (!inf_req->error_message.empty()) {
-                res.status = inf_req->error_status ? inf_req->error_status : 413;  // Payload Too Large
-                res.set_content(json({{"error", inf_req->error_message}}).dump(), "application/json");
-                return;
-            }
-            // The reply's size, not its text (it carries the client's content).
-            std::cout << "[server-response] completion_tokens=" << inf_req->completion_tokens
-                      << " chars=" << inf_req->output_text.size() << std::endl;
-
-
-            json response = {
-                {"object", "text_completion"},
-                {"choices", {{
-                    // Strip Gemma 4 channel framing once over the full assembled
-                    // text (stateful state machine; see normalize_output). Inert
-                    // for non-Gemma-4 models.
-                    {"text", ChannelFilter::strip(inf_req->output_text)},
-                    {"index", 0},
-                    {"finish_reason", qinf::client_finish_reason(inf_req->finish_reason)}
-                }}},
-                {"usage", {
-                    {"prompt_tokens", inf_req->prompt_tokens},
-                    {"completion_tokens", inf_req->completion_tokens},
-                    {"total_tokens", inf_req->prompt_tokens + inf_req->completion_tokens}
-                }}
-            };
-            res.set_content(response.dump(), "application/json");
-        }
-    });
-
-    // OpenAI-compatible CHAT completions endpoint. Renders messages[] through
-    // the Qwen <|im_start|> template and reuses the same generation path as
-    // /v1/completions (skip_template=true so it is not re-wrapped). Supports
-    // the OpenAI chat.completion (non-stream) and chat.completion.chunk (SSE)
-    // response shapes so standard chat clients (e.g. Qwen Code) can connect.
-    http.Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
-        json body;
-        try {
-            body = json::parse(req.body);
-        } catch (const json::parse_error& e) {
-            res.status = 400;
-            res.set_content(json({{"error", "Invalid JSON"}}).dump(), "application/json");
-            return;
-        }
-
-        if (!body.contains("messages") || !body["messages"].is_array() ||
-            body["messages"].empty()) {
-            res.status = 400;
-            res.set_content(json({{"error", "Missing or empty 'messages' array"}}).dump(),
-                            "application/json");
-            return;
-        }
-
-        // Legacy function calling (functions / function_call / role "function")
-        // is refused by name on every request (docs/plan-tool-calling.md §3).
-        if (const std::string refusal = qinf::server::refuse_legacy_tool_fields(body); !refusal.empty()) {
-            res.status = 400;
-            res.set_content(json({{"error", refusal}}).dump(), "application/json");
-            return;
-        }
-        // Structured output by response_format is not served: refused, never
-        // ignored (a client would take free text for validated JSON).
-        if (const std::string refusal = qinf::server::refuse_response_format(body); !refusal.empty()) {
-            res.status = 400;
-            res.set_content(json({{"error", refusal}}).dump(), "application/json");
-            return;
-        }
-
-        // A tool request (tools, or tool calls / results in the history) is
-        // rendered in the checkpoint's own trained format and its reply parsed
-        // back into tool_calls (docs/plan-tool-calling.md). Validated in full
-        // before anything is queued; a model without a measured tool format
-        // refuses it by name.
-        std::optional<qinf::server::ToolRequest> tool_req;
-        if (qinf::server::is_tool_request(body)) {
-            if (!integration.tool_format()) {
-                res.status = 400;
-                std::string measured;
-                for (const auto& h : qinf::tools::measured_tool_templates()) measured += (measured.empty() ? "" : ", ") + h;
-                res.set_content(json({{"error",
-                    "'tools': expected a model with a measured tool format (hermes-json, qwen-xml or gemma4; "
-                    "measured chat templates " + measured + "), actual: " + integration.model_label() +
-                    ", chat template " + (integration.tool_template_sha16().empty() ? std::string("absent")
-                                                                                    : integration.tool_template_sha16())}}).dump(),
-                    "application/json");
-                return;
-            }
-            try {
-                tool_req = qinf::server::parse_tool_request(req.body);
-            } catch (const std::exception& e) {
-                res.status = 400;
-                res.set_content(json({{"error", std::string(e.what())}}).dump(), "application/json");
-                return;
-            }
-        }
-
-        // Detect image content parts up front so the capability gate fires
-        // before we attempt to decode anything.
-        bool wants_image = false;
-        for (const auto& msg : body["messages"]) {
-            if (msg.contains("content") &&
-                qinf::content_has_image(msg["content"])) {
-                wants_image = true;
-                break;
-            }
-        }
-
-        auto inf_req = std::make_shared<qinf::InferenceRequest>();
-        bool reasoning_opened = false;   // plain text chat only (ReasoningSplit)
-        if (wants_image) {
-            // Capability gate (fail-loud, CLAUDE.md): a text-only model cannot
-            // consume image input — name the field, the expected capability, and
-            // the actual model rather than silently dropping the image.
-            if (!integration.vision_enabled()) {
-                res.status = 400;
-                res.set_content(json({{"error",
-                    "field 'messages[].content[].image_url': image input requires "
-                    "a vision-capable model started with --mmproj (Gemma 3/4 "
-                    "vision); loaded model is text-only: " +
-                    integration.model_label()}}).dump(), "application/json");
-                return;
-            }
-            try {
-                inf_req->prompt = render_chat_with_images(
-                    body["messages"], integration.chat_template(),
-                    extract_enable_thinking(body), integration.image_marker_prefix(),
-                    integration.max_image_bytes(), inf_req->image_bytes,
-                    integration.image_wants_thinking());
-            } catch (const std::exception& e) {
-                // Malformed base64 / unsupported mime / oversize / non-data URI.
-                res.status = 400;
-                res.set_content(json({{"error", std::string(e.what())}}).dump(),
-                                "application/json");
-                return;
-            }
-            // v1 single-image scope: refuse >1 image fail-loud (the encoder arms
-            // one span) rather than encode only the first.
-            if (inf_req->image_bytes.size() != 1) {
-                res.status = 400;
-                res.set_content(json({{"error",
-                    "field 'messages[].content[].image_url': expected exactly 1 "
-                    "image per request (single-image scope), got: " +
-                    std::to_string(inf_req->image_bytes.size())}}).dump(),
-                    "application/json");
-                return;
-            }
-        } else if (tool_req) {
-            const qinf::tools::ToolFormat* fmt = integration.tool_format();
-            try {
-                inf_req->prompt = fmt->render(tool_req->chat);
-            } catch (const std::invalid_argument& e) {
-                res.status = 400;
-                res.set_content(json({{"error", std::string(e.what())}}).dump(), "application/json");
-                return;
-            }
-            // "required" / a named function: a grammar for exactly one call,
-            // gated off inside the model's reasoning block.
-            if (tool_req->choice == qinf::server::ToolChoice::Required ||
-                tool_req->choice == qinf::server::ToolChoice::Named) {
-                const auto g = fmt->grammar(tool_req->chat,
-                                            tool_req->choice == qinf::server::ToolChoice::Named ? &tool_req->named : nullptr);
-                inf_req->grammar = g.gbnf;
-                if (!g.gate_closer.empty()) {
-                    inf_req->grammar_gate_opener = g.gate_opener.empty() ? -1 : integration.special_token_id(g.gate_opener);
-                    inf_req->grammar_gate_closer = integration.special_token_id(g.gate_closer);
-                    inf_req->grammar_gate_start_inside = g.gate_start_inside;
-                    if (inf_req->grammar_gate_closer < 0 || (!g.gate_opener.empty() && inf_req->grammar_gate_opener < 0)) {
-                        res.status = 500;
-                        res.set_content(json({{"error", "tool grammar gate '" + g.gate_opener + "' / '" + g.gate_closer +
-                                               "': expected special tokens, actual: not in the vocabulary"}}).dump(),
-                                        "application/json");
-                        return;
-                    }
-                }
-            }
-            // The system turn carries the tools block: the part an agent re-sends
-            // every turn, so it is the cacheable prefix (no-op unless
-            // --prefix-cache is wired). A render with the tools undeclared
-            // (tool_choice "none") may have no system turn: its first turn is
-            // the prefix then.
-            if (integration.text_prefix_cache_enabled()) {
-                const std::string end = fmt->system_turn_end();
-                const size_t at = inf_req->prompt.find(end);
-                if (at == std::string::npos) {
-                    res.status = 500;
-                    res.set_content(json({{"error", std::string("tool render: expected a system turn closed by '") +
-                                           end + "', actual: none (a tool_format bug)"}}).dump(), "application/json");
-                    return;
-                }
-                inf_req->cacheable_prefix_text = inf_req->prompt.substr(0, at + end.size());
-            }
-        } else {
-            const std::optional<bool> enable_thinking = extract_enable_thinking(body);
-            inf_req->prompt = render_chat(body["messages"],
-                                          integration.chat_template(),
-                                          enable_thinking);
-            reasoning_opened = integration.chat_template()->opens_reasoning(enable_thinking);
-            // Mark a LEADING system message as the cacheable prefix (no-op unless
-            // --prefix-cache is wired). Rendered with the SAME thinking flag so it
-            // stays a byte-aligned token-prefix of the full render. Only a system
-            // message that opens the conversation is a clean leading prefix.
-            const auto& msgs = body["messages"];
-            if (integration.text_prefix_cache_enabled() && !msgs.empty() &&
-                msgs.front().value("role", "") == "system") {
-                const std::string system_content = chat_content_to_text(
-                    msgs.front().contains("content") ? msgs.front()["content"] : json());
-                if (!system_content.empty())
-                    inf_req->cacheable_prefix_text =
-                        integration.render_system_prefix(system_content, enable_thinking);
-            }
-        }
-        inf_req->skip_template = true;  // already fully <|im_start|>-rendered
-        inf_req->max_tokens = body.value("max_tokens", 1024);
-        // Conversation continuation handle (--conversational). 'new' starts a
-        // conversation (server mints + returns a real id); a real id continues;
-        // absent/empty stays stateless. The engine rejects it fail-loud unless
-        // the server enabled the mode.
-        inf_req->conversation_id = body.value("conversation_id", "");
-        // Sampling controls: an absent (or null) field falls back to the GGUF's
-        // recommended value, then the built-in (sampling_defaults.h). An
-        // explicit temperature 0 is greedy. top_k/top_p/min_p are honored only
-        // when temperature > 0. `seed` (OpenAI) makes a stochastic run
-        // reproducible; omit for non-deterministic sampling.
-        if (!apply_sampling(body, integration.sampling_defaults(), *inf_req, res)) return;
-        inf_req->seed  = body.value("seed", static_cast<long long>(-1));
-        // Optional GBNF grammar for constrained (structured) output. (A tool
-        // request refuses a client grammar; its own was set above.)
-        if (!tool_req) inf_req->grammar = body.value("grammar", "");
-
-        // Stop sequences: OpenAI allows a single string or an array of strings.
-        if (body.contains("stop")) {
-            const auto& stop = body["stop"];
-            if (stop.is_string()) {
-                inf_req->stop.push_back(stop.get<std::string>());
-            } else if (stop.is_array()) {
-                for (const auto& s : stop) {
-                    if (s.is_string()) inf_req->stop.push_back(s.get<std::string>());
-                }
-            } else {
-                res.status = 400;
-                res.set_content(json({{"error", "'stop' must be a string or array of strings"}}).dump(),
-                                "application/json");
-                return;
-            }
-        }
-
-        // Gemma 4 emits <|tool_response> after a call and must stop there.
-        if (tool_req)
-            for (const std::string& stop : integration.tool_format()->extra_stops())
-                inf_req->stop.push_back(stop);
-
-        const std::string model_name = body.value("model", "qwen-local");
-        const long created = static_cast<long>(std::time(nullptr));
-        const bool stream = body.value("stream", false);
-
-        // stream_options (docs/plan-streamed-tool-calls.md S4): include_usage
-        // adds a final usage chunk; any other key is refused by name, not
-        // ignored, and so is stream_options without stream (as OpenAI does).
-        bool include_usage = false;
-        if (body.contains("stream_options") && !body["stream_options"].is_null()) {
-            const json& so = body["stream_options"];
-            std::string why;
-            if (!stream) {
-                why = "'stream_options': expected absent unless stream is true, actual: present";
-            } else if (!so.is_object()) {
-                why = "'stream_options': expected an object, actual: " + std::string(so.type_name());
-            } else {
-                for (auto it = so.begin(); it != so.end() && why.empty(); ++it) {
-                    if (it.key() != "include_usage")
-                        why = "'stream_options." + it.key() +
-                              "': expected absent (only include_usage is served), actual: present";
-                    else if (!it.value().is_boolean())
-                        why = "'stream_options.include_usage': expected a boolean, actual: " +
-                              std::string(it.value().type_name());
-                    else
-                        include_usage = it.value().get<bool>();
-                }
-            }
-            if (!why.empty()) {
-                res.status = 400;
-                res.set_content(json({{"error", why}}).dump(), "application/json");
-                return;
-            }
-        }
-
-        // --fast-compaction. A grammar (the client's, or a forced tool call's)
-        // or a conversation handle keeps the request as it is.
-        if (integration.fast_compaction() && !wants_image && inf_req->grammar.empty() &&
-            inf_req->conversation_id.empty())
-            mark_compaction(body, tool_req, *inf_req, reasoning_opened);
-
-        if (!inference.submit(inf_req)) {
-            res.status = 503;
-            res.set_content(json({{"error", inf_req->error_message.empty()
-                                                ? "Server overloaded, queue full"
-                                                : inf_req->error_message}}).dump(),
-                            "application/json");
-            return;
-        }
-
-        if (stream) {
-            res.set_header("Cache-Control", "no-cache");
-            res.set_header("Connection", "keep-alive");
-            res.set_header("X-Accel-Buffering", "no");
-
-            // A streamed tool request (docs/plan-streamed-tool-calls.md):
-            // reasoning and content stream live, calls go out whole once the
-            // reply is parsed. The request outlives this handler (the provider
-            // runs after it returns), so it is held by the lambda.
-            std::shared_ptr<qinf::server::ToolRequest> stream_tools;
-            if (tool_req) stream_tools = std::make_shared<qinf::server::ToolRequest>(*tool_req);
-            const qinf::tools::ToolFormat* fmt = tool_req ? integration.tool_format() : nullptr;
-
-            res.set_chunked_content_provider(
-                "text/event-stream",
-                [inf_req, &inference, model_name, created, reasoning_opened, include_usage,
-                 stream_tools, fmt](size_t /*offset*/, httplib::DataSink& sink) {
-                    // One stateful channel filter per stream (mirrors the CLI's
-                    // per-turn instance): the <|channel> thought-channel span lives
-                    // across tokens, so it must be fed token-by-token. Inert for
-                    // non-Gemma-4 models.
-                    ChannelFilter channel_filter;
-                    // Qwen4: the reply starts inside its reasoning block, streamed
-                    // as reasoning_content deltas up to "</think>".
-                    ReasoningSplit split{reasoning_opened, {}};
-                    std::string utf8_carry;
-                    // A tool request instead splits by its format's own parse
-                    // (raw text: the parser reads Gemma's channels itself).
-                    std::unique_ptr<qinf::server::ToolStream> tool_stream;
-                    if (stream_tools)
-                        tool_stream = std::make_unique<qinf::server::ToolStream>(*fmt, stream_tools->chat);
-                    const auto sse = [&](const json& delta, const json& finish) {
-                        const json chunk = {
-                            {"object", "chat.completion.chunk"},
-                            {"created", created},
-                            {"model", model_name},
-                            {"choices", {{{"index", 0}, {"delta", delta}, {"finish_reason", finish}}}}
-                        };
-                        return "data: " + chunk.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
-                    };
-                    // A heartbeat goes out when nothing else has for a while:
-                    // while queued, prefilling, or a tool call is held back.
-                    qinf::server::StreamPulse pulse;
-                    const auto send = [&](const std::string& s) {
-                        if (s.empty()) return true;
-                        if (sink.write(s.c_str(), s.size())) {
-                            pulse.wrote();
-                            return true;
-                        }
-                        inf_req->cancelled = true;
-                        return false;
-                    };
-                    const auto pop = [&](std::chrono::milliseconds wait) {
-                        return inf_req->token_queue->pop_for(wait);
-                    };
-                    const auto alive = [&] { return sink.is_writable(); };
-                    const auto beat = [&] {
-                        return send(qinf::server::chat_heartbeat(model_name, created));
-                    };
-                    const auto parts = [&](const std::string& reasoning, const std::string& content) {
-                        std::string out;
-                        if (!reasoning.empty()) out += sse({{"reasoning_content", reasoning}}, nullptr);
-                        if (!content.empty()) out += sse({{"content", content}}, nullptr);
-                        return out;
-                    };
-
-                    // First chunk announces the assistant role (OpenAI convention).
-                    if (!send(sse({{"role", "assistant"}}, nullptr))) return false;
-
-                    while (true) {
-                        const std::optional<int> next =
-                            pulse.next(pop, alive, beat, inf_req->cancelled);
-                        if (!next) return false;   // the client left
-                        const int token_id = *next;
-                        if (token_id == qinf::TokenQueue::QUEUE_END) {
-                            std::string payload;
-                            if (!inf_req->error_message.empty()) {
-                                // Fail-loud: surface the named rejection (e.g.
-                                // oversized prompt) in the stream rather than
-                                // ending empty — clients otherwise report
-                                // "stream ended with empty response text".
-                                json err = {{"error", {
-                                    {"message", inf_req->error_message},
-                                    {"type", inf_req->error_status == 503 ? "server_error"
-                                                                          : "invalid_request_error"}
-                                }}};
-                                payload = "data: " + err.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\ndata: [DONE]\n\n";
-                                sink.write(payload.c_str(), payload.size());
-                                sink.done();
-                                return false;
-                            }
-                            // The reply's size, not its text (it carries the client's content).
-                            std::cout << "[server-response] completion_tokens=" << inf_req->completion_tokens
-                                      << " chars=" << inf_req->output_text.size() << std::endl;
-
-                            json finish_reason = qinf::client_finish_reason(inf_req->finish_reason);
-                            if (tool_stream) {
-                                // The non-streamed 502 cases, as one error event
-                                // (S3): no tool_calls delta for a failed reply.
-                                qinf::server::StreamDelta rest;
-                                qinf::tools::ParsedReply reply;
-                                std::string why;
-                                try {
-                                    reply = tool_stream->finish(inf_req->output_text, rest);
-                                } catch (const qinf::tools::ToolCallError& e) {
-                                    why = e.what() + qinf::server::cut_reply_note(inf_req->finish_reason);
-                                }
-                                if (why.empty())
-                                    why = qinf::server::tool_choice_violation(reply, *stream_tools,
-                                                                              inf_req->finish_reason);
-                                if (why.empty()) qinf::server::note_undeclared_calls(reply, *stream_tools);
-                                if (!why.empty()) {
-                                    json err = {{"error", {
-                                        {"message", "tool call: " + why},
-                                        {"type", "tool_call_error"},
-                                        {"raw_output", inf_req->output_text},
-                                        {"finish_reason", qinf::client_finish_reason(inf_req->finish_reason)}
-                                    }}};
-                                    payload = "data: " + err.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\ndata: [DONE]\n\n";
-                                    sink.write(payload.c_str(), payload.size());
-                                    sink.done();
-                                    return false;
-                                }
-                                payload += parts(rest.reasoning, rest.content);
-                                for (size_t i = 0; i < reply.calls.size(); ++i) {
-                                    json call = qinf::server::tool_call_json(reply.calls[i],
-                                                                             qinf::server::new_tool_call_id());
-                                    call["index"] = i;
-                                    payload += sse({{"tool_calls", json::array({call})}}, nullptr);
-                                }
-                                if (!reply.calls.empty()) finish_reason = "tool_calls";
-                            } else {
-                                // Reasoning held back on a possible "</think>" prefix.
-                                std::string rest;
-                                split.finish(rest);
-                                payload += parts(rest, "");
-                            }
-
-                            json tail = {
-                                {"object", "chat.completion.chunk"},
-                                {"created", created},
-                                {"model", model_name},
-                                {"choices", {{
-                                    {"index", 0},
-                                    {"delta", json::object()},
-                                    {"finish_reason", finish_reason}
-                                }}}
-                            };
-                            // Echo the conversation handle on the terminal
-                            // chunk so a streaming client can continue.
-                            if (!inf_req->conversation_id.empty())
-                                tail["conversation_id"] = inf_req->conversation_id;
-                            payload += "data: " + tail.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
-                            if (include_usage) {
-                                const json usage_chunk = {
-                                    {"object", "chat.completion.chunk"},
-                                    {"created", created},
-                                    {"model", model_name},
-                                    {"choices", json::array()},
-                                    {"usage", {
-                                        {"prompt_tokens", inf_req->prompt_tokens},
-                                        {"completion_tokens", inf_req->completion_tokens},
-                                        {"total_tokens", inf_req->prompt_tokens + inf_req->completion_tokens}
-                                    }}
-                                };
-                                payload += "data: " + usage_chunk.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
-                            }
-                            payload += "data: [DONE]\n\n";
-                            sink.write(payload.c_str(), payload.size());
-                            sink.done();
-                            return false;
-                        }
-
-                        if (tool_stream) {
-                            const qinf::server::StreamDelta d =
-                                tool_stream->feed(inference.decode_token(token_id));
-                            if (!send(parts(d.reasoning, d.content))) return false;
-                            continue;
-                        }
-                        // A character split across tokens waits for its last byte
-                        // (see the completions stream above).
-                        utf8_carry += inference.decode_token(token_id);
-                        const size_t whole = utf8_carry.size() - qinf::server::utf8_incomplete_tail(utf8_carry);
-                        if (whole == 0) continue;
-                        std::string token_text = channel_filter.feed(utf8_carry.substr(0, whole));
-                        utf8_carry.erase(0, whole);
-                        if (token_text.empty()) continue;  // suppressed (thought / marker)
-                        std::string reasoning_part, content_part;
-                        split.feed(token_text, reasoning_part, content_part);
-                        if (!send(parts(reasoning_part, content_part))) return false;
-                    }
-                    return true;
-                },
-                [inf_req](bool success) {
-                    if (!success) inf_req->cancelled = true;
-                }
-            );
-        } else {
-            // Block until the inference thread signals completion.
-            while (inf_req->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {
-                // tokens are folded into output_text on the inference thread
-            }
-
-            if (!inf_req->error_message.empty()) {
-                res.status = inf_req->error_status ? inf_req->error_status : 413;  // Payload Too Large (fail-loud, named reason)
-                res.set_content(json({{"error", inf_req->error_message}}).dump(), "application/json");
-                return;
-            }
-            // The reply's size, not its text (it carries the client's content).
-            std::cout << "[server-response] completion_tokens=" << inf_req->completion_tokens
-                      << " chars=" << inf_req->output_text.size() << std::endl;
-
-            const json usage = {
-                {"prompt_tokens", inf_req->prompt_tokens},
-                {"completion_tokens", inf_req->completion_tokens},
-                {"total_tokens", inf_req->prompt_tokens + inf_req->completion_tokens}
-            };
-            if (tool_req) {
-                // The reply parsed back into calls. Output that does not parse as
-                // the format, or a call that breaks its schema, is a 502 with the
-                // raw text — never an answer (docs/plan-tool-calling.md §4).
-                const auto bad_gateway = [&](const std::string& why) {
-                    res.status = 502;
-                    res.set_content(json({{"error", why},
-                                          {"raw_output", inf_req->output_text},
-                                          {"finish_reason", qinf::client_finish_reason(inf_req->finish_reason)},
-                                          {"usage", usage}}).dump(), "application/json");
-                };
-                qinf::tools::ParsedReply reply;
-                try {
-                    reply = integration.tool_format()->parse(inf_req->output_text, tool_req->chat);
-                } catch (const qinf::tools::ToolCallError& e) {
-                    bad_gateway(std::string("tool call: ") + e.what() +
-                                qinf::server::cut_reply_note(inf_req->finish_reason));
-                    return;
-                }
-                const std::string violation =
-                    qinf::server::tool_choice_violation(reply, *tool_req, inf_req->finish_reason);
-                if (!violation.empty()) {
-                    bad_gateway("tool call: " + violation);
-                    return;
-                }
-                qinf::server::note_undeclared_calls(reply, *tool_req);
-                json response = {
-                    {"object", "chat.completion"},
-                    {"created", created},
-                    {"model", model_name},
-                    {"choices", {{
-                        {"index", 0},
-                        {"message", qinf::server::tool_reply_message(reply, qinf::server::new_tool_call_id)},
-                        {"finish_reason", reply.calls.empty()
-                                              ? qinf::client_finish_reason(inf_req->finish_reason)
-                                              : std::string("tool_calls")}
-                    }}},
-                    {"usage", usage}
-                };
-                res.set_content(response.dump(), "application/json");
-                return;
-            }
-
-            json response = {
-                {"object", "chat.completion"},
-                {"created", created},
-                {"model", model_name},
-                {"choices", {{
-                    {"index", 0},
-                    // Strip Gemma 4 channel framing once over the full assembled
-                    // text (stateful; see normalize_output). Inert otherwise.
-                    {"message", plain_message(inf_req->output_text, reasoning_opened)},
-                    {"finish_reason", qinf::client_finish_reason(inf_req->finish_reason)}
-                }}},
-                {"usage", {
-                    {"prompt_tokens", inf_req->prompt_tokens},
-                    {"completion_tokens", inf_req->completion_tokens},
-                    {"total_tokens", inf_req->prompt_tokens + inf_req->completion_tokens}
-                }}
-            };
-            // Echo the conversation handle (minted on create) so the client can
-            // continue; absent for stateless requests (--conversational off / no id).
-            if (!inf_req->conversation_id.empty())
-                response["conversation_id"] = inf_req->conversation_id;
-            res.set_content(response.dump(), "application/json");
-        }
-    });
-
-    // Conversation management (--conversational): clear one conversation or flush
-    // all. The registry lives on the inference thread, so these marshal the op and
-    // wait briefly for the result (fail-loud 503 if the engine is unresponsive).
-    // Clearing is always safe: a continue against a cleared id fails loud (recover
-    // → resend full history), never corruption.
-    auto await_clear = [](std::future<int>& fut, httplib::Response& res,
-                          const std::function<void(int)>& on_ok) {
-        if (fut.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
-            res.status = 503;
-            res.set_content(json({{"error", "conversation clear timed out"}}).dump(),
-                            "application/json");
-            return;
-        }
-        on_ok(fut.get());
-    };
-    http.Delete(R"(/v1/conversations/([^/]+))",
-                [&inference, await_clear](const httplib::Request& req, httplib::Response& res) {
-        const std::string id = req.matches[1];
-        auto fut = inference.clear_conversation(id);
-        await_clear(fut, res, [&](int n) {
-            if (n < 0) {
-                res.status = 404;
-                res.set_content(json({{"error", "unknown conversation_id '" + id + "'"}}).dump(),
-                                "application/json");
-            } else {
-                res.set_content(json({{"deleted", id}, {"cleared", n}}).dump(),
-                                "application/json");
-            }
-        });
-    });
-    http.Delete("/v1/conversations",
-                [&inference, await_clear](const httplib::Request&, httplib::Response& res) {
-        auto fut = inference.clear_all_conversations();
-        await_clear(fut, res, [&](int n) {
-            res.set_content(json({{"flushed", n}}).dump(), "application/json");
-        });
-    });
-
-    // Models endpoint (for compatibility)
-    http.Get("/v1/models", [](const httplib::Request&, httplib::Response& res) {
-        json response = {
-            {"object", "list"},
-            {"data", {{
-                {"id", "qwen-local"},
-                {"object", "model"},
-                {"owned_by", "local"}
-            }}}
-        };
-        res.set_content(response.dump(), "application/json");
-    });
-}
-
 // --embed: an embedding model's server. Only these routes exist; the generation
 // routes are not registered (404), because the encoder has no generation path.
 void setup_embedding_routes(httplib::Server& http, qinf::server::EmbeddingService& service) {
@@ -3177,24 +2108,6 @@ void setup_embedding_routes(httplib::Server& http, qinf::server::EmbeddingServic
 // =============================================================================
 // Main
 // =============================================================================
-// Fail-loud argument errors, same contract and same history as the CLI's
-// (src/cli/main.cpp): name the parameter, then the expectation, then what was
-// actually given.  The server's loop had no final else at all and takes no
-// positional arguments, so EVERY unrecognized argument was silently dropped --
-// a `--ctx 8192` typed as `--context 8192` started a 2048-token server without
-// a word.
-static void print_missing_value(const std::string& flag, const char* prog) {
-    std::cerr << flag << ": expected a value, actual: end of arguments\n"
-              << "Run '" << prog << " --help' for the list of options."
-              << std::endl;
-}
-
-static void print_unknown_option(const std::string& arg, const char* prog) {
-    std::cerr << "argument: expected a known flag, actual '" << arg << "'\n"
-              << "Run '" << prog << " --help' for the list of options."
-              << std::endl;
-}
-
 int main(int argc, char* argv[]) {
     // Quiet ggml's INFO/WARN chatter (e.g. the gallocr "cannot reallocate
     // multi buffer graph" / sched "reserving" lines emitted on every image
@@ -3206,488 +2119,61 @@ int main(int argc, char* argv[]) {
         (void)user_data;
     }, nullptr);
 
-    // Parse arguments
-    int port = 8080;
-    std::string listen_on = qinf::server::kAllInterfaces;  // --host
-    std::string model_path;
-    std::string mmproj_path;  // optional Gemma vision projector GGUF
-    std::string image_embed_cache_dir;   // V1: opt-in disk image-embed cache
-    std::string image_prefix_cache_dir;  // V2: opt-in disk image-prefix KV cache
-    std::string prefix_cache_dir;        // text: opt-in disk system-prefix KV cache
-    bool chat_prefix_cache = false;      // text: opt-in warm per-slot KV reuse (chat)
-    bool fast_compaction = false;        // --fast-compaction: answer a client's compaction request from the slot
-    std::string conv_store_dir;          // --conv-store DIR: slot state on disk (off by default)
-    long conv_store_max_gb = 20;         // --conv-store-max-gb N: its size cap
-    bool conv_store_max_set = false;
-    long conv_store_max_age_days = 3;    // --conv-store-max-age-days N: unused nodes older than this go
-    bool conv_store_age_set = false;
-    bool slot_fork = true;               // --no-slot-fork clears it: no copy of a decoding slot's prefix
-    size_t slot_checkpoints = 8;         // --slot-checkpoints N: recurrent checkpoints kept per slot (1-2 = the legacy pair)
-    bool slot_checkpoints_set = false;
-    bool prefill_interleave = true;      // --no-prefill-interleave clears it: monolithic text prefill
-    size_t prefill_decode_steps = 0;     // --prefill-decode-steps K: fixed decode steps after each prefill chunk (0 = by time share)
-    bool prefill_decode_steps_set = false;
-    bool conversational = false;         // text: opt-in warm conversational server (explicit handle)
-    std::string token_log_path;          // --token-log: append token ids per completed request (off by default)
-    std::string request_trace_path;      // --request-trace: append routing/timing per finished request, no content (off by default)
-    bool repetition_guard = true;        // --no-repetition-guard clears it: end verbatim-loop generations early
-    bool gguf_sampling = true;           // --no-gguf-sampling clears it: ignore the GGUF's general.sampling.* defaults
-    bool flash_attn = false;             // opt-in: flash attention on prefill and decode
-    bool persistent_graph = false;       // opt-in: reuse one batched decode graph across steps
-    double expert_cache_gb = 0.0;        // --expert-cache-gb N: MoE experts on the SSD, N GB of GPU memory for them
-    bool expert_cache_set = false;
-    // --kv-type <f32|f16|q8_0|q4_0> (--kv-f16 is the kept alias). Quantized
-    // types are flash-only; see state/kv_cache_simple.h.
-    ggml_type kv_type = GGML_TYPE_F32;
-    int max_ctx = 2048;  // per-slot context ceiling (KV cache size + fail-loud
-                         // prompt guard). Raise for agent clients (e.g. Qwen
-                         // Code) whose system prompt exceeds 2048 tokens.
-    int max_slots = 10;  // concurrent slots. KV cache = ctx × slots × F32, so
-                         // dropping to 1 frees ~10× context headroom — the right
-                         // trade for one-request-at-a-time delegation.
-    // Speculative decoding (--speculative [pld|mtp|suffix|dflash]). Off by default;
-    // mirrors the CLI's spelling and defaults (cli/main.cpp / cli/cli_args.h).
-    bool speculative = false;
-    std::string speculative_mode = "pld";  // "pld" | "mtp" | "suffix" | "dflash"
-    std::string draft_model_path;          // --draft-model: the DFlash2 drafter
-    int pld_ngram_size = 3;
-    int pld_max_draft = 5;
-    // Default 1, not 2. Measured 2026-09-11 on Qwen3.6-35B-A3B-MTP
-    // (docs/note-mtp-step-breakdown.md): depth is self-defeating on a
-    // hybrid recipe. Acceptance falls 88%/69%/45% at K=1/2/4 while the
-    // recurrent-state rollback (DeltaNet cannot rewind, so a partial
-    // reject re-feeds the accepted prefix) fires on 28%/61%/95% of
-    // rounds. Measured end-to-end: 28 / 23 / 18 tok/s.
-    int mtp_max_draft = -1;                // -1 = the architecture's default (qwen4exp 2, else 1)
-    std::string draft_sampling;            // --draft-sampling match|sampled; empty = not given
-    // -1 / SIZE_MAX = not given: the draft source's own default.
-    int suffix_max_match_len = -1;
-    int suffix_min_match_len = -1;
-    int suffix_max_draft = -1;
-    size_t suffix_max_indexed_tokens = SIZE_MAX;
-    std::string suffix_length;   // empty = not given (copy speculation: "value")
-    bool multi_speculation = true;
-    bool embed = false;      // --embed: serve /v1/embeddings for an embedding model
-    bool slots_set = false;  // --slots given explicitly (refused with --embed)
-
-    for (int i = 1; i < argc; i++) {
-        std::string arg = argv[i];
-        if (arg == "--port" || arg == "-p") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            port = std::stoi(argv[++i]);
-        } else if (arg == "--host") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            const std::string host = argv[++i];
-            listen_on = qinf::server::listen_address(host);
-            if (listen_on.empty()) {
-                std::cerr << "--host: expected an IPv4 address or localhost, actual: '" << host
-                          << "'" << std::endl;
-                return 1;
-            }
-        } else if (arg == "--model" || arg == "-m") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            model_path = argv[++i];
-        } else if (arg == "--mmproj" || arg == "-j") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            mmproj_path = argv[++i];
-        } else if (arg == "--ctx" || arg == "-c") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            max_ctx = std::stoi(argv[++i]);
-        } else if (arg == "--slots" || arg == "-s") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            max_slots = std::stoi(argv[++i]);
-            slots_set = true;
-        } else if (arg == "--embed") {
-            embed = true;
-        } else if (arg == "--image-embed-cache") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            image_embed_cache_dir = argv[++i];
-        } else if (arg == "--image-prefix-cache") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            image_prefix_cache_dir = argv[++i];
-        } else if (arg == "--prefix-cache") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            prefix_cache_dir = argv[++i];
-        } else if (arg == "--chat-prefix-cache") {
-            chat_prefix_cache = true;
-        } else if (arg == "--fast-compaction") {
-            fast_compaction = true;
-        } else if (arg == "--conv-store") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            conv_store_dir = argv[++i];
-        } else if (arg == "--conv-store-max-gb") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            const std::string v = argv[++i];
-            char* end = nullptr;
-            errno = 0;
-            const long n = std::strtol(v.c_str(), &end, 10);
-            if (v.empty() || *end != '\0' || errno != 0 || n < 1 || n > 4096) {
-                std::cerr << "--conv-store-max-gb: expected an integer in [1, 4096], actual '" << v
-                          << "'" << std::endl;
-                return 1;
-            }
-            conv_store_max_gb = n;
-            conv_store_max_set = true;
-        } else if (arg == "--conv-store-max-age-days") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            const std::string v = argv[++i];
-            char* end = nullptr;
-            errno = 0;
-            const long n = std::strtol(v.c_str(), &end, 10);
-            if (v.empty() || *end != '\0' || errno != 0 || n < 1 || n > 3650) {
-                std::cerr << "--conv-store-max-age-days: expected an integer in [1, 3650], actual '" << v
-                          << "'" << std::endl;
-                return 1;
-            }
-            conv_store_max_age_days = n;
-            conv_store_age_set = true;
-        } else if (arg == "--no-slot-fork") {
-            slot_fork = false;
-        } else if (arg == "--prefill-decode-steps") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            const std::string v = argv[++i];
-            char* end = nullptr;
-            errno = 0;
-            const long n = std::strtol(v.c_str(), &end, 10);
-            if (v.empty() || *end != '\0' || errno != 0 || n < 1 ||
-                n > static_cast<long>(qinf::InferenceServer::kMaxPrefillDecodeSteps)) {
-                std::cerr << "--prefill-decode-steps: expected an integer in [1, "
-                          << qinf::InferenceServer::kMaxPrefillDecodeSteps << "], actual '" << v << "'"
-                          << std::endl;
-                return 1;
-            }
-            prefill_decode_steps = static_cast<size_t>(n);
-            prefill_decode_steps_set = true;
-        } else if (arg == "--no-prefill-interleave") {
-            prefill_interleave = false;
-        } else if (arg == "--slot-checkpoints") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            const std::string v = argv[++i];
-            char* end = nullptr;
-            errno = 0;
-            const long n = std::strtol(v.c_str(), &end, 10);
-            if (v.empty() || *end != '\0' || errno != 0 || n < 1 ||
-                n > static_cast<long>(qinf::slot_ckpt::Policy::kMaxCap)) {
-                std::cerr << "--slot-checkpoints: expected an integer in [1, "
-                          << qinf::slot_ckpt::Policy::kMaxCap << "], actual '" << v << "'"
-                          << std::endl;
-                return 1;
-            }
-            slot_checkpoints = static_cast<size_t>(n);
-            slot_checkpoints_set = true;
-        } else if (arg == "--token-log") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            token_log_path = argv[++i];
-        } else if (arg == "--request-trace") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            request_trace_path = argv[++i];
-        } else if (arg == "--no-repetition-guard") {
-            repetition_guard = false;
-        } else if (arg == "--no-gguf-sampling") {
-            gguf_sampling = false;
-        } else if (arg == "--conversational") {
-            conversational = true;
-        } else if (arg == "--flash-attn") {
-            flash_attn = true;
-        } else if (arg == "--persistent-graph") {
-            persistent_graph = true;
-        } else if (arg == "--expert-cache-gb") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            const std::string v = argv[++i];
-            try {
-                size_t used = 0;
-                expert_cache_gb = std::stod(v, &used);
-                if (used != v.size() || !(expert_cache_gb > 0.0)) throw std::invalid_argument(v);
-            } catch (const std::exception&) {
-                std::cerr << "--expert-cache-gb: expected a number of GB > 0, actual '" << v << "'" << std::endl;
-                return 1;
-            }
-            expert_cache_set = true;
-        } else if (arg == "--kv-f16") {
-            kv_type = GGML_TYPE_F16;   // alias, kept so existing invocations work
-        } else if (arg == "--kv-type") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            const std::string want = argv[++i];
-            if (kv_type_from_string(want, &kv_type) != KvTypeSupport::Ok) {
-                std::cerr << "--kv-type: expected one of " << kv_type_choices()
-                          << ", actual '" << want << "'" << std::endl;
-                return 1;
-            }
-        } else if (arg == "--speculative") {
-            speculative = true;
-            // Optional mode argument, mirroring the CLI: bare --speculative
-            // == pld (back-compat).
-            if (i + 1 < argc && (std::string(argv[i + 1]) == "pld" ||
-                                 std::string(argv[i + 1]) == "mtp" ||
-                                 std::string(argv[i + 1]) == "suffix" ||
-                                 std::string(argv[i + 1]) == "dflash")) {
-                speculative_mode = argv[++i];
-            }
-        } else if (arg == "--draft-model") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            draft_model_path = argv[++i];
-        } else if (arg == "--pld-ngram") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            pld_ngram_size = std::stoi(argv[++i]);
-        } else if (arg == "--pld-max-draft") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            pld_max_draft = std::stoi(argv[++i]);
-        } else if (arg == "--draft-sampling") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            draft_sampling = argv[++i];
-            if (draft_sampling != "match" && draft_sampling != "sampled") {
-                std::cerr << "--draft-sampling: expected match or sampled, actual '" << draft_sampling << "'" << std::endl;
-                return 1;
-            }
-        } else if (arg == "--mtp-max-draft") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            mtp_max_draft = std::stoi(argv[++i]);
-        } else if (arg == "--suffix-max-match") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            suffix_max_match_len = std::stoi(argv[++i]);
-        } else if (arg == "--suffix-min-match") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            suffix_min_match_len = std::stoi(argv[++i]);
-        } else if (arg == "--suffix-max-draft") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            suffix_max_draft = std::stoi(argv[++i]);
-        } else if (arg == "--suffix-max-indexed") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            suffix_max_indexed_tokens = (size_t)std::stoul(argv[++i]);
-        } else if (arg == "--suffix-length") {
-            if (i + 1 >= argc) { print_missing_value(arg, argv[0]); return 1; }
-            suffix_length = argv[++i];
-        } else if (arg == "--no-multi-speculation") {
-            multi_speculation = false;
-        } else if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: " << argv[0] << " [options]\n"
-                      << "Options:\n"
-                      << "  --port,   -p PORT  Port to listen on (default: 8080)\n"
-                      << "  --host ADDR        IPv4 address to listen on (default: 0.0.0.0, every network this machine is on; 127.0.0.1 or localhost: this machine only). There is no authentication\n"
-                      << "  --model,  -m PATH  Path to model file\n"
-                      << "  --mmproj, -j PATH  Vision projector GGUF (Gemma 3 / "
-                         "Gemma 4 / Qwen 3.5-family); enables image input on "
-                         "/v1/chat/completions\n"
-                      << "  --ctx,    -c N     Per-slot context ceiling in tokens "
-                         "(default: 2048)\n"
-                      << "  --slots,  -s N     Concurrent slots, 1..10 (default: 10). "
-                         "Fewer slots = more context headroom.\n"
-                      << "  --image-embed-cache DIR   Opt-in disk cache: encode each "
-                         "image once per node (V1, ViT skip)\n"
-                      << "  --image-prefix-cache DIR  Opt-in disk cache: skip ViT + "
-                         "image-position prefill for a recurring (context,image) (V2). "
-                         "Refused on an M-RoPE recipe (Qwen 3.5-family): it places "
-                         "the question by KV rows, not M-RoPE positions\n"
-                      << "  --prefix-cache DIR        Opt-in disk cache: skip the "
-                         "prefill of a recurring system prompt (text path)\n"
-                      << "  --kv-f16                  Opt-in: store the attention KV "
-                         "cache as F16 instead of F32 (halves KV memory). Token-stable, "
-                         "not byte-identical; recurrent state stays F32\n"
-                      << "  --chat-prefix-cache       Opt-in: retain each slot's KV "
-                         "and prefill only the new turn of a growing conversation "
-                         "(transparent, token-identical; text path)\n"
-                      << "  --fast-compaction         With --chat-prefix-cache (qwen4exp): "
-                         "answer Qwen Code's compaction requests without a think block, and from "
-                         "the slot that holds the conversation when it can be told apart\n"
-                      << "  --conv-store DIR          With --chat-prefix-cache (qwen4exp): "
-                         "keep slot state on disk and restore an evicted or finished "
-                         "conversation instead of prefilling it again. Off by default\n"
-                      << "  --conv-store-max-gb N     Size cap of --conv-store, least "
-                         "recently used out first (default: 20)\n"
-                      << "  --conv-store-max-age-days N  A node not used for N days is "
-                         "removed with its descendants (default: 3)\n"
-                      << "  --no-slot-fork            With --chat-prefix-cache: do not "
-                         "copy a still-decoding slot's prefix into a free slot for "
-                         "a request that forks its conversation (it is then "
-                         "prefilled cold). Default: copy\n"
-                      << "  --no-prefill-interleave   Prefill a text prompt in one piece, holding every "
-                         "other slot's decode for its whole length. Default: prefill in chunks of "
-                         "<= 2048 tokens, batched decode steps for the other slots between "
-                         "chunks, concurrent prefills taking turns (same numerics; image prefill, "
-                         "conversations and --speculative stay in one piece)\n"
-                      << "  --prefill-decode-steps K  While a prefill is in flight: exactly "
-                         "K batched decode steps after each prefill chunk (1-64; none when "
-                         "nothing decodes). Default: decode steps run until decode has had "
-                         "a quarter of the time since the chunk started\n"
-                      << "  --slot-checkpoints N      With --chat-prefix-cache: recurrent-"
-                         "state checkpoints kept per slot on a hybrid model "
-                         "(Qwen 3.5/3.6/4), 1-64. Default 8: the end of the system "
-                         "prompt, one every 16384 tokens, the prompt ends and reuse "
-                         "boundaries. 1 or 2 = the previous behaviour (the last "
-                         "prompt end and the reuse boundary). Each costs one "
-                         "recurrent state of host RAM (~63 MB on Qwen4)\n"
-                      << "  --request-trace PATH      Opt-in: append one JSON line per "
-                         "finished request -- how its prompt was served, queue/prefill/"
-                         "total time, prefix hashes. No text, no token ids\n"
-                      << "  --no-repetition-guard     Turn off the runaway guard. By "
-                         "default a generation whose last tokens are one block "
-                         "(<=512 tokens) repeated >=8 times over >=2048 tokens ends "
-                         "early with finish_reason \"length\" (logged and traced as "
-                         "\"repetition\") instead of running to max_tokens\n"
-                      << "  --no-gguf-sampling        Ignore the model's recommended "
-                         "sampling (GGUF general.sampling.temp/top_k/top_p/min_p). "
-                         "By default a request that leaves a field out gets the "
-                         "GGUF's value, then the built-in; with this flag an absent "
-                         "temperature is greedy and min_p is off\n"
-                      << "  --conversational          Opt-in: warm conversational "
-                         "server. A conversation_id ('new' to start) retains KV "
-                         "across turns and appends only the new turn (chat.cpp-grade; "
-                         "warm != cold). Excludes --chat-prefix-cache; text path\n"
-                      << "  --flash-attn              Opt-in: flash attention "
-                         "(one fused kernel per attention layer) on prefill and "
-                         "decode. Token-stable, not byte-identical. Every recipe.\n"
-                      << "  --persistent-graph        Opt-in: reuse one batched decode graph "
-                         "across steps (rebuilt when the slot set or its shape changes, "
-                         "and after any prefill chunk). Qwen4: exact width, bit-identical "
-                         "to the default; Qwen3.5/3.6 + Gemma3: n_kv bucketed, token-"
-                         "stable. Costs one extra decode compute buffer on the GPU\n"
-                      << "  --expert-cache-gb N       Opt-in: MoE models bigger than RAM. The experts stay on the SSD; "
-                         "N GB (2^30 bytes) of GPU memory hold a per-layer expert cache and two whole-layer "
-                         "buffers (all slots share it). Same logits as resident, bit for bit; slower the less "
-                         "is cached. The whole process is held to 65% of RAM (checked before the load and "
-                         "after the reservations). Metal, MoE models only; refused with --speculative mtp/"
-                         "dflash, --draft-model, --mmproj, --embed\n"
-                      << "  --speculative [pld|mtp|suffix|dflash]  Opt-in: speculative "
-                         "decoding; bare/pld = Prompt Lookup, mtp = trained "
-                         "NextN head (MTP GGUFs only; qwen4exp: copy first, else the head), suffix = session-scoped "
-                         "adaptive-length lookup (qwen4exp: suffix only, run as copy speculation: "
-                         "one pass per step, exact at any temperature). Engages only when exactly one "
-                         "slot is active (falls back to batched decode otherwise, "
-                         "logged once) and never on a slot running a per-request "
-                         "grammar. Token-stable, not byte-identical. dflash (qwen4exp): suffix "
-                         "plus a drafter model for the steps copying has nothing for; needs "
-                         "--draft-model.\n"
-                      << "  --draft-model PATH        DFlash2 drafter GGUF for --speculative dflash "
-                         "(must carry dflash.target_feature_tap)\n"
-                      << "  --pld-ngram N             PLD n-gram match size "
-                         "(default: 3)\n"
-                      << "  --pld-max-draft K         PLD max draft tokens "
-                         "(default: 5)\n"
-                      << "  --mtp-max-draft K         MTP head draft depth per "
-                         "step (default: 1; qwen4exp: 2, from the gate's tuning)\n"
-                      << "  --draft-sampling match|sampled  Guesses of --speculative dflash (any model "
-                         "that takes it) or mtp (qwen4exp): match (default) = the drafter's best, kept "
-                         "when the sampler draws it; sampled = drawn from its spread, kept with "
-                         "probability min(1, p/q). Same output distribution; a seed gives other text\n"
-                      << "  --suffix-max-match N      Suffix: longest n-gram "
-                         "tried first (default: 12)\n"
-                      << "  --suffix-min-match N      Suffix: shortest n-gram "
-                         "tried (default: 2)\n"
-                      << "  --suffix-max-draft K      Suffix: draft width B "
-                         "(default: 4; qwen4exp: 15)\n"
-                      << "  --suffix-max-indexed N    Suffix: cap on indexed "
-                         "session tokens (default: 8192)\n"
-                      << "  --suffix-length value|tau qwen4exp copy drafting: draft length "
-                         "by expected value per region (default) or the earlier probability "
-                         "cut\n"
-                      << "  --no-multi-speculation    qwen4exp copy drafting on a sole decoding "
-                         "slot only; by default 2-3 decoding slots are verified in one pass\n"
-                      << "  --embed                   Serve an embedding model "
-                         "(e.g. EmbeddingGemma-2): POST /v1/embeddings (OpenAI shape, "
-                         "float or base64), GET /health, GET /v1/models only. --ctx "
-                         "bounds one input in tokens; --flash-attn applies; "
-                         "--mmproj (a gemma4v image tower) adds image_url items; "
-                         "generation flags are refused\n"
-                      << "  --help,   -h       Show this help\n";
-            return 0;
-        } else {
-            // No final else existed here; the server accepts no positional
-            // arguments, so anything reaching this point is a typo or a flag
-            // this build does not have.  Reject it before the model load.
-            print_unknown_option(arg, argv[0]);
-            return 1;
-        }
+    // The flag table and every check that needs no model: server_options.h.
+    const qinf::server::OptionsResult parsed = qinf::server::parse_server_options(argc, argv);
+    if (parsed.help) {
+        std::cout << qinf::server::server_usage(argv[0]);
+        return 0;
     }
-
-    // A quantized KV cache is readable ONLY by the flash attention kernel. The
-    // materialized path transposes V (ggml_permute + ggml_cont), which moves the
-    // block dimension of a quantized type out of position; Metal's CPY/CONT has
-    // no quantized source case, so that node would take ggml's SILENT CPU
-    // fallback (architecture.md section 3) rather than fail. Refuse before load —
-    // making the operator wait out a multi-GB load to be told their flags
-    // conflict is the kind of late failure the fail-loud contract prevents.
-    if (kv_type_is_quantized(kv_type) && !flash_attn) {
-        std::cerr << kv_type_requires_flash_refusal(kv_type) << std::endl;
+    if (!parsed.error.empty()) {
+        std::cerr << parsed.error << std::endl;
         return 1;
     }
-
-    // --embed: refuse every generation-only flag before the load — the
-    // embedding server would silently ignore it.
-    if (embed) {
-        struct Conflict { bool set; const char* flag; };
-        const Conflict conflicts[] = {
-            {!image_embed_cache_dir.empty(),  "--image-embed-cache"},
-            {!image_prefix_cache_dir.empty(), "--image-prefix-cache"},
-            {!prefix_cache_dir.empty(),       "--prefix-cache"},
-            {chat_prefix_cache,               "--chat-prefix-cache"},
-            {fast_compaction,                 "--fast-compaction"},
-            {!conv_store_dir.empty(),         "--conv-store"},
-            {conversational,                  "--conversational"},
-            {!token_log_path.empty(),         "--token-log"},
-            {!request_trace_path.empty(),     "--request-trace"},
-            {!repetition_guard,               "--no-repetition-guard"},
-            {!gguf_sampling,                  "--no-gguf-sampling"},
-            {!slot_fork,                      "--no-slot-fork"},
-            {slot_checkpoints_set,            "--slot-checkpoints"},
-            {!prefill_interleave,             "--no-prefill-interleave"},
-            {prefill_decode_steps_set,        "--prefill-decode-steps"},
-            {speculative,                     "--speculative"},
-            {!draft_model_path.empty(),       "--draft-model"},
-            {kv_type != GGML_TYPE_F32,        "--kv-type / --kv-f16"},
-            {slots_set,                       "--slots"},
-            {persistent_graph,                "--persistent-graph"},
-            {expert_cache_set,                "--expert-cache-gb"},
-        };
-        for (const Conflict& c : conflicts)
-            if (c.set) {
-                std::cerr << "--embed: expected no " << c.flag
-                          << " (the embedding server has no generation path), actual: "
-                          << c.flag << " given" << std::endl;
-                return 1;
-            }
-    }
-
-    if (!conv_store_dir.empty() && !chat_prefix_cache) {
-        std::cerr << "--conv-store: expected --chat-prefix-cache (the store restores slots of that "
-                     "cache), actual: not given" << std::endl;
-        return 1;
-    }
-    if (fast_compaction && !chat_prefix_cache) {
-        std::cerr << "--fast-compaction: expected --chat-prefix-cache (it answers from that cache's "
-                     "slots), actual: not given" << std::endl;
-        return 1;
-    }
-    if (conv_store_max_set && conv_store_dir.empty()) {
-        std::cerr << "--conv-store-max-gb: expected --conv-store, actual: not given" << std::endl;
-        return 1;
-    }
-    if (conv_store_age_set && conv_store_dir.empty()) {
-        std::cerr << "--conv-store-max-age-days: expected --conv-store, actual: not given" << std::endl;
-        return 1;
-    }
-
+    const qinf::server::ServerOptions& opt = parsed.options;
+    const auto& port = opt.port;
+    const auto& listen_on = opt.listen_on;
+    const auto& model_path = opt.model_path;
+    const auto& mmproj_path = opt.mmproj_path;
+    const auto& max_ctx = opt.max_ctx;
+    const auto& max_slots = opt.max_slots;
+    const auto& image_embed_cache_dir = opt.image_embed_cache_dir;
+    const auto& image_prefix_cache_dir = opt.image_prefix_cache_dir;
+    const auto& prefix_cache_dir = opt.prefix_cache_dir;
+    const auto& kv_type = opt.kv_type;
+    const auto& chat_prefix_cache = opt.chat_prefix_cache;
+    const auto& fast_compaction = opt.fast_compaction;
+    const auto& conv_store_dir = opt.conv_store_dir;
+    const auto& conv_store_max_gb = opt.conv_store_max_gb;
+    const auto& conv_store_max_age_days = opt.conv_store_max_age_days;
+    const auto& slot_fork = opt.slot_fork;
+    const auto& prefill_interleave = opt.prefill_interleave;
+    const auto& prefill_decode_steps = opt.prefill_decode_steps;
+    const auto& slot_checkpoints = opt.slot_checkpoints;
+    const auto& slot_checkpoints_set = opt.slot_checkpoints_set;
+    const auto& token_log_path = opt.token_log_path;
+    const auto& request_trace_path = opt.request_trace_path;
+    const auto& repetition_guard = opt.repetition_guard;
+    const auto& gguf_sampling = opt.gguf_sampling;
+    const auto& conversational = opt.conversational;
+    const auto& flash_attn = opt.flash_attn;
+    const auto& persistent_graph = opt.persistent_graph;
+    const auto& expert_cache_gb = opt.expert_cache_gb;
+    const auto& expert_cache_set = opt.expert_cache_set;
+    const auto& speculative = opt.speculative;
+    const auto& speculative_mode = opt.speculative_mode;
+    const auto& draft_model_path = opt.draft_model_path;
+    const auto& pld_ngram_size = opt.pld_ngram_size;
+    const auto& pld_max_draft = opt.pld_max_draft;
+    const auto& mtp_max_draft = opt.mtp_max_draft;
+    const auto& draft_sampling = opt.draft_sampling;
+    const auto& suffix_max_match_len = opt.suffix_max_match_len;
+    const auto& suffix_min_match_len = opt.suffix_min_match_len;
+    const auto& suffix_max_draft = opt.suffix_max_draft;
+    const auto& suffix_max_indexed_tokens = opt.suffix_max_indexed_tokens;
+    const auto& suffix_length = opt.suffix_length;
+    const auto& multi_speculation = opt.multi_speculation;
+    const auto& embed = opt.embed;
     const bool dflash = speculative && speculative_mode == "dflash";
-    if (!draft_sampling.empty() && !(speculative && (dflash || speculative_mode == "mtp"))) {
-        std::cerr << "--draft-sampling: expected --speculative dflash or mtp, actual "
-                  << (speculative ? "--speculative " + speculative_mode : std::string("no --speculative"))
-                  << std::endl;
-        return 1;
-    }
-    if (dflash && draft_model_path.empty()) {
-        std::cerr << "--speculative dflash: expected --draft-model, actual: not given" << std::endl;
-        return 1;
-    }
-    if (!draft_model_path.empty() && !dflash) {
-        std::cerr << "--draft-model: expected --speculative dflash, actual: "
-                  << (speculative ? "--speculative " + speculative_mode : std::string("no --speculative"))
-                  << std::endl;
-        return 1;
-    }
-    if (dflash && suffix_length == "tau") {
-        std::cerr << "--suffix-length: expected 'value' with --speculative dflash (it chooses between copy "
-                     "and the drafter by value), actual 'tau'" << std::endl;
-        return 1;
-    }
 
     // Checked before the load: a bad trace path fails in a second, not after it.
     if (!request_trace_path.empty()) {
@@ -3855,15 +2341,7 @@ int main(int argc, char* argv[]) {
             std::cerr << "Note: --slot-checkpoints has no effect without --chat-prefix-cache"
                       << std::endl;
         }
-        // Warm conversational server (--conversational). Excludes
-        // --chat-prefix-cache: both manage warm prefix KV and would race over the
-        // same slots — pick one (the doc's consolidation-watch).
-        if (conversational && chat_prefix_cache) {
-            std::cerr << "Fatal error: --conversational and --chat-prefix-cache are "
-                         "mutually exclusive (both manage warm prefix KV; pick one)"
-                      << std::endl;
-            return 1;
-        }
+        // Warm conversational server (--conversational).
         config.conversational = conversational;
         if (conversational)
             std::cout << "Text: conversational server ON (--conversational): explicit "
@@ -3879,7 +2357,7 @@ int main(int argc, char* argv[]) {
         });
 
         // Setup HTTP server
-        setup_routes(http, inference, integration);
+        qinf::server::setup_routes(http, inference, integration);
 
         // Shutdown handler thread
         std::thread shutdown_thread([&http, &inference]() {

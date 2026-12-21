@@ -306,6 +306,7 @@ add_executable(http-server-test
 )
 
 target_link_libraries(http-server-test PRIVATE
+    qinf-routes
     inference_server
     httplib::httplib
     nlohmann_json::nlohmann_json
@@ -352,6 +353,14 @@ target_compile_definitions(tool-stream-tests PRIVATE
 target_link_libraries(tool-stream-tests PRIVATE qinf-server GTest::gtest_main)
 target_compile_features(tool-stream-tests PRIVATE cxx_std_17)
 gtest_discover_tests(tool-stream-tests)
+
+# qwenium-server's flag table (server/server_options.h). No model.
+add_executable(server-options-tests
+    unit/test_server_options.cpp
+)
+target_link_libraries(server-options-tests PRIVATE qinf-server-options GTest::gtest_main)
+target_compile_features(server-options-tests PRIVATE cxx_std_17)
+gtest_discover_tests(server-options-tests)
 
 # How an ended reply reaches the client (server/reply_end.h): the
 # /v1/completions stream's finish_reason, the cut-off note.
