@@ -55,14 +55,29 @@ struct NgramHistory {
     void clone_slot(uint32_t src, uint32_t dst, int64_t n_rows);
 };
 
+// The rows set_input uploads for these tokens, without recording them in the
+// history: a caller that knows a step's tokens before its graph is built can
+// start the page-in of those rows early (graph_inputs/ngram_row_prefetch).
+// slots[r] and kv_rows[r] are row r's slot and KV row. Rows of one slot are
+// consecutive and ascending, so the token s back is tokens[r-s] when that row
+// has the same slot and a KV row s lower, and the history's otherwise: the
+// same answer set_input gets after recording the step. [n_rows · n_heads].
+std::vector<int32_t> plan_ngram_rows(const NgramHashParams& params, const NgramHistory& history,
+                                     const std::vector<uint32_t>& slots, const std::vector<int64_t>& kv_rows,
+                                     const std::vector<int32_t>& tokens);
+
+class NgramRowPrefetch;
+
 class NgramRowsInput : public GraphInput {
 public:
     static constexpr const char* slot_ = "ngram_rows";
 
     // prefill_slot: the slot a prefill step writes (StepContext carries slots
     // only for batched decode, where every row names its own).
-    NgramRowsInput(const NgramHashParams& params, NgramHistory& history, uint32_t prefill_slot)
-        : params_(params), history_(history), prefill_slot_(prefill_slot) {}
+    // prefetch (optional): started with the rows once they are hashed.
+    NgramRowsInput(const NgramHashParams& params, NgramHistory& history, uint32_t prefill_slot,
+                   NgramRowPrefetch* prefetch = nullptr)
+        : params_(params), history_(history), prefill_slot_(prefill_slot), prefetch_(prefetch) {}
 
     void set_input(const StepContext& step) override;
     const char* slot_name() const override { return slot_; }
@@ -71,4 +86,5 @@ private:
     const NgramHashParams& params_;
     NgramHistory&          history_;
     uint32_t               prefill_slot_;
+    NgramRowPrefetch*      prefetch_;
 };

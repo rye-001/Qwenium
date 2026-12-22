@@ -1,5 +1,5 @@
 // slot_checkpoints.h — the per-slot set of recurrent-state checkpoints
-// (--chat-prefix-cache, --slot-checkpoints N). Pure bookkeeping: positions and
+// (--chat-prefix-cache, --tune slot-checkpoints=N). Pure bookkeeping: positions and
 // roles only. The state itself lives in the integration (http_server.cpp),
 // keyed by the same positions. Unit-tested model-free in
 // tests/unit/test_slot_checkpoints.cpp.
@@ -33,7 +33,7 @@
 // One entry can carry several roles (two things placed at the same position
 // are one saved state).
 //
-// Legacy mode (cap <= 2, i.e. --slot-checkpoints 1 or 2) is exactly the old
+// Legacy mode (cap <= 2, i.e. --tune slot-checkpoints 1 or 2) is exactly the old
 // pair: each prefill keeps only the Boundary entry at its start and adds its
 // PromptEnd; no SystemEnd, no Periodic.
 #pragma once
@@ -61,7 +61,7 @@ struct Entry {
 };
 
 struct Policy {
-    size_t cap = 8;             // --slot-checkpoints
+    size_t cap = 8;             // --tune slot-checkpoints
     size_t system_min = 1024;   // a system end earlier than this is not worth a copy
     size_t period = 16384;
     size_t tail = 4;            // InferenceServer::kCheckpointTail

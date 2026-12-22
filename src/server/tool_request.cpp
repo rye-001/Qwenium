@@ -117,8 +117,6 @@ ToolRequest parse_tool_request(const std::string& request_body) {
 
     // Refused with tools. (stream:true is served since 2026-12-06:
     // server/tool_stream, docs/plan-streamed-tool-calls.md.)
-    if (present(body, "conversation_id") && body["conversation_id"] != "")
-        refuse("conversation_id", "absent with tools (not served in v1)", describe(body["conversation_id"]));
     if (present(body, "grammar") && body["grammar"] != "")
         refuse("grammar", "absent with tools (the tool format is the output constraint)", "a grammar");
 

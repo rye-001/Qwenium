@@ -1749,6 +1749,7 @@ add_executable(qwen4-module-tests
     unit/test_hyper_connection.cpp
     unit/test_ngram_embedding.cpp
     unit/test_ngram_rows_input.cpp
+    unit/test_ngram_row_prefetch.cpp
     unit/test_qsa_plan_input.cpp
     unit/test_qsa.cpp
 )
@@ -2171,15 +2172,24 @@ set_tests_properties(cli-embed-in-needs-embed PROPERTIES
     PASS_REGULAR_EXPRESSION "--embed-in: expected together with --embed")
 
 add_test(NAME server-embed-rejects-generation-flag
-         COMMAND qwenium-server --embed -m /nonexistent-model.gguf --conversational)
+         COMMAND qwenium-server --embed -m /nonexistent-model.gguf --tune pld-ngram=3)
 set_tests_properties(server-embed-rejects-generation-flag PROPERTIES
-    PASS_REGULAR_EXPRESSION "--embed: expected no --conversational")
+    PASS_REGULAR_EXPRESSION "--embed: expected no --tune")
 
 add_test(NAME server-rejects-unknown-flag COMMAND qwenium-server --no-such-flag)
 set_tests_properties(server-rejects-unknown-flag PROPERTIES WILL_FAIL TRUE)
 add_test(NAME server-rejects-unknown-flag-reason COMMAND qwenium-server --no-such-flag)
 set_tests_properties(server-rejects-unknown-flag-reason PROPERTIES
     PASS_REGULAR_EXPRESSION "expected a known flag.*actual '--no-such-flag'")
+add_test(NAME server-refuses-moved-flag COMMAND qwenium-server --slot-checkpoints 4)
+set_tests_properties(server-refuses-moved-flag PROPERTIES
+    PASS_REGULAR_EXPRESSION "--slot-checkpoints: moved, use --tune slot-checkpoints=N")
+add_test(NAME server-refuses-removed-conversational COMMAND qwenium-server --conversational)
+set_tests_properties(server-refuses-removed-conversational PROPERTIES
+    PASS_REGULAR_EXPRESSION "--conversational: removed")
+add_test(NAME server-tune-lists-names COMMAND qwenium-server --tune bogus=1)
+set_tests_properties(server-tune-lists-names PROPERTIES
+    PASS_REGULAR_EXPRESSION "--tune: expected one of pld-ngram, .*slot-checkpoints, actual 'bogus'")
 add_test(NAME server-rejects-flag-without-value COMMAND qwenium-server --ctx)
 set_tests_properties(server-rejects-flag-without-value PROPERTIES
     PASS_REGULAR_EXPRESSION "--ctx: expected a value")
@@ -2195,12 +2205,12 @@ set_tests_properties(server-rejects-dflash-without-draft-model PROPERTIES
 add_test(NAME server-rejects-draft-model-without-dflash
          COMMAND qwenium-server --model /nonexistent-model.gguf --speculative suffix --draft-model /x.gguf)
 set_tests_properties(server-rejects-draft-model-without-dflash PROPERTIES
-    PASS_REGULAR_EXPRESSION "--draft-model: expected --speculative dflash, actual: --speculative suffix")
+    PASS_REGULAR_EXPRESSION "--draft-model: expected no --speculative or --speculative dflash, actual: --speculative suffix")
 add_test(NAME server-rejects-dflash-with-tau
          COMMAND qwenium-server --model /nonexistent-model.gguf --speculative dflash
-                 --draft-model /x.gguf --suffix-length tau)
+                 --draft-model /x.gguf --tune suffix-length=tau)
 set_tests_properties(server-rejects-dflash-with-tau PROPERTIES
-    PASS_REGULAR_EXPRESSION "--suffix-length: expected 'value' with --speculative dflash.*actual 'tau'")
+    PASS_REGULAR_EXPRESSION "--tune suffix-length: expected 'value' with --speculative dflash.*actual 'tau'")
 
 # --expert-cache-gb on the server (docs/plan-expert-streaming.md stage 3): the refusals that need no model.
 # The ones that read the model's metadata (a dense model, --speculative mtp/dflash, --draft-model, --mmproj) are

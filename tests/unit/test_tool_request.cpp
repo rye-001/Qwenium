@@ -138,8 +138,6 @@ TEST(ToolRequest, NamesAToolChoiceViolation) {
 
 TEST(ToolRequest, RefusesWhatV1DoesNotServeWithTools) {
     EXPECT_EQ(refusal(body(kUser, R"("stream":true)")), "(parsed, not refused)");   // served since 2026-12-06
-    EXPECT_EQ(refusal(body(kUser, R"("conversation_id":"new")")),
-              "'conversation_id': expected absent with tools (not served in v1), actual: \"new\"");
     EXPECT_EQ(refusal(body(kUser, R"("grammar":"root ::= \"x\"")")),
               "'grammar': expected absent with tools (the tool format is the output constraint), actual: a grammar");
     EXPECT_EQ(refusal(body(R"([{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:,"}}]}])")),

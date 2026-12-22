@@ -9,7 +9,7 @@
 
 namespace qinf::slot_choice {
 
-// Slot fork (--chat-prefix-cache, on unless --no-slot-fork).
+// Slot fork (--chat-prefix-cache, on unless --tune no-slot-fork).
 // Which saved state a fork restores into the destination slot.
 //   KvOnly        the recipe keeps no recurrent state (every Gemma): the KV
 //                 rows [0, rows) are the whole state, any `rows` will do.
@@ -57,7 +57,7 @@ WarmPick warm_prefix_pick(
         const std::vector<size_t>& checkpoints = {},
         const std::vector<uint64_t>& keep_score = {});
 
-// The same pick over a SET of checkpoints per slot (--slot-checkpoints):
+// The same pick over a SET of checkpoints per slot (--tune slot-checkpoints):
 // `sets[i]` holds every BOS-free position slot i can restore (empty = none),
 // `prompt_ends[i]` where its last prompt ended (the near-copy test of
 // superseded_slot_pick). A request whose longest common prefix with slot i's
@@ -113,7 +113,7 @@ struct ForkSource {
     size_t len = 0;              // how many leading tokens of *stream are its prompt
     size_t prompt_end = 0;       // BOS-free length of its prompt-end checkpoint (0 = none)
     size_t reuse_boundary = 0;   // ... of its reuse-boundary checkpoint (0 = none)
-    std::vector<size_t> checkpoints;  // every other position it can fork at (--slot-checkpoints)
+    std::vector<size_t> checkpoints;  // every other position it can fork at (--tune slot-checkpoints)
 };
 
 struct ForkPick {

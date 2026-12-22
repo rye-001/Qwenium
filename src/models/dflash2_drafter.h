@@ -92,7 +92,8 @@ public:
     // first request: it overwrites slot 0's K/V and feature rows.
     void reserve(FeatureRing& features);
 
-    // What the last draft() did: rows projected, and seconds in each pass.
+    // What the last draft() did: rows projected, and seconds in each pass. The last (usually the only)
+    // projection pass of a draft runs inside the block pass, so project_s counts the earlier ones only.
     struct Timing { uint32_t rows = 0; double project_s = 0.0, block_s = 0.0; };
     Timing last_timing() const { return timing_; }
 
@@ -111,8 +112,24 @@ private:
     // which keeps the compute buffer small at no cost to a decode step.
     static constexpr uint32_t kProjectRows = 256;
 
+    // The nodes that write feature rows [first, end) of a slot into this drafter's K/V, and the host arrays
+    // for their three inputs (uploaded once the graph is allocated).
+    struct ProjectNodes {
+        ggml_tensor *src = nullptr, *dst = nullptr, *pos = nullptr;
+        std::vector<ggml_tensor*> k_written, v_written;   // per layer: the set_rows results a later read of that K/V must depend on
+        std::vector<int32_t> s, p;
+        std::vector<int64_t> d;
+    };
+
     void load(const std::string& path, const Model& target);
+    ProjectNodes build_project(ggml_context* ctx, ggml_cgraph* gf, uint32_t slot, uint32_t first, uint32_t end,
+                               const FeatureRing& features);
+    void upload_project(const ProjectNodes& pn);
     void project(uint32_t slot, uint32_t first, uint32_t end, const FeatureRing& features);
+    // The block pass for `slot`; when `merge` is set, the projection of its rows [merge_first, merge_end) runs in the
+    // same graph, ahead of the block's K/V writes (one allocation and one submission instead of two).
+    DraftGuess run_block(uint32_t slot, int32_t pending, uint32_t pos, uint32_t lo, uint32_t hi, const FeatureRing& features,
+                         const SelectorDraw* draw, bool merge, uint32_t merge_first, uint32_t merge_end);
     ggml_tensor* convolve(ggml_context* ctx, ggml_tensor* x, ggml_tensor* dynamic, ggml_tensor* base,
                           uint32_t side) const;
 

@@ -72,7 +72,7 @@ public:
         // Default off: stateless, every prompt prefilled whole. See
         // docs/plan-chat-prefix-cache.md.
         bool chat_prefix_cache = false;
-        // Slot fork (--no-slot-fork turns it off; only meaningful with
+        // Slot fork (--tune no-slot-fork turns it off; only meaningful with
         // chat_prefix_cache). A request whose closest retained prefix lives in
         // a slot that is still decoding (an agent forks its live conversation:
         // same history, different tail) copies that slot's state up to a safe
@@ -82,14 +82,14 @@ public:
         // A fork cheaper than this many reused tokens is not worth a copy.
         size_t slot_fork_min_tokens = 2048;
         // Recurrent-state checkpoints kept per slot on a hybrid recipe
-        // (--slot-checkpoints N; only meaningful with chat_prefix_cache). 1 or 2
+        // (--tune slot-checkpoints=N; only meaningful with chat_prefix_cache). 1 or 2
         // is the legacy pair — the newest prompt end plus the reuse boundary —
         // exactly the behaviour before 2026-12-11. 3 or more keeps a set: one at
         // the end of the system prompt, one every 16384 tokens, the prompt ends
         // and the reuse boundaries, evicting by the rule in slot_checkpoints.h.
         // A KV-only recipe keeps only the prompt end whatever this says.
         size_t slot_checkpoints = 8;
-        // Prefill interleaved with decode (--no-prefill-interleave clears it).
+        // Prefill interleaved with decode (--tune no-prefill-interleave clears it).
         // A text prefill runs as one chunk (<= 2048 tokens) per scheduler turn,
         // each followed by batched decode steps for the decoding slots, and
         // concurrent prefills take turns chunk by chunk, so a 60 K cold prompt
@@ -105,18 +105,10 @@ public:
         // decode has had prefill_decode_share of the time since the chunk
         // started, so a decoding slot gets about share / step-cost steps a second
         // (0.25 and a 40 ms step: 6 a second) whatever a chunk costs; at least
-        // one step. 1-64 (--prefill-decode-steps K) = that many steps instead.
+        // one step. 1-64 (--tune prefill-decode-steps=K) = that many steps instead.
         size_t prefill_decode_steps = 0;
         // Decode's share of the time under the time rule (in (0, 1)).
         double prefill_decode_share = 0.25;
-        // Opt-in warm conversational server (--conversational). When on, a
-        // request may carry a conversation_id: the server retains that
-        // conversation's KV + token log across turns and appends only the new
-        // rendered turn (chat.cpp-grade reasoning retention — warm != cold by
-        // construction). Default off: §1 stateless stays the default and a
-        // conversation_id is rejected fail-loud. See
-        // docs/plan-warm-conversational-server.md.
-        bool conversational = false;
         // Token-id request log (--token-log <path>). Empty = disabled, and
         // disabled is the DEFAULT: token ids are losslessly reversible to the
         // prompt text, so this is opt-in, not on by accident.
@@ -428,43 +420,16 @@ public:
     // cost (below) is paid once per 64 tokens, not once per token.
     static constexpr int    kLoopCheckEvery = 64;
 
+    // Speculation stops this many positions before the end of a slot's context,
+    // so a draft can never write past it; plain decode takes the last steps.
+    static constexpr int    kSpeculationEdge = 256;
+
     // True iff v[begin..end) ends in a verbatim loop under the rule above.
     // Work is bounded: per period p it compares backwards from the end and
     // stops at the first mismatch or after max(kLoopMinSpan, 8p) tokens, so
     // one call touches at most 512 * 4096 tokens, and normal text mismatches
     // at the first comparison of almost every p.
     static bool tail_is_verbatim_loop(const std::vector<int32_t>& v, size_t begin);
-
-    // ── Warm conversational server (--conversational) ────────────────────────
-    // The reserved conversation_id a client sends to START a conversation; the
-    // server replaces it with a real minted id in the response. An absent/empty
-    // id => stateless (invariant 1: no handle, zero state). A real id => continue.
-    static constexpr const char* kNewConversation = "new";
-
-    // Routing decision for a request carrying a conversation_id — the
-    // explicit-handle analog of warm_prefix_pick. See
-    // docs/plan-warm-conversational-server.md.
-    enum class ConvRoute {
-        Stateless,          // no create/continue intent → existing stateless path
-        Create,             // create sentinel → mint id, cold-prefill full at pos 0
-        ContinueWarm,       // known id, KV resident → append delta at get_cache_pos
-        ContinueRebuild,    // known id, KV evicted → prefill log++delta at pos 0
-        FailUnknown,        // continue id not in registry → resend full history
-        FailNotContinuable, // id known, last turn left no clean closer → resend full
-        FailModeOff,        // create/continue asked but --conversational is off
-    };
-
-    // Classify a conversational request from registry state. Pure & unit-tested.
-    //   mode_on         — Config::conversational
-    //   wants_create    — request carries the kNewConversation create sentinel
-    //   has_continue_id — request carries a real (non-sentinel) conversation_id
-    //   id_known        — that id is in the registry
-    //   kv_resident     — the conversation's slot still holds its KV (warm, idle)
-    //   continuable     — the conversation's last turn ended on a clean closer
-    // kv_resident / continuable are only meaningful when id_known.
-    static ConvRoute classify_conversation_request(
-            bool mode_on, bool wants_create, bool has_continue_id,
-            bool id_known, bool kv_resident, bool continuable);
 
     // Submit a request (called from HTTP thread)
     bool submit(std::shared_ptr<InferenceRequest> req);
@@ -473,13 +438,6 @@ public:
     std::string decode_token(int token_id) {
         return detokenize_(token_id);
     }
-
-    // Clear conversation state (called from HTTP threads). The registry + KV are
-    // owned by the inference thread, so the op is marshaled onto it; the returned
-    // future resolves to the number cleared (clear_conversation: 1, or -1 if the
-    // id is unknown; flush: the count). See process_control_ops().
-    std::future<int> clear_conversation(const std::string& id);
-    std::future<int> clear_all_conversations();
 
     // Why this server can no longer answer, or nullopt while it can (thread-safe):
     // the loop died on an exception, or the compute backend is latched
@@ -623,7 +581,7 @@ private:
     // start_pos, saving checkpoints when rewind is wired: the next turn of the
     // conversation re-sends the reply as text, which rarely re-tokenizes to the
     // generated ids, but this prompt — up to its last kCheckpointTail tokens —
-    // stays its prefix, so the slot can rewind here. With --slot-checkpoints >= 3
+    // stays its prefix, so the slot can rewind here. With --tune slot-checkpoints >= 3
     // the prefill also saves the end of the system prompt, the opening end, the
     // start of the last message (`marks`, 0 = none) and every 16384th token.
     // slot_ckpt::plan_prefill decides which;
@@ -678,7 +636,6 @@ private:
     // decoupled from Slot so it stays pure and unit-testable).
     std::vector<char> slot_active_flags() const;
 
-    // ── Warm conversational server: execution (--conversational) ─────────────
     // Fail a request fail-loud: a named error, queue finished, slot NOT
     // consumed. Counted, logged, and traced like every other outcome — a
     // request the server accepted must never vanish without a trace. Void so
@@ -690,54 +647,6 @@ private:
     // Once the server has failed, a request ends with that reason and 503, not
     // with the one compute it happened to run into.
     void name_failure(InferenceRequest& req) const;
-
-    // Opaque conversation id, "conv_"-prefixed so it never collides with the
-    // kNewConversation create sentinel. Minted on the inference thread only.
-    std::string mint_conversation_id();
-
-    // Snapshot a completed conversational turn into its log + closer, KEEPING the
-    // slot's KV live and bound (warm for the next turn). Same off-by-one as
-    // release_slot_kv (resident == get_cache_pos - bos). Reads context_tokens, so
-    // it runs BEFORE slot.reset().
-    void release_conversation_turn(int slot_id);
-
-    // A clear/flush op marshaled from an HTTP thread onto the inference thread;
-    // its result resolves the caller's future (clear: 1 / -1 unknown; flush: count).
-    struct ControlOp {
-        enum class Type { ClearConversation, ClearAll } type;
-        std::string id;
-        std::promise<int> result;
-    };
-
-    // Enqueue a control op (HTTP thread) and return the future its result lands on.
-    std::future<int> enqueue_control(ControlOp op);
-
-    // Drain queued clear ops (inference thread, top of the run loop). Safe to
-    // touch the registry + KV here — this thread solely owns them.
-    void process_control_ops();
-
-    // Drop one conversation: its registry entry, its slot binding, and (if the
-    // slot is idle) its KV. If a turn is mid-flight on the slot, only unbind —
-    // that generation's release becomes a no-op and the KV is cleared when the
-    // slot is next reused. Returns 1, or -1 if the id is unknown.
-    int do_clear_conversation(const std::string& id);
-
-    // Flush every conversation; returns the count cleared.
-    int do_clear_all_conversations();
-
-    // Choose a slot for a Create / Rebuild (pos-0) prefill. Prefer a truly idle,
-    // clean slot; else sacrifice an idle transparent resident; else evict the LRU
-    // idle conversation (its log survives → ContinueRebuild later). The chosen
-    // slot is unbound here; the caller's pos-0 prefill clears its KV. Returns -1
-    // only if every slot is active (the run loop assigns only when one is idle).
-    int pick_slot_for_conversation();
-
-    // The conversational counterpart of assign_to_slot's text path: route a
-    // request carrying a conversation_id through the registry (create / continue-
-    // warm / rebuild / fail). Reuses prefill_ (append at get_cache_pos for warm;
-    // pos 0 for create/rebuild) and activate_slot. Text only — caller gates on no
-    // image. See docs/plan-warm-conversational-server.md.
-    void assign_conversational_slot(std::shared_ptr<InferenceRequest> req);
 
     // The deferral tail of assign_to_slot: the request's prefill is a job on the
     // slot now. Bind the request to the slot (not active: it does not decode yet)
@@ -814,6 +723,12 @@ private:
     // including this token before calling. Returns true when generation is done;
     // the request's finish_reason is set on the boundary.
     bool deliver_token(Slot& slot, int token);
+    // Positions the slot's context still has free (max_context minus the tokens
+    // held, counting a leading BOS the KV has and context_tokens has not).
+    // INT_MAX without a max_context.
+    int context_room(const Slot& slot) const;
+    // True when any active slot has kSpeculationEdge or fewer positions left.
+    bool any_slot_near_context_edge() const;
 
     // ── The end of a request ─────────────────────────────────────────────────
     // Every accepted request ends here, once: the finish reason, the log and
@@ -978,40 +893,6 @@ private:
     // materialized KV (resident) so a turn's suffix appends without a position
     // skip. -1 = not yet observed.
     int kv_bos_count_ = -1;
-
-    // ── Warm conversational server state (Config::conversational) ────────────
-    // Separate from slot_resident_tokens_ (the transparent handle-free path):
-    // different lifecycle (explicit handle, chat.cpp reasoning-retention,
-    // warm != cold), so NOT unified (CLAUDE.md parameterize-or-split). A
-    // conversation is an opaque minted id owning a token log + a slot binding.
-    struct Conversation {
-        // BOS-free materialized token stream of every COMPLETED turn so far
-        // (scaffolds retained), EXCLUDING the last turn's closer (see
-        // last_closer). prefill(log, 0) rebuilds the conversation's KV exactly.
-        std::vector<int32_t> log;
-        // Slot currently holding this conversation's warm KV, or -1 if evicted
-        // (the next turn rebuilds from log). A warm hit appends the delta here.
-        int slot = -1;
-        // The stop token the last turn ended on (the assistant turn's
-        // end-of-turn marker), re-fed as the FIRST delta token next turn so the
-        // KV closes the prior turn before the new one. -1 = the last turn had no
-        // clean closer (length / stop-string) → not delta-continuable, the next
-        // continue fails loud and the client resends full history.
-        int last_closer = -1;
-        std::chrono::steady_clock::time_point last_used;
-    };
-    std::unordered_map<std::string, Conversation> conversations_;
-    // Which conversation owns each slot's retained KV (empty = none /
-    // transparent-managed). Lets a slot-stealing request evict the prior owner.
-    std::vector<std::string> slot_conversation_;
-    // RNG for opaque conversation ids (inference-thread only).
-    std::mt19937_64 conv_rng_{std::random_device{}()};
-
-    // Control-op queue (ControlOp defined above) marshaling clear/flush from HTTP
-    // threads onto the inference thread, which solely owns the registry + KV.
-    // Drained in process_control_ops() at the top of the run loop.
-    std::queue<ControlOp> control_queue_;
-    std::mutex control_mutex_;
 };
 
 }  // namespace qinf

@@ -12,7 +12,7 @@
 //   of input end the conversation, so `printf 'prompt\n' | qwenium --chat`
 //   answers once and exits (the stdin-EOF loop, fixed 2026-09-30).
 // No unit test: an interactive loop over a real model. Covered end-to-end by
-//   tests/smoke/ (image coherence, conversational mode).
+//   tests/smoke/ (image coherence).
 
 #include <string>
 #include <vector>

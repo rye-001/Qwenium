@@ -3,7 +3,11 @@
 // flag (value type and range, help text, what it needs and excludes, whether
 // --embed allows it). Parsing, --help and every check that needs no model read
 // that table, so all of them run before a model is loaded. Checks that need
-// the GGUF stay with the model adapter (http_server.cpp).
+// the GGUF stay with the model adapter (engine_adapter.cpp).
+//
+// Tuning knobs (n-gram sizes, draft widths, scheduling switches) are not flags:
+// they are `--tune name=value`, a second table of the same rows. A flag that was
+// removed or moved is refused with what replaces it, never ignored.
 // Unit test: tests/unit/test_server_options.cpp
 
 #include <cstddef>
@@ -33,7 +37,7 @@ struct ServerOptions {
     std::string image_prefix_cache_dir;
     std::string prefix_cache_dir;
     ggml_type kv_type = GGML_TYPE_F32;
-    bool chat_prefix_cache = false;
+    bool chat_prefix_cache = true;       // on; --no-chat-prefix-cache turns it off
     bool fast_compaction = false;
     std::string conv_store_dir;
     long conv_store_max_gb = 20;
@@ -47,9 +51,9 @@ struct ServerOptions {
     std::string request_trace_path;
     bool repetition_guard = true;
     bool gguf_sampling = true;
-    bool conversational = false;
     bool flash_attn = false;
-    bool persistent_graph = false;
+    bool persistent_graph = false;       // --persistent-graph given (on for every recipe that can)
+    bool no_persistent_graph = false;    // --no-persistent-graph given
     double expert_cache_gb = 0.0;
     bool expert_cache_set = false;
 
@@ -72,6 +76,13 @@ struct ServerOptions {
     bool multi_speculation = true;
 
     bool embed = false;                    // serve /v1/embeddings only
+
+    // The persistent decode graph for a model of this architecture: on by
+    // default for qwen4exp (exact width, bit-identical to a rebuilt graph), on
+    // request elsewhere (n_kv is bucketed there: token-stable only).
+    bool use_persistent_graph(const std::string& architecture) const {
+        return !no_persistent_graph && (persistent_graph || architecture == "qwen4exp");
+    }
 };
 
 struct OptionsResult {
@@ -88,5 +99,8 @@ std::string server_usage(const char* prog);
 
 // The names in the table, in --help order (for the unit test).
 std::vector<std::string> server_flag_names();
+
+// The names --tune takes (for the unit test).
+std::vector<std::string> server_tune_names();
 
 }  // namespace qinf::server

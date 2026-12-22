@@ -390,9 +390,10 @@ bool QweniumServerIntegration::enable_flash_attn() {
     return true;
 }
 
-bool QweniumServerIntegration::enable_persistent_graph() {
+bool QweniumServerIntegration::enable_persistent_graph(bool requested) {
     if (!forward_pass_->supports_persistent_decode()) {
-        std::cerr << "--persistent-graph: architecture '"
+        std::cerr << (requested ? "--persistent-graph" : "persistent decode graph (default on qwen4exp)")
+                  << ": architecture '"
                   << model_.get_metadata().architecture
                   << "' is not persistent-capable (supported: qwen35/qwen36/qwen4exp/gemma3)"
                   << std::endl;
@@ -408,7 +409,9 @@ bool QweniumServerIntegration::enable_persistent_graph() {
     graph_cache_->invalidate();   // the reserve built a graph on the forward pass
     std::cout << "Persistent decode graph: dedicated scheduler reserved, "
               << graph_cache_->compute_buffer_bytes() / (1024.0 * 1024.0) << " MiB compute buffer" << std::endl;
-    std::cout << "Persistent decode graph ON (--persistent-graph): one batched decode graph "
+    std::cout << "Persistent decode graph ON ("
+              << (requested ? "--persistent-graph" : "default on qwen4exp; --no-persistent-graph turns it off")
+              << "): one batched decode graph "
                  "reused while the slot set and its shape key hold; rebuilt after any prefill "
                  "chunk or feed_tokens."
               << (forward_pass_->decode_kv_bucket() != 0 &&
@@ -559,7 +562,7 @@ void QweniumServerIntegration::configure_server(qinf::InferenceServer& server) {
     // Slot fork (--chat-prefix-cache, 2026-12-10): copy a decoding slot's
     // state up to one of its checkpoints into a free slot. The scheduler
     // decides when and where; this only moves state. Wired unconditionally;
-    // consulted only with the cache on and --no-slot-fork absent.
+    // consulted only with the cache on and --tune no-slot-fork absent.
     server.set_slot_fork(
         [this](int src, int dst, int rows, qinf::InferenceServer::ForkFrom from, size_t pos) {
             std::lock_guard<std::mutex> lock(model_mutex_);
@@ -1459,17 +1462,17 @@ qinf::InferenceServer::Config make_server_config(const qinf::server::ServerOptio
     config.max_queue_depth = 100;
     config.max_context = integration.max_ctx_per_slot();  // fail-loud guard on prompt size
     config.request_timeout = std::chrono::seconds(300);
-    config.chat_prefix_cache = opt.chat_prefix_cache;  // opt-in warm per-slot KV reuse
-    config.slot_fork = opt.slot_fork;                  // on unless --no-slot-fork
-    config.slot_checkpoints = opt.slot_checkpoints;    // --slot-checkpoints (default 8)
-    config.prefill_interleave = opt.prefill_interleave;  // on unless --no-prefill-interleave
-    config.prefill_decode_steps = opt.prefill_decode_steps;  // --prefill-decode-steps (0 = time share)
+    config.chat_prefix_cache = opt.chat_prefix_cache;  // on unless --no-chat-prefix-cache
+    config.slot_fork = opt.slot_fork;                  // on unless --tune no-slot-fork
+    config.slot_checkpoints = opt.slot_checkpoints;    // --tune slot-checkpoints (default 8)
+    config.prefill_interleave = opt.prefill_interleave;  // on unless --tune no-prefill-interleave
+    config.prefill_decode_steps = opt.prefill_decode_steps;  // --tune prefill-decode-steps (0 = time share)
     if (!opt.prefill_interleave)
-        std::cout << "Prefill interleave OFF (--no-prefill-interleave): a text prefill "
+        std::cout << "Prefill interleave OFF (--tune no-prefill-interleave): a text prefill "
                      "holds every other slot's decode until it ends." << std::endl;
     else if (opt.speculative && !integration.copy_speculation())
         std::cout << "Prefill interleave OFF: --speculative drives its own engine calls; "
-                     "text prefill stays in one piece (image prefill, --conversational and "
+                     "text prefill stays in one piece (image prefill and "
                      "the system-prefix disk cache always do)." << std::endl;
     else
         std::cout << "Prefill interleave ON: chunks of <= " << ForwardPassBase::kPrefillChunk
@@ -1477,8 +1480,8 @@ qinf::InferenceServer::Config make_server_config(const qinf::server::ServerOptio
                   << (opt.prefill_decode_steps
                           ? std::to_string(opt.prefill_decode_steps) + " decode step(s) after each chunk"
                           : std::string("decode steps after each chunk for a quarter of the time"))
-                  << " (--prefill-decode-steps; image prefill, "
-                     "--conversational and the system-prefix disk cache stay in one piece)."
+                  << " (--tune prefill-decode-steps; image prefill "
+                     "and the system-prefix disk cache stay in one piece)."
                   << std::endl;
     config.token_log_path = opt.token_log_path;        // opt-in token-id request log
     config.request_trace_path = opt.request_trace_path; // opt-in routing/timing trace
@@ -1494,9 +1497,9 @@ qinf::InferenceServer::Config make_server_config(const qinf::server::ServerOptio
                      "reversible to prompt text -- treat this file as sensitive."
                   << std::endl;
     if (opt.chat_prefix_cache) {
-        std::cout << "Text: chat prefix cache ON (--chat-prefix-cache): warm "
+        std::cout << "Text: chat prefix cache ON (default; --no-chat-prefix-cache turns it off): warm "
                      "per-slot KV reuse for growing conversations"
-                  << (opt.slot_fork ? "; slot fork ON" : "; slot fork OFF (--no-slot-fork)")
+                  << (opt.slot_fork ? "; slot fork ON" : "; slot fork OFF (--tune no-slot-fork)")
                   << std::endl;
         // The host-RAM budget of the checkpoint set: every slot can hold up
         // to N states of one checkpoint's size (a KV-only recipe holds none).
@@ -1505,7 +1508,7 @@ qinf::InferenceServer::Config make_server_config(const qinf::server::ServerOptio
         const size_t per_slot = integration.kv_only_recipe() ? 0 : opt.slot_checkpoints;
         std::cout << "Recurrent checkpoint: " << cp_bytes << " bytes ("
                   << (cp_bytes / (1024.0 * 1024.0)) << " MiB) per checkpoint; "
-                  << "--slot-checkpoints " << opt.slot_checkpoints
+                  << "--tune slot-checkpoints=" << opt.slot_checkpoints
                   << (legacy ? " (the last prompt end + the reuse boundary)"
                              : " (system end, every 16384 tokens, prompt ends, reuse boundaries)")
                   << ": up to " << per_slot << " per slot x " << integration.max_slots()
@@ -1514,15 +1517,9 @@ qinf::InferenceServer::Config make_server_config(const qinf::server::ServerOptio
                       integration.max_slots() / (1024.0 * 1024.0))
                   << " MiB host RAM" << std::endl;
     } else if (opt.slot_checkpoints_set) {
-        std::cerr << "Note: --slot-checkpoints has no effect without --chat-prefix-cache"
+        std::cerr << "Note: --tune slot-checkpoints has no effect with --no-chat-prefix-cache"
                   << std::endl;
     }
-    // Warm conversational server (--conversational).
-    config.conversational = opt.conversational;
-    if (opt.conversational)
-        std::cout << "Text: conversational server ON (--conversational): explicit "
-                     "conversation_id continuation, chat.cpp-grade reasoning "
-                     "retention (warm != cold)" << std::endl;
     return config;
 }
 
@@ -1551,7 +1548,8 @@ std::unique_ptr<QweniumServerIntegration> load_integration(const qinf::server::S
                                       opt.expert_cache_set ? &expert_request : nullptr);
     QweniumServerIntegration& integration = *loaded;
     if (opt.flash_attn && !integration.enable_flash_attn()) return nullptr;
-    if (opt.persistent_graph && !integration.enable_persistent_graph()) return nullptr;
+    if (opt.use_persistent_graph(integration.architecture()) && !integration.enable_persistent_graph(opt.persistent_graph))
+        return nullptr;
     integration.set_multi_speculation(opt.multi_speculation);
     if (opt.fast_compaction && !integration.enable_fast_compaction()) return nullptr;
     if (!opt.conv_store_dir.empty() &&
@@ -1560,7 +1558,7 @@ std::unique_ptr<QweniumServerIntegration> load_integration(const qinf::server::S
         return nullptr;
     if (!opt.multi_speculation && !(opt.speculative && (opt.speculative_mode == "suffix" || dflash ||
                                                 (opt.speculative_mode == "mtp" && integration.head_enabled())))) {
-        std::cerr << "--no-multi-speculation: expected --speculative suffix, dflash or mtp (qwen4exp), actual "
+        std::cerr << "--tune no-multi-speculation: expected --speculative suffix, dflash or mtp (qwen4exp), actual "
                   << (opt.speculative ? "--speculative " + opt.speculative_mode : std::string("no --speculative"))
                   << std::endl;
         return nullptr;

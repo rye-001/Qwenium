@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ngram_row_prefetch.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -80,6 +81,30 @@ void NgramHistory::clone_slot(uint32_t src, uint32_t dst, int64_t n_rows)
     d.assign(s.begin(), s.begin() + static_cast<std::ptrdiff_t>(n));
 }
 
+std::vector<int32_t> plan_ngram_rows(const NgramHashParams& params, const NgramHistory& history,
+                                     const std::vector<uint32_t>& slots, const std::vector<int64_t>& kv_rows,
+                                     const std::vector<int32_t>& tokens)
+{
+    const size_t n = tokens.size();
+    if (slots.size() != n || kv_rows.size() != n)
+        throw std::runtime_error("plan_ngram_rows: slots and kv_rows expected " + std::to_string(n) +
+                                 " entries each (one per token), actual " + std::to_string(slots.size()) + " and " +
+                                 std::to_string(kv_rows.size()));
+    const uint32_t n_heads = params.n_heads();
+    std::vector<int32_t> rows(n * n_heads);
+    std::vector<int32_t> prev(params.ngram_size - 1);
+    for (size_t r = 0; r < n; ++r) {
+        for (size_t s = 1; s < params.ngram_size; ++s) {
+            const int64_t want = kv_rows[r] - static_cast<int64_t>(s);
+            prev[s - 1] = (r >= s && slots[r - s] == slots[r] && kv_rows[r - s] == want)
+                              ? tokens[r - s]
+                              : history.at(slots[r], want);
+        }
+        ngram_hash_token(params, tokens[r], prev.data(), rows.data() + r * n_heads);
+    }
+    return rows;
+}
+
 void NgramRowsInput::set_input(const StepContext& step)
 {
     ggml_tensor* t = require_tensor(step, slot_, GGML_TYPE_I32);
@@ -89,24 +114,20 @@ void NgramRowsInput::set_input(const StepContext& step)
         throw std::runtime_error("NgramRowsInput: slot 'ngram_rows' expected " + std::to_string(n * n_heads) +
                                  " entries (n_heads × rows), actual " + std::to_string(t->ne[0]));
 
-    auto slot_of = [&](size_t r) -> uint32_t {
-        return step.slots ? (*step.slots)[r] : prefill_slot_;
-    };
+    std::vector<uint32_t> slots(n);
+    std::vector<int64_t>  kv_rows(n);
+    for (size_t r = 0; r < n; ++r) {
+        slots[r]   = step.slots ? (*step.slots)[r] : prefill_slot_;
+        kv_rows[r] = step.row_kv(r);
+    }
 
     // 1. This step's tokens are in the cache once it runs: record them first,
     //    so earlier tokens of the same batch are predecessors of later ones.
     for (size_t r = 0; r < n; ++r)
-        history_.record(slot_of(r), step.row_kv(r), (*step.tokens)[r]);
+        history_.record(slots[r], kv_rows[r], (*step.tokens)[r]);
 
     // 2. Hash.
-    std::vector<int32_t> rows(n * n_heads);
-    std::vector<int32_t> prev(params_.ngram_size - 1);
-    for (size_t r = 0; r < n; ++r) {
-        const uint32_t slot = slot_of(r);
-        const int64_t  kv   = step.row_kv(r);
-        for (size_t s = 1; s < params_.ngram_size; ++s)
-            prev[s - 1] = history_.at(slot, kv - static_cast<int64_t>(s));
-        ngram_hash_token(params_, (*step.tokens)[r], prev.data(), rows.data() + r * n_heads);
-    }
+    const std::vector<int32_t> rows = plan_ngram_rows(params_, history_, slots, kv_rows, *step.tokens);
     ggml_backend_tensor_set(t, rows.data(), 0, rows.size() * sizeof(int32_t));
+    if (prefetch_) prefetch_->start(rows.data(), rows.size());   // a repeat of an earlier hook's rows is skipped
 }

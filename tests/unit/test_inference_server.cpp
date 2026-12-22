@@ -296,14 +296,6 @@ TEST(WarmPrefixPick, LongestReuseWinsAcrossRewindAndAppend) {
     EXPECT_TRUE(p.rewind);
 }
 
-// ── Warm conversational server: the pure routing classifier ──────────────────
-// classify_conversation_request decides create / continue-warm / continue-rebuild
-// / fail from the registry state (docs/plan-warm-conversational-server.md). The
-// rest (mint id, delta append, rebuild-from-log, the warm==rebuild gate) is a
-// model-on-Metal concern in tests/smoke/server_conversational_smoke.sh.
-
-using Route = InferenceServer::ConvRoute;
-
 // The MISS log's diagnostic: longest shared prefix with any retained stream,
 // busy slots included; -1 when none shares even the first token.
 TEST(ClosestResidentPrefix, LongestSharedPrefixAcrossAllSlots) {
@@ -317,74 +309,6 @@ TEST(ClosestResidentPrefix, LongestSharedPrefixAcrossAllSlots) {
     m = slot_choice::closest_resident_prefix(res, {8, 1, 2});
     EXPECT_EQ(m.slot_id, -1);
     EXPECT_EQ(m.matched, 0u);
-}
-
-TEST(ClassifyConversation, ModeOnNoIntentIsStateless) {
-    // Mode on, but neither create sentinel nor a continue id → stateless
-    // (invariant 1: no handle, zero conversation state).
-    EXPECT_EQ(InferenceServer::classify_conversation_request(
-                  /*mode_on=*/true, /*wants_create=*/false, /*has_continue_id=*/false,
-                  false, false, false),
-              Route::Stateless);
-}
-
-TEST(ClassifyConversation, ModeOffNoIntentIsStateless) {
-    EXPECT_EQ(InferenceServer::classify_conversation_request(
-                  /*mode_on=*/false, false, false, false, false, false),
-              Route::Stateless);
-}
-
-TEST(ClassifyConversation, ModeOffWithCreateFailsLoud) {
-    // A client asks for a conversation on a server that did not enable the mode.
-    EXPECT_EQ(InferenceServer::classify_conversation_request(
-                  /*mode_on=*/false, /*wants_create=*/true, false, false, false, false),
-              Route::FailModeOff);
-}
-
-TEST(ClassifyConversation, ModeOffWithContinueFailsLoud) {
-    EXPECT_EQ(InferenceServer::classify_conversation_request(
-                  /*mode_on=*/false, false, /*has_continue_id=*/true, true, true, true),
-              Route::FailModeOff);
-}
-
-TEST(ClassifyConversation, CreateSentinelCreates) {
-    // First turn: the "new" sentinel mints a fresh conversation.
-    EXPECT_EQ(InferenceServer::classify_conversation_request(
-                  /*mode_on=*/true, /*wants_create=*/true, false, false, false, false),
-              Route::Create);
-}
-
-TEST(ClassifyConversation, UnknownIdFailsLoud) {
-    // Continue id the server never minted (restart / TTL drop) → resend full.
-    EXPECT_EQ(InferenceServer::classify_conversation_request(
-                  /*mode_on=*/true, false, /*has_continue_id=*/true,
-                  /*id_known=*/false, false, false),
-              Route::FailUnknown);
-}
-
-TEST(ClassifyConversation, KnownButNoCleanCloserFailsLoud) {
-    // Last turn ended on length/stop-string (no end-of-turn token) → cannot be
-    // delta-continued; the client resends full history (recover → create).
-    EXPECT_EQ(InferenceServer::classify_conversation_request(
-                  /*mode_on=*/true, false, /*has_continue_id=*/true, /*id_known=*/true,
-                  /*kv_resident=*/true, /*continuable=*/false),
-              Route::FailNotContinuable);
-}
-
-TEST(ClassifyConversation, KnownContinuableResidentIsWarm) {
-    // The slot still holds the conversation's KV → append the delta (fast path).
-    EXPECT_EQ(InferenceServer::classify_conversation_request(
-                  /*mode_on=*/true, false, /*has_continue_id=*/true, /*id_known=*/true,
-                  /*kv_resident=*/true, /*continuable=*/true),
-              Route::ContinueWarm);
-}
-
-TEST(ClassifyConversation, KnownContinuableEvictedRebuilds) {
-    // The KV was evicted but the log survives → rebuild from log, then append.
-    EXPECT_EQ(InferenceServer::classify_conversation_request(
-                  /*mode_on=*/true, false, /*has_continue_id=*/true, /*id_known=*/true,
-                  /*kv_resident=*/false, /*continuable=*/true),
-              Route::ContinueRebuild);
 }
 
 // ── Stop with requests in flight ────────────────────────────────────────────
@@ -814,6 +738,64 @@ TEST(RequestAccounting, CancelledWhileQueuedIsCountedLoggedAndTraced) {
     }
     EXPECT_TRUE(found);
     std::remove(path.c_str());
+}
+
+// A reply that reaches the end of the slot's context ends with "length", not
+// with an engine error past the last position.
+TEST(ContextEdge, ReplyEndsWithLengthAtTheContextEnd) {
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    c.max_context = 40;  // prompt 3 tokens → 37 positions, plus the token their last one gives
+    InferenceServer s(c);
+    wire_endless_decoder(s);
+    std::thread loop([&s] { s.run(); });
+
+    auto r = endless_request();
+    ASSERT_TRUE(s.submit(r));
+    while (r->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {}
+    s.stop();
+    loop.join();
+
+    EXPECT_EQ(r->finish_reason, "length");
+    EXPECT_EQ(r->completion_tokens, 38);
+    EXPECT_EQ(s.stats().requests_completed.load(), 1u);
+    EXPECT_EQ(s.stats().requests_failed.load(), 0u);
+}
+
+// Near the context end speculation stops, so no draft is verified past it;
+// plain steps take the reply to the end.
+TEST(ContextEdge, SpeculationStopsBeforeTheContextEnd) {
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    c.max_context = 300;  // prompt 3 → 297 positions; speculation while > 256 are free
+    InferenceServer s(c);
+    wire_endless_decoder(s);
+    auto spec_steps = std::make_shared<int>(0);
+    auto past_end = std::make_shared<bool>(false);
+    s.set_speculative_decode([spec_steps, past_end](int, int32_t, const std::vector<int32_t>& prompt,
+                                                    const std::vector<int32_t>& generated) {
+        ++*spec_steps;
+        // 4 delivered + 1 carried: positions up to prompt + generated + 4.
+        if (prompt.size() + generated.size() + 4 > 300) *past_end = true;
+        InferenceServer::SpeculativeStepResult r;
+        for (int j = 0; j < 4; ++j) r.delivered_tokens.push_back(aperiodic_token(1000 + generated.size() + j));
+        r.has_next = true;
+        r.next_token = aperiodic_token(1000 + generated.size() + 4);
+        return r;
+    });
+    std::thread loop([&s] { s.run(); });
+
+    auto r = endless_request();
+    ASSERT_TRUE(s.submit(r));
+    while (r->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {}
+    s.stop();
+    loop.join();
+
+    EXPECT_EQ(r->finish_reason, "length");
+    EXPECT_EQ(r->completion_tokens, 298);
+    EXPECT_GT(*spec_steps, 0);
+    EXPECT_FALSE(*past_end);
+    EXPECT_EQ(s.stats().requests_failed.load(), 0u);
 }
 
 TEST(RequestAccounting, RejectedRequestIsCountedFailedAndTraced) {

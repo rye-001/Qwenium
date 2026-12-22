@@ -186,10 +186,6 @@ public:
                         {"finish_reason", finish_reason}
                     }}}
                 };
-                // Echo the conversation handle on the terminal
-                // chunk so a streaming client can continue.
-                if (!req_->conversation_id.empty())
-                    tail["conversation_id"] = req_->conversation_id;
                 payload += sse_data(tail);
                 if (include_usage_) {
                     const json usage_chunk = {

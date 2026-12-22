@@ -27,7 +27,7 @@
 //   enable_thinking, chat_template_kwargs {enable_thinking, preserve_thinking,
 //                       reasoning_effort}, reasoning_effort — passed to the template
 //                       (which refuses a switch it lacks)
-//   refused with tools: stream, conversation_id, grammar, image parts
+//   refused with tools: stream, grammar, image parts
 //   refused always:     functions, function_call, role "function" (legacy);
 //                       response_format other than {"type":"text"}
 //
