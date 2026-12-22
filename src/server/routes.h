@@ -1,6 +1,6 @@
 #pragma once
 // routes.h — the generation server's HTTP endpoints (/health, /v1/completions,
-// /v1/chat/completions, /v1/conversations, /v1/models).
+// /v1/chat/completions, /v1/models).
 //
 // The routes reach the loaded model only through IRouteModel, so a test can
 // serve the real routes over a fake model and a fake engine.

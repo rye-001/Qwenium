@@ -141,7 +141,7 @@ public:
     // operator asked to replace.
     bool enable_flash_attn();
 
-    // ── Persistent decode graph (--persistent-graph) ─────────────────────────
+    // ── Persistent decode graph (default on qwen4exp; --persistent-graph elsewhere) ──
     // Reuses one built+allocated batched decode graph across steps on a
     // dedicated scheduler (engine/decode_graph_cache). Qwen4 reuses at exact
     // width, so its output is bit-identical to the per-step rebuild; Qwen
@@ -150,7 +150,12 @@ public:
     // that builds a graph on the forward pass (prefill chunks, feed_tokens,
     // speculative verify) resets its arena; the cache sees that through the
     // arena generation and rebuilds, so nothing here has to invalidate by hand.
-    bool enable_persistent_graph();
+    // `requested`: --persistent-graph was given (a recipe that cannot refuses it; a
+    // default that cannot simply stays off, but only qwen4exp gets the default).
+    bool enable_persistent_graph(bool requested);
+
+    // The loaded model's GGUF architecture ("qwen4exp", ...).
+    const std::string& architecture() const { return model_.get_metadata().architecture; }
 
     // Reuse counters for the server log (0/0 when the flag is off).
     void log_persistent_graph_stats() const;
@@ -162,12 +167,12 @@ public:
     // per-run. Engages only when exactly one slot is active (decode_step()
     // in inference_server.h); off (spec_ null) is the default and leaves the
     // decode path byte-identical. Returns false with a printed reason on any
-    // failure (bad --suffix-* value, or an MTP GGUF/recipe mismatch) — same
+    // failure (bad --tune suffix-* value, or an MTP GGUF/recipe mismatch) — same
     // shape as enable_flash_attn, so main() can just `return 1`.
     // True when --speculative runs as copy speculation (a recipe with
     // verify/commit): interleaved prefill stays on for it.
     bool copy_speculation() const { return copy_speculation_; }
-    // --no-multi-speculation: copy speculation on a sole decoding slot only.
+    // --tune no-multi-speculation: copy speculation on a sole decoding slot only.
     void set_multi_speculation(bool on) { multi_speculation_ = on; }
 
     bool enable_speculative(const std::string& mode, int pld_ngram, int pld_max_draft,
@@ -444,7 +449,7 @@ private:
     std::unique_ptr<qinf::SpeculativeDecoder> spec_;
     std::string speculative_mode_;  // "pld" | "mtp" | "suffix" | "dflash"; empty if off
     bool copy_speculation_ = false; // recipe verify/commit (Qwen4): spec_ drives copy_step
-    bool multi_speculation_ = true; // one pass over several slots (--no-multi-speculation)
+    bool multi_speculation_ = true; // one pass over several slots (--tune no-multi-speculation)
     // MTP's dedicated scheduler (--speculative mtp only); freed in ~QweniumServerIntegration.
     ggml_backend_sched_t mtp_sched_ = nullptr;
 };

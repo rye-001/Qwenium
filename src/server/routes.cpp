@@ -186,10 +186,6 @@ void reply_chat(httplib::Response& res, const IRouteModel& model, const ChatCall
             {"total_tokens", req.prompt_tokens + req.completion_tokens}
         }}
     };
-    // Echo the conversation handle (minted on create) so the client can
-    // continue; absent for stateless requests (--conversational off / no id).
-    if (!req.conversation_id.empty())
-        response["conversation_id"] = req.conversation_id;
     res.set_content(response.dump(), "application/json");
 }
 
@@ -273,44 +269,6 @@ void setup_routes(httplib::Server& http, qinf::InferenceServer& inference, IRout
         if (!submit_or_refuse(inference, call.req, res)) return;
         if (call.stream) stream_chat(res, inference, call, call.tool ? model.tool_format() : nullptr);
         else reply_chat(res, model, call);
-    });
-
-    // Conversation management (--conversational): clear one conversation or flush
-    // all. The registry lives on the inference thread, so these marshal the op and
-    // wait briefly for the result (fail-loud 503 if the engine is unresponsive).
-    // Clearing is always safe: a continue against a cleared id fails loud (recover
-    // → resend full history), never corruption.
-    auto await_clear = [](std::future<int>& fut, httplib::Response& res,
-                          const std::function<void(int)>& on_ok) {
-        if (fut.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
-            res.status = 503;
-            res.set_content(json({{"error", "conversation clear timed out"}}).dump(),
-                            "application/json");
-            return;
-        }
-        on_ok(fut.get());
-    };
-    http.Delete(R"(/v1/conversations/([^/]+))",
-                [&inference, await_clear](const httplib::Request& req, httplib::Response& res) {
-        const std::string id = req.matches[1];
-        auto fut = inference.clear_conversation(id);
-        await_clear(fut, res, [&](int n) {
-            if (n < 0) {
-                res.status = 404;
-                res.set_content(json({{"error", "unknown conversation_id '" + id + "'"}}).dump(),
-                                "application/json");
-            } else {
-                res.set_content(json({{"deleted", id}, {"cleared", n}}).dump(),
-                                "application/json");
-            }
-        });
-    });
-    http.Delete("/v1/conversations",
-                [&inference, await_clear](const httplib::Request&, httplib::Response& res) {
-        auto fut = inference.clear_all_conversations();
-        await_clear(fut, res, [&](int n) {
-            res.set_content(json({{"flushed", n}}).dump(), "application/json");
-        });
     });
 
     // Models endpoint (for compatibility)

@@ -4,6 +4,24 @@
 
 #include "engine_adapter.h"
 
+namespace {
+
+// The draft configs are shared with the CLI, whose errors name its own flags;
+// the server's knobs are `--tune name=value`.
+std::string server_knob_names(std::string what) {
+    for (const char* knob : {"suffix-max-match", "suffix-min-match", "suffix-max-draft",
+                             "suffix-max-indexed", "suffix-length"}) {
+        const std::string flag = std::string("--") + knob;
+        for (size_t at = 0; (at = what.find(flag, at)) != std::string::npos;) {
+            what.replace(at, flag.size(), std::string("--tune ") + knob);
+            at += flag.size() + 7;
+        }
+    }
+    return what;
+}
+
+}  // namespace
+
 void QweniumServerIntegration::load_mtp_head() {
     head_ = dynamic_cast<IMtpHead*>(forward_pass_.get());
     if (!head_)
@@ -63,7 +81,7 @@ bool QweniumServerIntegration::enable_speculative(const std::string& mode, int p
         }
         const int depth = mtp_max_draft < 0 ? 2 : mtp_max_draft;   // qwen4exp: 2, from the gate's tuning
         if (mode == "mtp" && (depth < 1 || depth > 4)) {
-            std::cerr << "--mtp-max-draft: expected 1..4 for qwen4exp, actual " << depth << std::endl;
+            std::cerr << "--tune mtp-max-draft: expected 1..4 for qwen4exp, actual " << depth << std::endl;
             return false;
         }
         try {
@@ -73,25 +91,25 @@ bool QweniumServerIntegration::enable_speculative(const std::string& mode, int p
             qinf::set_suffix_length(cfg, suffix_length, meta.id_to_token);
             const bool dflash = mode == "dflash", mtp = mode == "mtp";
             if ((dflash || mtp) && !cfg.by_value)
-                throw std::runtime_error("--suffix-length: expected 'value' with --speculative " + mode +
+                throw std::runtime_error("--tune suffix-length: expected 'value' with --speculative " + mode +
                                          " (it chooses between copy and the drafter by value), actual 'tau'");
             if (dflash && !drafter_)
                 throw std::runtime_error("--speculative dflash: expected --draft-model, actual: not given");
             const std::string length = cfg.by_value
-                ? std::string(", length by expected value per region (--suffix-length value)")
-                : ", tau " + std::to_string(cfg.tau) + " (--suffix-length tau)";
+                ? std::string(", length by expected value per region (--tune suffix-length value)")
+                : ", tau " + std::to_string(cfg.tau) + " (--tune suffix-length tau)";
             std::cout << "Copy speculation ON (--speculative " << mode << "): suffix match "
                       << cfg.min_match << ".." << cfg.max_match << ", draft <= " << cfg.max_draft
                       << length << ". One pass per step; batched decode when no draft is "
                          "worth verifying. Token-stable, not byte-identical, vs speculation off."
                       << std::endl;
-            // Several slots need lengths chosen by value (--suffix-length value).
+            // Several slots need lengths chosen by value (--tune suffix-length value).
             multi_speculation_ = multi_speculation_ && cfg.by_value &&
                                  forward_pass_->max_verify_slots() > 1;
             std::cout << "Copy speculation over several decoding slots: "
                       << (multi_speculation_
                               ? "ON, one pass for 2.." + std::to_string(forward_pass_->max_verify_slots()) +
-                                " slots (--no-multi-speculation turns it off)"
+                                " slots (--tune no-multi-speculation turns it off)"
                               : std::string("OFF, a sole decoding slot only")) << std::endl;
             std::unique_ptr<qinf::IDraftSource> source =
                 std::make_unique<qinf::SuffixPathDraft>(std::move(cfg));
@@ -128,7 +146,7 @@ bool QweniumServerIntegration::enable_speculative(const std::string& mode, int p
             }
             spec_ = std::make_unique<qinf::SpeculativeDecoder>(std::move(source), (int)meta.vocab_size);
         } catch (const std::exception& e) {
-            std::cerr << "--speculative " << mode << ": " << e.what() << std::endl;
+            std::cerr << "--speculative " << mode << ": " << server_knob_names(e.what()) << std::endl;
             return false;
         }
         copy_speculation_ = true;
@@ -147,7 +165,7 @@ bool QweniumServerIntegration::enable_speculative(const std::string& mode, int p
     }
     if (mtp_max_draft < 0) mtp_max_draft = 1;
     if (!suffix_length.empty()) {
-        std::cerr << "--suffix-length: expected an architecture that speculates by copy drafting, "
+        std::cerr << "--tune suffix-length: expected an architecture that speculates by copy drafting, "
                      "actual '" << meta.architecture << "'" << std::endl;
         return false;
     }
@@ -163,7 +181,7 @@ bool QweniumServerIntegration::enable_speculative(const std::string& mode, int p
             spec_ = std::make_unique<qinf::SpeculativeDecoder>(
                 std::make_unique<qinf::SuffixDecodingDraft>(cfg), (int)meta.vocab_size);
         } catch (const std::exception& e) {
-            std::cerr << "--speculative suffix: " << e.what() << std::endl;
+            std::cerr << "--speculative suffix: " << server_knob_names(e.what()) << std::endl;
             return false;
         }
     } else if (mode == "mtp") {

@@ -27,7 +27,6 @@ InferenceServer::InferenceServer(const Config& config)
             "parameter 'slot_checkpoints': expected an integer in [1, " +
             std::to_string(slot_ckpt::Policy::kMaxCap) + "], actual " +
             std::to_string(config.slot_checkpoints));
-    slot_conversation_.resize(config.max_slots);
     for (int i = 0; i < config.max_slots; ++i) {
         slots_[i].slot_id = i;
     }
@@ -84,18 +83,6 @@ bool InferenceServer::tail_is_verbatim_loop(const std::vector<int32_t>& v, size_
     return false;
 }
 
-InferenceServer::ConvRoute InferenceServer::classify_conversation_request(
-        bool mode_on, bool wants_create, bool has_continue_id,
-        bool id_known, bool kv_resident, bool continuable) {
-    const bool wants_conv = wants_create || has_continue_id;
-    if (!mode_on) return wants_conv ? ConvRoute::FailModeOff : ConvRoute::Stateless;
-    if (wants_create) return ConvRoute::Create;
-    if (!has_continue_id) return ConvRoute::Stateless;
-    if (!id_known) return ConvRoute::FailUnknown;
-    if (!continuable) return ConvRoute::FailNotContinuable;
-    return kv_resident ? ConvRoute::ContinueWarm : ConvRoute::ContinueRebuild;
-}
-
 bool InferenceServer::submit(std::shared_ptr<InferenceRequest> req) {
     if (const auto why = failure()) {
         req->error_status = 503;
@@ -115,16 +102,6 @@ bool InferenceServer::submit(std::shared_ptr<InferenceRequest> req) {
     }
     stats_.requests_received++;
     return true;
-}
-
-std::future<int> InferenceServer::clear_conversation(const std::string& id) {
-    return enqueue_control(
-        ControlOp{ControlOp::Type::ClearConversation, id, std::promise<int>()});
-}
-
-std::future<int> InferenceServer::clear_all_conversations() {
-    return enqueue_control(
-        ControlOp{ControlOp::Type::ClearAll, std::string(), std::promise<int>()});
 }
 
 std::optional<std::string> InferenceServer::failure() const {
@@ -182,7 +159,6 @@ void InferenceServer::run_loop() {
     running_ = true;
     while (!stop_requested_) {
         // 0. Apply any queued clear/flush control ops (from HTTP threads).
-        process_control_ops();
         // Held store nodes of idle slots; the idle wait below returns every
         // 100 ms, so this runs on a quiet server too.
         if (store_) store_->flush_idle([this](int i) { return slots_[i].busy(); });
@@ -286,7 +262,7 @@ bool InferenceServer::use_conversation_slot(const InferenceRequest& req, std::ve
     for (size_t i = 0; i < slots_.size(); ++i) {
         const bool busy = slots_[i].busy();
         const std::vector<int32_t>& stream = busy ? slots_[i].context_tokens : slot_resident_tokens_[i];
-        if (stream.empty() || !slot_conversation_[i].empty()) continue;
+        if (stream.empty()) continue;
         compaction::Slot s;
         s.id = static_cast<int>(i);
         s.busy = busy;
@@ -360,13 +336,6 @@ void InferenceServer::release_slot_kv(int slot_id) {
     slot_keep_score_[slot_id] = eviction_clock_ + slot.context_tokens.size();
     slot_released_at_[slot_id] = std::chrono::steady_clock::now();
     keep_prior_age(slot_id);
-    // Conversational slot (--conversational): snapshot the turn into the
-    // conversation log + closer and KEEP the KV live + bound (warm for the
-    // next turn) instead of the transparent retain/clear below.
-    if (!slot_conversation_[slot_id].empty()) {
-        release_conversation_turn(slot_id);
-        return;
-    }
     if (slot.request && is_warm_text_request(*slot.request) && !failure()) {
         // Retain EXACTLY the tokens the KV materialized. context_tokens holds
         // the full prompt + every generated token, but the FINAL sampled
@@ -398,16 +367,7 @@ void InferenceServer::release_slot_kv(int slot_id) {
 }
 
 void InferenceServer::clear_retained_if_any(int slot_id) {
-    // A conversation may own this slot's KV; unbind it (its log survives in
-    // the registry → it falls back to ContinueRebuild) before the pos-0
-    // prefill steals the slot.
-    const bool bound = !slot_conversation_[slot_id].empty();
-    if (bound) {
-        auto it = conversations_.find(slot_conversation_[slot_id]);
-        if (it != conversations_.end()) it->second.slot = -1;
-        slot_conversation_[slot_id].clear();
-    }
-    if (bound || !slot_resident_tokens_[slot_id].empty()) {
+    if (!slot_resident_tokens_[slot_id].empty()) {
         if (clear_slot_) clear_slot_(slot_id);
         slot_resident_tokens_[slot_id].clear();
         forget_checkpoints(slot_id);
@@ -594,8 +554,7 @@ std::vector<InferenceServer::ForkSource> InferenceServer::fork_sources() const {
     std::vector<ForkSource> out(slots_.size());
     for (size_t i = 0; i < slots_.size(); ++i) {
         const Slot& sl = slots_[i];
-        if (!sl.active || !sl.request || !slot_conversation_[i].empty() ||
-            !is_warm_text_request(*sl.request))
+        if (!sl.active || !sl.request || !is_warm_text_request(*sl.request))
             continue;
         out[i].stream = &sl.context_tokens;
         out[i].len = std::min(sl.prompt_n, sl.context_tokens.size());
@@ -637,211 +596,6 @@ void InferenceServer::name_failure(InferenceRequest& req) const {
         req.error_message = *why;
         req.error_status = 503;
     }
-}
-
-std::string InferenceServer::mint_conversation_id() {
-    return "conv_" + std::to_string(conv_rng_()) + "_" +
-           std::to_string(conv_rng_());
-}
-
-void InferenceServer::release_conversation_turn(int slot_id) {
-    Slot& slot = slots_[slot_id];
-    auto it = conversations_.find(slot_conversation_[slot_id]);
-    if (it == conversations_.end()) return;  // shouldn't happen
-    Conversation& c = it->second;
-    const int mat = get_cache_pos_ ? get_cache_pos_(slot_id)
-                                   : static_cast<int>(slot.context_tokens.size());
-    const int bos = kv_bos_count_ >= 0 ? kv_bos_count_ : 0;
-    int keep = mat - bos;
-    if (keep < 0) keep = 0;
-    if (keep > static_cast<int>(slot.context_tokens.size()))
-        keep = static_cast<int>(slot.context_tokens.size());
-    c.log.assign(slot.context_tokens.begin(),
-                 slot.context_tokens.begin() + keep);
-    c.last_closer = slot.end_token;  // clean closer (stop token) or -1
-    c.slot = slot_id;                // stays bound; KV not cleared
-    c.last_used = std::chrono::steady_clock::now();
-}
-
-std::future<int> InferenceServer::enqueue_control(ControlOp op) {
-    auto f = op.result.get_future();
-    { std::lock_guard<std::mutex> lock(control_mutex_); control_queue_.push(std::move(op)); }
-    return f;
-}
-
-void InferenceServer::process_control_ops() {
-    std::queue<ControlOp> ops;
-    { std::lock_guard<std::mutex> lock(control_mutex_); std::swap(ops, control_queue_); }
-    while (!ops.empty()) {
-        ControlOp op = std::move(ops.front()); ops.pop();
-        const int r = (op.type == ControlOp::Type::ClearAll)
-            ? do_clear_all_conversations() : do_clear_conversation(op.id);
-        op.result.set_value(r);
-    }
-}
-
-int InferenceServer::do_clear_conversation(const std::string& id) {
-    auto it = conversations_.find(id);
-    if (it == conversations_.end()) return -1;
-    const int slot = it->second.slot;
-    if (slot >= 0) {
-        if (!slots_[slot].busy() && clear_slot_) clear_slot_(slot);
-        slot_conversation_[slot].clear();
-    }
-    conversations_.erase(it);
-    return 1;
-}
-
-int InferenceServer::do_clear_all_conversations() {
-    const int n = static_cast<int>(conversations_.size());
-    for (int i = 0; i < config_.max_slots; ++i) {
-        if (slot_conversation_[i].empty()) continue;
-        if (!slots_[i].busy() && clear_slot_) clear_slot_(i);
-        slot_conversation_[i].clear();
-    }
-    conversations_.clear();
-    return n;
-}
-
-int InferenceServer::pick_slot_for_conversation() {
-    int clean = -1, transparent = -1, lru_conv = -1;
-    std::chrono::steady_clock::time_point lru_time =
-        std::chrono::steady_clock::time_point::max();
-    for (int i = 0; i < config_.max_slots; ++i) {
-        if (slots_[i].busy()) continue;
-        const bool bound = !slot_conversation_[i].empty();
-        if (!bound && slot_resident_tokens_[i].empty()) { clean = i; break; }
-        if (!bound) { if (transparent < 0) transparent = i; continue; }
-        auto it = conversations_.find(slot_conversation_[i]);
-        const auto t = (it != conversations_.end())
-            ? it->second.last_used
-            : std::chrono::steady_clock::time_point::min();
-        if (t < lru_time) { lru_time = t; lru_conv = i; }
-    }
-    const int chosen = clean >= 0 ? clean
-                     : (transparent >= 0 ? transparent : lru_conv);
-    if (chosen < 0) return -1;
-    if (!slot_conversation_[chosen].empty()) {  // evict the prior owner
-        auto it = conversations_.find(slot_conversation_[chosen]);
-        if (it != conversations_.end()) it->second.slot = -1;
-        slot_conversation_[chosen].clear();
-    }
-    slot_resident_tokens_[chosen].clear();
-    forget_checkpoints(chosen);
-    return chosen;
-}
-
-void InferenceServer::assign_conversational_slot(std::shared_ptr<InferenceRequest> req) {
-    const std::string cid = req->conversation_id;
-    const bool wants_create = (cid == kNewConversation);
-    const bool has_continue_id = !cid.empty() && !wants_create;
-
-    Conversation* conv = nullptr;
-    bool id_known = false, kv_resident = false, continuable = false;
-    if (has_continue_id) {
-        auto it = conversations_.find(cid);
-        if (it != conversations_.end()) {
-            conv = &it->second;
-            id_known = true;
-            kv_resident = (conv->slot >= 0 && !slots_[conv->slot].busy());
-            continuable = (conv->last_closer >= 0);
-        }
-    }
-
-    const ConvRoute route = classify_conversation_request(
-        config_.conversational, wants_create, has_continue_id,
-        id_known, kv_resident, continuable);
-    switch (route) {
-        case ConvRoute::FailModeOff:
-            return fail_request(req, "field 'conversation_id': conversational "
-                "mode is not enabled on this server (start it with "
-                "--conversational)");
-        case ConvRoute::FailUnknown:
-            return fail_request(req, "field 'conversation_id': unknown "
-                "conversation '" + cid + "'; resend the full history with no "
-                "conversation_id to start a new one");
-        case ConvRoute::FailNotContinuable:
-            return fail_request(req, "field 'conversation_id': conversation '" +
-                cid + "' did not end on a turn boundary (last turn hit a length "
-                "or stop limit); resend the full history to continue");
-        case ConvRoute::Stateless:
-            return;  // unreachable: callers delegate only non-empty ids
-        case ConvRoute::Create:
-        case ConvRoute::ContinueWarm:
-        case ConvRoute::ContinueRebuild:
-            break;
-    }
-    const bool warm = (route == ConvRoute::ContinueWarm);
-
-    // Render → this turn's tokens (chat-completions is pre-templated).
-    std::vector<int32_t> turn_tokens = (req->skip_template && raw_tokenize_)
-        ? raw_tokenize_(req->prompt) : tokenize_(req->prompt);
-
-    const int slot_id = warm ? conv->slot : pick_slot_for_conversation();
-    if (slot_id < 0)  // every slot active (run loop shouldn't allow it)
-        return fail_request(req, "internal error: no free slot available");
-
-    req->started_at = std::chrono::steady_clock::now();
-    req->started_awake = config_.awake_clock();
-    if (prepare_slot_) {
-        try { prepare_slot_(slot_id, *req); }
-        catch (const std::exception& e) { return fail_request(req, e.what()); }
-    }
-
-    // Build the prefill stream (fed now) and the full BOS-free stream the KV
-    // will hold. Warm appends [closer]+turn at the engine position; create and
-    // rebuild prefill the whole thing at pos 0.
-    std::vector<int32_t> prefill_tokens, tokens;
-    int prefill_pos = 0;
-    if (warm) {
-        if (!get_cache_pos_)
-            return fail_request(req, "slot " + std::to_string(slot_id) +
-                ": '--conversational': expected a get_cache_pos callback, "
-                "actual: none (server wiring error)");
-        if (conv->last_closer >= 0) prefill_tokens.push_back(conv->last_closer);
-        prefill_tokens.insert(prefill_tokens.end(),
-                              turn_tokens.begin(), turn_tokens.end());
-        prefill_pos = get_cache_pos_(slot_id);
-        tokens = conv->log;
-        tokens.insert(tokens.end(), prefill_tokens.begin(), prefill_tokens.end());
-    } else {  // Create or ContinueRebuild
-        if (conv) {  // Rebuild: replay the log + its closer, then this turn
-            tokens = conv->log;
-            if (conv->last_closer >= 0) tokens.push_back(conv->last_closer);
-        }
-        tokens.insert(tokens.end(), turn_tokens.begin(), turn_tokens.end());
-        prefill_tokens = tokens;
-        prefill_pos = 0;
-    }
-
-    req->prompt_tokens = static_cast<int>(tokens.size());
-    // One row is kept for the reply: a prompt that fills the context would
-    // be prefilled in full and fail on the first decode row. The CLI uses
-    // the same bound (src/cli/prompt_budget.h).
-    if (config_.max_context > 0 && req->prompt_tokens >= config_.max_context)
-        return fail_request(req, "slot " + std::to_string(slot_id) +
-            ": prompt too large; expected: <= " +
-            std::to_string(config_.max_context - 1) + " tokens, actual: " +
-            std::to_string(req->prompt_tokens));
-
-    if (prefill_pos == 0 && clear_slot_) clear_slot_(slot_id);  // reset KV+recurrent
-    const int first_token = prefill_(slot_id, prefill_tokens, prefill_pos);
-    if (prefill_pos == 0 && get_cache_pos_ && kv_bos_count_ < 0)
-        kv_bos_count_ = get_cache_pos_(slot_id) -
-                        static_cast<int>(prefill_tokens.size());
-
-    // Bind the slot to the conversation (create mints + returns the id).
-    const std::string id = wants_create ? mint_conversation_id() : cid;
-    if (wants_create) req->conversation_id = id;  // OUTPUT: returned to client
-    Conversation& centry = conversations_[id];
-    centry.slot = slot_id;
-    centry.last_used = std::chrono::steady_clock::now();
-    slot_conversation_[slot_id] = id;
-
-    req->trace.route = "conversational";
-    req->trace.reused = tokens.size() - prefill_tokens.size();
-    charge(*req, req->started_awake);
-    activate_slot(slot_id, req, std::move(tokens), first_token);
 }
 
 void InferenceServer::park_prefilling(int slot_id, std::shared_ptr<InferenceRequest> req,
@@ -1004,15 +758,6 @@ slot_choice::PlacementInput InferenceServer::placement_input(const InferenceRequ
 void InferenceServer::place_request(std::shared_ptr<InferenceRequest> req) {
     // A latched backend computes nothing: do not touch the engine.
     if (const auto why = failure()) return fail_request(req, *why);
-    // Warm conversational server: a request carrying a conversation_id routes
-    // through the registry (create/continue/fail), NOT the transparent
-    // chat-prefix path. An empty id => the stateless/transparent path below
-    // (invariant 1). Image requests ignore conversation_id in v1 (text only).
-    if (req->image_bytes.empty() && !req->conversation_id.empty()) {
-        assign_conversational_slot(std::move(req));
-        return;
-    }
-
     // Warm chat-prefix eligibility (a plain text request, cache on). A warm
     // request is tokenized BEFORE slot choice so it can route to the slot
     // whose retained KV is the longest prefix of it.
@@ -1401,7 +1146,6 @@ bool InferenceServer::deliver_token(Slot& slot, int token) {
 
     if (is_stop_token_(token)) {
         req.finish_reason = "stop";
-        slot.end_token = token;  // clean turn closer for conversational continue
         return true;
     }
 

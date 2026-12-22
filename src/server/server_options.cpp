@@ -23,6 +23,7 @@ enum class Kind {
     Host,         // an IPv4 address or localhost
     KvType,       // a KV cache storage type
     Speculative,  // an optional value out of `choices`
+    Tune,         // name=value, repeatable: the knobs in tune_table()
     Help,
 };
 
@@ -105,19 +106,24 @@ const std::vector<Row>& table() {
         {"--chat-prefix-cache", nullptr, Kind::Switch, 0, 0, nullptr,
          nullptr, nullptr, nullptr, nullptr, false,
          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.chat_prefix_cache = true; },
-         "  --chat-prefix-cache       Opt-in: retain each slot's KV "
-         "and prefill only the new turn of a growing conversation "
+         "  --chat-prefix-cache       On by default (the flag is accepted and changes nothing): retain "
+         "each slot's KV and prefill only the new turn of a growing conversation "
          "(transparent, token-identical; text path)\n"},
+        {"--no-chat-prefix-cache", nullptr, Kind::Switch, 0, 0, nullptr,
+         nullptr, nullptr, "--chat-prefix-cache", "one turns it on, the other off", false,
+         [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.chat_prefix_cache = false; },
+         "  --no-chat-prefix-cache    Turn the chat prefix cache off: every request prefills "
+         "its whole prompt. Costs the kept slot state and its speed-up\n"},
         {"--fast-compaction", nullptr, Kind::Switch, 0, 0, nullptr,
-         "--chat-prefix-cache", "it answers from that cache's slots", nullptr, nullptr, false,
+         nullptr, nullptr, nullptr, nullptr, false,
          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.fast_compaction = true; },
-         "  --fast-compaction         With --chat-prefix-cache (qwen4exp): "
+         "  --fast-compaction         (qwen4exp; needs the chat prefix cache): "
          "answer Qwen Code's compaction requests without a think block, and from "
          "the slot that holds the conversation when it can be told apart\n"},
         {"--conv-store", nullptr, Kind::Text, 0, 0, nullptr,
-         "--chat-prefix-cache", "the store restores slots of that cache", nullptr, nullptr, false,
+         nullptr, nullptr, nullptr, nullptr, false,
          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.conv_store_dir = v; },
-         "  --conv-store DIR          With --chat-prefix-cache (qwen4exp): "
+         "  --conv-store DIR          (qwen4exp; needs the chat prefix cache): "
          "keep slot state on disk and restore an evicted or finished "
          "conversation instead of prefilling it again. Off by default\n"},
         {"--conv-store-max-gb", nullptr, Kind::Integer, 1, 4096, nullptr,
@@ -130,38 +136,6 @@ const std::vector<Row>& table() {
          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.conv_store_max_age_days = static_cast<long>(n); },
          "  --conv-store-max-age-days N  A node not used for N days is "
          "removed with its descendants (default: 3)\n"},
-        {"--no-slot-fork", nullptr, Kind::Switch, 0, 0, nullptr,
-         nullptr, nullptr, nullptr, nullptr, false,
-         [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.slot_fork = false; },
-         "  --no-slot-fork            With --chat-prefix-cache: do not "
-         "copy a still-decoding slot's prefix into a free slot for "
-         "a request that forks its conversation (it is then "
-         "prefilled cold). Default: copy\n"},
-        {"--no-prefill-interleave", nullptr, Kind::Switch, 0, 0, nullptr,
-         nullptr, nullptr, nullptr, nullptr, false,
-         [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.prefill_interleave = false; },
-         "  --no-prefill-interleave   Prefill a text prompt in one piece, holding every "
-         "other slot's decode for its whole length. Default: prefill in chunks of "
-         "<= 2048 tokens, batched decode steps for the other slots between "
-         "chunks, concurrent prefills taking turns (same numerics; image prefill, "
-         "conversations and --speculative stay in one piece)\n"},
-        {"--prefill-decode-steps", nullptr, Kind::Integer, 1, static_cast<long long>(qinf::InferenceServer::kMaxPrefillDecodeSteps), nullptr,
-         nullptr, nullptr, nullptr, nullptr, false,
-         [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.prefill_decode_steps = static_cast<size_t>(n); },
-         "  --prefill-decode-steps K  While a prefill is in flight: exactly "
-         "K batched decode steps after each prefill chunk (1-64; none when "
-         "nothing decodes). Default: decode steps run until decode has had "
-         "a quarter of the time since the chunk started\n"},
-        {"--slot-checkpoints", nullptr, Kind::Integer, 1, static_cast<long long>(qinf::slot_ckpt::Policy::kMaxCap), nullptr,
-         nullptr, nullptr, nullptr, nullptr, false,
-         [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.slot_checkpoints = static_cast<size_t>(n); o.slot_checkpoints_set = true; },
-         "  --slot-checkpoints N      With --chat-prefix-cache: recurrent-"
-         "state checkpoints kept per slot on a hybrid model "
-         "(Qwen 3.5/3.6/4), 1-64. Default 8: the end of the system "
-         "prompt, one every 16384 tokens, the prompt ends and reuse "
-         "boundaries. 1 or 2 = the previous behaviour (the last "
-         "prompt end and the reuse boundary). Each costs one "
-         "recurrent state of host RAM (~63 MB on Qwen4)\n"},
         {"--token-log", nullptr, Kind::Text, 0, 0, nullptr,
          nullptr, nullptr, nullptr, nullptr, false,
          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.token_log_path = v; },
@@ -189,13 +163,6 @@ const std::vector<Row>& table() {
          "By default a request that leaves a field out gets the "
          "GGUF's value, then the built-in; with this flag an absent "
          "temperature is greedy and min_p is off\n"},
-        {"--conversational", nullptr, Kind::Switch, 0, 0, nullptr,
-         nullptr, nullptr, "--chat-prefix-cache", "both manage warm prefix KV; pick one", false,
-         [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.conversational = true; },
-         "  --conversational          Opt-in: warm conversational "
-         "server. A conversation_id ('new' to start) retains KV "
-         "across turns and appends only the new turn (chat.cpp-grade; "
-         "warm != cold). Excludes --chat-prefix-cache; text path\n"},
         {"--flash-attn", nullptr, Kind::Switch, 0, 0, nullptr,
          nullptr, nullptr, nullptr, nullptr, true,
          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.flash_attn = true; },
@@ -205,11 +172,15 @@ const std::vector<Row>& table() {
         {"--persistent-graph", nullptr, Kind::Switch, 0, 0, nullptr,
          nullptr, nullptr, nullptr, nullptr, false,
          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.persistent_graph = true; },
-         "  --persistent-graph        Opt-in: reuse one batched decode graph "
+         "  --persistent-graph        Reuse one batched decode graph "
          "across steps (rebuilt when the slot set or its shape changes, "
-         "and after any prefill chunk). Qwen4: exact width, bit-identical "
-         "to the default; Qwen3.5/3.6 + Gemma3: n_kv bucketed, token-"
-         "stable. Costs one extra decode compute buffer on the GPU\n"},
+         "and after any prefill chunk). On by default for Qwen4 (exact width, bit-identical "
+         "to a rebuilt graph); opt-in for Qwen3.5/3.6 + Gemma3 (n_kv bucketed, token-"
+         "stable). Costs one extra decode compute buffer on the GPU\n"},
+        {"--no-persistent-graph", nullptr, Kind::Switch, 0, 0, nullptr,
+         nullptr, nullptr, "--persistent-graph", "one turns it on, the other off", false,
+         [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.no_persistent_graph = true; },
+         "  --no-persistent-graph     Rebuild the batched decode graph every step, also on Qwen4\n"},
         {"--expert-cache-gb", nullptr, Kind::Gigabytes, 0, 0, nullptr,
          nullptr, nullptr, nullptr, nullptr, false,
          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.expert_cache_set = true; },
@@ -230,27 +201,12 @@ const std::vector<Row>& table() {
          "logged once) and never on a slot running a per-request "
          "grammar. Token-stable, not byte-identical. dflash (qwen4exp): suffix "
          "plus a drafter model for the steps copying has nothing for; needs "
-         "--draft-model.\n"},
+         "--draft-model (which alone already means dflash).\n"},
         {"--draft-model", nullptr, Kind::Text, 0, 0, nullptr,
          nullptr, nullptr, nullptr, nullptr, false,
          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.draft_model_path = v; },
-         "  --draft-model PATH        DFlash2 drafter GGUF for --speculative dflash "
-         "(must carry dflash.target_feature_tap)\n"},
-        {"--pld-ngram", nullptr, Kind::Integer, 1, kIntMax, nullptr,
-         nullptr, nullptr, nullptr, nullptr, false,
-         [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.pld_ngram_size = static_cast<int>(n); },
-         "  --pld-ngram N             PLD n-gram match size "
-         "(default: 3)\n"},
-        {"--pld-max-draft", nullptr, Kind::Integer, 1, kIntMax, nullptr,
-         nullptr, nullptr, nullptr, nullptr, false,
-         [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.pld_max_draft = static_cast<int>(n); },
-         "  --pld-max-draft K         PLD max draft tokens "
-         "(default: 5)\n"},
-        {"--mtp-max-draft", nullptr, Kind::Integer, 1, kIntMax, nullptr,
-         nullptr, nullptr, nullptr, nullptr, false,
-         [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.mtp_max_draft = static_cast<int>(n); },
-         "  --mtp-max-draft K         MTP head draft depth per "
-         "step (default: 1; qwen4exp: 2, from the gate's tuning)\n"},
+         "  --draft-model PATH        DFlash2 drafter GGUF (must carry dflash.target_feature_tap). "
+         "Alone it means --speculative dflash; with any other --speculative mode it is refused\n"},
         {"--draft-sampling", nullptr, Kind::Choice, 0, 0, "match|sampled",
          nullptr, nullptr, nullptr, nullptr, false,
          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.draft_sampling = v; },
@@ -258,37 +214,11 @@ const std::vector<Row>& table() {
          "that takes it) or mtp (qwen4exp): match (default) = the drafter's best, kept "
          "when the sampler draws it; sampled = drawn from its spread, kept with "
          "probability min(1, p/q). Same output distribution; a seed gives other text\n"},
-        {"--suffix-max-match", nullptr, Kind::Integer, 1, kIntMax, nullptr,
+        {"--tune", nullptr, Kind::Tune, 0, 0, nullptr,
          nullptr, nullptr, nullptr, nullptr, false,
-         [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.suffix_max_match_len = static_cast<int>(n); },
-         "  --suffix-max-match N      Suffix: longest n-gram "
-         "tried first (default: 12)\n"},
-        {"--suffix-min-match", nullptr, Kind::Integer, 1, kIntMax, nullptr,
-         nullptr, nullptr, nullptr, nullptr, false,
-         [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.suffix_min_match_len = static_cast<int>(n); },
-         "  --suffix-min-match N      Suffix: shortest n-gram "
-         "tried (default: 2)\n"},
-        {"--suffix-max-draft", nullptr, Kind::Integer, 1, kIntMax, nullptr,
-         nullptr, nullptr, nullptr, nullptr, false,
-         [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.suffix_max_draft = static_cast<int>(n); },
-         "  --suffix-max-draft K      Suffix: draft width B "
-         "(default: 4; qwen4exp: 15)\n"},
-        {"--suffix-max-indexed", nullptr, Kind::Integer, 0, std::numeric_limits<long long>::max(), nullptr,
-         nullptr, nullptr, nullptr, nullptr, false,
-         [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.suffix_max_indexed_tokens = static_cast<size_t>(n); },
-         "  --suffix-max-indexed N    Suffix: cap on indexed "
-         "session tokens (default: 8192)\n"},
-        {"--suffix-length", nullptr, Kind::Choice, 0, 0, "value|tau",
-         nullptr, nullptr, nullptr, nullptr, false,
-         [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.suffix_length = v; },
-         "  --suffix-length value|tau qwen4exp copy drafting: draft length "
-         "by expected value per region (default) or the earlier probability "
-         "cut\n"},
-        {"--no-multi-speculation", nullptr, Kind::Switch, 0, 0, nullptr,
-         nullptr, nullptr, nullptr, nullptr, false,
-         [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.multi_speculation = false; },
-         "  --no-multi-speculation    qwen4exp copy drafting on a sole decoding "
-         "slot only; by default 2-3 decoding slots are verified in one pass\n"},
+         [](ServerOptions&, const std::string&, long long) {},
+         "  --tune NAME[=VALUE]       Tuning knob, repeatable; a switch takes no value. They help to find a "
+         "bug and nobody needs them daily. The names:\n"},
         {"--embed", nullptr, Kind::Switch, 0, 0, nullptr,
          nullptr, nullptr, nullptr, nullptr, true,
          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.embed = true; },
@@ -306,6 +236,124 @@ const std::vector<Row>& table() {
     return rows;
 }
 
+// The tuning knobs of `--tune name=value`. `row.name` is the knob's name (no dashes);
+// `arg` is what --help shows after the "=" (nullptr: a switch, no value). Each was
+// a flag of its own until 2026-12-22; those are refused with this table's name.
+struct Knob {
+    Row row;
+    const char* arg;
+};
+
+const std::vector<Knob>& tune_table() {
+    static const std::vector<Knob> knobs = {
+        {{"pld-ngram", nullptr, Kind::Integer, 1, kIntMax, nullptr,
+          nullptr, nullptr, nullptr, nullptr, false,
+          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.pld_ngram_size = static_cast<int>(n); },
+          "    pld-ngram=N             PLD n-gram match size "
+          "(default: 3)\n"}, "N"},
+        {{"pld-max-draft", nullptr, Kind::Integer, 1, kIntMax, nullptr,
+          nullptr, nullptr, nullptr, nullptr, false,
+          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.pld_max_draft = static_cast<int>(n); },
+          "    pld-max-draft=K         PLD max draft tokens "
+          "(default: 5)\n"}, "K"},
+        {{"mtp-max-draft", nullptr, Kind::Integer, 1, kIntMax, nullptr,
+          nullptr, nullptr, nullptr, nullptr, false,
+          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.mtp_max_draft = static_cast<int>(n); },
+          "    mtp-max-draft=K         MTP head draft depth per "
+          "step (default: 1; qwen4exp: 2, from the gate's tuning)\n"}, "K"},
+        {{"suffix-max-match", nullptr, Kind::Integer, 1, kIntMax, nullptr,
+          nullptr, nullptr, nullptr, nullptr, false,
+          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.suffix_max_match_len = static_cast<int>(n); },
+          "    suffix-max-match=N      Suffix: longest n-gram "
+          "tried first (default: 12)\n"}, "N"},
+        {{"suffix-min-match", nullptr, Kind::Integer, 1, kIntMax, nullptr,
+          nullptr, nullptr, nullptr, nullptr, false,
+          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.suffix_min_match_len = static_cast<int>(n); },
+          "    suffix-min-match=N      Suffix: shortest n-gram "
+          "tried (default: 2)\n"}, "N"},
+        {{"suffix-max-draft", nullptr, Kind::Integer, 1, kIntMax, nullptr,
+          nullptr, nullptr, nullptr, nullptr, false,
+          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.suffix_max_draft = static_cast<int>(n); },
+          "    suffix-max-draft=K      Suffix: draft width B "
+          "(default: 4; qwen4exp: 15)\n"}, "K"},
+        {{"suffix-max-indexed", nullptr, Kind::Integer, 0, std::numeric_limits<long long>::max(), nullptr,
+          nullptr, nullptr, nullptr, nullptr, false,
+          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.suffix_max_indexed_tokens = static_cast<size_t>(n); },
+          "    suffix-max-indexed=N    Suffix: cap on indexed "
+          "session tokens (default: 8192)\n"}, "N"},
+        {{"suffix-length", nullptr, Kind::Choice, 0, 0, "value|tau",
+          nullptr, nullptr, nullptr, nullptr, false,
+          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.suffix_length = v; },
+          "    suffix-length=value|tau qwen4exp copy drafting: draft length "
+          "by expected value per region (default) or the earlier probability "
+          "cut\n"}, "value|tau"},
+        {{"no-multi-speculation", nullptr, Kind::Switch, 0, 0, nullptr,
+          nullptr, nullptr, nullptr, nullptr, false,
+          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.multi_speculation = false; },
+          "    no-multi-speculation    qwen4exp copy drafting on a sole decoding "
+          "slot only; by default 2-3 decoding slots are verified in one pass\n"}, nullptr},
+        {{"prefill-decode-steps", nullptr, Kind::Integer, 1, static_cast<long long>(qinf::InferenceServer::kMaxPrefillDecodeSteps), nullptr,
+          nullptr, nullptr, nullptr, nullptr, false,
+          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.prefill_decode_steps = static_cast<size_t>(n); },
+          "    prefill-decode-steps=K  While a prefill is in flight: exactly "
+          "K batched decode steps after each prefill chunk (1-64; none when "
+          "nothing decodes). Default: decode steps run until decode has had "
+          "a quarter of the time since the chunk started\n"}, "K"},
+        {{"no-prefill-interleave", nullptr, Kind::Switch, 0, 0, nullptr,
+          nullptr, nullptr, nullptr, nullptr, false,
+          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.prefill_interleave = false; },
+          "    no-prefill-interleave   Prefill a text prompt in one piece, holding every "
+          "other slot's decode for its whole length. Default: prefill in chunks of "
+          "<= 2048 tokens, batched decode steps for the other slots between "
+          "chunks, concurrent prefills taking turns (same numerics; image prefill "
+          "and --speculative stay in one piece)\n"}, nullptr},
+        {{"no-slot-fork", nullptr, Kind::Switch, 0, 0, nullptr,
+          nullptr, nullptr, nullptr, nullptr, false,
+          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.slot_fork = false; },
+          "    no-slot-fork            With the chat prefix cache: do not "
+          "copy a still-decoding slot's prefix into a free slot for "
+          "a request that forks its conversation (it is then "
+          "prefilled cold). Default: copy\n"}, nullptr},
+        {{"slot-checkpoints", nullptr, Kind::Integer, 1, static_cast<long long>(qinf::slot_ckpt::Policy::kMaxCap), nullptr,
+          nullptr, nullptr, nullptr, nullptr, false,
+          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.slot_checkpoints = static_cast<size_t>(n); o.slot_checkpoints_set = true; },
+          "    slot-checkpoints=N      With the chat prefix cache: recurrent-"
+          "state checkpoints kept per slot on a hybrid model "
+          "(Qwen 3.5/3.6/4), 1-64. Default 8: the end of the system "
+          "prompt, one every 16384 tokens, the prompt ends and reuse "
+          "boundaries. 1 or 2 = the previous behaviour (the last "
+          "prompt end and the reuse boundary). Each costs one "
+          "recurrent state of host RAM (~63 MB on Qwen4)\n"}, "N"},
+    };
+    return knobs;
+}
+
+int knob_index(const std::string& name) {
+    const auto& knobs = tune_table();
+    for (size_t i = 0; i < knobs.size(); ++i)
+        if (name == knobs[i].row.name) return static_cast<int>(i);
+    return -1;
+}
+
+std::string tune_names_listed() {
+    std::string out;
+    for (const Knob& k : tune_table()) out += (out.empty() ? "" : ", ") + std::string(k.row.name);
+    return out;
+}
+
+// A flag that is gone. Every old tuning flag is here by its knob, then the one
+// that was removed outright.
+std::string gone_message(const std::string& arg) {
+    if (arg == "--conversational")
+        return "--conversational: removed, with conversation_id and /v1/conversations. The chat prefix "
+               "cache (on by default) reuses a conversation's KV when the next request sends its full history";
+    if (arg.compare(0, 2, "--") != 0) return "";
+    const int at = knob_index(arg.substr(2));
+    if (at < 0) return "";
+    const Knob& k = tune_table()[static_cast<size_t>(at)];
+    return arg + ": moved, use --tune " + k.row.name + (k.arg ? std::string("=") + k.arg : std::string());
+}
+
 int row_index(const std::string& name) {
     const auto& rows = table();
     for (size_t i = 0; i < rows.size(); ++i)
@@ -321,8 +369,8 @@ bool one_of(const std::string& value, const char* choices) {
 }
 
 // Checks one value against its row and stores it. Returns the error, or empty.
-std::string apply_value(const Row& row, const std::string& value, ServerOptions& o) {
-    const std::string name = row.name;
+std::string apply_value(const Row& row, const std::string& shown, const std::string& value, ServerOptions& o) {
+    const std::string& name = shown;
     long long number = 0;
     std::string stored = value;
     switch (row.kind) {
@@ -367,6 +415,27 @@ std::string apply_value(const Row& row, const std::string& value, ServerOptions&
     return "";
 }
 
+// `--tune name[=value]`: the knob is looked up, its value checked like a flag's.
+std::string apply_tune(const std::string& spec, ServerOptions& o) {
+    const size_t eq = spec.find('=');
+    const std::string name = spec.substr(0, eq);
+    const int at = knob_index(name);
+    if (at < 0)
+        return "--tune: expected one of " + tune_names_listed() + ", actual '" + name + "'";
+    const Row& row = tune_table()[static_cast<size_t>(at)].row;
+    const std::string shown = "--tune " + name;
+    if (row.kind == Kind::Switch) {
+        if (eq != std::string::npos)
+            return shown + ": expected no value (a switch), actual '" + spec.substr(eq + 1) + "'";
+        row.set(o, "", 0);
+        return "";
+    }
+    if (eq == std::string::npos)
+        return shown + ": expected a value (--tune " + name + "=" + tune_table()[static_cast<size_t>(at)].arg +
+               "), actual: none";
+    return apply_value(row, shown, spec.substr(eq + 1), o);
+}
+
 // The checks between flags. `given` is parallel to the table.
 std::string check_combinations(const ServerOptions& o, const std::vector<bool>& given) {
     const auto& rows = table();
@@ -397,6 +466,12 @@ std::string check_combinations(const ServerOptions& o, const std::vector<bool>& 
     }
 
     // The rules that depend on a flag's value.
+    if (!o.chat_prefix_cache && o.fast_compaction)
+        return "--fast-compaction: expected the chat prefix cache on (it answers from that cache's slots), "
+               "actual: --no-chat-prefix-cache given";
+    if (!o.chat_prefix_cache && !o.conv_store_dir.empty())
+        return "--conv-store: expected the chat prefix cache on (the store restores slots of that cache), "
+               "actual: --no-chat-prefix-cache given";
     const bool dflash = o.speculative && o.speculative_mode == "dflash";
     const std::string mode = o.speculative ? "--speculative " + o.speculative_mode
                                            : std::string("no --speculative");
@@ -405,13 +480,13 @@ std::string check_combinations(const ServerOptions& o, const std::vector<bool>& 
     if (dflash && o.draft_model_path.empty())
         return "--speculative dflash: expected --draft-model, actual: not given";
     if (!o.draft_model_path.empty() && !dflash)
-        return "--draft-model: expected --speculative dflash, actual: " + mode;
+        return "--draft-model: expected no --speculative or --speculative dflash, actual: " + mode;
     if (dflash && o.suffix_length == "tau")
-        return "--suffix-length: expected 'value' with --speculative dflash (it chooses between copy "
+        return "--tune suffix-length: expected 'value' with --speculative dflash (it chooses between copy "
                "and the drafter by value), actual 'tau'";
     // mtp also needs the model's head: the adapter checks that after the load.
     if (!o.multi_speculation && !(o.speculative && o.speculative_mode != "pld"))
-        return "--no-multi-speculation: expected --speculative suffix, dflash or mtp (qwen4exp), actual " + mode;
+        return "--tune no-multi-speculation: expected --speculative suffix, dflash or mtp (qwen4exp), actual " + mode;
     return "";
 }
 
@@ -429,7 +504,8 @@ OptionsResult parse_server_options(int argc, const char* const* argv) {
         const std::string arg = argv[i];
         const int at = row_index(arg);
         if (at < 0) {
-            result.error = "argument: expected a known flag, actual '" + arg + "'" + see_help;
+            const std::string gone = gone_message(arg);
+            result.error = !gone.empty() ? gone : "argument: expected a known flag, actual '" + arg + "'" + see_help;
             return result;
         }
         const Row& row = rows[at];
@@ -449,8 +525,13 @@ OptionsResult parse_server_options(int argc, const char* const* argv) {
             }
             value = argv[++i];
         }
-        result.error = apply_value(row, value, o);
+        result.error = row.kind == Kind::Tune ? apply_tune(value, o) : apply_value(row, row.name, value, o);
         if (!result.error.empty()) return result;
+    }
+    // --draft-model has no other meaning than the DFlash drafter.
+    if (!o.draft_model_path.empty() && !o.speculative) {
+        o.speculative = true;
+        o.speculative_mode = "dflash";
     }
     // --kv-type f32 is the default, not a choice of another cache.
     if (o.kv_type == GGML_TYPE_F32) given[row_index("--kv-type")] = false;
@@ -460,13 +541,23 @@ OptionsResult parse_server_options(int argc, const char* const* argv) {
 
 std::string server_usage(const char* prog) {
     std::string out = std::string("Usage: ") + prog + " [options]\nOptions:\n";
-    for (const Row& row : table()) out += row.help;
+    for (const Row& row : table()) {
+        out += row.help;
+        if (row.kind == Kind::Tune)
+            for (const Knob& k : tune_table()) out += k.row.help;
+    }
     return out;
 }
 
 std::vector<std::string> server_flag_names() {
     std::vector<std::string> names;
     for (const Row& row : table()) names.push_back(row.name);
+    return names;
+}
+
+std::vector<std::string> server_tune_names() {
+    std::vector<std::string> names;
+    for (const Knob& k : tune_table()) names.push_back(k.row.name);
     return names;
 }
 

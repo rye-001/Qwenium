@@ -279,6 +279,13 @@ std::optional<Reject> parse_chat_request(const std::string& text, const IRouteMo
     if (const std::string refusal = refuse_legacy_tool_fields(body); !refusal.empty()) {
         return Reject{400, refusal};
     }
+    // conversation_id went with --conversational (2026-12-22): refused, never
+    // ignored (the client would think the server keeps a conversation for it).
+    if (body.contains("conversation_id") && !body["conversation_id"].is_null() &&
+        body["conversation_id"] != "")
+        return Reject{400, "field 'conversation_id': expected absent, actual " + body["conversation_id"].dump() +
+                           " (removed: the chat prefix cache reuses a conversation's KV when the request "
+                           "sends its full history)"};
     // Structured output by response_format is not served: refused, never
     // ignored (a client would take free text for validated JSON).
     if (const std::string refusal = refuse_response_format(body); !refusal.empty()) {
@@ -410,11 +417,6 @@ std::optional<Reject> parse_chat_request(const std::string& text, const IRouteMo
     }
     req.skip_template = true;  // already fully <|im_start|>-rendered
     req.max_tokens = body.value("max_tokens", 1024);
-    // Conversation continuation handle (--conversational). 'new' starts a
-    // conversation (server mints + returns a real id); a real id continues;
-    // absent/empty stays stateless. The engine rejects it fail-loud unless
-    // the server enabled the mode.
-    req.conversation_id = body.value("conversation_id", "");
     // Sampling controls: an absent (or null) field falls back to the GGUF's
     // recommended value, then the built-in (sampling_defaults.h). An
     // explicit temperature 0 is greedy. top_k/top_p/min_p are honored only
@@ -466,9 +468,8 @@ std::optional<Reject> parse_chat_request(const std::string& text, const IRouteMo
     }
 
     // --fast-compaction. A grammar (the client's, or a forced tool call's)
-    // or a conversation handle keeps the request as it is.
-    if (model.fast_compaction() && req.image_bytes.empty() && req.grammar.empty() &&
-        req.conversation_id.empty())
+    // keeps the request as it is.
+    if (model.fast_compaction() && req.image_bytes.empty() && req.grammar.empty())
         mark_compaction(body, tool_req, req, call.reasoning_opened);
 
     return std::nullopt;

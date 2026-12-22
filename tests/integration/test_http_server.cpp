@@ -895,15 +895,24 @@ TEST_F(HttpServerChatTest, ToolCallReplyBecomesToolCalls) {
     EXPECT_EQ(choice["message"]["tool_calls"][0]["function"]["name"], "get_weather");
 }
 
-TEST_F(HttpServerChatTest, ModelsAndConversationFlush) {
+TEST_F(HttpServerChatTest, ConversationIdIsRefusedNotIgnored) {
+    auto res = post_chat({{"conversation_id", "new"}});
+    ASSERT_TRUE(res);
+    EXPECT_EQ(res->status, 400) << res->body;
+    EXPECT_NE(res->body.find("conversation_id"), std::string::npos) << res->body;
+    EXPECT_NE(res->body.find("removed"), std::string::npos) << res->body;
+    EXPECT_EQ(post_chat({{"conversation_id", ""}})->status, 200);   // empty = absent
+}
+
+TEST_F(HttpServerChatTest, ModelsAndNoConversationRoutes) {
     auto client = get_client();
     auto models = client.Get("/v1/models");
     ASSERT_TRUE(models);
     EXPECT_EQ(json::parse(models->body)["data"][0]["id"], "qwen-local");
+    // /v1/conversations went with --conversational (2026-12-22).
     auto flush = client.Delete("/v1/conversations");
     ASSERT_TRUE(flush);
-    EXPECT_EQ(flush->status, 200) << flush->body;
-    EXPECT_EQ(json::parse(flush->body)["flushed"], 0);
+    EXPECT_EQ(flush->status, 404) << flush->body;
 }
 
 // =============================================================================

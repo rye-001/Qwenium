@@ -39,9 +39,14 @@ every flag.
 
 ```bash
 ./build/bin/qwenium-server -m Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf \
-  -c 131072 -s 3 --chat-prefix-cache --fast-compaction --persistent-graph \
-  --speculative suffix --conv-store ~/.cache/qwenium --host 127.0.0.1
+  -c 131072 -s 3 --fast-compaction --speculative suffix \
+  --conv-store ~/.cache/qwenium --host 127.0.0.1
 ```
+
+The chat prefix cache is on by default, and so is the persistent decode graph on
+Qwen 4. `scripts/serve-qwen4.sh` holds the whole daily command (Qwen 4 IQ4_XS, two
+slots, 128K, the drafter below, the conversation store, the request trace);
+arguments after it override its own, and `--help` lists every flag.
 
 Point any OpenAI-compatible agent at `http://localhost:8080/v1`. Developed
 against [Qwen Code](https://github.com/QwenLM/qwen-code), which has been its
@@ -88,11 +93,10 @@ limited by the SSD. Not with images.
 
 | Flag | Keeps |
 |---|---|
-| `--chat-prefix-cache` | Each conversation's state in its slot, with checkpoints to rewind to and copies for forks |
+| (on by default; `--no-chat-prefix-cache` turns it off) | Each conversation's state in its slot, with checkpoints to rewind to and copies for forks. A client resends its history; no handle is needed |
 | `--conv-store DIR` | Conversations on disk, across evictions and restarts (Qwen 4; default cap 20 GB, 3 days) |
-| `--fast-compaction` | Qwen Code's summary requests answered from the conversation in the slot, without a think block (Qwen 4, needs `--chat-prefix-cache`) |
+| `--fast-compaction` | Qwen Code's summary requests answered from the conversation in the slot, without a think block (Qwen 4; needs the chat prefix cache) |
 | `--prefix-cache DIR` | A recurring system prompt on disk |
-| `--conversational` | A conversation by `conversation_id`; the client sends only the new turn |
 | `--image-embed-cache DIR` | Encoded images |
 
 The cache directories hold your conversations and images in a recoverable form.
@@ -102,7 +106,7 @@ Treat them as private.
 - `--speculative suffix` copies ahead when the model repeats earlier text, as
   it does when editing code. `pld` is a simpler lookup (not on Qwen 4), and
   `mtp` uses Qwen 3.6's trained draft head (experimental).
-- `--speculative dflash --draft-model FILE` (Qwen 4, server only) is `suffix`
+- `--draft-model FILE` (Qwen 4, server only; alone it means `--speculative dflash`) is `suffix`
   plus a small DFlash2 drafter model for the steps copying has nothing for. On
   recorded coding chats it was about 1.12× faster than `suffix` alone, about
   1.2× on short tasks. It takes about 0.45 GB of memory plus 57 MB per slot, and drafts
@@ -113,7 +117,7 @@ Treat them as private.
   for. It needs no extra file. Memory: the head's cache and residual ring,
   about 3 KB per token of context plus 128 MB per slot (about 0.4 GB per slot
   at 128 K). Prefill takes about 6% longer (the head sees every token), and
-  it drafts only while one reply is decoding. `--mtp-max-draft` is its depth
+  it drafts only while one reply is decoding. `--tune mtp-max-draft=K` is its depth
   (default 2 on Qwen 4, 1 on Qwen 3.6). Saved conversations (`--conv-store`)
   then also hold the head's rows, so a store written with `mtp` and one
   written without it are separate (neither reads the other's nodes).
@@ -126,8 +130,9 @@ Treat them as private.
   one decoding: the drafter's draws have a generator per slot, seeded from it. A
   repeat that takes the warm cached-prefix path can differ, with `match` too).
   At temperature 0 and for copied text nothing changes.
-- `--persistent-graph` reuses the decode graph between steps (Qwen 3.5 and
-  later, Gemma 3).
+- `--persistent-graph` reuses the decode graph between steps. On by default on
+  Qwen 4 (`--no-persistent-graph` turns it off); opt-in on Qwen 3.5 and later and
+  Gemma 3, where it is token-stable, not bit-identical.
 - `--flash-attn` fuses attention into one kernel: 5–32% faster decode depending
   on the model. Not for Qwen 4, whose sparse attention is already fused.
 - `--kv-f16` halves the attention cache. Qwen 4 always uses it.
@@ -136,6 +141,15 @@ Treat them as private.
 - `/health` reports counters, and answers 503 when the engine can no longer
   serve.
 - `--request-trace FILE` logs timings and cache use per request, without text.
+- `--tune NAME[=VALUE]` (repeatable) holds the knobs that help to find a bug and
+  that nobody needs daily: `pld-ngram`, `pld-max-draft`, `suffix-max-match`,
+  `suffix-min-match`, `suffix-max-draft`, `suffix-max-indexed`, `suffix-length`,
+  `mtp-max-draft`, `no-multi-speculation`, `prefill-decode-steps`,
+  `no-prefill-interleave`, `no-slot-fork` and `slot-checkpoints`. Before December
+  22, 2026 each was a flag of its own; the old flag is refused and names its
+  replacement.
+- `--conversational`, the `conversation_id` field and `/v1/conversations` were
+  removed on the same day. A request that sends `conversation_id` gets a 400.
 - The CLI can save a session and resume it later (`--save-session`,
   `--load-session`; not on Qwen 4).
 

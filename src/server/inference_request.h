@@ -177,14 +177,6 @@ struct InferenceRequest {
     // byte-identical to a full re-prefill, version-gated fail-loud.
     std::string cacheable_prefix_text;
 
-    // Conversation continuation handle (--conversational). INPUT: the client's
-    // conversation_id, or empty for a new/stateless request. OUTPUT: on a CREATE
-    // the engine writes the minted id here and the route returns it. A non-empty
-    // id means "continue this conversation" — the engine appends the rendered
-    // delta to the conversation's retained KV instead of prefilling whole. An
-    // unknown/closed id is fail-loud (resend full history). Text path only.
-    std::string conversation_id;
-
     std::shared_ptr<TokenQueue> token_queue = std::make_shared<TokenQueue>();
     std::atomic<bool> cancelled{false};
 
@@ -349,9 +341,6 @@ struct Slot {
     bool prefilling = false;
     std::unique_ptr<PendingPrefill> pf;
     bool busy() const { return active || prefilling; }
-    // The stop token this turn ended on (a clean turn closer for conversational
-    // continuation), or -1 if it ended on length / stop-string / grammar.
-    int end_token = -1;
     // True when `last_token` was drafted/verified by a PRIOR speculative step
     // but never delivered — the engine's analogue of the CLI printing
     // next_token_id at the top of each loop iteration before feeding it
@@ -378,7 +367,6 @@ struct Slot {
         active = false;
         prefilling = false;
         pf.reset();
-        end_token = -1;
         last_token_pending = false;
         prompt_n = 0;
         generated_ids.clear();
