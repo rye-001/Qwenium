@@ -222,7 +222,8 @@ struct SpeculativeHarness {
         qinf::InferenceServer::Config config;
         config.max_slots = max_slots;
         config.max_queue_depth = 10;
-        config.max_context = 64;
+        // Above InferenceServer::kSpeculationEdge: speculation stops near the end.
+        config.max_context = 1024;
         config.request_timeout = std::chrono::seconds(5);
         server = std::make_unique<qinf::InferenceServer>(config);
         mock->configure_server(*server);

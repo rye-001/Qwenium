@@ -428,6 +428,10 @@ public:
     // cost (below) is paid once per 64 tokens, not once per token.
     static constexpr int    kLoopCheckEvery = 64;
 
+    // Speculation stops this many positions before the end of a slot's context,
+    // so a draft can never write past it; plain decode takes the last steps.
+    static constexpr int    kSpeculationEdge = 256;
+
     // True iff v[begin..end) ends in a verbatim loop under the rule above.
     // Work is bounded: per period p it compares backwards from the end and
     // stops at the first mismatch or after max(kLoopMinSpan, 8p) tokens, so
@@ -814,6 +818,12 @@ private:
     // including this token before calling. Returns true when generation is done;
     // the request's finish_reason is set on the boundary.
     bool deliver_token(Slot& slot, int token);
+    // Positions the slot's context still has free (max_context minus the tokens
+    // held, counting a leading BOS the KV has and context_tokens has not).
+    // INT_MAX without a max_context.
+    int context_room(const Slot& slot) const;
+    // True when any active slot has kSpeculationEdge or fewer positions left.
+    bool any_slot_near_context_edge() const;
 
     // ── The end of a request ─────────────────────────────────────────────────
     // Every accepted request ends here, once: the finish reason, the log and

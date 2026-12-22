@@ -2,6 +2,8 @@
 
 #include "inference_server.h"
 
+#include <climits>
+
 namespace qinf {
 
 InferenceServer::InferenceServer(const Config& config)
@@ -1435,6 +1437,14 @@ bool InferenceServer::deliver_token(Slot& slot, int token) {
         return true;
     }
 
+    // Context bound: the next step would decode this token at position
+    // context_tokens.size() - 1 (+ BOS); past the last one the reply is cut
+    // off like max_tokens.
+    if (context_room(slot) < 0) {
+        req.finish_reason = "length";
+        return true;
+    }
+
     // Runaway guard: every delivery path (first token, batched, speculative)
     // comes through here, so one check covers all of them.
     if (config_.repetition_guard &&
@@ -1541,6 +1551,18 @@ void InferenceServer::log_request_end(const std::shared_ptr<InferenceRequest>& r
     write_request_trace(req, slot_id, 0, {}, 0, where);
 }
 
+int InferenceServer::context_room(const Slot& slot) const {
+    if (config_.max_context <= 0) return INT_MAX;
+    const int bos = kv_bos_count_ >= 0 ? kv_bos_count_ : 0;
+    return config_.max_context - static_cast<int>(slot.context_tokens.size()) - bos;
+}
+
+bool InferenceServer::any_slot_near_context_edge() const {
+    for (int id : active_slot_ids_)
+        if (context_room(slots_[id]) <= kSpeculationEdge) return true;
+    return false;
+}
+
 void InferenceServer::decode_step() {
     // Speculative decoding (--speculative): engage ONLY when exactly one
     // slot is active. speculative_decode_ unset (the default) leaves this
@@ -1548,7 +1570,10 @@ void InferenceServer::decode_step() {
     // unchanged batched path below, which is what the byte-identical
     // gate (speculation OFF) depends on. See the SpeculativeDecodeFunc
     // comment above for why >1 slot is never attempted.
-    if (speculative_decode_) {
+    // Near a slot's context end every slot takes plain steps: a draft could
+    // write past the end, and a batched copy pass verifies all slots at once.
+    const bool near_edge = any_slot_near_context_edge();
+    if (speculative_decode_ && !near_edge) {
         if (active_slot_ids_.size() == 1) {
             const int slot_id = *active_slot_ids_.begin();
             const bool eligible =
@@ -1568,8 +1593,8 @@ void InferenceServer::decode_step() {
         }
     }
 
-    if (copy_speculate_ && active_slot_ids_.size() > 1 && copy_speculate_batch_step()) return;
-    if (copy_speculate_ && copy_speculate_step()) return;
+    if (copy_speculate_ && !near_edge && active_slot_ids_.size() > 1 && copy_speculate_batch_step()) return;
+    if (copy_speculate_ && !near_edge && copy_speculate_step()) return;
 
     // Gather tokens from all active slots
     std::vector<int32_t> batch_tokens;

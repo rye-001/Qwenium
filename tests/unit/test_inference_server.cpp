@@ -816,6 +816,64 @@ TEST(RequestAccounting, CancelledWhileQueuedIsCountedLoggedAndTraced) {
     std::remove(path.c_str());
 }
 
+// A reply that reaches the end of the slot's context ends with "length", not
+// with an engine error past the last position.
+TEST(ContextEdge, ReplyEndsWithLengthAtTheContextEnd) {
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    c.max_context = 40;  // prompt 3 tokens → 37 positions, plus the token their last one gives
+    InferenceServer s(c);
+    wire_endless_decoder(s);
+    std::thread loop([&s] { s.run(); });
+
+    auto r = endless_request();
+    ASSERT_TRUE(s.submit(r));
+    while (r->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {}
+    s.stop();
+    loop.join();
+
+    EXPECT_EQ(r->finish_reason, "length");
+    EXPECT_EQ(r->completion_tokens, 38);
+    EXPECT_EQ(s.stats().requests_completed.load(), 1u);
+    EXPECT_EQ(s.stats().requests_failed.load(), 0u);
+}
+
+// Near the context end speculation stops, so no draft is verified past it;
+// plain steps take the reply to the end.
+TEST(ContextEdge, SpeculationStopsBeforeTheContextEnd) {
+    InferenceServer::Config c;
+    c.max_slots = 1;
+    c.max_context = 300;  // prompt 3 → 297 positions; speculation while > 256 are free
+    InferenceServer s(c);
+    wire_endless_decoder(s);
+    auto spec_steps = std::make_shared<int>(0);
+    auto past_end = std::make_shared<bool>(false);
+    s.set_speculative_decode([spec_steps, past_end](int, int32_t, const std::vector<int32_t>& prompt,
+                                                    const std::vector<int32_t>& generated) {
+        ++*spec_steps;
+        // 4 delivered + 1 carried: positions up to prompt + generated + 4.
+        if (prompt.size() + generated.size() + 4 > 300) *past_end = true;
+        InferenceServer::SpeculativeStepResult r;
+        for (int j = 0; j < 4; ++j) r.delivered_tokens.push_back(aperiodic_token(1000 + generated.size() + j));
+        r.has_next = true;
+        r.next_token = aperiodic_token(1000 + generated.size() + 4);
+        return r;
+    });
+    std::thread loop([&s] { s.run(); });
+
+    auto r = endless_request();
+    ASSERT_TRUE(s.submit(r));
+    while (r->token_queue->pop_blocking() != qinf::TokenQueue::QUEUE_END) {}
+    s.stop();
+    loop.join();
+
+    EXPECT_EQ(r->finish_reason, "length");
+    EXPECT_EQ(r->completion_tokens, 298);
+    EXPECT_GT(*spec_steps, 0);
+    EXPECT_FALSE(*past_end);
+    EXPECT_EQ(s.stats().requests_failed.load(), 0u);
+}
+
 TEST(RequestAccounting, RejectedRequestIsCountedFailedAndTraced) {
     const std::string path =
         ::testing::TempDir() + "qwenium_accounting_rejected.jsonl";
