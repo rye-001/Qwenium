@@ -64,6 +64,7 @@
 #include "../state/kv_cache_simple.h"
 #include "../state/deltanet_state.h"
 #include "../graph_inputs/ngram_rows_input.h"
+#include "../graph_inputs/ngram_row_prefetch.h"
 #include "../graph_inputs/mrope_positions_input.h"
 #include "../graph_inputs/qsa_plan_input.h"
 
@@ -320,6 +321,8 @@ private:
     // the dense weights through mul_mm, whose results differ from the narrower
     // kernels' by whole logit units on some positions (measured, K = 17).
     static constexpr uint32_t kMaxVerify = 16;
+    // Threads that page in the n-gram table rows of a step (graph_inputs/ngram_row_prefetch).
+    static constexpr int kNgramPrefetchThreads = 16;
 
     static constexpr uint32_t kMaxVerifySlots = 3;   // the cost table's reach
 
@@ -340,6 +343,11 @@ private:
     std::unique_ptr<DeltaNetState>   dn_state_;
     std::unique_ptr<DeltaNetState>   ngram_state_;
     NgramHistory                     ngram_history_;
+    // Pages in the n-gram table rows of a step ahead of the CPU gather; null when the table is not in host memory.
+    std::unique_ptr<NgramRowPrefetch> ngram_prefetch_;
+    // Starts that page-in for tokens whose rows are known before the graph is built.
+    void prefetch_ngram_rows(const std::vector<int32_t>& tokens, const std::vector<uint32_t>& slots,
+                             const std::vector<int64_t>& kv_rows);
 
     std::unique_ptr<FeatureRing> taps_;          // null = off: no node, no memory
     std::vector<int32_t>         tap_of_layer_;  // [n_layers]: ring tensor, or -1

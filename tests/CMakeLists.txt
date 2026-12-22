@@ -1749,6 +1749,7 @@ add_executable(qwen4-module-tests
     unit/test_hyper_connection.cpp
     unit/test_ngram_embedding.cpp
     unit/test_ngram_rows_input.cpp
+    unit/test_ngram_row_prefetch.cpp
     unit/test_qsa_plan_input.cpp
     unit/test_qsa.cpp
 )

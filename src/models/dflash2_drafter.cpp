@@ -1,4 +1,5 @@
 #include "dflash2_drafter.h"
+#include <optional>
 
 #include "../engine/graph_compute.h"
 #include "../layers/attention.h"
@@ -334,6 +335,13 @@ size_t Dflash2Drafter::compute_bytes() const {
 
 namespace {
 
+ggml_tensor* new_input(ggml_context* ctx, ggml_cgraph* gf, ggml_type type, int64_t n0, int64_t n1 = 1) {
+    ggml_tensor* t = ggml_new_tensor_2d(ctx, type, n0, n1);
+    ggml_set_input(t);
+    ggml_build_forward_expand(gf, t);
+    return t;
+}
+
 struct Graph {
     ggml_context* ctx;
     ggml_cgraph*  gf;
@@ -344,12 +352,7 @@ struct Graph {
         gf = ggml_new_graph_custom(ctx, kGraphNodes, false);
     }
     ~Graph() { ggml_free(ctx); }
-    ggml_tensor* input(ggml_type type, int64_t n0, int64_t n1 = 1) {
-        ggml_tensor* t = ggml_new_tensor_2d(ctx, type, n0, n1);
-        ggml_set_input(t);
-        ggml_build_forward_expand(gf, t);
-        return t;
-    }
+    ggml_tensor* input(ggml_type type, int64_t n0, int64_t n1 = 1) { return new_input(ctx, gf, type, n0, n1); }
 };
 
 void compute(ggml_backend_sched_t sched, ggml_cgraph* gf, const char* what) {
@@ -362,18 +365,20 @@ double seconds_since(std::chrono::steady_clock::time_point t0) {
 
 }  // namespace
 
-void Dflash2Drafter::project(uint32_t slot, uint32_t first, uint32_t end, const FeatureRing& features) {
+// The projection nodes for feature rows [first, end) of `slot`: K and V rows written into this drafter's
+// K/V by `set_rows`. The host arrays for the three inputs are filled by upload_project, after the graph is allocated.
+Dflash2Drafter::ProjectNodes Dflash2Drafter::build_project(ggml_context* ctx, ggml_cgraph* gf, uint32_t slot,
+                                                          uint32_t first, uint32_t end, const FeatureRing& features) {
     const int64_t m = end - first;
     const int64_t D = cfg_.head_dim, Hkv = cfg_.n_head_kv;
-    Graph g(graph_mem_);
-    ggml_context* ctx = g.ctx;
-    ggml_tensor* src = g.input(GGML_TYPE_I32, m);   // feature ring columns (get_rows)
-    ggml_tensor* dst = g.input(GGML_TYPE_I64, m);   // this K/V ring's columns
-    ggml_tensor* pos = g.input(GGML_TYPE_I32, m);
+    ProjectNodes pn;
+    pn.src = new_input(ctx, gf, GGML_TYPE_I32, m);   // feature ring columns (get_rows)
+    pn.dst = new_input(ctx, gf, GGML_TYPE_I64, m);   // this K/V ring's columns
+    pn.pos = new_input(ctx, gf, GGML_TYPE_I32, m);
 
     ggml_tensor* cat = nullptr;
     for (uint32_t k = 0; k < features.n_layers(); ++k) {
-        ggml_tensor* rows = ggml_get_rows(ctx, features.layer(k), src);   // F32
+        ggml_tensor* rows = ggml_get_rows(ctx, features.layer(k), pn.src);   // F32
         cat = cat ? ggml_concat(ctx, cat, rows, 0) : rows;
     }
     ggml_tensor* enc = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_mul_mat(ctx, fc_, cat), cfg_.eps), enc_norm_);
@@ -382,32 +387,48 @@ void Dflash2Drafter::project(uint32_t slot, uint32_t first, uint32_t end, const 
         const Layer& L = layers_[i];
         ggml_tensor* K = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, L.k, enc), D, Hkv, m);
         K = ggml_mul(ctx, ggml_rms_norm(ctx, K, cfg_.eps), L.k_norm);
-        K = ggml_rope_ext(ctx, K, pos, nullptr, static_cast<int>(D), GGML_ROPE_TYPE_NEOX,
+        K = ggml_rope_ext(ctx, K, pn.pos, nullptr, static_cast<int>(D), GGML_ROPE_TYPE_NEOX,
                           static_cast<int>(cfg_.ctx_train), cfg_.freq_base, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
-        ggml_build_forward_expand(g.gf, ggml_set_rows(ctx, kv_k_[i], ggml_reshape_2d(ctx, K, D * Hkv, m), dst));
-        ggml_build_forward_expand(g.gf, ggml_set_rows(ctx, kv_v_[i], ggml_mul_mat(ctx, L.v, enc), dst));
+        ggml_tensor* kw = ggml_set_rows(ctx, kv_k_[i], ggml_reshape_2d(ctx, K, D * Hkv, m), pn.dst);
+        ggml_tensor* vw = ggml_set_rows(ctx, kv_v_[i], ggml_mul_mat(ctx, L.v, enc), pn.dst);
+        ggml_build_forward_expand(gf, kw);
+        ggml_build_forward_expand(gf, vw);
+        pn.k_written.push_back(kw);
+        pn.v_written.push_back(vw);
     }
 
-    std::vector<int64_t> d(m);
-    std::vector<int32_t> s(m), p(m);
+    pn.d.resize(m); pn.s.resize(m); pn.p.resize(m);
     for (int64_t r = 0; r < m; ++r) {
         const uint32_t at = first + static_cast<uint32_t>(r);
-        s[r] = static_cast<int32_t>(features.column(slot, at));
-        d[r] = static_cast<int64_t>(slot) * kv_rows_ + at % ring_rows_;
-        p[r] = static_cast<int32_t>(at);
+        pn.s[r] = static_cast<int32_t>(features.column(slot, at));
+        pn.d[r] = static_cast<int64_t>(slot) * kv_rows_ + at % ring_rows_;
+        pn.p[r] = static_cast<int32_t>(at);
     }
+    return pn;
+}
+
+void Dflash2Drafter::upload_project(const ProjectNodes& pn) {
+    const int64_t m = static_cast<int64_t>(pn.s.size());
+    ggml_backend_tensor_set(pn.src, pn.s.data(), 0, m * sizeof(int32_t));
+    ggml_backend_tensor_set(pn.dst, pn.d.data(), 0, m * sizeof(int64_t));
+    ggml_backend_tensor_set(pn.pos, pn.p.data(), 0, m * sizeof(int32_t));
+}
+
+void Dflash2Drafter::project(uint32_t slot, uint32_t first, uint32_t end, const FeatureRing& features) {
+    Graph g(graph_mem_);
+    const ProjectNodes pn = build_project(g.ctx, g.gf, slot, first, end, features);
     refuse_streamed_nodes(g.gf);
     ggml_backend_sched_reset(sched_);
     if (!ggml_backend_sched_alloc_graph(sched_, g.gf)) refuse("projection graph allocation", "ok", "failed");
-    ggml_backend_tensor_set(src, s.data(), 0, m * sizeof(int32_t));
-    ggml_backend_tensor_set(dst, d.data(), 0, m * sizeof(int64_t));
-    ggml_backend_tensor_set(pos, p.data(), 0, m * sizeof(int32_t));
+    upload_project(pn);
     compute(sched_, g.gf, "dflash2 projection");
 }
 
 void Dflash2Drafter::reserve(FeatureRing& features) {
-    project(0, 0, kProjectRows, features);
-    draft(0, 0, 0, features);   // nothing in the range: the block pass alone
+    project(0, 0, kProjectRows, features);   // a full projection alone (a long prompt's window)
+    // The largest merged pass (a full projection ahead of the block pass), then the block pass alone.
+    run_block(0, 0, 0, 0, 0, features, nullptr, /*merge=*/true, 0, kProjectRows);
+    run_block(0, 0, 0, 0, 0, features, nullptr, /*merge=*/false, 0, 0);
     ggml_backend_buffer_clear(kv_buf_, 0);
     timing_ = Timing{};
 }
@@ -454,23 +475,37 @@ DraftGuess Dflash2Drafter::draft(uint32_t slot, int32_t pending, uint32_t pos, F
     const uint32_t hi = std::min(range.hi, pos);
     uint32_t lo = std::max(range.lo, pos > cfg_.window ? pos + 1 - cfg_.window : 0u);
     const uint32_t first = std::max(lo, range.consumed);
+    bool merge = false;
+    uint32_t merge_first = 0;
     if (first < hi) {
         // Skipping past rows never projected (or changed) leaves a hole below.
         kv_lo_[slot] = first > range.consumed ? first : std::min(kv_lo_[slot], first);
         const auto t0 = std::chrono::steady_clock::now();
-        for (uint32_t at = first; at < hi; at += kProjectRows)
-            project(slot, at, std::min(hi, at + kProjectRows), features);
-        timing_.project_s = seconds_since(t0);
+        uint32_t at = first;
+        for (; hi - at > kProjectRows; at += kProjectRows) project(slot, at, at + kProjectRows, features);
+        timing_.project_s = seconds_since(t0);   // the separate passes; the last one runs inside the block pass
+        merge = true;
+        merge_first = at;
         features.mark_consumed(slot, hi);
         timing_.rows = hi - first;
     }
     lo = std::max(lo, kv_lo_[slot]);
+    return run_block(slot, pending, pos, lo, hi, features, draw, merge, merge_first, hi);
+}
+
+DraftGuess Dflash2Drafter::run_block(uint32_t slot, int32_t pending, uint32_t pos, uint32_t lo, uint32_t hi,
+                                     const FeatureRing& features, const SelectorDraw* draw, bool merge,
+                                     uint32_t merge_first, uint32_t merge_end) {
 
     const auto t0 = std::chrono::steady_clock::now();
     const int64_t H = cfg_.n_embd, D = cfg_.head_dim, Hq = cfg_.n_head, Hkv = cfg_.n_head_kv;
     const int64_t n = cfg_.block, R = kv_rows_, K = cfg_.top_k, P = n - 1, rank = cfg_.rank;
     Graph g(graph_mem_);
     ggml_context* ctx = g.ctx;
+    // Merged: the block's K/V writes take the projection's writes as their destination, so the graph
+    // orders them (and the attention that reads them) after the projection.
+    ProjectNodes pn;
+    if (merge) pn = build_project(ctx, g.gf, slot, merge_first, merge_end, features);
     ggml_tensor* tokens = g.input(GGML_TYPE_I32, n);
     ggml_tensor* anchor = g.input(GGML_TYPE_I32, 1);
     ggml_tensor* ids_pos = g.input(GGML_TYPE_I32, n);
@@ -493,8 +528,8 @@ DraftGuess Dflash2Drafter::draft(uint32_t slot, int32_t pending, uint32_t pos, F
         kb = ggml_rope_ext(ctx, kb, ids_pos, nullptr, static_cast<int>(D), GGML_ROPE_TYPE_NEOX,
                            static_cast<int>(cfg_.ctx_train), cfg_.freq_base, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
         // The block's own K/V go after the ring's context rows.
-        ggml_tensor* k_all = ggml_set_rows(ctx, kv_k_[i], ggml_reshape_2d(ctx, kb, D * Hkv, n), block_cols);
-        ggml_tensor* v_all = ggml_set_rows(ctx, kv_v_[i], ggml_mul_mat(ctx, L.v, x), block_cols);
+        ggml_tensor* k_all = ggml_set_rows(ctx, merge ? pn.k_written[i] : kv_k_[i], ggml_reshape_2d(ctx, kb, D * Hkv, n), block_cols);
+        ggml_tensor* v_all = ggml_set_rows(ctx, merge ? pn.v_written[i] : kv_v_[i], ggml_mul_mat(ctx, L.v, x), block_cols);
         auto slot_view = [&](ggml_tensor* all) {
             return ggml_view_3d(ctx, all, D, Hkv, R, D * ggml_element_size(all), all->nb[1],
                                 static_cast<size_t>(slot) * R * all->nb[1]);
@@ -563,6 +598,7 @@ DraftGuess Dflash2Drafter::draft(uint32_t slot, int32_t pending, uint32_t pos, F
     refuse_streamed_nodes(g.gf);
     ggml_backend_sched_reset(sched_);
     if (!ggml_backend_sched_alloc_graph(sched_, g.gf)) refuse("block graph allocation", "ok", "failed");
+    if (merge) upload_project(pn);
     ggml_backend_tensor_set(tokens, in_tokens.data(), 0, n * sizeof(int32_t));
     ggml_backend_tensor_set(anchor, &pending, 0, sizeof(int32_t));
     ggml_backend_tensor_set(ids_pos, in_pos.data(), 0, n * sizeof(int32_t));

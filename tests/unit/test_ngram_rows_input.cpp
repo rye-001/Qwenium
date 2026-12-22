@@ -83,3 +83,92 @@ TEST(NgramHistory, RecordReadRewindClone) {
     EXPECT_EQ(h.at(0, 0), -1);
     EXPECT_THROW(h.record(0, -1, 5), std::runtime_error);
 }
+
+// ── plan_ngram_rows: the rows a step will upload, found before the step records itself ──
+
+namespace {
+
+// What NgramRowsInput::set_input did before plan_ngram_rows existed: record the
+// whole step, then hash each row against the history.
+std::vector<int32_t> record_then_hash(const NgramHashParams& p, NgramHistory& h, const std::vector<uint32_t>& slots,
+                                      const std::vector<int64_t>& kv, const std::vector<int32_t>& tokens) {
+    for (size_t r = 0; r < tokens.size(); ++r) h.record(slots[r], kv[r], tokens[r]);
+    std::vector<int32_t> rows(tokens.size() * p.n_heads());
+    std::vector<int32_t> prev(p.ngram_size - 1);
+    for (size_t r = 0; r < tokens.size(); ++r) {
+        for (size_t s = 1; s < p.ngram_size; ++s) prev[s - 1] = h.at(slots[r], kv[r] - static_cast<int64_t>(s));
+        ngram_hash_token(p, tokens[r], prev.data(), rows.data() + r * p.n_heads());
+    }
+    return rows;
+}
+
+NgramHistory history_with(uint32_t n_slots, int64_t rows_per_slot) {
+    NgramHistory h;
+    h.by_slot.assign(n_slots, {});
+    for (uint32_t s = 0; s < n_slots; ++s)
+        for (int64_t r = 0; r < rows_per_slot; ++r) h.record(s, r, static_cast<int32_t>((s * 131 + r * 7) % 90));
+    return h;
+}
+
+}  // namespace
+
+// One slot continuing from its history: the first rows read their predecessors
+// from the history, the later ones from earlier tokens of the same step.
+TEST(NgramPlanRows, OneSlotContinuingMatchesRecordThenHash) {
+    const NgramHashParams p = params();
+    NgramHistory a = history_with(1, 10), b = history_with(1, 10);
+    const std::vector<int32_t>  tokens = {5, 17, 3, 9, 41, 8};
+    const std::vector<uint32_t> slots(tokens.size(), 0);
+    std::vector<int64_t> kv;
+    for (size_t r = 0; r < tokens.size(); ++r) kv.push_back(10 + static_cast<int64_t>(r));
+    const std::vector<int32_t> planned = plan_ngram_rows(p, a, slots, kv, tokens);
+    EXPECT_EQ(planned, record_then_hash(p, b, slots, kv, tokens));
+    EXPECT_EQ(a.by_slot[0].size(), 10u);   // planning recorded nothing
+}
+
+// A fresh slot (no history): rows 0 and 1 have missing predecessors, which read as EOS.
+TEST(NgramPlanRows, FreshSlotFromRowZero) {
+    const NgramHashParams p = params();
+    NgramHistory a = history_with(1, 0), b = history_with(1, 0);
+    const std::vector<int32_t>  tokens = {5, 17, 3, 9};
+    const std::vector<uint32_t> slots(4, 0);
+    const std::vector<int64_t>  kv = {0, 1, 2, 3};
+    EXPECT_EQ(plan_ngram_rows(p, a, slots, kv, tokens), record_then_hash(p, b, slots, kv, tokens));
+}
+
+// Two slots in one pass (verify_batch): each slot's rows are consecutive; the
+// second slot's first rows must not read the first slot's tokens.
+TEST(NgramPlanRows, TwoSlotsInOnePass) {
+    const NgramHashParams p = params();
+    NgramHistory a = history_with(3, 12), b = history_with(3, 12);
+    const std::vector<int32_t>  tokens = {5, 17, 3, 9, 41, 8, 2};
+    const std::vector<uint32_t> slots  = {2, 2, 2, 0, 0, 0, 0};
+    const std::vector<int64_t>  kv     = {12, 13, 14, 12, 13, 14, 15};
+    EXPECT_EQ(plan_ngram_rows(p, a, slots, kv, tokens), record_then_hash(p, b, slots, kv, tokens));
+}
+
+// A decode step: one row per slot, at different depths.
+TEST(NgramPlanRows, OneRowPerSlot) {
+    const NgramHashParams p = params();
+    NgramHistory a = history_with(3, 20), b = history_with(3, 20);
+    const std::vector<int32_t>  tokens = {5, 17, 3};
+    const std::vector<uint32_t> slots  = {0, 1, 2};
+    const std::vector<int64_t>  kv     = {20, 7, 19};
+    EXPECT_EQ(plan_ngram_rows(p, a, slots, kv, tokens), record_then_hash(p, b, slots, kv, tokens));
+}
+
+// A rewind: the history holds tokens past the new write point; they are not predecessors of the rewritten rows.
+TEST(NgramPlanRows, RewoundSlotIgnoresStaleRows) {
+    const NgramHashParams p = params();
+    NgramHistory a = history_with(1, 16), b = history_with(1, 16);
+    const std::vector<int32_t>  tokens = {44, 45};
+    const std::vector<uint32_t> slots  = {0, 0};
+    const std::vector<int64_t>  kv     = {9, 10};   // rows 9.. rewritten while the history still holds rows 9..15
+    EXPECT_EQ(plan_ngram_rows(p, a, slots, kv, tokens), record_then_hash(p, b, slots, kv, tokens));
+}
+
+TEST(NgramPlanRows, MismatchedLengthsAreRefused) {
+    const NgramHashParams p = params();
+    NgramHistory h = history_with(1, 4);
+    EXPECT_THROW(plan_ngram_rows(p, h, {0, 0}, {0}, {1, 2}), std::runtime_error);
+}

@@ -324,6 +324,19 @@ void Qwen4ForwardPass::bind_weights()
     QINF_ASSERT(ngram_w_.table->ne[0] == static_cast<int64_t>(cfg_.ngram_head_dim),
         "qwen4exp: tensor 'per_layer_token_embd.weight' ne0 expected " + std::to_string(cfg_.ngram_head_dim) +
         ", actual " + std::to_string(ngram_w_.table->ne[0]));
+    // The table is host-mapped (model_registry): a row's first read is a page fault. Page the rows in on
+    // their own threads before the gather needs them.
+    if (ngram_w_.table->data && ngram_w_.table->buffer && ggml_backend_buffer_is_host(ngram_w_.table->buffer))
+        ngram_prefetch_ = std::make_unique<NgramRowPrefetch>(
+            ngram_w_.table->data, ngram_w_.table->nb[1], ngram_w_.table->ne[1], kNgramPrefetchThreads);
+}
+
+void Qwen4ForwardPass::prefetch_ngram_rows(const std::vector<int32_t>& tokens, const std::vector<uint32_t>& slots,
+                                           const std::vector<int64_t>& kv_rows)
+{
+    if (!ngram_prefetch_) return;
+    const std::vector<int32_t> rows = plan_ngram_rows(cfg_.hash, ngram_history_, slots, kv_rows, tokens);
+    ngram_prefetch_->start(rows.data(), rows.size());
 }
 
 // ── Feature taps ─────────────────────────────────────────────────────────────
@@ -573,8 +586,12 @@ ggml_cgraph* Qwen4ForwardPass::build_prefill_graph(const std::vector<int32_t>& t
     const uint32_t n_tok = static_cast<uint32_t>(tokens.size());
     const int64_t n_embd = meta_.embedding_length;
     const int64_t hc     = cfg_.hc;
-    (void)pos;
     require_committed({slot_idx}, "prefill");
+    {   // Page in this chunk's n-gram rows while the graph is built, allocated and filled (the rows are the same as set_input's).
+        std::vector<int64_t> kv(n_tok);
+        for (uint32_t t = 0; t < n_tok; ++t) kv[t] = static_cast<int64_t>(pos) + t;
+        prefetch_ngram_rows(tokens, std::vector<uint32_t>(n_tok, slot_idx), kv);
+    }
 
     register_qwen35_common_inputs(graph_inputs_, cfg_.base);
     add_routing_replay_input();
@@ -586,7 +603,7 @@ ggml_cgraph* Qwen4ForwardPass::build_prefill_graph(const std::vector<int32_t>& t
         static_cast<uint32_t>(n_pos_per_token()));
     const QsaPlanTensors qsa = build_qsa_plan_tensors(ctx, gf, plan);
     graph_inputs_.add(std::make_unique<QsaPlanInput>(std::move(plan)));
-    graph_inputs_.add(std::make_unique<NgramRowsInput>(cfg_.hash, ngram_history_, slot_idx));
+    graph_inputs_.add(std::make_unique<NgramRowsInput>(cfg_.hash, ngram_history_, slot_idx, ngram_prefetch_.get()));
     if (cfg_.base.mrope_sections.active)
         mrope_kv_base_ = static_cast<int>(get_cache_pos(slot_idx));
 
@@ -651,7 +668,7 @@ ggml_cgraph* Qwen4ForwardPass::build_decoding_graph(const std::vector<int32_t>& 
     // this build), so a retained graph is refilled with the current step's rows.
     graph_inputs_.add(std::make_unique<QsaPlanInput>(plan_params));
     add_routing_replay_input();
-    graph_inputs_.add(std::make_unique<NgramRowsInput>(cfg_.hash, ngram_history_, /*prefill_slot=*/0u));
+    graph_inputs_.add(std::make_unique<NgramRowsInput>(cfg_.hash, ngram_history_, /*prefill_slot=*/0u, ngram_prefetch_.get()));
 
     const NgramShape sh = ngram_shape();
     ggml_tensor* rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, sh.n_heads * n_batch);
@@ -706,6 +723,12 @@ std::vector<float> Qwen4ForwardPass::verify_tokens(const std::vector<int32_t>& t
     set_slice_prefill_head(false);   // every row of the verify is read
     staging_ = true;
     std::vector<float> logits;
+    {   // The draft is known: page its n-gram rows in while the verify graph is built.
+        const int64_t rope = get_rope_pos(slot);
+        std::vector<int64_t> kv(n);
+        for (uint32_t t = 0; t < n; ++t) kv[t] = rope + t;
+        prefetch_ngram_rows(tokens, std::vector<uint32_t>(n, slot), kv);
+    }
     try {
         logits = run_prefill(tokens, get_rope_pos(slot), slot, scheduler);
     } catch (...) {
@@ -756,6 +779,7 @@ std::vector<float> Qwen4ForwardPass::verify_batch(const std::vector<VerifyReques
                                  ", actual " + std::to_string(tokens.size()));
     dn_state_->enable_staging(kMaxVerify, kMaxVerifySlots);
     ngram_state_->enable_staging(kMaxVerify, kMaxVerifySlots);
+    prefetch_ngram_rows(tokens, slots, std::vector<int64_t>(positions.begin(), positions.end()));
 
     reset_context();
     ggml_cgraph* gf = new_graph();
@@ -773,7 +797,7 @@ std::vector<float> Qwen4ForwardPass::verify_batch(const std::vector<VerifyReques
     const QsaPlanTensors qsa = build_qsa_plan_tensors(ctx, gf, plan);
     graph_inputs_.add(std::make_unique<QsaPlanInput>(pp));
     add_routing_replay_input();
-    graph_inputs_.add(std::make_unique<NgramRowsInput>(cfg_.hash, ngram_history_, /*prefill_slot=*/0u));
+    graph_inputs_.add(std::make_unique<NgramRowsInput>(cfg_.hash, ngram_history_, /*prefill_slot=*/0u, ngram_prefetch_.get()));
     const NgramShape sh = ngram_shape();
     ggml_tensor* rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, sh.n_heads * n_batch);
     ggml_set_input(rows);
