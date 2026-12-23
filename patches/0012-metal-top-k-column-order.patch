@@ -1,0 +1,105 @@
+From: qwen-inference downstream
+Subject: [PATCH] metal: top-k writes the kept columns in column order
+
+kernel_top_k_f32_i32 (TOP_K on rows of more than 128 columns) finds the k-th largest value and then writes every column
+at or above it. The lanes of a SIMD group each wrote their own columns one after another, so the order of the result
+depended on how the row was split between the groups, that is on its length. The kept columns are now written in column
+order: those above the k-th value first, then the ties, lowest column first. The set of kept columns does not change.
+
+Why: Qwen4's sparse attention adds the chosen blocks in the order of this list. A row with spare columns at its end,
+masked and never kept, gave other rounding than the same row without them. With this order it gives the same bits, so a
+check pass can be built with room to grow and used again (docs/architecture.md, "Kept check graphs").
+
+---
+diff --git a/ggml/src/ggml-metal/kernels/argsort.metal b/ggml/src/ggml-metal/kernels/argsort.metal
+index 6c6fcb5..6d4a012 100644
+--- a/ggml/src/ggml-metal/kernels/argsort.metal
++++ b/ggml/src/ggml-metal/kernels/argsort.metal
+@@ -249,6 +249,10 @@ static inline uint ggml_top_k_f2ui(float x) {
+     return y;
+ }
+ 
++// qinf downstream patch (0012): the kept columns are written in column order, those above the k-th value first, then
++// the ones equal to it. ggml writes them lane by lane, so their order changes with the length of the row, and a reader
++// that adds in that order rounds differently when a row only gains columns that are never kept (Qwen4's sparse attention
++// with spare blocks, src/graph_inputs/qsa_plan_input). Which columns are kept is unchanged.
+ kernel void kernel_top_k_f32_i32(
+         constant   ggml_metal_kargs_top_k & args,
+         device   const char * src0,
+@@ -372,59 +376,34 @@ kernel void kernel_top_k_f32_i32(
+             atomic_store_explicit(&histo[32 + tid], et, memory_order_relaxed);
+         }
+         const uint ta = simd_sum(sa);
+-        const uint tt = simd_sum(st);
+         if (tid == 0) {
+             *sh_bucket = ta; // total above the threshold
+-            *sh_above  = tt; // total tied with the threshold
+         }
+     }
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+     const uint above_total = *sh_bucket;
+-    const uint tie_total   = *sh_above;
+     const uint base_wa = atomic_load_explicit(&histo[wg],      memory_order_relaxed);
+     const uint base_wt = above_total + atomic_load_explicit(&histo[32 + wg], memory_order_relaxed);
+ 
+-    // the lanes write their kept elements at lane-major ranks, which does not
+-    // depend on the thread scheduling. with more tied candidates than remaining
+-    // slots, the ties are instead ranked in column order with a per-step
+-    // cross-lane scan, so that the lowest tied indices are the ones kept
+-    const uint excl_a = simd_prefix_exclusive_sum(ca);
+-    const uint excl_t = simd_prefix_exclusive_sum(ct);
+-
+-    if (tie_total <= top_k - above_total) {
+-        uint na = 0;
+-        uint nt = 0;
+-        for (uint i = wlo + lane; i < whi; i += 32u) {
+-            const uint key = ggml_top_k_f2ui(src0_row[i]);
+-            if (key > threshold) {
+-                dst_row[base_wa + excl_a + na] = (int32_t) i;
+-                ++na;
+-            } else if (key == threshold) {
+-                dst_row[base_wt + excl_t + nt] = (int32_t) i;
+-                ++nt;
+-            }
+-        }
+-    } else {
+-        uint na = 0;
+-        for (uint i = wlo + lane; i < whi; i += 32u) {
+-            if (ggml_top_k_f2ui(src0_row[i]) > threshold) {
+-                dst_row[base_wa + excl_a + na] = (int32_t) i;
+-                ++na;
+-            }
+-        }
+-
+-        uint tt = 0; // tied elements in the earlier steps of this warp
+-        for (uint s = 0; s < nstep; ++s) {
+-            const uint i   = wlo + 32u*s + lane;
+-            const bool ok  = i < whi;
+-            const bool t   = ok && ggml_top_k_f2ui(src0_row[i]) == threshold;
+-            const uint pos = base_wt + tt + simd_prefix_exclusive_sum((uint) t);
+-            if (t && pos < top_k) {
+-                dst_row[pos] = (int32_t) i;
+-            }
+-            tt += simd_sum((uint) t);
++    // column order (0012): each step ranks its 32 columns with a cross-lane scan; of the ties the lowest columns are kept
++    uint na = 0; // kept elements above the threshold in the earlier steps of this warp
++    uint nt = 0; // elements tied with the threshold in the earlier steps of this warp
++    for (uint s = 0; s < nstep; ++s) {
++        const uint i   = wlo + 32u*s + lane;
++        const bool ok  = i < whi;
++        const uint key = ok ? ggml_top_k_f2ui(src0_row[i]) : 0u;
++        const uint a   = (ok && key >  threshold) ? 1u : 0u;
++        const uint t   = (ok && key == threshold) ? 1u : 0u;
++        const uint pa  = base_wa + na + simd_prefix_exclusive_sum(a);
++        const uint pt  = base_wt + nt + simd_prefix_exclusive_sum(t);
++        if (a) {
++            dst_row[pa] = (int32_t) i;
++        } else if (t && pt < top_k) {
++            dst_row[pt] = (int32_t) i;
+         }
++        na += simd_sum(a);
++        nt += simd_sum(t);
+     }
+ }
+ 

@@ -336,6 +336,10 @@ public:
     // Allocate what a verify pass needs, now instead of at the first one (so a memory check at
     // start counts it). Default: nothing to allocate.
     virtual void reserve_verify_staging() {}
+    // Graphs of verify passes a recipe keeps and runs again (Qwen4: models/kept_graphs),
+    // for the front end's log lines. All zero = none kept.
+    struct KeptVerifyStats { uint32_t kept = 0; uint64_t hits = 0, misses = 0; size_t bytes = 0; };
+    virtual KeptVerifyStats kept_verify_stats() const { return {}; }
     virtual std::vector<float> verify_batch(const std::vector<VerifyRequest>& /*requests*/,
                                             ggml_backend_sched_t /*scheduler*/) {
         throw std::runtime_error("verify_batch: max_verify_slots expected > 1, actual 1");

@@ -21,6 +21,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -282,6 +283,82 @@ TEST(Qwen4CopySpeculation, CommitEqualsPlainDecodeOfTheKeptTokens) {
     run_context(32768, 30002, text);   // 30K
 }
 
+std::vector<float> step_slot(Qwen4ForwardPass& fp, ggml_backend_sched_t sched, uint32_t slot, int32_t token) {
+    const std::vector<uint32_t> slots{slot};
+    const std::vector<int32_t>  tokens{token};
+    const std::vector<int32_t>  positions{static_cast<int32_t>(fp.get_cache_pos(slot))};
+    ggml_backend_sched_reset(sched);
+    ggml_cgraph* gf = fp.build_decoding_graph(tokens, slots, positions);
+    EXPECT_TRUE(ggml_backend_sched_alloc_graph(sched, gf));
+    fp.set_decode_inputs(gf, tokens, slots, positions);
+    EXPECT_EQ(ggml_backend_sched_graph_compute(sched, gf), GGML_STATUS_SUCCESS);
+    std::vector<float> logits = fp.get_output_logits(gf);
+    fp.advance_cache(1, slot);
+    return logits;
+}
+
+// ── Kept check graphs ───────────────────────────────────────────────────────
+
+// Rounds of every width over two slots in turns, with partial commits, rewinds, a prefill and a decode step in
+// between, across the length where the room is used up (blocks 768 and 1024): every verify gives the bits of a verify
+// whose graph is built anew at exact sizes, and most run on a graph that was there already.
+TEST(Qwen4CopySpeculation, KeptGraphsGiveTheBitsOfNewOnes) {
+    if (FILE* f = std::fopen(model_path().c_str(), "rb")) std::fclose(f);
+    else GTEST_SKIP() << "model absent: " << model_path();
+    if (!g_model) {
+        register_builtin_models();
+        g_model = new Model();
+        g_model->load_metadata(model_path());
+        g_model->load_tensors();
+    }
+    std::ifstream in(text_path(), std::ios::binary);
+    ASSERT_TRUE(in) << "prompt text not found: " << text_path();
+    std::stringstream ss;
+    ss << in.rdbuf();
+    const std::vector<int32_t> text = g_model->get_tokenizer()->encode(ss.str());
+    ASSERT_GT(text.size(), 5000u);
+    ggml_backend_sched_t sched = g_model->get_scheduler();
+
+    std::vector<std::vector<float>> seen[2];
+    ForwardPassBase::KeptVerifyStats stats;
+    for (int keep_graphs = 0; keep_graphs < 2; ++keep_graphs) {
+        auto fp = std::make_unique<Qwen4ForwardPass>(*g_model, &g_model->get_metadata(), 8192, 2, GGML_TYPE_F16);
+        fp->set_keep_verify_graphs(keep_graphs == 1);
+        fp->reserve_verify_staging();
+        for (uint32_t slot : {0u, 1u}) {
+            const size_t len = slot == 0 ? 2990 : 4050;
+            fp->run_prefill(std::vector<int32_t>(text.begin(), text.begin() + len), 0, slot, sched);
+        }
+        const size_t bytes = fp->kept_verify_stats().bytes;
+        std::mt19937 rng(5);
+        for (int round = 0; round < 60; ++round) {
+            const uint32_t slot = round % 5 == 4 ? 1 : 0;       // mostly one slot, as a server has it
+            const uint32_t pos = fp->get_cache_pos(slot);
+            const uint32_t k = round % 20 == 19 ? 16 : 2 + rng() % 5, take = 1 + rng() % k;
+            std::vector<int32_t> fed(text.begin() + pos, text.begin() + pos + k);
+            for (uint32_t i = take; i < k; ++i) fed[i] = 1000 + static_cast<int32_t>(i) * 977;
+            seen[keep_graphs].push_back(fp->verify_tokens(fed, slot, sched));
+            ASSERT_EQ(fp->get_cache_pos(slot), pos + k);
+            fp->commit_verified(take, slot, sched);
+            if (round == 20) seen[keep_graphs].push_back(step_slot(*fp, sched, 0, text[fp->get_cache_pos(0)]));
+            if (round == 30) {                                   // a longer prompt part, past the room of the kept graphs
+                const uint32_t p = fp->get_cache_pos(0);
+                fp->run_prefill(std::vector<int32_t>(text.begin() + p, text.begin() + p + 700), static_cast<int>(p), 0, sched);
+            }
+        }
+        stats = fp->kept_verify_stats();
+        if (keep_graphs) { EXPECT_EQ(stats.bytes, bytes) << "a kept graph grew its memory after the reserve"; }
+        else { EXPECT_EQ(stats.kept, 0u); }
+    }
+    ASSERT_EQ(seen[0].size(), seen[1].size());
+    for (size_t i = 0; i < seen[0].size(); ++i)
+        EXPECT_EQ(diff(seen[1][i], seen[0][i]).n_diff, 0u) << "pass " << i << ", largest difference "
+                                                           << diff(seen[1][i], seen[0][i]).max_abs;
+    std::printf("  kept check graphs: %u, %.0f MiB, %llu hits, %llu misses\n", stats.kept, stats.bytes / 1048576.0,
+                (unsigned long long) stats.hits, (unsigned long long) stats.misses);
+    EXPECT_GT(stats.hits, stats.misses);
+}
+
 // ── Several slots in one pass (verify_batch / commit_batch) ────────────────
 
 State capture_slot(Qwen4ForwardPass& fp, uint32_t slot) {
@@ -301,20 +378,6 @@ State capture_slot(Qwen4ForwardPass& fp, uint32_t slot) {
     s.l0.assign(s.dn.begin(), s.dn.begin() + static_cast<std::ptrdiff_t>(states[0]->rec_slot_floats() +
                                                                         states[0]->conv_slot_floats()));
     return s;
-}
-
-std::vector<float> step_slot(Qwen4ForwardPass& fp, ggml_backend_sched_t sched, uint32_t slot, int32_t token) {
-    const std::vector<uint32_t> slots{slot};
-    const std::vector<int32_t>  tokens{token};
-    const std::vector<int32_t>  positions{static_cast<int32_t>(fp.get_cache_pos(slot))};
-    ggml_backend_sched_reset(sched);
-    ggml_cgraph* gf = fp.build_decoding_graph(tokens, slots, positions);
-    EXPECT_TRUE(ggml_backend_sched_alloc_graph(sched, gf));
-    fp.set_decode_inputs(gf, tokens, slots, positions);
-    EXPECT_EQ(ggml_backend_sched_graph_compute(sched, gf), GGML_STATUS_SUCCESS);
-    std::vector<float> logits = fp.get_output_logits(gf);
-    fp.advance_cache(1, slot);
-    return logits;
 }
 
 double state_diff(const State& a, const State& b) {

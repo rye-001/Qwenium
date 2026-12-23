@@ -56,6 +56,7 @@
 #include "i_feature_taps.h"
 #include "i_mtp_head.h"
 #include "graph_arena.h"
+#include "kept_graphs.h"
 #include "qwen35.h"                 // Qwen35Config
 #include "../layers/hyper_connection.h"
 #include "../layers/ngram_embedding.h"
@@ -127,9 +128,12 @@ public:
 
     bool supports_copy_speculation() const override { return true; }
     uint32_t max_verify_tokens() const override { return kMaxVerify; }
-    // Allocate the staging buffers a verify pass needs now (they are otherwise created by the
-    // first verify), so a front end that checks memory at start counts them.
+    // Allocate what a verify pass needs now (it is otherwise created by the first verify): the
+    // staging buffers and the kept check graphs, so a front end that checks memory at start counts them.
     void reserve_verify_staging() override;
+    KeptVerifyStats kept_verify_stats() const override;
+    // Test hook: off builds every verify graph anew at exact sizes, as a prefill does. Same bits either way.
+    void set_keep_verify_graphs(bool on) { keep_checks_ = on; if (!on) kept_.reset(); }
     std::vector<float> verify_tokens(const std::vector<int32_t>& tokens, uint32_t slot,
                                      ggml_backend_sched_t scheduler) override;
     void commit_verified(uint32_t keep, uint32_t slot, ggml_backend_sched_t scheduler) override;
@@ -325,6 +329,23 @@ private:
     static constexpr int kNgramPrefetchThreads = 16;
 
     static constexpr uint32_t kMaxVerifySlots = 3;   // the cost table's reach
+
+    // One-slot verify passes run on graphs kept by shape (run_kept_check): built with room for the next
+    // kSpareBlocks QSA blocks, one per number of tokens, the least recently used rebuilt when the
+    // conversation outgrows it. On 198 K recorded rounds 8 graphs with 256 spare blocks were ready for
+    // 97 % of the one-slot rounds (6 % with exact sizes, 91 % with 64 blocks; 16 graphs added nothing).
+    // Wider passes (long copies) are built each time: their logits would double the memory.
+    static constexpr uint32_t kKeptChecks  = 8;
+    static constexpr uint32_t kKeptTokens  = 8;
+    static constexpr uint32_t kSpareBlocks = 256;
+    static constexpr size_t   kKeptArenaBytes = 4 * 1024 * 1024;   // such a graph takes 2.6 MB; reserve_kept_checks checks it
+    std::unique_ptr<KeptGraphs> kept_;
+    bool keep_checks_ = true;
+    bool keeping_     = false;   // set while a kept graph is built: room to grow, inputs refilled from each step
+    struct KeptScope;
+    bool can_keep_check(uint32_t slot, uint32_t n) const;
+    void reserve_kept_checks();
+    std::vector<float> run_kept_check(const std::vector<int32_t>& tokens, uint32_t slot);
 
     // The requests of the verify pass awaiting its commit, in request order;
     // empty when none. row0: the request's first row in the pass. A one-token

@@ -14,6 +14,12 @@ TEST(GraphArena, ConstructsALiveContextOverItsOwnBuffer) {
     EXPECT_EQ(arena.buffer_bytes(), FP_GRAPH_SIZE_METADATA);
 }
 
+TEST(GraphArena, TakesASmallerBufferFromAnOwnerOfMany) {
+    GraphArena arena(4 * 1024 * 1024);
+    EXPECT_EQ(arena.buffer_bytes(), 4u * 1024 * 1024);
+    EXPECT_NE(arena.new_graph(), nullptr);
+}
+
 TEST(GraphArena, NewGraphReturnsAnEmptyGraph) {
     GraphArena arena;
     ggml_cgraph* gf = arena.new_graph();

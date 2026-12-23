@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <vector>
@@ -169,4 +170,74 @@ TEST(QsaPlanInputRecompute, UsesTheStepNotTheBuild) {
         EXPECT_EQ(in.plan().step_rows, (std::vector<int64_t>{static_cast<int64_t>(kCtx) + row}));
         EXPECT_EQ(in.plan().n_new, 1u);   // rows 7 and 11 each complete a block
     }
+}
+
+// ── Room to grow (spare_step) ────────────────────────────────────────────────
+
+namespace {
+
+// n tokens of `slot` from row0, 512 top blocks unless said otherwise, 256 spare blocks a step.
+QsaStepPlan roomy(uint32_t slot, uint32_t row0, uint32_t n, uint32_t spare = 256, uint32_t top = 512) {
+    std::vector<uint32_t> s(n, slot), r(n);
+    for (uint32_t t = 0; t < n; ++t) r[t] = row0 + t;
+    return make_qsa_plan(s, r, 16384, kPool, top, 1, spare);
+}
+
+}  // namespace
+
+// One graph per number of tokens: the sizes hold from one multiple of 256 blocks to the next.
+TEST(QsaPlanRoom, OneShapePerTokenCountUntilTheRoomIsUsedUp) {
+    for (uint32_t n = 1; n <= 16; ++n)
+        for (uint32_t row0 = 4096; row0 + n < 5120; ++row0) {   // blocks 1024..1279
+            const QsaStepPlan p = roomy(1, row0, n);
+            const uint32_t blocks = (row0 + n) / kPool;
+            ASSERT_EQ(p.n_pool, blocks <= 1024 ? 1024u : 1280u) << "row " << row0 << " n " << n;
+            ASSERT_EQ(p.n_new, (n + 3) / 4);
+            ASSERT_EQ(p.n_top, 512u);
+        }
+}
+
+// The real part is the exact plan's; what is added is masked, names rows the slot has written, and
+// pools into a row that never holds a key.
+TEST(QsaPlanRoom, WhatIsAddedCannotBeSeen) {
+    for (uint32_t n : {1u, 3u, 5u, 8u})
+        for (uint32_t row0 = 4100; row0 < 4108; ++row0) {
+            const QsaStepPlan e = roomy(1, row0, n, 0), p = roomy(1, row0, n);
+            EXPECT_EQ(p.step_rows, e.step_rows); EXPECT_EQ(p.tail_rows, e.tail_rows); EXPECT_EQ(p.tail_len, e.tail_len);
+            ASSERT_TRUE(std::equal(e.new_rep.begin(), e.new_rep.end(), p.new_rep.begin()));
+            ASSERT_TRUE(std::equal(e.new_members.begin(), e.new_members.end(), p.new_members.begin()));
+            ASSERT_TRUE(std::equal(e.pool_rep.begin(), e.pool_rep.end(), p.pool_rep.begin()));
+            ASSERT_TRUE(std::equal(e.pool_members.begin(), e.pool_members.end(), p.pool_members.begin()));
+            for (uint32_t t = 0; t < n; ++t)
+                for (uint32_t b = 0; b < p.n_pool; ++b)
+                    ASSERT_EQ(kept(p.pool_mask[t * p.n_pool + b]), b < e.n_pool && kept(e.pool_mask[t * e.n_pool + b]));
+            for (uint32_t i = e.n_new; i < p.n_new; ++i) EXPECT_EQ(p.new_rep[i] % kPool, 0);   // a key lives in row 4k + 3
+            for (uint32_t i = 0; i < p.n_new; ++i) EXPECT_EQ(p.new_pos[i], p.new_members[i * kPool] % 16384);
+            EXPECT_EQ(p.pool_rep.size(), p.n_pool); EXPECT_EQ(p.pool_members.size(), p.n_pool * kPool);
+            for (int32_t r : p.pool_members) ASSERT_TRUE(r >= 16384 && r < static_cast<int32_t>(16384 + row0 + n));
+        }
+}
+
+// Below top_blocks n_top still grows, so a plan with room is the exact one.
+TEST(QsaPlanRoom, ShortContextsStayExact) {
+    const QsaStepPlan e = roomy(0, 2040, 3, 0), p = roomy(0, 2040, 3);   // 510 blocks
+    EXPECT_EQ(p.n_pool, e.n_pool); EXPECT_EQ(p.n_new, e.n_new);
+    EXPECT_EQ(roomy(0, 2047, 1).n_pool, 512u);
+    EXPECT_EQ(roomy(0, 2051, 1).n_pool, 768u);
+}
+
+TEST(QsaPlanRoom, TheShapeAgreesWithThePlan) {
+    for (uint32_t n : {1u, 2u, 7u, 16u})
+        for (uint32_t row0 : {0u, 2030u, 2045u, 4090u, 8191u}) {
+            std::vector<uint32_t> s(n, 1), r(n);
+            for (uint32_t t = 0; t < n; ++t) r[t] = row0 + t;
+            const QsaStepPlan p = make_qsa_plan(s, r, 16384, kPool, 512, 1, 256);
+            const QsaPlanShape sh = make_qsa_plan_shape(s, r, 16384, kPool, 512, 1, 256);
+            EXPECT_EQ(sh.n_new, p.n_new); EXPECT_EQ(sh.n_pool, p.n_pool);
+            EXPECT_EQ(sh.n_top, p.n_top); EXPECT_EQ(sh.tail_len, p.tail_len);
+        }
+    // Two slots: room for the most blocks each of them can complete.
+    const QsaPlanShape two = make_qsa_plan_shape({0, 0, 0, 0, 0, 1}, {4000, 4001, 4002, 4003, 4004, 9000}, 16384, kPool, 512, 1, 256);
+    const QsaStepPlan  pl  = make_qsa_plan({0, 0, 0, 0, 0, 1}, {4000, 4001, 4002, 4003, 4004, 9000}, 16384, kPool, 512, 1, 256);
+    EXPECT_EQ(two.n_new, 3u); EXPECT_EQ(pl.n_new, 3u); EXPECT_EQ(two.n_pool, pl.n_pool);
 }

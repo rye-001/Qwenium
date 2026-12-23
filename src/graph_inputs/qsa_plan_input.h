@@ -60,14 +60,27 @@ struct QsaPlanShape {
 QsaPlanShape make_qsa_plan_shape(const std::vector<uint32_t>& slot_of,
                                  const std::vector<uint32_t>& row_of,
                                  uint32_t n_ctx_max, uint32_t kpool,
-                                 uint32_t top_blocks, uint32_t n_pos);
+                                 uint32_t top_blocks, uint32_t n_pos,
+                                 uint32_t spare_step = 0);
 
 // slot_of[t], row_of[t]: each token's slot and KV row this step. Rows of one
 // slot must be consecutive and ascending (a prefill run, or one decode token).
+//
+// spare_step > 0 gives the plan room to grow, so one graph fits many steps
+// (models/kept_graphs): once the slots hold at least top_blocks complete blocks,
+//  - n_pool is rounded up to a multiple of spare_step. A spare block is masked for
+//    every token, so it is never chosen;
+//  - n_new is the most blocks a step of this many rows can complete, wherever it
+//    starts. A surplus one pools the first scored block again, into that block's
+//    FIRST row, which never holds a key (a key lives in its block's last row).
+// The sizes then depend on n_tokens per slot and the rounded n_pool alone, and the
+// attention's result is the same bits as without spare room (test_qsa). Below
+// top_blocks n_top still grows with the context, so the plan stays exact.
 QsaStepPlan make_qsa_plan(const std::vector<uint32_t>& slot_of,
                           const std::vector<uint32_t>& row_of,
                           uint32_t n_ctx_max, uint32_t kpool,
-                          uint32_t top_blocks, uint32_t n_pos);
+                          uint32_t top_blocks, uint32_t n_pos,
+                          uint32_t spare_step = 0);
 
 // What make_qsa_plan needs besides the step itself.
 struct QsaPlanParams {
@@ -75,6 +88,7 @@ struct QsaPlanParams {
     uint32_t kpool       = 0;
     uint32_t top_blocks  = 0;
     uint32_t n_pos       = 1;
+    uint32_t spare_step  = 0;   // room to grow (make_qsa_plan); 0 = exact sizes
 };
 
 // Uploads a plan into the "qsa_*" slots the graph declared. Two modes:
