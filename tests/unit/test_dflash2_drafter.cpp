@@ -81,6 +81,38 @@ TEST(WalkSelectorDrawn, ADrawWithoutAGeneratorOrTemperatureIsRefused) {
     EXPECT_THROW(walk_selector(kCand, kScores, 3, 2, &cold), std::runtime_error);
 }
 
+TEST(ShortHead, FirstIdsAndTheEndOfTheVocabulary) {
+    const ShortHead h = ShortHead::of(248320);   // Qwen4
+    EXPECT_FALSE(h.whole());
+    EXPECT_EQ(h.rows(), ShortHead::kFirst + ShortHead::kLast);
+    // Every row names one id, and exactly these ids are covered.
+    std::vector<char> seen(h.vocab, 0);
+    for (uint32_t r = 0; r < h.rows(); ++r) {
+        const int32_t id = h.token_at(r);
+        ASSERT_GE(id, 0);
+        ASSERT_LT(id, static_cast<int32_t>(h.vocab));
+        EXPECT_FALSE(seen[id]) << "id " << id << " twice";
+        seen[id] = 1;
+    }
+    for (uint32_t id = 0; id < h.vocab; ++id) ASSERT_EQ(h.covers(static_cast<int32_t>(id)), seen[id] != 0) << "id " << id;
+    EXPECT_EQ(h.token_at(0), 0);
+    EXPECT_EQ(h.token_at(h.first), static_cast<int32_t>(h.vocab - h.last));
+    EXPECT_EQ(h.token_at(h.rows() - 1), static_cast<int32_t>(h.vocab - 1));
+    EXPECT_FALSE(h.covers(-1));
+    EXPECT_FALSE(h.covers(static_cast<int32_t>(h.vocab)));
+}
+
+TEST(ShortHead, ASmallVocabularyIsScoredWhole) {
+    for (const uint32_t vocab : {32000u, ShortHead::kFirst, ShortHead::kFirst + ShortHead::kLast}) {
+        const ShortHead h = ShortHead::of(vocab);
+        EXPECT_TRUE(h.whole()) << vocab;
+        EXPECT_EQ(h.rows(), vocab);
+        EXPECT_TRUE(h.covers(static_cast<int32_t>(vocab - 1)));
+        EXPECT_EQ(h.token_at(vocab - 1), static_cast<int32_t>(vocab - 1));
+    }
+    EXPECT_FALSE(ShortHead::of(ShortHead::kFirst + ShortHead::kLast + 1).whole());
+}
+
 TEST(WalkSelector, WrongSizesAreRefused) {
     EXPECT_THROW(walk_selector({1, 2}, {0.0f}, 2, 1), std::runtime_error);
 }

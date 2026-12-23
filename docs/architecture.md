@@ -1045,6 +1045,20 @@ from the row. A low-rank selector scores neighbouring candidates and the host
 walks the best path, giving each guess a probability. The file is checked
 against the target's metadata before the target's weights load.
 
+*Short head* (`ShortHead`, 2026-12-23). A guess scores only the rows [0, 98,304)
+and the last 512 of the target's output head (views; an I32 table with the
+drafter's weights maps rows back to ids), not all 248,320: the ids are ordered
+roughly by how common a token is, special tokens last, and the whole head was
+half of what a guess read. A token outside costs a guess, never a wrong token
+(the target verifies with its whole head). Text whose tokens lie further back
+(Chinese, Persian, German) needs the rest: when the pending token is outside,
+the slot's next 16 guesses score the whole head. A vocabulary of at most 98,816
+tokens is always scored whole. Measured (M5 Pro, UD-IQ4_XS): 4.55 → 3.40 ms per
+guess, right guesses in a row 2.782 → 2.784 (1,290 positions, each guessed both
+ways), server round 32.0 → 31.1 ms with the same guesses and text; 99.8 % of the
+tokens of real agent sessions are inside. On the three languages the short head
+alone would halve the hits (1.02 → 0.52); with the switch they are unchanged.
+
 *Choosing* (`sampling/hybrid_draft.h`). Copy first, by value as above; a copy
 draft worth **1.6** plain steps or more is used as it is. Otherwise the drafter
 runs, its probabilities become acceptance through a measured table (guess 1,
