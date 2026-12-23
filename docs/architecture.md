@@ -317,9 +317,9 @@ sentinel, `0002`/`0003` add `deltanet_post_state` (CPU, Metal), `0004`/`0005`
 add `deltanet_pre_state` (CPU, Metal), `0006` caches ggml-metal's graph reorder
 (§10), `0007`/`0008` add `deltanet_gates` and the sigmoid form of
 `deltanet_post_state` (CPU, Metal; Qwen4, §10), `0009` adds a per-backend
-**node hook** to ggml-metal (below, and the expert streaming stop, §5), and
-`0010` adds two Metal kernel variants for expert matrices (§10; no new op).
-Patch-not-fork was a
+**node hook** to ggml-metal (below, and the expert streaming stop, §5), `0010`
+adds two Metal kernel variants for expert matrices and `0011` opens an expert
+that several rows picked only once (both §10; no new op). Patch-not-fork was a
 deliberate call: reproducible builds, no merge treadmill, upstream optional.
 
 **Pinned at `b13175`** (`757b728aa`, bumped 2026-12-12 from `b12541`; upstream
@@ -2781,6 +2781,25 @@ doctrine, each rule earned by a measurement:
     swapped, verify pass in ms: 5 rows 30.9 → 29.5, 8 rows 37.9 → 35.1, 12 rows
     53.3 → 48.5, no change at 1 and 2 rows; first choice equal at 636 of 636
     words. Data: `~/qwenium-traces/own-kernel` (local).
+  - **An expert that several rows picked is opened once (`patches/0011`, by
+    shape, always on, 2026-12-23).** In a verify pass 5 rows make 40 picks of 26
+    different experts, 8 rows 64 of 36, and the kernels above read an expert
+    again for every pick. For `ffn_down_exps` (the Q4_K shape of `0010`, from two
+    rows on) `kernel_mul_mv_id_shared_list` writes the different experts with
+    their picks behind the result (where the prompt path's kernel keeps its
+    maps; `get_alloc_size` reserves the larger of the two), and
+    `kernel_mul_mv_id_q4_K_f32_2blk_shared` runs one job per different expert,
+    dispatched indirectly with the count from that list: unpack once, multiply
+    per pick. A matrix that is not 16-byte aligned falls back to `0010`; an id
+    of -1 gives zeros, as before. **Not bit-identical** (order of additions),
+    same error against an exact product (`expert-lanes-tests`, also with missing
+    experts). Tried and dropped: the same for `ffn_gate_exps`/`ffn_up_exps` (no
+    gain), and the GPU's matrix units (a further row on an open expert costs
+    0.3 µs, opening one 2.2 µs, so arithmetic is not the cost). Verify pass in
+    ms, same words, two to five alternating pairs: 3 rows 25.8 → 25.4, 4 rows
+    28.1 → 27.3, 5 rows 29.4 → 29.0, 8 rows 34.9 → 34.0, 12 rows 48.1 → 46.3, no
+    change at 1 row, 2 rows inside the noise; first choice equal at 1,273 of
+    1,274 words. Data: `~/qwenium-traces/own-kernel` (local).
   - **Result (M5 Pro 48 GB, AC, UD-Q2_K_XL, CLI, 256 greedy tokens, six
     alternating runs, text identical), decode tok/s:**
 

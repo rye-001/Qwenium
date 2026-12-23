@@ -719,7 +719,7 @@ endif()
 target_compile_features(deltanet-gates-tests PRIVATE cxx_std_17)
 gtest_discover_tests(deltanet-gates-tests)
 
-# MUL_MAT_ID on the expert shapes of patch 0010 (and the shapes next to them)
+# MUL_MAT_ID on the expert shapes of patches 0010 and 0011 (and the shapes next to them)
 # against an exact product. No model file needed.
 add_executable(expert-lanes-tests
     unit/test_expert_lanes.cpp
