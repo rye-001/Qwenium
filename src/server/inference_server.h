@@ -395,9 +395,9 @@ public:
     void set_prefill_interleave(PrefillBeginFunc begin) { prefill_begin_ = std::move(begin); }
     void set_slot_fork(ForkSlotFunc fork, SaveBoundaryFunc save_boundary, bool kv_only);
     void set_is_stop_token(IsStopTokenFunc fn) { is_stop_token_ = std::move(fn); }
-    // --fast-compaction: what the slot search of a cold compaction request needs.
+    // --fast-compaction: what the slot search of a compaction request needs.
     // `text` decodes a run of token ids, special tokens kept; `turn_start` is the
-    // id of <|im_start|>. Unset: cold requests are served as any other.
+    // id of <|im_start|>. Unset: such requests are served as any other.
     using TurnTextFunc = std::function<std::string(const int32_t*, size_t)>;
     void set_turn_text(TurnTextFunc text, int32_t turn_start);
     // Room a matched slot must have left for the summary (or max_tokens, if less).
@@ -527,10 +527,11 @@ private:
     void keep_prior_age(int slot_id);
 
     // ── Fast compaction (--fast-compaction, fast_compaction.h) ───────────────
-    // A cold compaction request shares no prefix with anything, though a slot
-    // holds its conversation. When an idle one does, `tokens` (the request as
-    // sent) becomes that slot's stream up to the request's last history turn
-    // plus one instruction turn, and the request goes on as a warm hit: rewind
+    // A compaction request shares no prefix with anything, though a slot holds
+    // its conversation. When an idle one does, `tokens` (the request as sent)
+    // becomes that slot's stream up to the last turn both have, plus what follows
+    // (Cold: one instruction turn; Shared: the request's own remaining turns),
+    // and the request goes on as a warm hit: rewind
     // the slot to `lcp`, prefill the rest. False = served as any other request;
     // the reason is logged. Logs carry counts and slot numbers, never text.
     bool use_conversation_slot(const InferenceRequest& req, std::vector<int32_t>& tokens,

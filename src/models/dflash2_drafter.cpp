@@ -189,8 +189,10 @@ uint64_t estimate_dflash2_bytes(const std::string& path, const ModelMetadata& ta
         const uint64_t ring_rows = c.window + 256;                       // Dflash2Drafter::ring_rows()
         const uint64_t kv_rows = ring_rows + c.block;
         const uint64_t kv = 2ull * c.n_layers * static_cast<uint64_t>(c.head_dim) * c.n_head_kv * kv_rows * n_slots * 2;  // F16 K and V
+        const ShortHead head = ShortHead::of(target.vocab_size);
+        const uint64_t head_ids = head.whole() ? 0 : head.rows() * sizeof(int32_t);
         const uint64_t features = static_cast<uint64_t>(c.target_layers.size()) * target.embedding_length * ring_rows * n_slots * 2;  // F16
-        return weights + kv + features;
+        return weights + kv + head_ids + features;
     } catch (const std::exception& e) {
         throw std::runtime_error("drafter file '" + path + "': " + e.what());
     }
@@ -235,6 +237,18 @@ DraftGuess walk_selector(const std::vector<int32_t>& cand, const std::vector<flo
     return g;
 }
 
+// ── The part of the output head a guess scores ───────────────────────────────
+
+ShortHead ShortHead::of(uint32_t vocab) {
+    if (vocab <= kFirst + kLast) return {vocab, vocab, 0};
+    return {vocab, kFirst, kLast};
+}
+
+bool ShortHead::covers(int32_t token) const {
+    if (token < 0 || static_cast<uint32_t>(token) >= vocab) return false;
+    return static_cast<uint32_t>(token) < first || static_cast<uint32_t>(token) >= vocab - last;
+}
+
 // ── Construction ─────────────────────────────────────────────────────────────
 
 Dflash2Drafter::Dflash2Drafter(const std::string& path, const Model& target, uint32_t n_slots)
@@ -256,6 +270,7 @@ Dflash2Drafter::Dflash2Drafter(const std::string& path, const Model& target, uin
     if (!kv_buf_) refuse("K/V buffer", "allocated", "null");
     ggml_backend_buffer_clear(kv_buf_, 0);
     kv_lo_.assign(n_slots, UINT32_MAX);
+    whole_left_.assign(n_slots, 0);
 
     if (target.has_metal_backend()) {
         ggml_backend_t backends[] = {target.get_backend_metal(), target.get_backend_cpu()};
@@ -290,15 +305,23 @@ void Dflash2Drafter::load(const std::string& path, const Model& target) {
         refuse("target output head rows", std::to_string(shape.vocab),
                std::to_string(target.get_output_weight()->ne[1]));
 
-    ggml_init_params ip{ggml_tensor_overhead() * (meta.tensor_inventory.size() + 1), nullptr, true};
+    ggml_init_params ip{ggml_tensor_overhead() * (meta.tensor_inventory.size() + 2), nullptr, true};
     weights_ctx_ = ggml_init(ip);
     if (!weights_ctx_) refuse("weights context", "created", "null");
     std::unordered_map<std::string, ggml_tensor*> tensors;
     loader.load_tensor_metadata(weights_ctx_, tensors);
+    // With the weights, not with the K/V: reserve() clears that buffer.
+    head_ = ShortHead::of(shape.vocab);
+    if (!head_.whole()) head_ids_ = ggml_new_tensor_2d(weights_ctx_, GGML_TYPE_I32, 1, head_.rows());
     ggml_backend_t backend = target.has_metal_backend() ? target.get_backend_metal() : target.get_backend_cpu();
     weights_buf_ = ggml_backend_alloc_ctx_tensors(weights_ctx_, backend);
     if (!weights_buf_) refuse("weights buffer", "allocated", "null");
     for (auto& [name, t] : tensors) ggml_backend_tensor_set(t, loader.get_tensor_data(name), 0, ggml_nbytes(t));
+    if (head_ids_) {
+        std::vector<int32_t> ids(head_.rows());
+        for (uint32_t row = 0; row < head_.rows(); ++row) ids[row] = head_.token_at(row);
+        ggml_backend_tensor_set(head_ids_, ids.data(), 0, ids.size() * sizeof(int32_t));
+    }
 
     auto req = [&](const std::string& n) {
         auto it = tensors.find(n);
@@ -427,8 +450,11 @@ void Dflash2Drafter::project(uint32_t slot, uint32_t first, uint32_t end, const 
 void Dflash2Drafter::reserve(FeatureRing& features) {
     project(0, 0, kProjectRows, features);   // a full projection alone (a long prompt's window)
     // The largest merged pass (a full projection ahead of the block pass), then the block pass alone.
-    run_block(0, 0, 0, 0, 0, features, nullptr, /*merge=*/true, 0, kProjectRows);
-    run_block(0, 0, 0, 0, 0, features, nullptr, /*merge=*/false, 0, 0);
+    // Each with the whole head and, where there is one, the short head.
+    for (const bool whole_head : {true, head_.whole()}) {
+        run_block(0, 0, 0, 0, 0, features, nullptr, /*merge=*/true, 0, kProjectRows, whole_head);
+        run_block(0, 0, 0, 0, 0, features, nullptr, /*merge=*/false, 0, 0, whole_head);
+    }
     ggml_backend_buffer_clear(kv_buf_, 0);
     timing_ = Timing{};
 }
@@ -490,12 +516,15 @@ DraftGuess Dflash2Drafter::draft(uint32_t slot, int32_t pending, uint32_t pos, F
         timing_.rows = hi - first;
     }
     lo = std::max(lo, kv_lo_[slot]);
-    return run_block(slot, pending, pos, lo, hi, features, draw, merge, merge_first, hi);
+    if (!head_.covers(pending)) whole_left_[slot] = ShortHead::kWholeGuesses;
+    const bool whole_head = head_.whole() || whole_left_[slot] > 0;
+    if (whole_left_[slot] > 0) --whole_left_[slot];
+    return run_block(slot, pending, pos, lo, hi, features, draw, merge, merge_first, hi, whole_head);
 }
 
 DraftGuess Dflash2Drafter::run_block(uint32_t slot, int32_t pending, uint32_t pos, uint32_t lo, uint32_t hi,
                                      const FeatureRing& features, const SelectorDraw* draw, bool merge,
-                                     uint32_t merge_first, uint32_t merge_end) {
+                                     uint32_t merge_first, uint32_t merge_end, bool whole_head) {
 
     const auto t0 = std::chrono::steady_clock::now();
     const int64_t H = cfg_.n_embd, D = cfg_.head_dim, Hq = cfg_.n_head, Hkv = cfg_.n_head_kv;
@@ -551,11 +580,18 @@ DraftGuess Dflash2Drafter::run_block(uint32_t slot, int32_t pending, uint32_t po
 
     // Rows 1.. of the block guess the tokens after the pending one.
     ggml_tensor* guess = ggml_view_2d(ctx, cur, H, P, cur->nb[1], cur->nb[1]);
-    ggml_tensor* logits = ggml_mul_mat(ctx, target_->get_output_weight(), guess);   // [vocab, P]
-    ggml_tensor* cand = ggml_top_k(ctx, logits, static_cast<int>(K));               // I32 [K, P]
+    ggml_tensor* head = target_->get_output_weight();
+    const auto score_rows = [&](uint32_t from, uint32_t count) {
+        return ggml_mul_mat(ctx, ggml_view_2d(ctx, head, head->ne[0], count, head->nb[1], from * head->nb[1]), guess);
+    };
+    ggml_tensor* logits = whole_head ? ggml_mul_mat(ctx, head, guess)               // [vocab, P]
+        : ggml_concat(ctx, score_rows(0, head_.first), score_rows(head_.vocab - head_.last, head_.last), 0);   // [head_.rows(), P]
+    ggml_tensor* cand = ggml_top_k(ctx, logits, static_cast<int>(K));               // I32 [K, P], rows of `logits`
     const int64_t V = logits->ne[0];
     ggml_tensor* unary = ggml_reshape_2d(ctx,
         ggml_get_rows(ctx, ggml_reshape_3d(ctx, logits, 1, V, P), cand), K, P);
+    if (!whole_head)   // from rows of the short head to token ids
+        cand = ggml_reshape_2d(ctx, ggml_get_rows(ctx, head_ids_, ggml_reshape_1d(ctx, cand, K * P)), K, P);
     ggml_tensor* gate = ggml_mul_mat(ctx, sel_hidden_, guess);                      // [rank, P]
 
     // Predecessor embeddings per position: the pending token for the first,

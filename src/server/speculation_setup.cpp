@@ -151,6 +151,10 @@ bool QweniumServerIntegration::enable_speculative(const std::string& mode, int p
         }
         copy_speculation_ = true;
         speculative_mode_ = mode;
+        forward_pass_->reserve_verify_staging();   // memory taken at start, not inside the first verify
+        if (const auto kept = forward_pass_->kept_verify_stats(); kept.kept > 0)
+            std::cout << "Kept check graphs: " << kept.kept << ", run again by shape, " << (kept.bytes >> 20)
+                      << " MiB (one-slot verify passes; bit-identical to building each one)" << std::endl;
         return true;
     }
     if (mode == "dflash") {

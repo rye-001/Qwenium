@@ -48,8 +48,10 @@ constexpr size_t FP_GRAPH_SIZE          = 16384;
 
 class GraphArena {
 public:
-    GraphArena() {
-        buffer_.resize(FP_GRAPH_SIZE_METADATA);
+    // `bytes`: the metadata buffer. The default holds any recipe's largest graph; an
+    // owner of many arenas that knows its graphs gives less (models/kept_graphs).
+    explicit GraphArena(size_t bytes = FP_GRAPH_SIZE_METADATA) {
+        buffer_.resize(bytes);
         init();
     }
 

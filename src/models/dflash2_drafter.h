@@ -69,6 +69,28 @@ uint64_t estimate_dflash2_bytes(const std::string& path, const ModelMetadata& ta
 DraftGuess walk_selector(const std::vector<int32_t>& cand, const std::vector<float>& scores,
                          uint32_t top_k, uint32_t n_pos, const SelectorDraw* draw = nullptr);
 
+// Which rows of the target's output head a guess scores: ids [0, first) and the
+// last `last` ids of the vocabulary. A byte-pair vocabulary lists its tokens
+// roughly by how common they are, with the special tokens at the end, so a part
+// of the head finds nearly every guess the whole head finds, and the head is
+// half of what a guess reads. A token outside only costs a guess: the target
+// verifies with its whole head.
+struct ShortHead {
+    static constexpr uint32_t kFirst = 98304, kLast = 512;
+    // A written token outside the short head switches the slot's next guesses to
+    // the whole one: text in a script whose tokens lie further back.
+    static constexpr uint32_t kWholeGuesses = 16;
+
+    uint32_t vocab = 0, first = 0, last = 0;
+
+    // The whole vocabulary (last = 0) when it is not larger than the short head.
+    static ShortHead of(uint32_t vocab);
+    uint32_t rows() const { return first + last; }
+    bool whole() const { return rows() == vocab; }
+    bool covers(int32_t token) const;
+    int32_t token_at(uint32_t row) const { return static_cast<int32_t>(row < first ? row : vocab - rows() + row); }
+};
+
 class Dflash2Drafter {
 public:
     // `target` must be loaded; its token embedding and output head are used and
@@ -129,7 +151,7 @@ private:
     // The block pass for `slot`; when `merge` is set, the projection of its rows [merge_first, merge_end) runs in the
     // same graph, ahead of the block's K/V writes (one allocation and one submission instead of two).
     DraftGuess run_block(uint32_t slot, int32_t pending, uint32_t pos, uint32_t lo, uint32_t hi, const FeatureRing& features,
-                         const SelectorDraw* draw, bool merge, uint32_t merge_first, uint32_t merge_end);
+                         const SelectorDraw* draw, bool merge, uint32_t merge_first, uint32_t merge_end, bool whole_head);
     ggml_tensor* convolve(ggml_context* ctx, ggml_tensor* x, ggml_tensor* dynamic, ggml_tensor* base,
                           uint32_t side) const;
 
@@ -146,6 +168,10 @@ private:
     ggml_context*         kv_ctx_ = nullptr;
     ggml_backend_buffer_t kv_buf_ = nullptr;
     std::vector<ggml_tensor*> kv_k_, kv_v_;   // [head_dim·n_head_kv, kv_rows·n_slots] F16
+
+    ShortHead head_;
+    ggml_tensor* head_ids_ = nullptr;         // I32 [1, head_.rows()] with the weights: the token id of each short-head row; null when whole
+    std::vector<uint32_t> whole_left_;        // per slot: guesses left that score the whole head
 
     // Lowest position whose K/V this drafter holds, per slot. A rewind can move
     // the window back over rows the first projection skipped.

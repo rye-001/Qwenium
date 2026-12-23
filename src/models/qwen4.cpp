@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <iostream>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 
@@ -600,9 +601,15 @@ ggml_cgraph* Qwen4ForwardPass::build_prefill_graph(const std::vector<int32_t>& t
         std::vector<uint32_t> r(n_tok);
         for (uint32_t t = 0; t < n_tok; ++t) r[t] = row0 + t;
         return r; }(), kv_cache_->get_n_ctx_max(), cfg_.kpool, cfg_.indexer_top_k / cfg_.kpool,
-        static_cast<uint32_t>(n_pos_per_token()));
+        static_cast<uint32_t>(n_pos_per_token()), keeping_ ? kSpareBlocks : 0);
     const QsaPlanTensors qsa = build_qsa_plan_tensors(ctx, gf, plan);
-    graph_inputs_.add(std::make_unique<QsaPlanInput>(std::move(plan)));
+    if (keeping_) {   // run again for later steps: the plan is recomputed from each one
+        QsaPlanParams pp = qsa_plan_params();
+        pp.spare_step = kSpareBlocks;
+        graph_inputs_.add(std::make_unique<QsaPlanInput>(pp));
+    } else {
+        graph_inputs_.add(std::make_unique<QsaPlanInput>(std::move(plan)));
+    }
     graph_inputs_.add(std::make_unique<NgramRowsInput>(cfg_.hash, ngram_history_, slot_idx, ngram_prefetch_.get()));
     if (cfg_.base.mrope_sections.active)
         mrope_kv_base_ = static_cast<int>(get_cache_pos(slot_idx));
@@ -702,6 +709,107 @@ void Qwen4ForwardPass::reserve_verify_staging()
 {
     dn_state_->enable_staging(kMaxVerify, kMaxVerifySlots);
     ngram_state_->enable_staging(kMaxVerify, kMaxVerifySlots);
+    if (keep_checks_ && !expert_banks_ && !kept_) reserve_kept_checks();
+}
+
+ForwardPassBase::KeptVerifyStats Qwen4ForwardPass::kept_verify_stats() const
+{
+    if (!kept_) return {};
+    return {kept_->capacity(), kept_->hits(), kept_->misses(), kept_->bytes()};
+}
+
+// ── Kept check graphs ────────────────────────────────────────────────────────
+
+// The entry's graph is built and filled in its own arena and inputs, through the recipe's helpers (as the MTP head's is).
+struct Qwen4ForwardPass::KeptScope {
+    Qwen4ForwardPass* f;
+    KeptGraphs::Entry& e;
+    KeptScope(Qwen4ForwardPass* pass, KeptGraphs::Entry& entry) : f(pass), e(entry) { swap(true); }
+    ~KeptScope() { swap(false); }
+    void swap(bool on) { f->arena_.swap(e.arena); std::swap(f->graph_inputs_, e.inputs); f->keeping_ = on; }
+};
+
+// Not kept: a pass whose graph depends on more than its shape (expert streaming's scheduler hook, a
+// readout, replayed routing, image positions), one wider than the reserved memory, and one below the
+// length where the QSA list is full, where every completed block changes the shape.
+bool Qwen4ForwardPass::can_keep_check(uint32_t slot, uint32_t n) const
+{
+    return keep_checks_ && n <= kKeptTokens && !expert_banks_ && !reads_intermediates() && !policy_.routing_replay &&
+           !has_rope_divergence(slot) && (get_cache_pos(slot) + n) / cfg_.kpool >= cfg_.indexer_top_k / cfg_.kpool;
+}
+
+// The entries and their compute memory, sized for the widest check at the end of the context. Without it
+// the first use of each entry, and each growth of the conversation, allocates a Metal buffer mid-request
+// (8 ms measured, against 1.4 for a build). Only slot 0's position moves meanwhile, no row and no state.
+void Qwen4ForwardPass::reserve_kept_checks()
+{
+    std::vector<ggml_backend_t> backends;
+    if (model_.has_metal_backend()) backends.push_back(model_.get_backend_metal());
+    backends.push_back(model_.get_backend_cpu());
+    auto kept = std::make_unique<KeptGraphs>(backends, kKeptChecks, kKeptArenaBytes);
+    const uint32_t n_ctx = kv_cache_->get_n_ctx_max(), pos = kv_cache_->get_pos(0);
+    if (n_ctx > kKeptTokens) {
+        const std::vector<int32_t> tokens(kKeptTokens, 0);
+        const uint32_t base = n_ctx - kKeptTokens;
+        const bool slice = slice_prefill_head();
+        const auto as_verify = [&](bool on) {
+            kv_cache_->set_pos(on ? base : pos, 0);
+            set_slice_prefill_head(on ? false : slice);
+            staging_ = on;
+        };
+        as_verify(true);
+        try {
+            for (auto& e : kept->entries()) {
+                const KeptScope scope(this, *e);
+                ggml_cgraph* gf = build_prefill_graph(tokens, static_cast<int>(base), 0);
+                if (const size_t used = ggml_used_mem(arena_.ctx()); used > kKeptArenaBytes / 4 * 3)
+                    throw std::runtime_error("qwen4exp kept checks: a graph of " + std::to_string(kKeptTokens) +
+                                             " tokens expected to take at most 3/4 of kKeptArenaBytes (" +
+                                             std::to_string(kKeptArenaBytes) + "), actual " + std::to_string(used));
+                if (!ggml_backend_sched_reserve(e->sched, gf))
+                    throw std::runtime_error("qwen4exp kept checks: reserving a check of " + std::to_string(kKeptTokens) +
+                                             " tokens at row " + std::to_string(base) + " expected to succeed, actual failure");
+            }
+        } catch (...) {
+            as_verify(false);
+            throw;
+        }
+        as_verify(false);
+    }
+    mrope_kv_base_ = -1;
+    kept_ = std::move(kept);
+}
+
+// The verify pass on a kept graph: same graph as run_prefill's plus room to grow, same bits
+// (test_qwen4_copy_speculation). The caller has set staging_.
+std::vector<float> Qwen4ForwardPass::run_kept_check(const std::vector<int32_t>& tokens, uint32_t slot)
+{
+    const uint32_t n = static_cast<uint32_t>(tokens.size()), base = get_cache_pos(slot);
+    const std::vector<uint32_t> slots(n, slot);
+    std::vector<int32_t>  positions(n);   // text only: rope position == KV row
+    std::iota(positions.begin(), positions.end(), static_cast<int32_t>(base));
+    const QsaPlanParams pp = qsa_plan_params();
+    const QsaPlanShape sh = make_qsa_plan_shape(slots, std::vector<uint32_t>(positions.begin(), positions.end()),
+                                                pp.n_ctx_max, pp.kpool, pp.top_blocks, pp.n_pos, kSpareBlocks);
+    // The slot is baked in (its DeltaNet and n-gram state rows); so are the rings, on or off.
+    KeptGraphs::Entry& e = kept_->take(DecodeShapeKey{{slot, sh.n_tokens, sh.n_new, sh.n_pool, sh.n_top, sh.tail_len,
+                                                       taps_ ? 1 : 0, mtp_ring_ ? 1 : 0}});
+    {
+        const KeptScope scope(this, e);
+        if (!e.gf) {
+            ggml_backend_sched_reset(e.sched);
+            ggml_cgraph* gf = build_prefill_graph(tokens, static_cast<int>(base), slot);
+            if (!ggml_backend_sched_alloc_graph(e.sched, gf))
+                throw std::runtime_error("qwen4exp kept check: allocating a check of " + std::to_string(n) +
+                                         " tokens expected to succeed, actual failure");
+            mrope_kv_base_ = -1;   // consumed by set_prefill_inputs elsewhere; here every row is explicit
+            e.gf = gf;
+        }
+        set_decode_inputs(e.gf, tokens, slots, positions);
+    }
+    qinf::engine::require_compute_success(ggml_backend_sched_graph_compute(e.sched, e.gf), "verify (kept graph)");
+    advance_cache(n, slot);
+    return get_output_logits(e.gf);
 }
 
 std::vector<float> Qwen4ForwardPass::verify_tokens(const std::vector<int32_t>& tokens, uint32_t slot,
@@ -715,8 +823,7 @@ std::vector<float> Qwen4ForwardPass::verify_tokens(const std::vector<int32_t>& t
         throw std::runtime_error("qwen4exp verify: slot " + std::to_string(slot) +
                                  " expected no uncommitted verify, actual one of slot " +
                                  std::to_string(staged_.front().slot));
-    dn_state_->enable_staging(kMaxVerify, kMaxVerifySlots);
-    ngram_state_->enable_staging(kMaxVerify, kMaxVerifySlots);
+    reserve_verify_staging();
 
     const uint32_t base = get_cache_pos(slot);
     const bool slice = slice_prefill_head();
@@ -730,7 +837,8 @@ std::vector<float> Qwen4ForwardPass::verify_tokens(const std::vector<int32_t>& t
         prefetch_ngram_rows(tokens, std::vector<uint32_t>(n, slot), kv);
     }
     try {
-        logits = run_prefill(tokens, get_rope_pos(slot), slot, scheduler);
+        logits = can_keep_check(slot, n) ? run_kept_check(tokens, slot)
+                                         : run_prefill(tokens, get_rope_pos(slot), slot, scheduler);
     } catch (...) {
         staging_ = false;
         set_slice_prefill_head(slice);

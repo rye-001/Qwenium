@@ -3,17 +3,22 @@
 // that slot. Pure and model-free; unit-tested in
 // tests/unit/test_fast_compaction.cpp.
 //
-// Qwen Code asks for a summary in two shapes (0.30.3, ChatCompressionService):
-//   Shared  the normal prompt plus one user turn holding the compaction prompt.
-//           Nothing to find: the prefix is reused as for any request.
-//   Cold    the compaction prompt as the system message, no tools, thinking
-//           off, the history with thoughts stripped, one directive turn. It
-//           shares no prefix with anything, though a slot holds the history.
+// Qwen Code asks for a summary in two shapes (ChatCompressionService, read in 0.30.3, 0.30.9 and 0.31.0):
+//   Shared  a session's first: the normal prompt plus one user turn holding the
+//           compaction prompt. For models named qwen* it comes with thinking off
+//           (since about 0.30.9), and Qwen4's prompt opens with the reasoning
+//           effort, so it shares no prefix with the slot that holds the
+//           conversation. With thinking on it does, as any request.
+//   Cold    every later one: the compaction prompt as the system message, no
+//           tools, thinking off, the history with thoughts stripped, one
+//           directive turn. It shares no prefix with anything either.
+// Both are matched turn by turn with what the slots hold.
 //
 // A "turn" here is the rendered text after one <|im_start|>: "role\ncontent" and,
 // unless it is still being generated, "<|im_end|>\n".
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -34,6 +39,11 @@ inline constexpr std::string_view kNoTools =
 inline constexpr std::string_view kDirective =
     "First, reason in your <analysis> block. Then, produce the <state_snapshot> XML.";
 
+// Qwen4's template opens every prompt with this sentence, "...to E.", and the
+// tools follow in the same turn. E differs between a conversation and its
+// shared request.
+inline constexpr std::string_view kEffortOpening = "Reasoning effort is set to ";
+
 // Fewer history turns than this are not evidence of one conversation.
 inline constexpr size_t kMinTurns = 4;
 // Content parts of one user message that are tried in another order.
@@ -47,7 +57,9 @@ struct Message {
 enum class Kind { None, Shared, Cold };
 
 struct Request {
+    Kind kind = Kind::Cold;
     std::vector<std::string> turns;   // the whole rendered request, generation prompt included
+    std::vector<size_t> turn_begin;   // Shared: token position of each turn's <|im_start|>
     // The content arrays (two parts or more) of its user messages.
     std::vector<std::vector<std::string>> user_parts;
 };
@@ -62,7 +74,7 @@ struct Slot {
 
 struct Limits {
     size_t capacity = 0;      // tokens a slot holds
-    size_t tail_tokens = 0;   // the appended instruction
+    size_t tail_tokens = 0;   // the appended instruction (Shared: the request's own last turn)
     size_t reserve = 0;       // room the reply must have
 };
 
@@ -70,6 +82,7 @@ struct Cut {
     int slot = 0;
     size_t turns = 0;    // leading slot turns the new prompt keeps
     size_t tokens = 0;   // and their length in tokens
+    size_t next = 0;     // the first request turn they do not cover
 };
 
 struct Match {
@@ -156,6 +169,18 @@ inline size_t leading_system_turns(const std::vector<std::string>& turns) {
     return n;
 }
 
+// The leading system turns without the reasoning effort: the tools and the
+// agent's own text.
+inline std::string system_text(const std::vector<std::string>& turns, size_t lead) {
+    std::string out;
+    for (size_t i = 0; i < lead; ++i) {
+        std::string_view c = content(turns[i]);
+        if (i == 0 && starts_with(c, kEffortOpening)) c.remove_prefix(std::min(c.size(), c.find('.')));
+        out.append(c).append("\n");
+    }
+    return out;
+}
+
 // A slot that answered a cold compaction request holds the client's rewrite of
 // the history under the compaction prompt: not the conversation.
 inline bool is_cold_request(const Slot& s, size_t lead) {
@@ -200,19 +225,27 @@ inline void split_turns(const std::vector<int32_t>& tokens, int32_t marker,
     }
 }
 
-// Which slot holds the cold request's history. Every turn after the leading
-// system turns (the client's own differ by design) must be the slot's turn at
-// the same place: equal; or an assistant turn equal without its thinking; or a
-// user turn with the same parts in another order. The first may also be the
-// same earlier summary inside other text (the client rewrites what follows it).
-// The slot may hold more turns after the last one.
+// Which slot holds the request's history. Every turn after the leading system
+// turns must be the slot's turn at the same place: equal; or an assistant turn
+// equal without its thinking; or a user turn with the same parts in another
+// order. The first may also be the same earlier summary inside other text (the
+// client rewrites what follows it). The slot may hold more turns after the last one.
+// Cold: the client's system turns differ by design, and the slot must hold the
+// whole history.
+// Shared: the system turns must be equal but for the reasoning effort, and the
+// slot may stop or differ before the end (a tool result it was never sent, a last
+// reply rendered differently): the request's turns from there on are appended as
+// sent. It must hold at least kMinTurns turns and half of the request's tokens.
+// The slot that holds the most turns is taken.
 inline Match match(const Request& req, const std::vector<Slot>& slots, const Limits& lim) {
     using namespace detail;
     Match out;
     const auto& rt = req.turns;
     const size_t lead = leading_system_turns(rt);
+    const bool shared = req.kind == Kind::Shared;
     if (lead == 0 || rt.size() < lead + 2 || role(rt.back()) != "assistant" ||
-        role(rt[rt.size() - 2]) != "user" || content(rt[rt.size() - 2]) != kDirective) {
+        role(rt[rt.size() - 2]) != "user" || (!shared && content(rt[rt.size() - 2]) != kDirective) ||
+        (shared && req.turn_begin.size() != rt.size())) {
         out.reason = "request: not system turns, history, directive, generation prompt";
         return out;
     }
@@ -235,6 +268,10 @@ inline Match match(const Request& req, const std::vector<Slot>& slots, const Lim
         const size_t slead = leading_system_turns(s.turns);
         if (is_cold_request(s, slead)) continue;
         if (slead == 0 || s.turn_begin.size() != s.turns.size()) continue;   // not a conversation
+        if (shared && system_text(rt, lead) != system_text(s.turns, slead)) {
+            note(s, "another system prompt");
+            continue;
+        }
         const size_t have = s.turns.size() - slead < n ? s.turns.size() - slead : n;
         size_t i = 0;
         for (; i < have; ++i) {
@@ -251,13 +288,23 @@ inline Match match(const Request& req, const std::vector<Slot>& slots, const Lim
             }
             break;
         }
-        if (i < have) {
+        size_t missing = 0;   // tokens of the history turns the slot does not hold
+        if (shared && i < n) {
+            missing = req.turn_begin[lead + n] - req.turn_begin[lead + i];
+            size_t replies = 0;
+            for (size_t k = 0; k < i; ++k) replies += role(rt[lead + k]) == "assistant";
+            if (i < kMinTurns || replies == 0 || missing > req.turn_begin[lead + n] / 2) {
+                note(s, "holds only the first " + std::to_string(i) + " of " + std::to_string(n) +
+                            " history turns (" + std::to_string(missing) + " tokens missing)");
+                continue;
+            }
+        } else if (i < have) {
             note(s, "history turn " + std::to_string(i) + " of " + std::to_string(n) + " differs (" +
                         std::string(role(rt[lead + i])) + ")" +
                         (have < n ? ", and the slot stops " + std::to_string(n - have) + " turn(s) short" : ""));
             continue;
         }
-        if (have < n) {   // e.g. the request ends with a tool result not yet sent
+        if (!shared && have < n) {   // e.g. the request ends with a tool result not yet sent
             note(s, "stops " + std::to_string(n - have) + " turn(s) short of the request's " + std::to_string(n));
             continue;
         }
@@ -265,16 +312,22 @@ inline Match match(const Request& req, const std::vector<Slot>& slots, const Lim
             note(s, "holds the conversation but is busy");
             continue;
         }
-        const size_t keep = slead + n;
+        const size_t keep = slead + i;
         const size_t tokens = keep < s.turns.size() ? s.turn_begin[keep] : s.n_tokens;
-        if (tokens + lim.tail_tokens + lim.reserve > lim.capacity) {
-            note(s, "too full: " + std::to_string(tokens) + " kept + " + std::to_string(lim.tail_tokens) +
+        const size_t tail = missing + lim.tail_tokens;
+        if (tokens + tail + lim.reserve > lim.capacity) {
+            note(s, "too full: " + std::to_string(tokens) + " kept + " + std::to_string(tail) +
                         " appended + " + std::to_string(lim.reserve) + " reserved > " +
                         std::to_string(lim.capacity));
             continue;
         }
+        if (!out.cuts.empty() && lead + i != out.cuts[0].next) {   // the slot that holds more of the history
+            if (lead + i < out.cuts[0].next) continue;
+            found.clear();
+            out.cuts.clear();
+        }
         found.push_back(&s);
-        out.cuts.push_back({s.id, keep, tokens});
+        out.cuts.push_back({s.id, keep, tokens, lead + i});
     }
     for (size_t k = 1; k < found.size(); ++k) {
         bool same = out.cuts[k].turns == out.cuts[0].turns;
@@ -290,13 +343,19 @@ inline Match match(const Request& req, const std::vector<Slot>& slots, const Lim
     return out;
 }
 
+// What the last kept turn still lacks: a reply the slot generated has no end yet.
+inline std::string turn_end(std::string_view last_kept) {
+    if (detail::ends_with(last_kept, "<|im_end|>\n")) return {};
+    return detail::ends_with(last_kept, "<|im_end|>") ? "\n" : "<|im_end|>\n";
+}
+
 // What follows the kept turns of a cold match: one user turn saying what the
 // client's shared request says (its own system text, no tools, the directive),
-// and a reply that starts after an empty think block. `last_kept` is the last turn kept, which may still lack its end.
+// and a reply that starts after an empty think block. (After a shared match the
+// request's own turns follow, from Cut::next on.)
 inline std::string instruction_tail(const Request& request, std::string_view last_kept) {
     using namespace detail;
-    std::string out;
-    if (!ends_with(last_kept, "<|im_end|>\n")) out += ends_with(last_kept, "<|im_end|>") ? "\n" : "<|im_end|>\n";
+    std::string out = turn_end(last_kept);
     out += "<|im_start|>user\n";
     const size_t lead = leading_system_turns(request.turns);
     if (lead > 0) out += content(request.turns[lead - 1]);
@@ -305,14 +364,6 @@ inline std::string instruction_tail(const Request& request, std::string_view las
     out += kDirective;
     out += "<|im_end|>\n<|im_start|>assistant\n<think></think>";
     return out;
-}
-
-// A shared request keeps its prompt; only the reply's open think block is
-// closed at once. False (prompt unchanged) when it opens none.
-inline bool close_think(std::string& prompt) {
-    if (!detail::ends_with(prompt, "<|im_start|>assistant\n<think>")) return false;
-    prompt += "</think>";
-    return true;
 }
 
 // Makes a compaction reply open its <state_snapshot>: the client accepts a

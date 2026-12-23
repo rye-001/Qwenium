@@ -337,8 +337,8 @@ bool QweniumServerIntegration::enable_fast_compaction() {
         return false;
     }
     std::cout << "Fast compaction ON (--fast-compaction): Qwen Code's compaction requests are "
-                 "answered without a think block, the later ones from the slot that holds the "
-                 "conversation (--request-trace route compaction-shared / compaction-warm)."
+                 "answered from the slot that holds the conversation, without a think block "
+                 "(--request-trace route compaction-shared: a session's first, compaction-warm: a later one)."
               << std::endl;
     return true;
 }
@@ -1265,6 +1265,8 @@ void QweniumServerIntegration::log_speculative_stats() {
         std::cout << " drafter_steps=" << drafter_steps_ << " drafter_drafted=" << drafter_drafted_
                   << " drafter_accepted=" << drafter_accepted_ << " drafter_calls=" << drafter_calls_
                   << " drafter_ms_per_call=" << (drafter_calls_ ? 1e3 * drafter_seconds_ / static_cast<double>(drafter_calls_) : 0.0);
+    if (const auto kept = forward_pass_->kept_verify_stats(); kept.kept > 0)
+        std::cout << " kept_check_hits=" << kept.hits << " kept_check_misses=" << kept.misses;
     std::cout << std::endl;
 }
 

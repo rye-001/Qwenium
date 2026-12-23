@@ -9,10 +9,27 @@
 #include <stdexcept>
 #include <string>
 
+namespace {
+
+// The sizes a step with room to grow is built for (make_qsa_plan, spare_step).
+// span: each slot's first and last row of the step.
+struct RoomySizes { uint32_t n_new, n_pool; };
+RoomySizes roomy_sizes(uint32_t n_new, uint32_t n_pool, uint32_t kpool, uint32_t top_blocks, uint32_t spare_step,
+                       const std::map<uint32_t, std::pair<uint32_t, uint32_t>>& span)
+{
+    if (spare_step == 0 || n_pool < top_blocks) return {n_new, n_pool};
+    uint32_t most_new = 0;
+    for (const auto& [slot, rows] : span) most_new += (rows.second - rows.first + kpool) / kpool;   // ceil(rows / kpool)
+    return {most_new, (n_pool + spare_step - 1) / spare_step * spare_step};
+}
+
+}  // namespace
+
 QsaPlanShape make_qsa_plan_shape(const std::vector<uint32_t>& slot_of,
                                  const std::vector<uint32_t>& row_of,
                                  uint32_t n_ctx_max, uint32_t kpool,
-                                 uint32_t top_blocks, uint32_t n_pos)
+                                 uint32_t top_blocks, uint32_t n_pos,
+                                 uint32_t spare_step)
 {
     if (slot_of.size() != row_of.size() || slot_of.empty())
         throw std::runtime_error("make_qsa_plan_shape: slot_of/row_of expected equal, non-zero sizes, actual " +
@@ -48,6 +65,9 @@ QsaPlanShape make_qsa_plan_shape(const std::vector<uint32_t>& slot_of,
             if ((b + 1) * kpool - 1 >= first) ++p.n_new;
         p.n_pool += n_blocks;
     }
+    const RoomySizes roomy = roomy_sizes(p.n_new, p.n_pool, kpool, top_blocks, spare_step, span);
+    p.n_new  = roomy.n_new;
+    p.n_pool = roomy.n_pool;
     p.n_top = std::min(p.n_pool, top_blocks);
     const uint32_t base = p.n_top * kpool + (kpool - 1);
     p.tail_len = (kpool - 1) + (QsaStepPlan::kRowPad - base % QsaStepPlan::kRowPad) % QsaStepPlan::kRowPad;
@@ -57,7 +77,8 @@ QsaPlanShape make_qsa_plan_shape(const std::vector<uint32_t>& slot_of,
 QsaStepPlan make_qsa_plan(const std::vector<uint32_t>& slot_of,
                           const std::vector<uint32_t>& row_of,
                           uint32_t n_ctx_max, uint32_t kpool,
-                          uint32_t top_blocks, uint32_t n_pos)
+                          uint32_t top_blocks, uint32_t n_pos,
+                          uint32_t spare_step)
 {
     if (slot_of.size() != row_of.size() || slot_of.empty())
         throw std::runtime_error("make_qsa_plan: slot_of/row_of expected equal, non-zero sizes, actual " +
@@ -110,6 +131,16 @@ QsaStepPlan make_qsa_plan(const std::vector<uint32_t>& slot_of,
             ++p.n_pool;
         }
     }
+    // Room to grow: surplus new blocks and masked spare blocks, all naming the first scored block.
+    const RoomySizes roomy = roomy_sizes(p.n_new, p.n_pool, kpool, top_blocks, spare_step, span);
+    for (; p.n_new < roomy.n_new; ++p.n_new) {
+        for (uint32_t k = 0; k < kpool; ++k) p.new_members.push_back(p.pool_members[k]);
+        p.new_rep.push_back(p.pool_members[0]);
+    }
+    for (; p.n_pool < roomy.n_pool; ++p.n_pool) {
+        p.pool_rep.push_back(p.pool_rep[0]);
+        for (uint32_t k = 0; k < kpool; ++k) p.pool_members.push_back(p.pool_members[k]);
+    }
     // First-member positions, component-major (text: every component = row).
     p.new_pos.assign(static_cast<size_t>(n_pos) * p.n_new, 0);
     for (uint32_t i = 0; i < p.n_new; ++i) {
@@ -151,7 +182,8 @@ void QsaPlanInput::set_input(const StepContext& step)
                                      "actual " + std::string(step.slots ? "no tokens" : "no slots"));
         std::vector<uint32_t> row_of(step.slots->size());
         for (size_t r = 0; r < row_of.size(); ++r) row_of[r] = static_cast<uint32_t>(step.row_kv(r));
-        plan_ = make_qsa_plan(*step.slots, row_of, params_.n_ctx_max, params_.kpool, params_.top_blocks, params_.n_pos);
+        plan_ = make_qsa_plan(*step.slots, row_of, params_.n_ctx_max, params_.kpool, params_.top_blocks, params_.n_pos,
+                              params_.spare_step);
     }
     auto put = [&](const char* slot, int type, const void* data, size_t bytes) {
         if (bytes == 0) return;

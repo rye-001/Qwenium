@@ -1,0 +1,306 @@
+From: qwen-inference downstream
+Subject: [PATCH] metal: an expert that several rows picked is opened once
+
+MUL_MAT_ID below 32 rows runs one matrix-vector product per (row, expert) pair, so an expert picked by three rows is
+read from memory three times. In a Qwen4 check pass 5 rows make 40 picks of 26 different experts, 8 rows 64 of 36.
+
+For Q4_K experts with two blocks per row (512 inputs, Qwen4's ffn_down_exps; the shape of 0010) and at least two rows:
+ - kernel_mul_mv_id_shared_list: one small threadgroup writes the different experts, each with its picks, behind the
+   result (kernel_mul_mm_id keeps its maps there; only one of the two is ever used, the reservation is the larger one).
+ - kernel_mul_mv_id_q4_K_f32_2blk_shared: one job per different expert, dispatched indirectly with the count from the
+   list. It unpacks the weights once and multiplies them with the input of each pick.
+Any other type or shape, a single row, and a matrix that is not 16-byte aligned stay as they were. ids of -1 give zeros.
+ffn_gate_exps and ffn_up_exps (IQ4_XS) were tried the same way and gain nothing.
+
+Measured on an M5 Pro, Qwen4-35B-A3B UD-IQ4_XS, whole check pass, same tokens: see docs/architecture.md section 10.
+Not bit-identical to 0010 (another order of additions), same error against an exact product (about 1e-7 relative).
+
+---
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 050c748..0e7f8e0 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -87,6 +87,9 @@ void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder
+ 
+ void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int tg0, int tg1, int tg2, int tptg0, int tptg1, int tptg2);
+ 
++// qinf downstream patch (0011): the threadgroup count is read from the buffer when the GPU gets there
++void ggml_metal_encoder_dispatch_threadgroups_indirect(ggml_metal_encoder_t encoder, struct ggml_metal_buffer_id buffer, int tptg0, int tptg1, int tptg2);
++
+ void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder);
+ 
+ void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 044e70d..3caee14 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -897,6 +897,11 @@ void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int
+     [encoder->obj dispatchThreadgroups:MTLSizeMake(tg0, tg1, tg2) threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
+ }
+ 
++// qinf downstream patch (0011)
++void ggml_metal_encoder_dispatch_threadgroups_indirect(ggml_metal_encoder_t encoder, struct ggml_metal_buffer_id buffer, int tptg0, int tptg1, int tptg2) {
++    [encoder->obj dispatchThreadgroupsWithIndirectBuffer:buffer.metal indirectBufferOffset:buffer.offs threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
++}
++
+ void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder) {
+     [encoder->obj memoryBarrierWithScope:MTLBarrierScopeBuffers];
+ }
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index b2437fe..db0f36b 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -3240,6 +3240,20 @@ size_t ggml_metal_op_mul_mat_id_extra_ids(const ggml_tensor * op) {
+     return ggml_type_size(GGML_TYPE_I32)*(ne20*ne21 + ne02);
+ }
+ 
++// qinf downstream patch (0011) - experts that several rows picked are opened once (kernel_mul_mv_id_q4_K_f32_2blk_shared).
++// For the shape of patch 0010's Q4_K kernel (two blocks per row) from two rows on. One row never picks an expert twice.
++size_t ggml_metal_op_mul_mat_id_extra_list(const ggml_tensor * op) {
++    assert(op->op == GGML_OP_MUL_MAT_ID);
++
++    const int64_t n_picks = op->src[2]->ne[0]*op->src[2]->ne[1];
++
++    const bool shares = op->src[0]->type == GGML_TYPE_Q4_K && op->src[1]->type == GGML_TYPE_F32 &&
++                        op->src[0]->ne[0] == 512 && op->src[0]->ne[1]%8 == 0 && op->src[2]->ne[1] > 1 && n_picks <= 512;
++
++    // 3 dispatch arguments, a (expert, first entry, entries) descriptor per different expert, then the picks sorted by expert
++    return shares ? ggml_type_size(GGML_TYPE_I32)*(3 + 3*n_picks + n_picks) : 0;
++}
++
+ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
+@@ -3382,6 +3396,68 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+ 
+             ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
+         }
++    } else if (ggml_metal_op_mul_mat_id_extra_list(op) > 0 && bid_src0.offs%16 == 0) { // qinf downstream patch (0011); the kernel loads 16 bytes at a time
++        const char * names[2] = { "kernel_mul_mv_id_shared_list", "kernel_mul_mv_id_q4_K_f32_2blk_shared" };
++        ggml_metal_pipeline_with_params pipelines[2];
++        for (int i = 0; i < 2; ++i) {
++            pipelines[i] = ggml_metal_library_get_pipeline(lib, names[i]);
++            if (!pipelines[i].pipeline) {
++                pipelines[i] = ggml_metal_library_compile_pipeline(lib, names[i], names[i], nullptr);
++            }
++        }
++
++        const int n_picks = ne20*ne21;
++        const int nsg     = 2; // SIMD groups per threadgroup
++        const int nr0     = 4; // rows per SIMD group, as in the kernel
++
++        GGML_ASSERT(n_picks <= ggml_metal_pipeline_max_theads_per_threadgroup(pipelines[0]));
++
++        ggml_metal_buffer_id bid_list = bid_dst;
++        bid_list.offs += ggml_nbytes(op);
++
++        ggml_metal_kargs_mul_mv_id args = {
++            /*.nei0 =*/ ne20,
++            /*.nei1 =*/ ne21,
++            /*.nbi1 =*/ nb21,
++            /*.ne00 =*/ ne00,
++            /*.ne01 =*/ ne01,
++            /*.ne02 =*/ ne02,
++            /*.nb00 =*/ nb00,
++            /*.nb01 =*/ nb01,
++            /*.nb02 =*/ nb02,
++            /*.ne10 =*/ ne10,
++            /*.ne11 =*/ ne11,
++            /*.ne12 =*/ ne12,
++            /*.ne13 =*/ ne13,
++            /*.nb10 =*/ nb10,
++            /*.nb11 =*/ nb11,
++            /*.nb12 =*/ nb12,
++            /*.ne0  =*/ ne0,
++            /*.ne1  =*/ ne1,
++            /*.nb1  =*/ nb1,
++            /*.nr0  =*/ nsg*nr0,
++        };
++
++        ggml_metal_encoder_set_pipeline(enc, pipelines[0]);
++        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++        ggml_metal_encoder_set_buffer  (enc, bid_src2, 1);
++        ggml_metal_encoder_set_buffer  (enc, bid_list, 2);
++
++        ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD(n_picks*sizeof(int32_t), 16), 0);
++
++        ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, n_picks, 1, 1);
++
++        // always needed: the next kernel, and its number of threadgroups, wait for the list
++        ggml_metal_op_concurrency_reset(ctx);
++
++        ggml_metal_encoder_set_pipeline(enc, pipelines[1]);
++        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++        ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
++        ggml_metal_encoder_set_buffer  (enc, bid_src1, 2);
++        ggml_metal_encoder_set_buffer  (enc, bid_dst,  3);
++        ggml_metal_encoder_set_buffer  (enc, bid_list, 4);
++
++        ggml_metal_encoder_dispatch_threadgroups_indirect(enc, bid_list, 32*nsg, 1, 1);
+     } else {
+         auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index 25dc6cd..84198e0 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -37,6 +37,9 @@ size_t ggml_metal_op_mul_mat_id_extra_tpe(const struct ggml_tensor * op);
+ // id map [n_tokens, n_expert]
+ size_t ggml_metal_op_mul_mat_id_extra_ids(const struct ggml_tensor * op);
+ 
++// qinf downstream patch (0011): the list of picked experts, in the same place as the two above (never both); 0 = not used
++size_t ggml_metal_op_mul_mat_id_extra_list(const struct ggml_tensor * op);
++
+ // return true if we should use the FA vector kernel for this op
+ bool ggml_metal_op_flash_attn_ext_use_vec(const struct ggml_tensor * op);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
+index c83355a..fe296ff 100644
+--- a/ggml/src/ggml-metal/ggml-metal.cpp
++++ b/ggml/src/ggml-metal/ggml-metal.cpp
+@@ -290,8 +290,8 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
+     switch (tensor->op) {
+         case GGML_OP_MUL_MAT_ID:
+             {
+-                res += ggml_metal_op_mul_mat_id_extra_tpe(tensor);
+-                res += ggml_metal_op_mul_mat_id_extra_ids(tensor);
++                res += std::max(ggml_metal_op_mul_mat_id_extra_tpe(tensor) + ggml_metal_op_mul_mat_id_extra_ids(tensor),
++                                ggml_metal_op_mul_mat_id_extra_list(tensor)); // qinf downstream patch (0011)
+             } break;
+         case GGML_OP_FLASH_ATTN_EXT:
+             {
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+index 1eab266..db0af60 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -3707,3 +3707,130 @@ template [[host_name("kernel_mul_mv_id_iq4_xs_f32")]]  kernel kernel_mul_mv_id_t
+ template [[host_name("kernel_mul_mv_id_q4_K_f32_2blk")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q4_K_f32_2blk   <4>>>;
+ template [[host_name("kernel_mul_mv_id_iq4_xs_f32_r8")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_xs_f32_impl <8>>>;
+ template [[host_name("kernel_mul_mv_id_tq2_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq2_0_f32_impl  <N_R0_TQ2_0>>>;
++
++// qinf downstream patch (0011) - an expert that several rows of MUL_MAT_ID picked is opened once for all of them.
++// Two kernels: the list of different experts with their picks, then one job per different expert (dispatched indirectly).
++// The jobs of the second kernel are the experts, not the picks, so a shared expert is read from memory once.
++
++struct mul_mv_id_job {
++    int32_t expert, first, count; // its picks are users[first .. first + count)
++};
++
++// list: 3 dispatch arguments | up to n jobs | users[n], n = number of picks = threads of the one threadgroup
++kernel void kernel_mul_mv_id_shared_list(
++        constant ggml_metal_kargs_mul_mv_id & args,
++        device const char * ids,
++        device   uint32_t * list,
++        threadgroup   int * owner [[threadgroup(0)]],
++        uint p [[thread_position_in_threadgroup]]) {
++    const int n = args.nei0*args.nei1;
++    const int me = p;
++
++    // owner[i] = the first pick with the same expert as pick i; every pick finds its place from that alone
++#define PICK(i) (((device const int32_t *)(ids + ((i)/args.nei0)*args.nbi1))[(i)%args.nei0])
++    const int32_t expert = PICK(me);
++    int mine = me;
++    for (int i = me - 1; i >= 0; --i) {
++        if (PICK(i) == expert) {
++            mine = i;
++        }
++    }
++#undef PICK
++    owner[me] = mine;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    int first = 0, rank = 0, count = 0, slot = 0, n_jobs = 0;
++    for (int i = 0; i < n; ++i) {
++        const int o = owner[i];
++        first  += o <  mine;
++        count  += o == mine;
++        rank   += o == mine && i < me;
++        slot   += o == i && i < mine;
++        n_jobs += o == i;
++    }
++
++    device mul_mv_id_job * jobs  = (device mul_mv_id_job *)(list + 3);
++    device int32_t       * users = (device int32_t       *)(list + 3 + 3*n);
++
++    users[first + rank] = me;
++    if (mine == me) {
++        jobs[slot] = { expert, first, count };
++    }
++    if (me == 0) {
++        list[0] = args.ne01/args.nr0;
++        list[1] = 1;
++        list[2] = n_jobs;
++    }
++}
++
++// Q4_K rows of two blocks, as kernel_mul_mv_q4_K_f32_2blk: 16 lanes per block, so a lane owns the same 16 weights of a row
++// for every pick and no sums per pick have to be kept. The weights are unpacked once; 8 rows would no longer fit the registers.
++kernel void kernel_mul_mv_id_q4_K_f32_2blk_shared(
++        constant ggml_metal_kargs_mul_mv_id & args,
++        device const char * src0s,
++        device const char * src1,
++        device       char * dst,
++        device const uint32_t * list,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    constexpr short NR = 4;
++
++    const mul_mv_id_job job = ((device const mul_mv_id_job *)(list + 3))[tgpig.z];
++    device const int32_t * users = (device const int32_t *)(list + 3 + 3*args.nei0*args.nei1) + job.first;
++
++    const int first_row = tgpig.x*args.nr0 + sgitg*NR;
++    const ushort ib = tiisg/16, it = tiisg%16, p = it/4, qt = it%4; // block, 64-weight pair in it, 8 bytes in that
++
++    float4 w[NR][4];
++
++    if (job.expert == -1) {
++        for (short r = 0; r < NR; ++r) {
++            w[r][0] = w[r][1] = w[r][2] = w[r][3] = 0.f; // an expert that is not there gives zeros, as in kernel_mul_mv_id
++        }
++    } else {
++        device const block_q4_K * x = (device const block_q4_K *)(src0s + job.expert*args.nb02 + first_row*args.nb01);
++
++        for (short r = 0; r < NR; ++r) {
++            device const block_q4_K & k = x[r*2 + ib];
++
++            // d, dmin and the 12 scale bytes in ONE load: byte by byte costs 7% of the whole kernel
++            const uint4 h  = *(device const uint4 *) &k;
++            const half2 d  = as_type<half2>(h.x);
++            const uint  sh = 16*(p & 1), sl = h.y >> sh, ml = h.z >> sh, hi = h.w >> sh;
++
++            uint4 v; // scale of the low and the high codes, min of the low and the high codes
++            if (p < 2) {
++                v = uint4(sl & 63, (sl >> 8) & 63, ml & 63, (ml >> 8) & 63);
++            } else {
++                v = uint4(( hi       & 15) | ((sl >> 2) & 48), ((hi >>  8) & 15) | ((sl >> 10) & 48),
++                          ((hi >> 4) & 15) | ((ml >> 2) & 48), ((hi >> 12) & 15) | ((ml >> 10) & 48));
++            }
++            const float4 f = float4(v)*float4(float2(d.xx), float2(d.yy));
++
++            const uint2 q = *(device const uint2 *)(k.qs + 32*p + 8*qt);
++
++            w[r][0] = float4(as_type<uchar4>( q.x       & 0x0f0f0f0fu))*f.x - f.z;
++            w[r][1] = float4(as_type<uchar4>( q.y       & 0x0f0f0f0fu))*f.x - f.z;
++            w[r][2] = float4(as_type<uchar4>((q.x >> 4) & 0x0f0f0f0fu))*f.y - f.w;
++            w[r][3] = float4(as_type<uchar4>((q.y >> 4) & 0x0f0f0f0fu))*f.y - f.w;
++        }
++    }
++
++    for (int n = 0; n < job.count; ++n) {
++        const int idx = users[n]%args.nei0;
++        const int row = users[n]/args.nei0;
++
++        device const float4 * y = (device const float4 *)(src1 + (idx%args.ne11)*args.nb11 + row*args.nb12) + 64*ib + 16*p + 2*qt;
++        device float * out = (device float *) dst + (int64_t)(idx + row*args.ne1)*args.ne0 + first_row;
++
++        const float4 y0 = y[0], y1 = y[1], y2 = y[8], y3 = y[9];
++
++        for (short r = 0; r < NR; ++r) {
++            const float s = simd_sum(dot(y0, w[r][0]) + dot(y1, w[r][1]) + dot(y2, w[r][2]) + dot(y3, w[r][3]));
++            if (tiisg == 0) {
++                out[r] = s;
++            }
++        }
++    }
++}

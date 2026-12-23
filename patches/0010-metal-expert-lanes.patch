@@ -1,0 +1,96 @@
+From: qwen-inference downstream
+Subject: [PATCH] metal: expert matrices keep every SIMD lane busy
+
+MUL_MAT_ID runs one matrix-vector product per (row, expert) pair below 32 rows. Two changes, both chosen by shape
+when the pipeline is built, never for another shape:
+
+ - Q4_K rows of two blocks (512 inputs, Qwen4's ffn_down_exps): kernel_mul_mv_q4_K hands four blocks of a row to a
+   SIMD group, so half of the lanes had nothing to do. The new kernel puts 16 lanes on each block, 4 rows per group.
+ - IQ4_XS rows of 2048 inputs and more (ffn_gate_exps, ffn_up_exps): ggml's own kernel with 8 rows per group, not 2.
+
+Measured on an M5 Pro, Qwen4-35B-A3B UD-IQ4_XS, experts of 40 layers: 9.97 -> 8.02 ms at 5 rows, 15.8 -> 12.4 ms at 8.
+The results are not bit-identical to the kernels they replace (another order of additions), with the same error against
+an exact reference (about 1e-7 relative). Weights, layout and all other types are untouched.
+
+---
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 4210282..e04786a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1673,6 +1673,18 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+             }
+     };
+ 
++    // qinf downstream patch (0010): expert matrices whose shape suits a variant that keeps every lane busy or takes more
++    // rows per SIMD group. Whole threadgroups only, so no variant reads past the matrix; any other shape stays as above.
++    if (tsrc1 == GGML_TYPE_F32) {
++        if (tsrc0 == GGML_TYPE_Q4_K && ne00 == 512 && ne01 % (4*nsg) == 0) {
++            suffix = "_2blk";
++            nr0    = 4;
++        } else if (tsrc0 == GGML_TYPE_IQ4_XS && ne00 >= 2048 && ne01 % (8*nsg) == 0) {
++            suffix = "_r8";
++            nr0    = 8;
++        }
++    }
++
+     snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+     snprintf(name, 256, "%s_nsg=%d_split=%d", base, nsg, split);
+ 
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+index f0081dd..1eab266 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -1735,6 +1735,45 @@ void kernel_mul_mv_q4_K_f32_impl(
+     }
+ }
+ 
++// qinf downstream patch (0010) - expert matrices with two blocks per row (MUL_MAT_ID, 512 inputs, e.g. Qwen4 ffn_down_exps).
++// kernel_mul_mv_q4_K_f32_impl gives each SIMD group four blocks of a row at a time, so with two blocks half of its lanes
++// have no work. Here 16 lanes share a block: each lane takes 8 bytes, the 8 low and 8 high codes of one 64-weight pair.
++// Same sums as the kernel above, added in another order. No row beyond the matrix is read: the pipeline is chosen only
++// where the row count is a multiple of what a threadgroup takes (ggml_metal_library_get_pipeline_mul_mv_id).
++template<int nr0, typename args_t>
++void kernel_mul_mv_q4_K_f32_2blk(args_t args, device const char * src0, device const char * src1, device char * dst, threadgroup char * shmem,
++        uint3 tgpig, ushort tiisg, ushort sgitg) {
++    const int nb = args.ne00/QK_K, first_row = (int(tgpig.x)*FC_mul_mv_nsg + sgitg)*nr0;
++    device const block_q4_K * x = (device const block_q4_K *) (src0 + (uint64_t) first_row*args.nb01);
++    device const float * y = (device const float *) src1;
++    const ushort ix = tiisg/16, it = tiisg%16, p = it/4, qt = it%4;
++    float sumf[nr0] = {0.f};
++    for (int ib = ix; ib < nb; ib += 2) {
++        device const float4 * yp = (device const float4 *)(y + ib*QK_K + 64*p + 8*qt);
++        const float4 a0 = yp[0], a1 = yp[1], b0 = yp[8], b1 = yp[9];
++        const float sa = a0.x + a0.y + a0.z + a0.w + a1.x + a1.y + a1.z + a1.w, sb = b0.x + b0.y + b0.z + b0.w + b1.x + b1.y + b1.z + b1.w;
++        for (short r = 0; r < nr0; ++r) {
++            device const block_q4_K & k = x[r*nb + ib];
++            device const uint * q = (device const uint *)(k.qs + 32*p + 8*qt);
++            const uint q0 = q[0], q1 = q[1];
++            const float la = dot(a0, float4(as_type<uchar4>(q0 & 0x0f0f0f0fu))) + dot(a1, float4(as_type<uchar4>(q1 & 0x0f0f0f0fu)));
++            const float lb = dot(b0, float4(as_type<uchar4>((q0 >> 4) & 0x0f0f0f0fu))) + dot(b1, float4(as_type<uchar4>((q1 >> 4) & 0x0f0f0f0fu)));
++            const ushort ga = 2*p, gb = ga + 1;
++            uint s1, m1, s2, m2;
++            if (p < 2) { s1 = k.scales[ga] & 63; m1 = k.scales[4 + ga] & 63; s2 = k.scales[gb] & 63; m2 = k.scales[4 + gb] & 63; }
++            else { const ushort u = ga - 4, v = gb - 4;
++                s1 = (k.scales[8 + u] & 15) | ((k.scales[u] >> 6) << 4); m1 = (k.scales[8 + u] >> 4) | ((k.scales[4 + u] >> 6) << 4);
++                s2 = (k.scales[8 + v] & 15) | ((k.scales[v] >> 6) << 4); m2 = (k.scales[8 + v] >> 4) | ((k.scales[4 + v] >> 6) << 4); }
++            sumf[r] += float(k.d)*(la*s1 + lb*s2) - float(k.dmin)*(sa*m1 + sb*m2);
++        }
++    }
++    device float * dst_f32 = (device float *) dst;
++    for (int r = 0; r < nr0 && first_row + r < args.ne0; ++r) {
++        const float s = simd_sum(sumf[r]);
++        if (tiisg == 0) dst_f32[first_row + r] = s;
++    }
++}
++
+ [[host_name("kernel_mul_mv_q4_K_f32")]]
+ kernel void kernel_mul_mv_q4_K_f32(
+         constant ggml_metal_kargs_mul_mv & args,
+@@ -3664,4 +3703,7 @@ template [[host_name("kernel_mul_mv_id_iq3_s_f32")]]   kernel kernel_mul_mv_id_t
+ template [[host_name("kernel_mul_mv_id_iq2_s_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq2_s_f32_disp<ggml_metal_kargs_mul_mv>>>;
+ template [[host_name("kernel_mul_mv_id_iq4_nl_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_f32_impl <N_R0_IQ4_NL>>>;
+ template [[host_name("kernel_mul_mv_id_iq4_xs_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_xs_f32_impl <N_R0_IQ4_XS>>>;
++// qinf downstream patch (0010): the same kernels with more rows per SIMD group, and short Q4_K rows
++template [[host_name("kernel_mul_mv_id_q4_K_f32_2blk")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q4_K_f32_2blk   <4>>>;
++template [[host_name("kernel_mul_mv_id_iq4_xs_f32_r8")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_xs_f32_impl <8>>>;
+ template [[host_name("kernel_mul_mv_id_tq2_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq2_0_f32_impl  <N_R0_TQ2_0>>>;

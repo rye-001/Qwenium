@@ -222,8 +222,7 @@ struct InferenceRequest {
     } trace;
 
     // --fast-compaction: set by the chat route for a client's compaction request
-    // (fast_compaction.h). Shared: the route has already closed the prompt's
-    // think block. Cold: the scheduler looks for the slot that holds its
+    // (fast_compaction.h). The scheduler looks for the slot that holds its
     // history; `compaction_user_parts` are the content arrays of its user
     // messages, which the rendered prompt no longer shows.
     qinf::compaction::Kind compaction = qinf::compaction::Kind::None;

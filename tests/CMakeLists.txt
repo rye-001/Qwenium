@@ -719,6 +719,41 @@ endif()
 target_compile_features(deltanet-gates-tests PRIVATE cxx_std_17)
 gtest_discover_tests(deltanet-gates-tests)
 
+# MUL_MAT_ID on the expert shapes of patches 0010 and 0011 (and the shapes next to them)
+# against an exact product. No model file needed.
+add_executable(expert-lanes-tests
+    unit/test_expert_lanes.cpp
+)
+
+target_link_libraries(expert-lanes-tests PRIVATE
+    GTest::gtest_main
+    ggml
+)
+
+if(GGML_USE_METAL)
+    target_link_libraries(expert-lanes-tests PRIVATE ggml-metal)
+endif()
+
+target_compile_features(expert-lanes-tests PRIVATE cxx_std_17)
+gtest_discover_tests(expert-lanes-tests)
+
+# TOP_K's order on Metal (patch 0012): columns in order, whatever the length of the row. No model file needed.
+add_executable(top-k-order-tests
+    unit/test_top_k_order.cpp
+)
+
+target_link_libraries(top-k-order-tests PRIVATE
+    GTest::gtest_main
+    ggml
+)
+
+if(GGML_USE_METAL)
+    target_link_libraries(top-k-order-tests PRIVATE ggml-metal)
+endif()
+
+target_compile_features(top-k-order-tests PRIVATE cxx_std_17)
+gtest_discover_tests(top-k-order-tests)
+
 # PR 4.2.B — equivalence test for ggml_deltanet_pre_state (qinf-patched ggml op).
 # Exercises the fused op against the chained 4-op reference (l2_norm × 2 +
 # repeat_4d × 2). Parameterized over CPU and Metal backends; the Metal case
@@ -1229,6 +1264,20 @@ target_link_libraries(graph-arena-tests PRIVATE
 
 target_compile_features(graph-arena-tests PRIVATE cxx_std_17)
 gtest_discover_tests(graph-arena-tests)
+
+# KeptGraphs — finished graphs kept by shape: which entry a key gets, and that a kept graph runs again. CPU, no model.
+add_executable(kept-graphs-tests
+    unit/test_kept_graphs.cpp
+)
+
+target_link_libraries(kept-graphs-tests PRIVATE
+    GTest::gtest_main
+    qinf-models
+    ggml
+)
+
+target_compile_features(kept-graphs-tests PRIVATE cxx_std_17)
+gtest_discover_tests(kept-graphs-tests)
 
 # Graph-compute fail-loud check (pure status logic — no GPU, no model).
 add_executable(graph-compute-tests
@@ -1759,6 +1808,9 @@ target_link_libraries(qwen4-module-tests PRIVATE
     qinf-graph-inputs
     ggml
 )
+if(GGML_USE_METAL)
+    target_link_libraries(qwen4-module-tests PRIVATE ggml-metal)
+endif()
 target_compile_features(qwen4-module-tests PRIVATE cxx_std_17)
 gtest_discover_tests(qwen4-module-tests)
 
