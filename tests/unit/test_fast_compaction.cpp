@@ -80,6 +80,7 @@ TEST(FastCompactionRecognise, ColdAndShared) {
     EXPECT_EQ(recognise(cold_messages(), false, true), Kind::Cold);
     const std::vector<Message> shared = {{"system", "agent"}, {"user", "hi"}, {"assistant", "yo"},
                                          {"user", kSharedAsk}};
+    EXPECT_EQ(recognise(shared, true, true), Kind::Shared);    // Qwen Code since about 0.30.9
     EXPECT_EQ(recognise(shared, true, false), Kind::Shared);
 }
 
@@ -260,6 +261,106 @@ TEST(FastCompactionMatch, ShortHistoryAndOtherShapesFallBack) {
     EXPECT_EQ(match(cold_request(), {}, kRoom).reason, "no slot holds a conversation");
 }
 
+// ── match: a session's first request (Shared) ───────────────────────────────
+
+namespace {
+
+const std::string kAgent = "you are an agent, with tools";
+const std::string kTools = "\n\n# Tools\n\n<tools>\nread, write.\n</tools>";
+
+// The conversation's own prompt with another reasoning effort, then `more`, then the ask. 100 tokens a turn.
+Request shared_request(const std::vector<std::string>& more = {}) {
+    Request r;
+    r.kind = Kind::Shared;
+    r.turns = {turn("system", "Reasoning effort is set to off." + kTools), turn("system", kAgent)};
+    for (std::string t : history()) {   // the same text; the client may leave the thinking out
+        if (t == history()[3]) t = turn("assistant", "<think></think><tool_call>\n<function=read>\n</function>\n</tool_call>");
+        r.turns.push_back(t);
+    }
+    for (const auto& t : more) r.turns.push_back(t);
+    r.turns.push_back(turn("user", kSharedAsk));
+    r.turns.push_back("assistant\n<think></think>");
+    for (size_t i = 0; i < r.turns.size(); ++i) r.turn_begin.push_back(i * 100);
+    return r;
+}
+
+// As the conversation's requests left it: its effort first, then the agent's system turn.
+Slot live(int id, std::vector<std::string> body, const std::string& system = kAgent, const std::string& tools = kTools) {
+    Slot s = slot(id, std::move(body), system);
+    s.turns.insert(s.turns.begin(), turn("system", "Reasoning effort is set to high." + tools));
+    s.turn_begin.push_back(s.turn_begin.size() * 100);
+    s.n_tokens = s.turns.size() * 100;
+    return s;
+}
+
+}  // namespace
+
+TEST(FastCompactionShared, TheConversationIsFoundThoughItsEffortDiffers) {
+    const Match m = match(shared_request(), {live(1, history())}, kRoom);
+    ASSERT_EQ(m.cuts.size(), 1u) << m.reason;
+    EXPECT_EQ(m.cuts[0].slot, 1);
+    EXPECT_EQ(m.cuts[0].turns, 8u);
+    EXPECT_EQ(m.cuts[0].tokens, 800u);
+    EXPECT_EQ(m.cuts[0].next, 8u);        // the ask
+}
+
+TEST(FastCompactionShared, WhatTheSlotNeverSawIsLeftToAppend) {
+    // The slot stops at the reply that made a call; the request brings the result.
+    const std::vector<std::string> more = {turn("assistant", "<think></think><tool_call>b</tool_call>"),
+                                           turn("tool", "result")};
+    auto body = history();
+    body.push_back("assistant\n<think>\nhm\n</think>\n\n<tool_call>b</tool_call>");
+    Match m = match(shared_request(more), {live(0, body)}, kRoom);
+    ASSERT_EQ(m.cuts.size(), 1u) << m.reason;
+    EXPECT_EQ(m.cuts[0].tokens, 900u);
+    EXPECT_EQ(m.cuts[0].next, 9u);        // the result, then the ask
+    // The client renders that reply differently: cut before it.
+    body.back() = "assistant\n<think>\nhm\n</think>\n\n<tool_call>b </tool_call>";
+    m = match(shared_request(more), {live(0, body)}, kRoom);
+    ASSERT_EQ(m.cuts.size(), 1u) << m.reason;
+    EXPECT_EQ(m.cuts[0].tokens, 800u);
+    EXPECT_EQ(m.cuts[0].next, 8u);
+}
+
+TEST(FastCompactionShared, AnotherAgentOrTooLittleOfItIsServedAsSent) {
+    Match m = match(shared_request(), {live(0, history(), "you are a helper")}, kRoom);
+    EXPECT_TRUE(m.cuts.empty());
+    EXPECT_EQ(m.reason, "slot 0: another system prompt");
+    m = match(shared_request(), {live(0, history(), kAgent, "\n\n# Tools\n\n<tools>\nread.\n</tools>")}, kRoom);
+    EXPECT_EQ(m.reason, "slot 0: another system prompt");   // other tools
+    // A helper of the same kind: the startup turns, then its own task.
+    auto body = history();
+    body[2] = turn("user", "search the repo");
+    m = match(shared_request(), {live(0, body)}, kRoom);
+    EXPECT_TRUE(m.cuts.empty());
+    EXPECT_EQ(m.reason, "slot 0: holds only the first 2 of 6 history turns (400 tokens missing)");
+    // Four turns, but less than half of a long conversation.
+    body = history();
+    body.resize(4);
+    m = match(shared_request(std::vector<std::string>(8, turn("tool", "x"))), {live(0, body)}, kRoom);
+    EXPECT_TRUE(m.cuts.empty());
+    EXPECT_EQ(m.reason, "slot 0: holds only the first 4 of 14 history turns (1000 tokens missing)");
+}
+
+TEST(FastCompactionShared, TheSlotThatHoldsMostOfItIsTaken) {
+    auto shorter = history();
+    shorter.pop_back();   // a fork taken one turn earlier
+    for (bool first : {true, false}) {
+        const Slot a = live(0, shorter), b = live(1, history());
+        const Match m = match(shared_request(), first ? std::vector<Slot>{a, b} : std::vector<Slot>{b, a}, kRoom);
+        ASSERT_EQ(m.cuts.size(), 1u) << m.reason;
+        EXPECT_EQ(m.cuts[0].slot, 1);
+    }
+}
+
+TEST(FastCompactionShared, RoomIsCountedWithWhatIsAppended) {
+    const std::vector<std::string> more = {turn("tool", "result")};
+    const Match m = match(shared_request(more), {live(0, history())}, Limits{9899, 1000, 8000});
+    EXPECT_TRUE(m.cuts.empty());
+    EXPECT_EQ(m.reason, "slot 0: too full: 800 kept + 1100 appended + 8000 reserved > 9899");
+    EXPECT_EQ(match(shared_request(more), {live(0, history())}, Limits{9900, 1000, 8000}).cuts.size(), 1u);
+}
+
 // ── what is appended ─────────────────────────────────────────────────────────
 
 TEST(FastCompactionTail, SaysWhatTheSharedRequestSays) {
@@ -273,12 +374,10 @@ TEST(FastCompactionTail, ClosesAnUnfinishedLastTurn) {
     EXPECT_EQ(instruction_tail(cold_request(), "assistant\n<think></think>Done.<|im_end|>"), "\n" + rest);
 }
 
-TEST(FastCompactionTail, CloseThinkOnlyWhereOneWasOpened) {
-    std::string p = "x<|im_start|>assistant\n<think>";
-    EXPECT_TRUE(close_think(p));
-    EXPECT_EQ(p, "x<|im_start|>assistant\n<think></think>");
-    EXPECT_FALSE(close_think(p));
-    EXPECT_EQ(p, "x<|im_start|>assistant\n<think></think>");
+TEST(FastCompactionTail, TheEndAKeptTurnStillLacks) {
+    EXPECT_EQ(turn_end("assistant\nDone.<|im_end|>\n"), "");
+    EXPECT_EQ(turn_end("assistant\nDone.<|im_end|>"), "\n");
+    EXPECT_EQ(turn_end("assistant\nDone."), "<|im_end|>\n");
 }
 
 // ── the reply's opening tag ──────────────────────────────────────────────────

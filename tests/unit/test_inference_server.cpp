@@ -4116,6 +4116,12 @@ std::string live_history() {
            turn_of("assistant", "<think></think><tool_call>read</tool_call>") + turn_of("tool", kResult);
 }
 
+// The conversation with the opening turn Qwen4's template writes: "high" in the
+// agent's requests, "off" in the client's shared compaction request.
+std::string with_effort(const std::string& effort) {
+    return turn_of("system", "Reasoning effort is set to " + effort + ".\n\n# Tools\n\n<tools>read</tools>") + live_history();
+}
+
 // The same history as the client's cold compaction request renders it.
 std::string cold_history() {
     return turn_of("system", "Reasoning effort is set to off.") + turn_of("system", kCompactPrompt) +
@@ -4237,25 +4243,69 @@ TEST(FastCompaction, AColdRequestAfterARejectedSharedReplyIsCutBackToTheConversa
     InferenceServer s(compaction_config(path));
     ToyEngine e;
     wire_toy(s, e);
-    const std::string shared_prompt = live_history() + turn_of("user", kInstruction) +
+    const std::string shared_prompt = with_effort("off") + turn_of("user", kInstruction) +
                                       "<|im_start|>assistant\n<think></think>";
     e.replies = {with_end(""), with_end("<summary>no snapshot</summary>"), with_end(kSummary)};
     const auto shared = text_request(shared_prompt);
     shared->compaction = fc::Kind::Shared;
     const auto cold = cold_compaction();
-    const CompactionRun run = run_compaction(s, path, {text_request(live_history() + kGen), shared, cold});
+    const CompactionRun run = run_compaction(s, path, {text_request(with_effort("high") + kGen), shared, cold});
 
-    const size_t cut = toy_encode(live_history()).size();
-    EXPECT_EQ(shared->prompt_tokens, static_cast<int>(toy_encode(shared_prompt).size()) - 1);
+    const size_t cut = toy_encode(with_effort("high")).size();
+    EXPECT_EQ(shared->prompt_tokens, static_cast<int>(toy_encode(shared_prompt).size()));   // as the client sent it
     EXPECT_NE(run.trace.find("\"route\":\"compaction-shared\""), std::string::npos) << run.trace;
     EXPECT_NE(run.trace.find("\"route\":\"compaction-warm\""), std::string::npos) << run.trace;
     ASSERT_EQ(e.rewinds.size(), 2u) << run.log;
     EXPECT_EQ(e.rewinds[1].pos, cut);
     ASSERT_EQ(e.prefills.size(), 3u);
+    EXPECT_EQ(e.prefills[1].start, static_cast<int>(cut));
+    EXPECT_EQ(e.prefills[1].tokens, toy_encode(turn_of("user", kInstruction) + "<|im_start|>assistant\n<think></think>"));
     EXPECT_EQ(e.prefills[2].start, static_cast<int>(cut));
     EXPECT_EQ(e.prefills[2].tokens.size(),
               toy_encode("<|im_start|>user\n" + kInstruction + "<|im_end|>\n<|im_start|>assistant\n<think></think>").size());
     EXPECT_EQ(cold->output_text, kSummary);
+}
+
+// A session's first compaction in the middle of a tool call: the slot holds the
+// reply that made the call; the result and the instruction are read, nothing else.
+TEST(FastCompaction, ASharedRequestReadsOnlyWhatTheSlotNeverSaw) {
+    const std::string path = ::testing::TempDir() + "qwenium_compaction_shared.jsonl";
+    InferenceServer s(compaction_config(path));
+    ToyEngine e;
+    wire_toy(s, e);
+    const std::string reply = "\nhm\n</think>\n\n<tool_call>b</tool_call>";
+    e.replies = {with_end(reply), with_end(kSummary)};
+    const std::string rest = turn_of("tool", "more") + turn_of("user", kInstruction) + "<|im_start|>assistant\n<think></think>";
+    const auto shared = text_request(with_effort("off") + turn_of("assistant", "<think></think><tool_call>b</tool_call>") + rest);
+    shared->max_tokens = 20000;
+    shared->compaction = fc::Kind::Shared;
+    const CompactionRun run = run_compaction(s, path, {text_request(with_effort("high") + kGen), shared});
+
+    EXPECT_TRUE(e.rewinds.empty()) << run.log;
+    ASSERT_EQ(e.prefills.size(), 2u);
+    EXPECT_EQ(e.prefills[1].start, static_cast<int>(toy_encode(with_effort("high") + kGen + reply).size()));
+    EXPECT_EQ(e.prefills[1].tokens, toy_encode("<|im_end|>\n" + rest));
+    EXPECT_EQ(shared->output_text, kSummary);
+    EXPECT_EQ(shared->prompt_tokens, static_cast<int>(toy_encode(shared->prompt).size()));
+    EXPECT_NE(run.trace.find("\"route\":\"compaction-shared\",\"finish\":\"stop\""), std::string::npos) << run.trace;
+}
+
+// No slot holds it: the reason is logged, the trace shows the plain route.
+TEST(FastCompaction, ASharedRequestNoSlotHoldsIsServedAsSentAndLogged) {
+    const std::string path = ::testing::TempDir() + "qwenium_compaction_shared_miss.jsonl";
+    InferenceServer s(compaction_config(path));
+    ToyEngine e;
+    wire_toy(s, e);
+    e.replies = {with_end(kSummary)};
+    const auto shared = text_request(with_effort("off") + turn_of("user", kInstruction) + "<|im_start|>assistant\n<think></think>");
+    shared->compaction = fc::Kind::Shared;
+    const CompactionRun run = run_compaction(s, path, {shared});
+
+    ASSERT_EQ(e.prefills.size(), 1u);
+    EXPECT_EQ(e.prefills[0].tokens, toy_encode(shared->prompt));
+    EXPECT_NE(run.log.find("shared request of " + std::to_string(toy_encode(shared->prompt).size()) +
+                           " tokens served as sent: no slot holds a conversation"), std::string::npos) << run.log;
+    EXPECT_EQ(run.trace.find("compaction-"), std::string::npos) << run.trace;
 }
 
 TEST(FastCompaction, ARequestWithAToolResultTheSlotNeverSawIsServedAsSent) {

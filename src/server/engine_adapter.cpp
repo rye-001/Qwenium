@@ -337,8 +337,8 @@ bool QweniumServerIntegration::enable_fast_compaction() {
         return false;
     }
     std::cout << "Fast compaction ON (--fast-compaction): Qwen Code's compaction requests are "
-                 "answered without a think block, the later ones from the slot that holds the "
-                 "conversation (--request-trace route compaction-shared / compaction-warm)."
+                 "answered from the slot that holds the conversation, without a think block "
+                 "(--request-trace route compaction-shared: a session's first, compaction-warm: a later one)."
               << std::endl;
     return true;
 }

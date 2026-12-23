@@ -178,9 +178,8 @@ TEST(ToolStream, AnUnclosedReasoningBlockStreamsAsReasoning) {
     EXPECT_EQ(got.content, "");
 }
 
-// --fast-compaction closes a shared request's think block in the prompt and
-// sets the chat to "off" for the parse (mark_compaction, http_server.cpp): the
-// reply is content from its first byte, and a call in it still arrives whole.
+// A request with tools and thinking off (Qwen Code's shared compaction request):
+// the reply is content from its first byte, and a call in it still arrives whole.
 TEST(ToolStream, AReplyAfterAClosedThinkBlockIsContentAndCalls) {
     const auto* f = qinf::tools::lookup_tool_format("50383841da44f207");   // Qwen4
     ASSERT_NE(f, nullptr);

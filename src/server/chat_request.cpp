@@ -107,11 +107,8 @@ static std::optional<bool> extract_enable_thinking(const json& body) {
 }
 
 // --fast-compaction: marks a client's compaction request for the scheduler
-// (fast_compaction.h). A shared one (the normal prompt plus one instruction)
-// also starts its reply after an empty think block, so the reply is parsed as
-// one without reasoning.
-static void mark_compaction(const json& body, std::optional<qinf::server::ToolRequest>& tool_req,
-                            qinf::InferenceRequest& req, bool& reasoning_opened) {
+// (fast_compaction.h), which looks for the slot that holds its conversation.
+static void mark_compaction(const json& body, qinf::InferenceRequest& req) {
     namespace fc = qinf::compaction;
     std::vector<fc::Message> messages;
     for (const auto& m : body["messages"])
@@ -122,27 +119,21 @@ static void mark_compaction(const json& body, std::optional<qinf::server::ToolRe
                               req.prompt.compare(req.prompt.size() - off.size(), off.size(), off) == 0;
     const bool has_tools = body.contains("tools") && body["tools"].is_array() && !body["tools"].empty();
     const fc::Kind kind = fc::recognise(messages, has_tools, thinking_off);
-    if (kind == fc::Kind::Shared && fc::close_think(req.prompt)) {
-        req.compaction = kind;
-        reasoning_opened = false;
-        if (tool_req) {   // what the reply parser reads; the prompt is already rendered
-            tool_req->chat.enable_thinking = false;
-            tool_req->chat.reasoning_effort = "off";
+    if (kind == fc::Kind::None) return;
+    if (!thinking_off) {   // its prompt is the conversation's, so the plain prefix reuse finds the slot
+        std::cout << "[fast-compaction] shared request with thinking on: served as any request" << std::endl;
+        return;
+    }
+    req.compaction = kind;
+    for (const auto& m : body["messages"]) {
+        if (m.value("role", "user") != "user" || !m.contains("content") || !m["content"].is_array())
+            continue;
+        std::vector<std::string> parts;
+        for (const auto& part : m["content"]) {
+            std::string text = chat_content_to_text(json::array({part}));
+            if (!text.empty()) parts.push_back(std::move(text));
         }
-        std::cout << "[fast-compaction] shared request: the reply starts after an empty think block"
-                  << std::endl;
-    } else if (kind == fc::Kind::Cold) {
-        req.compaction = kind;
-        for (const auto& m : body["messages"]) {
-            if (m.value("role", "user") != "user" || !m.contains("content") || !m["content"].is_array())
-                continue;
-            std::vector<std::string> parts;
-            for (const auto& part : m["content"]) {
-                std::string text = chat_content_to_text(json::array({part}));
-                if (!text.empty()) parts.push_back(std::move(text));
-            }
-            if (parts.size() > 1) req.compaction_user_parts.push_back(std::move(parts));
-        }
+        if (parts.size() > 1) req.compaction_user_parts.push_back(std::move(parts));
     }
 }
 
@@ -470,7 +461,7 @@ std::optional<Reject> parse_chat_request(const std::string& text, const IRouteMo
     // --fast-compaction. A grammar (the client's, or a forced tool call's)
     // keeps the request as it is.
     if (model.fast_compaction() && req.image_bytes.empty() && req.grammar.empty())
-        mark_compaction(body, tool_req, req, call.reasoning_opened);
+        mark_compaction(body, req);
 
     return std::nullopt;
 }

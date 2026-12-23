@@ -253,8 +253,11 @@ bool InferenceServer::use_conversation_slot(const InferenceRequest& req, std::ve
     const auto ms = [&t0] {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     };
+    const bool shared = req.compaction == compaction::Kind::Shared;
+    const std::string what = std::string(shared ? "shared" : "cold") + " request of " + std::to_string(tokens.size()) + " tokens";
     compaction::Request ask;
-    compaction::split_turns(tokens, turn_start_, turn_text_, ask.turns);
+    ask.kind = req.compaction;
+    compaction::split_turns(tokens, turn_start_, turn_text_, ask.turns, &ask.turn_begin);
     ask.user_parts = req.compaction_user_parts;
     std::vector<compaction::Slot> held;
     std::vector<size_t> held_at(slots_.size(), 0);
@@ -274,11 +277,13 @@ bool InferenceServer::use_conversation_slot(const InferenceRequest& req, std::ve
     }
     compaction::Limits lim;
     lim.capacity = config_.max_context > 0 ? static_cast<size_t>(config_.max_context - 1) : SIZE_MAX / 2;
-    lim.tail_tokens = raw_tokenize_(compaction::instruction_tail(ask, "<|im_end|>\n")).size() + 2;
+    lim.tail_tokens = 2 + (!shared ? raw_tokenize_(compaction::instruction_tail(ask, "<|im_end|>\n")).size()
+                           : ask.turns.size() < 2 ? tokens.size()
+                                                  : tokens.size() - ask.turn_begin[ask.turns.size() - 2]);
     lim.reserve = std::min(static_cast<size_t>(std::max(req.max_tokens, 1)), kCompactionReplyReserve);
     const compaction::Match found = compaction::match(ask, held, lim);
     const auto today = [&](const std::string& why) {
-        std::cout << "[fast-compaction] cold request of " << tokens.size() << " tokens served as sent: "
+        std::cout << "[fast-compaction] " << what << " served as sent: "
                   << why << " (" << held.size() << " slot(s), " << read << " tokens read in "
                   << ms() << " ms)" << std::endl;
         return false;
@@ -299,8 +304,14 @@ bool InferenceServer::use_conversation_slot(const InferenceRequest& req, std::ve
         return today("slot " + std::to_string(found.cuts[0].slot) + " holds the conversation but no saved state at or below " +
                      std::to_string(found.cuts[0].tokens) + " tokens");
     const std::vector<int32_t>& res = slot_resident_tokens_[best.slot];
-    const std::vector<int32_t> tail = raw_tokenize_(
-        compaction::instruction_tail(ask, held[held_at[best.slot]].turns[best.turns - 1]));
+    const std::string& last_kept = held[held_at[best.slot]].turns[best.turns - 1];
+    std::vector<int32_t> tail;
+    if (shared) {   // the request's own turns from the first one the slot does not hold
+        if (const std::string end = compaction::turn_end(last_kept); !end.empty()) tail = raw_tokenize_(end);
+        tail.insert(tail.end(), tokens.begin() + static_cast<long>(ask.turn_begin[best.next]), tokens.end());
+    } else {
+        tail = raw_tokenize_(compaction::instruction_tail(ask, last_kept));
+    }
     std::vector<int32_t> next(res.begin(), res.begin() + static_cast<long>(best.tokens));
     next.insert(next.end(), tail.begin(), tail.end());
     const size_t reread = next.size() - at;
@@ -312,7 +323,7 @@ bool InferenceServer::use_conversation_slot(const InferenceRequest& req, std::ve
     if (reread >= tokens.size())
         return today("slot " + std::to_string(best.slot) + " holds the conversation but its nearest saved state is " +
                      std::to_string(back) + " tokens before the cut: " + std::to_string(reread) + " to read");
-    std::cout << "[fast-compaction] cold request of " << tokens.size() << " tokens answered from slot="
+    std::cout << "[fast-compaction] " << what << " answered from slot="
               << best.slot << ": keeps " << best.tokens << " of its " << res.size() << " tokens, appends "
               << tail.size() << "; resumes at " << from << ", " << at << " (" << back
               << " tokens before the cut), reads " << reread << " (" << held.size() << " slot(s), "
@@ -772,7 +783,7 @@ void InferenceServer::place_request(std::shared_ptr<InferenceRequest> req) {
     int held_slot = -1;
     size_t held_lcp = 0;
     bool held_rewind = false;
-    const bool compacted = warm_text && req->compaction == compaction::Kind::Cold &&
+    const bool compacted = warm_text && req->compaction != compaction::Kind::None &&
                            use_conversation_slot(*req, warm_tokens, held_slot, held_lcp, held_rewind);
     slot_choice::Placement place = compacted
         ? slot_choice::held_placement(held_slot, held_lcp, held_rewind)
@@ -849,11 +860,8 @@ void InferenceServer::place_request(std::shared_ptr<InferenceRequest> req) {
     if (!ok) return;   // ended, or placed again
 
     if (compacted) {
-        req->trace.route = "compaction-warm";
+        req->trace.route = req->compaction == compaction::Kind::Shared ? "compaction-shared" : "compaction-warm";
         req->prompt_tokens = static_cast<int>(sent_tokens);
-    } else if (req->compaction == compaction::Kind::Shared) {
-        req->trace.route = "compaction-shared";
-        req->prompt_tokens--;   // the route appended </think>
     }
     charge(*req, req->started_awake);   // placement, and a monolithic prefill
     if (out.deferred) {

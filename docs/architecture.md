@@ -1856,15 +1856,22 @@ slot state on disk and reads it back.
   and the held nodes; no new GPU memory.
 
 **Fast compaction (`--fast-compaction`, off by default; needs `--chat-prefix-cache`; Qwen4 only; 2026-12-17).**
-Qwen Code (0.30.3) asks for a summary when its context is nearly full, in two
-shapes. The server changes the reply to one and the prompt of the other. It never
-changes the client. The decisions are pure (`server/fast_compaction.h`, test
+Qwen Code asks for a summary when its context is nearly full, in two shapes
+(read in 0.30.3, 0.30.9 and 0.31.0). Neither shares a prefix with the slot that
+holds the conversation, so the server finds that slot by its turns and answers
+from it. It never changes the client. The decisions are pure (`server/fast_compaction.h`, test
 `tests/unit/test_fast_compaction.cpp`); the scheduler side is pinned in
 `tests/unit/test_inference_server.cpp` (`FastCompaction`).
 - *Shared* (a session's first: the normal prompt plus one user turn with the
-  compaction prompt). The prompt stays, so the prefix is reused as for any
-  request; the generation prompt closes its think block (`<think></think>`), and
-  the reply is parsed as one without reasoning.
+  compaction prompt). Since about 0.30.9 it comes with thinking off for models
+  named `qwen*`, and Qwen4's prompt opens with "Reasoning effort is set to E.", so
+  it differs from the slot's from its first line (seen 2026-12-21 to 12-23: about
+  98 K tokens read again in 104 to 122 s; repaired 2026-12-23). The slot is cut
+  after the last turn both have and the request's own remaining turns are read: the
+  instruction, and before it what the slot was never sent (a tool result, a last
+  reply rendered differently). With thinking on, as the client sent it before and
+  still does for other model names, the prefix is the slot's and nothing is needed:
+  it is served as any request, with a log line.
 - *Cold* (every later one: the compaction prompt as system message, no tools,
   thinking off, the history with thoughts stripped, one directive turn; it shares
   no prefix with anything, so 50-75 K tokens were read again). If an idle slot
@@ -1874,9 +1881,12 @@ changes the client. The decisions are pure (`server/fast_compaction.h`, test
   directive), then an empty think block. `usage.prompt_tokens` stays the count of
   the request as sent, since the client computes its new context size from it.
 - *Match rule.* Both sides are split at the `<|im_start|>` token and compared turn
-  by turn, after the leading system turns (the client's own differ by design).
-  Every turn up to the end of the request must be equal; an assistant turn without
-  its thinking; a user turn may hold the request's own content parts in another
+  by turn, after the leading system turns (a cold request's differ by design; a
+  shared one's must be equal, tools included, but for the reasoning effort).
+  Cold: every turn up to the end of the request must be equal. Shared: at least 4
+  turns and half of the request's tokens, and the slot that holds the most is
+  taken. "Equal" leaves out an assistant turn's
+  thinking; a user turn may hold the request's own content parts in another
   order (Qwen Code's main request moves injected context ahead of the typed text,
   its cold request does not); the first turn may differ around the identical old
   `<state_snapshot>` block. The slot may hold more turns after. At least 4 turns,
@@ -1896,7 +1906,8 @@ changes the client. The decisions are pure (`server/fast_compaction.h`, test
   slot with no room for the reply (8192 tokens, or `max_tokens` if less), or no
   saved state near enough the cut that reading from it is shorter than the request.
   "stops N turns short" (e.g. a tool result the slot never saw) is told apart from
-  "turn i differs".
+  "turn i differs", and "holds only the first i of n" from both. Every recognised
+  compaction leaves one `[fast-compaction]` line, so a change in the client shows.
 - *Cost and state.* The cut is where the last prompt ended, so the prompt-end
   checkpoint sits exactly there: about 780 tokens read. Matching decodes the
   candidate slots' tokens (about 13 ms for 90 K). The slot keeps the age it had
@@ -1908,7 +1919,10 @@ changes the client. The decisions are pure (`server/fast_compaction.h`, test
   with the flag: `--speculative suffix` 129.5 / 85.1 s and 115.6 / 91.9 s; with
   the drafter 85.4 / 56.0 s and 107.3 / 88.7 s. The summaries with the flag are
   longer (4-6 K tokens against 1-4 K), so write time varies with them; all 14 had
-  a closed `<state_snapshot>`. With the flag off, or for any other request, tokens
+  a closed `<state_snapshot>`. The shared request, repaired: a public conversation
+  as Qwen Code 0.31.0 sends it (10.5 K tokens, the last reply and a tool result new
+  to the slot): 9.6 s of reading before, 1.6 s after; the later one right behind it
+  8.1 s (a tie with the slot the first had filled) against 0.8 s. With the flag off, or for any other request, tokens
   and trace fields are unchanged.
 
 **Future: pinned shared prefix.** If a workload appears where many requests
@@ -3600,10 +3614,12 @@ Current, verified against the tree at time of writing:
   the control token. This is not new behaviour, but tool results — text from
   outside the conversation — make it reachable without the user typing it.
 - **`--fast-compaction` follows one client's wording (2026-12-17).** It looks for
-  Qwen Code 0.30.3's compaction prompt opening and directive, and relies on its
-  part reordering. If the client changes either, nothing matches and requests are
-  served as without the flag; only the trace route (no `compaction-*` on a day
-  with compactions) and the `[fast-compaction]` log lines show it.
+  Qwen Code's compaction prompt opening and directive (unchanged from 0.30.3 to
+  0.31.0), and relies on its part reordering. If the client changes either, nothing
+  matches and requests are served as without the flag; only the trace route (no
+  `compaction-*` on a day with compactions, `max_tokens` 20000) shows it. A change
+  that keeps the wording is logged (it was not when the client turned thinking off
+  for the shared request, which went unnoticed for two days).
 
 ## 13. Keeping this document alive
 
