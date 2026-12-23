@@ -316,8 +316,9 @@ differentially tested against each other, and one backend change: `0001` is a
 sentinel, `0002`/`0003` add `deltanet_post_state` (CPU, Metal), `0004`/`0005`
 add `deltanet_pre_state` (CPU, Metal), `0006` caches ggml-metal's graph reorder
 (§10), `0007`/`0008` add `deltanet_gates` and the sigmoid form of
-`deltanet_post_state` (CPU, Metal; Qwen4, §10), and `0009` adds a per-backend
-**node hook** to ggml-metal (below, and the expert streaming stop, §5).
+`deltanet_post_state` (CPU, Metal; Qwen4, §10), `0009` adds a per-backend
+**node hook** to ggml-metal (below, and the expert streaming stop, §5), and
+`0010` adds two Metal kernel variants for expert matrices (§10; no new op).
 Patch-not-fork was a
 deliberate call: reproducible builds, no merge treadmill, upstream optional.
 
@@ -2765,6 +2766,21 @@ doctrine, each rule earned by a measurement:
     attention taps, an MoE routing capture or a hidden output
     (`ForwardPassBase::reads_intermediates`) builds the plain ops, and the
     choice is part of Qwen4's persistent-graph shape key.
+  - **Expert matrices keep every SIMD lane busy (`patches/0010`, by shape,
+    always on, 2026-12-23).** Below 32 rows `MUL_MAT_ID` runs one product per
+    (row, expert) pair. ggml's Q4_K kernel hands a SIMD group four blocks of a
+    row at a time; Qwen4's `ffn_down_exps` rows have two, so half of the lanes
+    idled. The variant `kernel_mul_mv_id_q4_K_f32_2blk` (512 inputs) puts 16
+    lanes on each block, and `kernel_mul_mv_id_iq4_xs_f32_r8` (2048 inputs and
+    more: `ffn_gate_exps`, `ffn_up_exps`) takes 8 rows per SIMD group, not 2.
+    Any other type or shape, and a row count that is not whole threadgroups,
+    keeps ggml's kernel; the prompt path (32 rows and more) is untouched. **Not
+    bit-identical** to the kernels it replaces (another order of additions),
+    with the same error against an exact product (`expert-lanes-tests`).
+    Measured on the M5 Pro, UD-IQ4_XS, same words, only the Metal library
+    swapped, verify pass in ms: 5 rows 30.9 → 29.5, 8 rows 37.9 → 35.1, 12 rows
+    53.3 → 48.5, no change at 1 and 2 rows; first choice equal at 636 of 636
+    words. Data: `~/qwenium-traces/own-kernel` (local).
   - **Result (M5 Pro 48 GB, AC, UD-Q2_K_XL, CLI, 256 greedy tokens, six
     alternating runs, text identical), decode tok/s:**
 

@@ -719,6 +719,24 @@ endif()
 target_compile_features(deltanet-gates-tests PRIVATE cxx_std_17)
 gtest_discover_tests(deltanet-gates-tests)
 
+# MUL_MAT_ID on the expert shapes of patch 0010 (and the shapes next to them)
+# against an exact product. No model file needed.
+add_executable(expert-lanes-tests
+    unit/test_expert_lanes.cpp
+)
+
+target_link_libraries(expert-lanes-tests PRIVATE
+    GTest::gtest_main
+    ggml
+)
+
+if(GGML_USE_METAL)
+    target_link_libraries(expert-lanes-tests PRIVATE ggml-metal)
+endif()
+
+target_compile_features(expert-lanes-tests PRIVATE cxx_std_17)
+gtest_discover_tests(expert-lanes-tests)
+
 # PR 4.2.B — equivalence test for ggml_deltanet_pre_state (qinf-patched ggml op).
 # Exercises the fused op against the chained 4-op reference (l2_norm × 2 +
 # repeat_4d × 2). Parameterized over CPU and Metal backends; the Metal case
