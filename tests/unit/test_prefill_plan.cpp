@@ -183,3 +183,24 @@ TEST(PrefillPlan, ResumingAtAChunkBoundaryPlansTheRemainingActions) {
     }
     EXPECT_GT(boundaries, 20u);
 }
+
+// What the engine is told to get ready for: the next span that reads tokens, across saves; nothing after the last.
+TEST(PrefillPlan, NextReadSkipsSavesAndEndsWithThePlan) {
+    pp::Inputs in;
+    in.n = 7000; in.cuts = {3000, 5000}; in.feed_chunk = 2048; in.head_chunk = 2048;
+    const std::vector<Action> plan = pp::make_plan(in);
+    size_t reads = 0, at = 0;
+    for (size_t i = 0; i < plan.size(); ++i) {
+        if (plan[i].kind == Kind::Save) continue;
+        EXPECT_EQ(plan[i].begin, at);
+        at = plan[i].end;
+        ++reads;
+        const Action* n = pp::next_read(plan, i);
+        if (plan[i].kind == Kind::Final) { EXPECT_EQ(n, nullptr); continue; }
+        ASSERT_NE(n, nullptr);
+        EXPECT_NE(n->kind, Kind::Save);
+        EXPECT_EQ(n->begin, plan[i].end);   // the announced tokens follow the current ones directly
+    }
+    EXPECT_EQ(at, 7000u);
+    EXPECT_GE(reads, 4u);
+}

@@ -162,6 +162,11 @@ plus a final chunk with the head, for recipes that opt in
 (`supports_chunked_prefill`; Qwen4, the `qwen35` recipe since 2026-12-07, and
 `qwen35moe` / Qwen 3.6 35B since 2026-12-08). Prompts within one chunk take the
 single-graph path, and recipes that do not opt in are untouched (every Gemma).
+Right before a chunk with another one behind it, both loops (and the server's
+interleaved job, across its checkpoint saves) call the virtual
+`announce_next_chunk(tokens, slot, pos)`: a hint about the tokens the slot reads
+next, a no-op by default, overridden only by Qwen4 (n-gram table page-in). It
+never changes a result and nothing may rely on it.
 A caller that needs every position from one graph — hidden-state or routing
 capture, all-position logits, armed attention taps — is not chunked by
 `run_prefill`. An image span must not straddle a boundary: `qwen35` and
@@ -443,7 +448,12 @@ per token; no other recipe registers any. The recipe starts the page-in of a
 step's rows (`graph_inputs/ngram_row_prefetch`) as soon as its tokens are known —
 the verify draft before its graph is built, a prefill chunk when its graph is
 built, any other step when its inputs are set — and the gather finds the pages
-mapped. A cold table cost +5 ms per verify round and 575 ms per 2,048-token
+mapped. A prompt's **next chunk** is paged in while the chunk before it is on the
+GPU: the chunk loops name it with `ForwardPassBase::announce_next_chunk` (§1,
+2026-12-24), and `start_ahead` runs it behind the current chunk's own rows. On a
+warm table the page-in stands down, but only for the small jobs of decode and
+verify steps: until 2026-12-24 their warm steps switched it off for up to 15
+prompt chunks. A cold table cost +5 ms per verify round and 575 ms per 2,048-token
 chunk at 4 gather threads; with 16 touch threads the same rows take 0.6 ms and
 194 ms (microbenchmark, M5 Pro, `~/qwenium-traces/verify-round-cpu/`). **Byte-identical**: Qwen 3.6
 35B-A3B with `token_embd` host-mapped (515 MB kept out of Metal) gives the
@@ -2900,6 +2910,18 @@ doctrine, each rule earned by a measurement:
   needs its own arena and scheduler buffer); formatting tensor names (our own `snprintf` is ~0.06 ms; the rest
   of `vsnprintf` is inside ggml-metal's pipeline lookup and ggml's view/reshape naming). The rest of the gap is
   GPU work: the expert reads (8.95 ms against a 5.15 ms read-once floor) and ~1,200 small dispatches.
+- **Reading a prompt with a cold n-gram table (2026-12-24, kept).** On the
+  server, M5 Pro, UD-IQ4_XS + DFlash2, 10 K-token public prompts, old and new
+  started in turn (two pairs, both orders): 878–906 tok/s before, 1,007–1,098
+  with the next chunk's rows paged in during the chunk before it, 1,106–1,165
+  with the table in memory (old and new alike). The GPU waited 2.6–3.0 s per
+  prompt before, 0.6–0.7 s now, half of it before the first chunk, which nothing
+  can announce. 12 of 12 answers identical. Daily reading (855–895 tok/s) was
+  the cold case: a new file's n-grams are mostly not in memory. A 100 ms delay
+  before the rows read ahead, to keep the 16 threads off the CPU part of the
+  current chunk, changed nothing and was not kept. GPU split of a 2,048-token
+  chunk at 8 K (1,772 ms; one kind of work off at a time): attention 28 %,
+  ordinary matmuls 20 %, experts 20 %, DeltaNet 11 %, all small steps ~20 %.
 - **Qwen4 cold prefill, where the time goes (2026-12-11, nothing kept).** An
   8 K-token prompt (4 chunks, UD-Q2_K_XL, M5 Pro, 1 slot) takes 6.8 s of graph
   compute; each group was removed in turn (timing only, numbers ignored, an

@@ -65,6 +65,15 @@ inline void push_final(std::vector<Action>& out, size_t a, size_t b, size_t chun
     out.push_back({Kind::Final, off, b, 0});
 }
 
+// The next action after plan[i] that reads tokens (Feed or Final; saves are
+// skipped), or nullptr: what the engine is told to get ready for while plan[i]
+// runs (ForwardPassBase::announce_next_chunk).
+inline const Action* next_read(const std::vector<Action>& plan, size_t i) {
+    for (size_t k = i + 1; k < plan.size(); ++k)
+        if (plan[k].kind != Kind::Save) return &plan[k];
+    return nullptr;
+}
+
 inline std::vector<Action> make_plan(const Inputs& in) {
     std::vector<Action> out;
     if (!in.feed_supported) {

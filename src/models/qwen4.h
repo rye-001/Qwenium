@@ -125,6 +125,10 @@ public:
     void verify_decode_graph_shape(ggml_cgraph* gf, const DecodeShapeKey& key) override;
     // Text-only, so no image span can straddle a chunk (E2).
     bool supports_chunked_prefill() const override { return true; }
+    // Its n-gram table rows are paged in while the chunk before it is on the GPU.
+    void announce_next_chunk(const std::vector<int32_t>& tokens, uint32_t slot, int pos) override {
+        next_chunk_ = {tokens, slot, pos};
+    }
 
     bool supports_copy_speculation() const override { return true; }
     uint32_t max_verify_tokens() const override { return kMaxVerify; }
@@ -369,6 +373,14 @@ private:
     // Starts that page-in for tokens whose rows are known before the graph is built.
     void prefetch_ngram_rows(const std::vector<int32_t>& tokens, const std::vector<uint32_t>& slots,
                              const std::vector<int64_t>& kv_rows);
+    // The same for a prompt chunk, then, once its own rows are in, for the announced chunk behind it.
+    void prefetch_chunk_rows(const std::vector<int32_t>& tokens, uint32_t slot, int pos);
+    struct NextChunk {
+        std::vector<int32_t> tokens;   // empty: nothing announced
+        uint32_t             slot = 0;
+        int                  pos  = 0;
+    };
+    NextChunk next_chunk_;             // announce_next_chunk's hint; the next prefill graph takes it
 
     std::unique_ptr<FeatureRing> taps_;          // null = off: no node, no memory
     std::vector<int32_t>         tap_of_layer_;  // [n_layers]: ring tensor, or -1

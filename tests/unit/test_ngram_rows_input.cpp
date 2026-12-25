@@ -167,6 +167,22 @@ TEST(NgramPlanRows, RewoundSlotIgnoresStaleRows) {
     EXPECT_EQ(plan_ngram_rows(p, a, slots, kv, tokens), record_then_hash(p, b, slots, kv, tokens));
 }
 
+// Reading ahead: planned together with the chunk in front of it, the next chunk's rows are those it plans itself later,
+// although that chunk's tokens are not in the history yet (its first tokens hash with that chunk's last ones).
+TEST(NgramPlanRows, TheNextChunkPlannedAheadEqualsItsOwnPlan) {
+    const NgramHashParams p = params();
+    NgramHistory h = history_with(2, 20);
+    const std::vector<int32_t> cur = {3, 14, 15, 9, 26}, next = {53, 58, 97, 9, 32, 38};
+    std::vector<int32_t> span = cur;
+    span.insert(span.end(), next.begin(), next.end());
+    std::vector<int64_t> kv(span.size());
+    for (size_t i = 0; i < kv.size(); ++i) kv[i] = 20 + static_cast<int64_t>(i);
+    const auto both = plan_ngram_rows(p, h, std::vector<uint32_t>(span.size(), 1), kv, span);
+    for (size_t i = 0; i < cur.size(); ++i) h.record(1, 20 + static_cast<int64_t>(i), cur[i]);
+    const auto own = plan_ngram_rows(p, h, std::vector<uint32_t>(next.size(), 1), {kv.begin() + 5, kv.end()}, next);
+    EXPECT_EQ(std::vector<int32_t>(both.begin() + static_cast<long>(cur.size() * p.n_heads()), both.end()), own);
+}
+
 TEST(NgramPlanRows, MismatchedLengthsAreRefused) {
     const NgramHashParams p = params();
     NgramHistory h = history_with(1, 4);

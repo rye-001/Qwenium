@@ -843,6 +843,10 @@ public:
         run_saves();
         const pp::Action a = plan_[next_++];
         ForwardPassBase& fp = *owner_->forward_pass_;
+        if (const pp::Action* n = pp::next_read(plan_, next_ - 1))   // read ahead while this chunk is on the GPU
+            fp.announce_next_chunk(std::vector<int32_t>(seq_.begin() + static_cast<long>(n->begin),
+                                                        seq_.begin() + static_cast<long>(n->end)),
+                                   static_cast<uint32_t>(slot_), start_pos_ + static_cast<int>(n->begin));
         if (a.kind == pp::Kind::Feed) {
             fp.feed_tokens(std::vector<int32_t>(seq_.begin() + static_cast<long>(a.begin),
                                                 seq_.begin() + static_cast<long>(a.end)),

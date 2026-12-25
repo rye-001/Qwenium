@@ -1629,6 +1629,22 @@ target_link_libraries(rope-divergence-tests PRIVATE
 target_compile_features(rope-divergence-tests PRIVATE cxx_std_17)
 gtest_discover_tests(rope-divergence-tests)
 
+# The chunk loops' hint about the next chunk (ForwardPassBase::announce_next_chunk;
+# a stub recipe on the CPU backend, no model file).
+add_executable(prefill-chunk-hint-tests
+    unit/test_prefill_chunk_hint.cpp
+)
+target_link_libraries(prefill-chunk-hint-tests PRIVATE
+    GTest::gtest_main
+    qinf-models
+    qinf-graph-inputs
+    qinf-engine
+    sampling
+    ggml
+)
+target_compile_features(prefill-chunk-hint-tests PRIVATE cxx_std_17)
+gtest_discover_tests(prefill-chunk-hint-tests)
+
 # Preprocessing recipes (pure data — no ggml, no IO, no model file).
 add_executable(image-preprocess-tests
     unit/test_image_preprocess.cpp

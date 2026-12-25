@@ -1,5 +1,6 @@
 // test_ngram_row_prefetch.cpp — the n-gram row prefetch pool: it reads every
-// requested row exactly once per start, skips an exact repeat, stands down on a warm table, refuses a row
+// requested row exactly once per start, skips an exact repeat, stands down on a warm table for small jobs only,
+// runs rows read ahead behind the running job, refuses a row
 // outside the table, and joins its threads on destruction. A mapped scratch
 // file stands in for the table; no model file.
 
@@ -162,4 +163,99 @@ TEST(NgramRowPrefetch, RepeatOfASkippedOfferIsNotCountedTwice) {
     const auto s = pf.stats();
     EXPECT_EQ(s.skipped_warm, 1u);
     EXPECT_EQ(s.skipped, 1u);
+}
+
+namespace {
+std::vector<int32_t> some_rows(size_t n, int seed) {
+    std::vector<int32_t> r(n);
+    for (size_t i = 0; i < n; ++i) r[i] = static_cast<int32_t>((seed * 1009 + i * 13) % 5000);
+    return r;
+}
+}  // namespace
+
+// Warm decode steps switch the page-in off for more decode steps, never for a prompt chunk (the bug of 2026-12-24).
+TEST(NgramRowPrefetch, WarmDecodeStepsDoNotStandAPromptChunkDown) {
+    MappedTable table(5000, 72);
+    NgramRowPrefetch pf(table.addr, 72, 5000, 4, /*warm_ns_per_row=*/1e12);   // every job is warm
+    for (int k = 0; k < NgramRowPrefetch::kWarmStreak; ++k) { const auto r = some_rows(80, k); pf.start(r.data(), r.size()); pf.wait(); }
+    const auto small = some_rows(80, 7);
+    pf.start(small.data(), small.size());
+    EXPECT_EQ(pf.stats().skipped_warm, 1u);
+    const auto edge = some_rows(NgramRowPrefetch::kSmallJobRows, 8), chunk = some_rows(NgramRowPrefetch::kSmallJobRows + 1, 9);
+    pf.start(edge.data(), edge.size());       // the largest small job: stands down
+    EXPECT_EQ(pf.stats().skipped_warm, 2u);
+    pf.start(chunk.data(), chunk.size());     // one row more: runs
+    const auto s = pf.stats();
+    EXPECT_EQ(s.skipped_warm, 2u);
+    EXPECT_EQ(s.starts, static_cast<uint64_t>(NgramRowPrefetch::kWarmStreak + 1));
+}
+
+// The chunk loop's order: own rows, the next chunk's rows behind them, then the next step offers those rows itself.
+TEST(NgramRowPrefetch, RowsReadAheadRunOnceBehindTheRunningJob) {
+    MappedTable table(5000, 72);
+    NgramRowPrefetch pf(table.addr, 72, 5000, 4, /*warm_ns_per_row=*/0.0);
+    const auto a = some_rows(3000, 1), b = some_rows(3000, 2), c = some_rows(500, 3);
+    pf.start(a.data(), a.size());
+    pf.start_ahead(b.data(), b.size());
+    pf.start(a.data(), a.size());             // set_input repeats chunk a: known, although b was offered since
+    pf.wait();
+    EXPECT_EQ(pf.stats().skipped, 1u);
+    pf.start(b.data(), b.size());             // chunk b's own offer: already read
+    pf.start_ahead(c.data(), c.size());
+    pf.start(b.data(), b.size());             // and its set_input
+    const auto s = pf.stats();
+    EXPECT_EQ(s.starts, 1u);
+    EXPECT_EQ(s.ahead, 2u);
+    EXPECT_EQ(s.skipped, 3u);
+    EXPECT_EQ(s.skipped_busy, 0u);
+    EXPECT_EQ(s.rows_touched, a.size() + b.size() + c.size());
+}
+
+// Rows read ahead never stand down, and with nothing running they start at once.
+TEST(NgramRowPrefetch, RowsReadAheadIgnoreTheWarmRule) {
+    MappedTable table(5000, 72);
+    NgramRowPrefetch pf(table.addr, 72, 5000, 2, /*warm_ns_per_row=*/1e12);
+    for (int k = 0; k < 5; ++k) { const auto r = some_rows(40, k); pf.start_ahead(r.data(), r.size()); pf.wait(); }
+    const auto s = pf.stats();
+    EXPECT_EQ(s.ahead, 5u);
+    EXPECT_EQ(s.starts, 0u);
+    EXPECT_EQ(s.rows_touched, 200u);
+}
+
+// A step that comes while rows read ahead are being touched is skipped and counted, never made to wait; one that
+// comes after them runs.
+TEST(NgramRowPrefetch, AnotherStepNeverWaitsForRowsReadAhead) {
+    MappedTable table(5000, 72);
+    NgramRowPrefetch pf(table.addr, 72, 5000, 4, /*warm_ns_per_row=*/0.0);
+    uint64_t touched = 0;
+    for (int k = 0; k < 200; ++k) {
+        const auto ahead = some_rows(4000, k), step = some_rows(64, 1000 + k);
+        const auto before = pf.stats();
+        pf.start_ahead(ahead.data(), ahead.size());
+        pf.start(step.data(), step.size());
+        const auto after = pf.stats();
+        EXPECT_EQ(after.ahead, before.ahead + 1);
+        EXPECT_EQ((after.starts - before.starts) + (after.skipped_busy - before.skipped_busy), 1u);
+        touched += ahead.size() + (after.starts - before.starts) * step.size();
+    }
+    EXPECT_EQ(pf.stats().rows_touched, touched);
+}
+
+TEST(NgramRowPrefetch, RowsReadAheadOutsideTheTableAreRefused) {
+    MappedTable table(100, 72);
+    NgramRowPrefetch pf(table.addr, 72, 100, 2);
+    const int32_t high[1] = {100};
+    EXPECT_THROW(pf.start_ahead(high, 1), std::runtime_error);
+    EXPECT_EQ(pf.stats().ahead, 0u);
+}
+
+// Destruction with a job still queued: joins, never hangs.
+TEST(NgramRowPrefetch, DestructionWithRowsStillQueued) {
+    MappedTable table(5000, 72);
+    for (int k = 0; k < 50; ++k) {
+        NgramRowPrefetch pf(table.addr, 72, 5000, 3, /*warm_ns_per_row=*/0.0);
+        const auto a = some_rows(4000, k), b = some_rows(4000, k + 1);
+        pf.start(a.data(), a.size());
+        pf.start_ahead(b.data(), b.size());
+    }
 }

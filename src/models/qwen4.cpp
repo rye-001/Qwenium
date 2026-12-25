@@ -340,6 +340,23 @@ void Qwen4ForwardPass::prefetch_ngram_rows(const std::vector<int32_t>& tokens, c
     ngram_prefetch_->start(rows.data(), rows.size());
 }
 
+void Qwen4ForwardPass::prefetch_chunk_rows(const std::vector<int32_t>& tokens, uint32_t slot, int pos)
+{
+    NextChunk next;
+    std::swap(next, next_chunk_);   // a hint serves one graph, whether it fits or not
+    if (!ngram_prefetch_) return;
+    const bool ahead = !next.tokens.empty() && next.slot == slot && next.pos == pos + static_cast<int>(tokens.size());
+    // Planned as one span: the next chunk's first tokens hash with this chunk's last ones, which the history does not hold yet.
+    std::vector<int32_t> span = tokens;
+    if (ahead) span.insert(span.end(), next.tokens.begin(), next.tokens.end());
+    std::vector<int64_t> kv(span.size());
+    for (size_t t = 0; t < span.size(); ++t) kv[t] = static_cast<int64_t>(pos) + static_cast<int64_t>(t);
+    const std::vector<int32_t> rows = plan_ngram_rows(cfg_.hash, ngram_history_, std::vector<uint32_t>(span.size(), slot), kv, span);
+    const size_t own = tokens.size() * cfg_.hash.n_heads();
+    ngram_prefetch_->start(rows.data(), own);
+    if (ahead) ngram_prefetch_->start_ahead(rows.data() + own, rows.size() - own);
+}
+
 // ── Feature taps ─────────────────────────────────────────────────────────────
 
 void Qwen4ForwardPass::enable_feature_taps(FeatureTapKind kind, const std::vector<uint32_t>& layers,
@@ -588,11 +605,8 @@ ggml_cgraph* Qwen4ForwardPass::build_prefill_graph(const std::vector<int32_t>& t
     const int64_t n_embd = meta_.embedding_length;
     const int64_t hc     = cfg_.hc;
     require_committed({slot_idx}, "prefill");
-    {   // Page in this chunk's n-gram rows while the graph is built, allocated and filled (the rows are the same as set_input's).
-        std::vector<int64_t> kv(n_tok);
-        for (uint32_t t = 0; t < n_tok; ++t) kv[t] = static_cast<int64_t>(pos) + t;
-        prefetch_ngram_rows(tokens, std::vector<uint32_t>(n_tok, slot_idx), kv);
-    }
+    // Page in this chunk's n-gram rows while the graph is built, allocated and filled (the rows are the same as set_input's).
+    prefetch_chunk_rows(tokens, slot_idx, pos);
 
     register_qwen35_common_inputs(graph_inputs_, cfg_.base);
     add_routing_replay_input();
