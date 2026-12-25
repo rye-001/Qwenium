@@ -23,8 +23,10 @@
 
 #include <gtest/gtest.h>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
+#include "ggml-backend.h"
 #include "engine/model.h"
 #include "models/model_registry.h"
 
@@ -191,4 +193,41 @@ TEST(ModelPartialLoad, ExplicitFullBlockCountLoadsEverything) {
     for (uint32_t i = 0; i < m.get_metadata().block_count; ++i) {
         EXPECT_NE(m.get_block(i).attn_norm_weight, nullptr) << "block " << i;
     }
+}
+
+// ============================================================
+// Test: --mmap-weights points every tensor into the file's own pages, with the
+// bytes the copy has. A partial load wraps only the stretches it needs: a buffer
+// over mapped pages holds all of them in memory, read or not.
+// ============================================================
+TEST(ModelMappedWeights, SameBytesAsTheCopyAndOnlyTheLoadedStretches) {
+    SKIP_IF_NO_MODEL();
+
+    Model copy, mapped;
+    for (Model* m : {&copy, &mapped}) m->load_metadata(get_qwen35_model_path());
+    if (!copy.has_metal_backend()) GTEST_SKIP() << "no Metal backend";
+    mapped.set_mmap_weights(true);
+    copy.load_tensors(/*max_blocks=*/3);
+    mapped.load_tensors(/*max_blocks=*/3);
+
+    size_t compared = 0, bytes = 0;
+    for (const auto& [name, meta] : copy.get_metadata().tensor_inventory) {
+        ggml_tensor* a = copy.find_tensor(name);
+        ggml_tensor* b = mapped.find_tensor(name);
+        ASSERT_EQ(a == nullptr, b == nullptr) << name;
+        if (!a) continue;
+        ASSERT_NE(b->buffer, nullptr) << name;
+        const auto* base = static_cast<const char*>(ggml_backend_buffer_get_base(b->buffer));
+        const auto* data = static_cast<const char*>(b->data);
+        EXPECT_GE(data, base) << name;
+        EXPECT_LE(data + ggml_nbytes(b), base + ggml_backend_buffer_get_size(b->buffer)) << name;
+        ASSERT_EQ(ggml_nbytes(a), ggml_nbytes(b)) << name;
+        EXPECT_EQ(memcmp(a->data, b->data, ggml_nbytes(a)), 0) << name;
+        ++compared;
+        bytes += ggml_nbytes(a);
+    }
+    EXPECT_GT(compared, 3u);
+    EXPECT_GE(mapped.weights_buffer_bytes(), bytes);
+    EXPECT_LT(mapped.weights_buffer_bytes(), mapped.resident_weight_bytes() * 3 / 4)
+        << "a partial load wrapped (nearly) the whole file";
 }

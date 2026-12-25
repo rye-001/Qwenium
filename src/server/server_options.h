@@ -57,6 +57,7 @@ struct ServerOptions {
     bool no_persistent_graph = false;    // --no-persistent-graph given
     double expert_cache_gb = 0.0;
     bool expert_cache_set = false;
+    bool mmap_weights = false;           // --mmap-weights: the GPU reads the weights from the model file's own pages
 
     bool speculative = false;
     std::string speculative_mode = "pld";  // pld | mtp | suffix | dflash

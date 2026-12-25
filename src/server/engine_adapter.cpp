@@ -66,7 +66,8 @@ QweniumServerIntegration::QweniumServerIntegration(const std::string& model_path
                       const std::string& draft_model_path,
                       bool want_mtp_head,
                       qinf::engine::ExpertStreamingRequest* expert_streaming,
-                      const std::string& short_list_path)
+                      const std::string& short_list_path,
+                      bool mmap_weights)
 : max_ctx_per_slot_(max_ctx_per_slot),
       max_slots_(max_slots < 1 ? 1 : (max_slots > MAX_SLOTS ? MAX_SLOTS : max_slots)),
       kv_type_(kv_type) {
@@ -133,6 +134,7 @@ QweniumServerIntegration::QweniumServerIntegration(const std::string& model_path
             throw std::runtime_error(refusal);
     }
 
+    model_.set_mmap_weights(mmap_weights);
     model_.load_tensors();
 
     // F6: build the tokenizer with the architecture's registered
@@ -1587,7 +1589,7 @@ std::unique_ptr<QweniumServerIntegration> load_integration(const qinf::server::S
         expert_request.flags.draft_model = !opt.draft_model_path.empty();
         expert_request.flags.images = !opt.mmproj_path.empty();
         expert_request.flags.drafters_supported = true;   // DFlash2 and the qwen4exp MTP head (stage 5b)
-        // The server has no --mmap-weights flag: the mapped buffer is never asked for.
+        expert_request.flags.mmap_weights = opt.mmap_weights;
     }
 
     // Initialize model integration
@@ -1597,7 +1599,7 @@ std::unique_ptr<QweniumServerIntegration> load_integration(const qinf::server::S
                                       opt.draft_model_path,
                                       opt.speculative && opt.speculative_mode == "mtp",
                                       opt.expert_cache_set ? &expert_request : nullptr,
-                                      opt.short_list_path);
+                                      opt.short_list_path, opt.mmap_weights);
     QweniumServerIntegration& integration = *loaded;
     if (opt.flash_attn && !integration.enable_flash_attn()) return nullptr;
     if (opt.use_persistent_graph(integration.architecture()) && !integration.enable_persistent_graph(opt.persistent_graph))

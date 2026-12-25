@@ -90,7 +90,8 @@ public:
                           const std::string& draft_model_path = "",
                           bool want_mtp_head = false,
                           qinf::engine::ExpertStreamingRequest* expert_streaming = nullptr,
-                          const std::string& short_list_path = "");
+                          const std::string& short_list_path = "",
+                          bool mmap_weights = false);
 
     // --speculative mtp on qwen4exp: the recipe's own head (IMtpHead).
     void load_mtp_head();

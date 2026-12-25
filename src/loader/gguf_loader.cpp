@@ -1160,37 +1160,19 @@ void GGUFLoader::load_tensor_metadata(ggml_context *ctx, std::unordered_map<std:
               << std::endl;
 }
 
+const void* GGUFLoader::mapped_base(uint32_t split_idx) const
+{
+    if (split_idx >= split_count_)
+        throw GGUFLoadError("mapped_base: parameter 'split_idx' expected in [0, " + std::to_string(split_count_) +
+                            "), actual " + std::to_string(split_idx));
+    const FileMapper* map = split_idx == 0 ? file_mapper_.get() : extra_shards_.at(split_idx - 1).map.get();
+    if (!map)
+        throw GGUFLoadError("mapped_base: file mapping of shard " + std::to_string(split_idx + 1) +
+                            " expected to be live, got released (release_file_mapping() already ran)");
+    return map->data();
+}
+
 // Get raw pointer to tensor data in mmap'd file
-const void* GGUFLoader::mapped_base() const
-{
-    if (!file_mapper_) {
-        throw GGUFLoadError(
-            "mapped_base: file mapping expected to be live, got released "
-            "(release_file_mapping() already ran)");
-    }
-    if (split_count_ > 1) {
-        throw GGUFLoadError(
-            "mapped_base: a single-file GGUF expected (the mapping covers one file), actual a split GGUF of " +
-            std::to_string(split_count_) + " shards");
-    }
-    return static_cast<const void*>(file_mapper_->data());
-}
-
-size_t GGUFLoader::mapped_size() const
-{
-    if (!file_mapper_) {
-        throw GGUFLoadError(
-            "mapped_size: file mapping expected to be live, got released "
-            "(release_file_mapping() already ran)");
-    }
-    if (split_count_ > 1) {
-        throw GGUFLoadError(
-            "mapped_size: a single-file GGUF expected (the mapping covers one file), actual a split GGUF of " +
-            std::to_string(split_count_) + " shards");
-    }
-    return file_mapper_->size();
-}
-
 const void* GGUFLoader::get_tensor_data(const std::string& name) const
 {
     if (!is_loaded_) {

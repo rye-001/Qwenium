@@ -189,6 +189,14 @@ const std::vector<Row>& table() {
          "buffers (all slots share it). Same logits as resident, bit for bit; slower the less "
          "is cached. The whole process is held to 65% of RAM (checked before the load and "
          "after the reservations). Metal, MoE models only; refused with --mmproj, --embed\n"},
+        {"--mmap-weights", nullptr, Kind::Switch, 0, 0, nullptr,
+         nullptr, nullptr, "--expert-cache-gb", "the mapped weights would hold the experts the cache keeps out of memory", false,
+         [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.mmap_weights = true; },
+         "  --mmap-weights            The GPU reads the weights from the model file's own pages instead of a "
+         "copy: same output and speed, a much faster start, and after 3 idle minutes macOS can "
+         "take the memory for other programs without swapping (the next request reads it back "
+         "from the file, about 2 s for 19 GB). Do not change or delete the file while the "
+         "server runs. Metal only; refused with --embed\n"},
         {"--speculative", nullptr, Kind::Speculative, 0, 0, "pld|mtp|suffix|dflash",
          nullptr, nullptr, nullptr, nullptr, false,
          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.speculative = true; if (!v.empty()) o.speculative_mode = v; },

@@ -38,6 +38,12 @@ for file in "$model" "$drafter" ${short_list:+"$short_list"}; do
     fi
 done
 
+# The weights are read from the model file's own pages, so macOS can take the memory while the server is idle.
+# A build from before December 25, 2026 does not know the flag and starts without it.
+mapped=""
+help="$("$server" --help 2>&1 || true)"
+if [[ "$help" == *"--mmap-weights"* ]]; then mapped=1; fi
+
 traces="$HOME/qwenium-traces"
 log="${QWENIUM_SERVER_LOG:-$traces/server.log}"
 mkdir -p "$traces" "$HOME/qwenium-cache/conv-store" "$(dirname "$log")"
@@ -47,6 +53,7 @@ exec "$server" \
     -m "$model" -c 131072 -s 2 \
     --draft-model "$drafter" \
     ${short_list:+--short-list "$short_list"} \
+    ${mapped:+--mmap-weights} \
     --fast-compaction \
     --conv-store "$HOME/qwenium-cache/conv-store" --conv-store-max-gb 50 \
     --request-trace "$traces/requests.jsonl" \

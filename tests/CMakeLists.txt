@@ -1196,6 +1196,17 @@ target_link_libraries(mtp-inventory-tests PRIVATE
 target_compile_features(mtp-inventory-tests PRIVATE cxx_std_17)
 gtest_discover_tests(mtp-inventory-tests)
 
+# --mmap-weights: which stretches of the mapped files become GPU buffers — arithmetic, no model file.
+add_executable(mapped-weights-tests
+    unit/test_mapped_weights.cpp
+)
+target_link_libraries(mapped-weights-tests PRIVATE
+    GTest::gtest_main
+    qinf-engine
+)
+target_compile_features(mapped-weights-tests PRIVATE cxx_std_17)
+gtest_discover_tests(mapped-weights-tests)
+
 # qwen35 NextN / MTP head recognition (Qwen3.8 ships one, Qwen3.5 does not)
 # — synthetic metadata, no GGUF needed.
 add_executable(qwen35-nextn-tests

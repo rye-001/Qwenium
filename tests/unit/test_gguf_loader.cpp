@@ -17,6 +17,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "../../src/loader/gguf_loader.h"
@@ -608,6 +609,25 @@ TEST_F(SplitGGUF, PinnedMappingOutlivesRelease) {
     l.release_file_mapping();
     EXPECT_EQ(first_float(l.get_tensor_data("b.weight")), 10.0f);   // shard 2 pinned
     EXPECT_THROW(l.get_tensor_data("a.weight"), GGUFLoadError);     // shard 1 released
+}
+
+TEST_F(SplitGGUF, EveryShardGivesItsOwnMappedBase) {
+    GGUFLoader l;
+    l.load_model(shard_path(dir_, 1, 2), false);
+    for (const auto& [name, file, value] : {std::tuple{"a.weight", 0u, 1.0f}, std::tuple{"b.weight", 1u, 10.0f}}) {
+        const auto* base = static_cast<const std::byte*>(l.mapped_base(file));
+        EXPECT_EQ(memcmp(base, "GGUF", 4), 0) << name;
+        const ptrdiff_t at = static_cast<const std::byte*>(l.get_tensor_data(name)) - base;
+        EXPECT_EQ(static_cast<uint64_t>(at), l.tensor_file_location(name).offset) << name;
+        EXPECT_EQ(first_float(base + at), value) << name;
+    }
+    try { l.mapped_base(2); FAIL() << "a shard past the last was given a base"; }
+    catch (const GGUFLoadError& e) {
+        EXPECT_NE(std::string(e.what()).find("'split_idx' expected in [0, 2), actual 2"), std::string::npos) << e.what();
+    }
+    l.release_file_mapping();
+    EXPECT_THROW(l.mapped_base(0), GGUFLoadError);
+    EXPECT_THROW(l.mapped_base(1), GGUFLoadError);
 }
 
 // ── general.sampling.* (the server's recommended-sampling defaults) ───────────

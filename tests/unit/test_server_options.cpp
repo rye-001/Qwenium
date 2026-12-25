@@ -224,6 +224,13 @@ TEST(ServerOptions, ValuesAreChecked) {
     expect_error({"--speculative", "other"}, "argument: expected a known flag, actual 'other'");
 }
 
+TEST(ServerOptions, MmapWeightsIsOffByDefaultAndNotWithAnExpertCache) {
+    EXPECT_FALSE(parse({}).options.mmap_weights);
+    EXPECT_TRUE(parse({"--mmap-weights"}).options.mmap_weights);
+    expect_error({"--mmap-weights", "--expert-cache-gb", "8"}, "--mmap-weights: expected no --expert-cache-gb");
+    expect_error({"--mmap-weights", "--embed"}, "--embed: expected no --mmap-weights");
+}
+
 TEST(ServerOptions, NeedsAndExcludes) {
     expect_error({"--conv-store-max-gb", "5"}, "--conv-store-max-gb: expected --conv-store, actual: not given");
     expect_error({"--conv-store-max-age-days", "5"}, "--conv-store-max-age-days: expected --conv-store");

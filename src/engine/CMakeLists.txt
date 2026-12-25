@@ -5,6 +5,7 @@
 # and the mmap wrapper moved to src/loader/.
 add_library(qinf-engine STATIC
     model.cpp
+    mapped_weights.cpp
     decode_graph_cache.cpp
     read_pool.cpp
     expert_store.cpp

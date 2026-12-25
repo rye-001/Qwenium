@@ -4,6 +4,8 @@
 #include "../loader/multimodal_check.h"
 #include "../models/model_registry.h"
 #include "expert_store.h"
+#include "mapped_weights.h"
+#include "../loader/platform.h"
 #include "ggml-cpu.h"
 #ifdef GGML_USE_METAL
 #include "ggml-metal.h"
@@ -51,8 +53,7 @@ Model::Model()
       output_weight_(nullptr),
       backend_cpu_(nullptr),
       backend_metal_(nullptr),
-      sched_(nullptr),
-      weights_buffer_(nullptr)
+      sched_(nullptr)
 {
     loader_ = std::make_unique<GGUFLoader>();
 
@@ -105,8 +106,8 @@ Model::~Model()
     if (model_context_) {
         ggml_free(model_context_);
     }
-    if (weights_buffer_) {
-        ggml_backend_buffer_free(weights_buffer_);
+    for (ggml_backend_buffer_t b : weights_buffers_) {
+        ggml_backend_buffer_free(b);
     }
     for (ggml_backend_buffer_t b : host_buffers_) {
         ggml_backend_buffer_free(b);
@@ -178,6 +179,9 @@ void Model::load_tensors(uint32_t max_blocks, bool keep_output_head)
         if (expert_cache_bytes_ > 0)
             throw GGUFLoadError("Model::load_tensors: expert streaming expected a Metal backend (the caches live in GPU "
                                 "memory), actual CPU only — refusing rather than loading every expert resident");
+        if (mmap_weights_)
+            throw GGUFLoadError("Model::load_tensors: mmap-weights expected a Metal backend (its buffers wrap the mapped "
+                                "file), actual CPU only — refusing rather than copying every tensor");
         // ===== PATH A: CPU-ONLY (Original behavior) =====
         std::cout << "[Load Path] Using CPU-only mode (original)" << std::endl;
         
@@ -268,13 +272,15 @@ void Model::load_tensors(uint32_t max_blocks, bool keep_output_head)
 
         if (mmap_weights_) {
             // ── mmap-backed weights ────────────────────────────────────────
-            // Wrap the GGUF's already-mapped pages in a backend buffer and
+            // Wrap the GGUF's already-mapped pages in backend buffers and
             // point every tensor into them. No copy, so no 2x load-time peak
             // (the copy path needs source mapping and destination buffer live
             // at the same instant) and the weight pages stay clean/file-backed
-            // rather than dirty-anonymous. Byte-identical by construction:
-            // identical bytes, different provenance. The mapping is NOT
-            // released afterwards -- the tensors address it for the process
+            // rather than dirty-anonymous: once the GPU has let go of them (ggml
+            // keeps them wired for 3 minutes after the last graph) macOS can
+            // drop them and read them again. Byte-identical by construction:
+            // identical bytes, different provenance. The mappings are NOT
+            // released afterwards -- the tensors address them for the process
             // lifetime.
             ggml_backend_dev_t dev = ggml_backend_get_device(backend_metal_);
             if (!dev) {
@@ -283,60 +289,55 @@ void Model::load_tensors(uint32_t max_blocks, bool keep_output_head)
                     "the Metal backend, got null");
             }
 
-            size_t max_tensor_size = 0;
+            // Where each loaded tensor lies (loader_->get_tensor_data checks the
+            // file's bounds), then the stretches of the files worth a buffer.
+            std::unordered_map<std::string, qinf::engine::MappedTensor> places;
+            std::vector<qinf::engine::MappedTensor> all;
             for (const auto& [name, tensor] : tensors) {
-                const size_t nb = ggml_nbytes(tensor);
-                if (nb > max_tensor_size) max_tensor_size = nb;
+                const uint32_t file = loader_->get_tensor_metadata(name).split_idx;
+                const auto* src = static_cast<const std::byte*>(loader_->get_tensor_data(name));
+                const auto* base = static_cast<const std::byte*>(loader_->mapped_base(file));
+                all.push_back({file, static_cast<uint64_t>(src - base), ggml_nbytes(tensor)});
+                places[name] = all.back();
             }
+            const std::vector<qinf::engine::MappedPiece> pieces =
+                qinf::engine::plan_mapped_pieces(all, FileMapper::page_size());
 
-            void*  base  = const_cast<void*>(loader_->mapped_base());
-            size_t msize = loader_->mapped_size();
-
-            std::cout << "Mapping GGUF pages as Metal buffer (no copy): "
-                      << msize / (1024 * 1024) << " MB" << std::endl;
-
-            weights_buffer_ = ggml_backend_dev_buffer_from_host_ptr(
-                dev, base, msize, max_tensor_size);
-            if (!weights_buffer_) {
-                throw GGUFLoadError(
-                    "mmap-weights: ggml_backend_dev_buffer_from_host_ptr expected "
-                    "a buffer, got null (device reports buffer_from_host_ptr "
-                    "unsupported?)");
-            }
-
-            const std::byte* map_lo = static_cast<const std::byte*>(base);
-            const std::byte* map_hi = map_lo + msize;
-            for (const auto& [name, tensor] : tensors) {
-                const void* src = loader_->get_tensor_data(name);
-                if (!src) {
-                    throw GGUFLoadError("mmap-weights: failed to get data for tensor: " + name);
-                }
-                const std::byte* lo = static_cast<const std::byte*>(src);
-                const std::byte* hi = lo + ggml_nbytes(tensor);
-                if (lo < map_lo || hi > map_hi) {
+            const size_t first = weights_buffers_.size();
+            for (const qinf::engine::MappedPiece& p : pieces) {
+                auto* base = const_cast<std::byte*>(static_cast<const std::byte*>(loader_->mapped_base(p.file)));
+                ggml_backend_buffer_t buffer = ggml_backend_dev_buffer_from_host_ptr(
+                    dev, base + p.begin, p.end - p.begin, p.largest_tensor);
+                if (!buffer) {
                     throw GGUFLoadError(
-                        "mmap-weights: tensor \"" + name + "\" expected to lie inside "
-                        "the mapping [0, " + std::to_string(msize) + "), actual offset " +
-                        std::to_string((size_t)(lo - map_lo)) + " size " +
-                        std::to_string(ggml_nbytes(tensor)));
+                        "mmap-weights: ggml_backend_dev_buffer_from_host_ptr expected "
+                        "a buffer for bytes [" + std::to_string(p.begin) + ", " + std::to_string(p.end) +
+                        ") of file " + std::to_string(p.file + 1) + ", got null (device reports "
+                        "buffer_from_host_ptr unsupported?)");
                 }
-                tensor->data   = const_cast<void*>(src);
-                tensor->buffer = weights_buffer_;
+                weights_buffers_.push_back(buffer);
             }
-            std::cout << "Mapped " << tensors.size()
-                      << " tensors onto GGUF pages (0 bytes copied)" << std::endl;
+
+            for (const auto& [name, tensor] : tensors) {
+                const qinf::engine::MappedTensor& at = places.at(name);
+                tensor->data   = const_cast<void*>(loader_->get_tensor_data(name));
+                tensor->buffer = weights_buffers_[first + qinf::engine::mapped_piece_of(pieces, at)];
+            }
+            std::cout << "Mapped " << tensors.size() << " tensors onto the GGUF's own pages: " << pieces.size()
+                      << " piece(s), " << weights_buffer_bytes() / (1024 * 1024) << " MB (0 bytes copied)" << std::endl;
         } else {
             // Step 3: Allocate backend buffer and associate all tensors with it
             // CRITICAL: ggml_backend_alloc_ctx_tensors allocates buffer AND sets tensor->buffer
             // On Apple Silicon with Metal, this uses unified memory that both CPU and GPU can access
             std::cout << "Allocating Metal backend buffer and associating tensors..." << std::endl;
-            weights_buffer_ = ggml_backend_alloc_ctx_tensors(model_context_, backend_metal_);
-            if (!weights_buffer_) {
+            ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(model_context_, backend_metal_);
+            if (!buffer) {
                 throw GGUFLoadError("Failed to allocate Metal backend buffer for tensors");
             }
+            weights_buffers_.push_back(buffer);
         
             // Verify buffer allocation
-            size_t buffer_size = ggml_backend_buffer_get_size(weights_buffer_);
+            size_t buffer_size = weights_buffer_bytes();
             std::cout << "Metal buffer allocated: " << buffer_size / (1024 * 1024) << " MB" << std::endl;
 
             // Step 4: Copy tensor data from GGUF file into backend buffer
@@ -517,7 +518,9 @@ const qinf::layers::IExpertBanks* Model::expert_banks() const
 
 size_t Model::weights_buffer_bytes() const
 {
-    return weights_buffer_ ? ggml_backend_buffer_get_size(weights_buffer_) : 0;
+    size_t bytes = 0;
+    for (ggml_backend_buffer_t b : weights_buffers_) bytes += ggml_backend_buffer_get_size(b);
+    return bytes;
 }
 
 size_t Model::resident_weight_bytes() const

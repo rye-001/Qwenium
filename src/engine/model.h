@@ -233,7 +233,10 @@ public:
     // 2x peak (the copy needs source mapping and destination buffer live at
     // the same instant) and leaves weight pages clean/file-backed rather than
     // dirty. Byte-identical by construction: same bytes, different provenance.
-    // Must be set BEFORE load_tensors(). Metal path only.
+    // Takes split GGUFs; large stretches of a file the model does not load are
+    // left out (engine/mapped_weights.h). The files must not change while the
+    // model lives. Must be set BEFORE load_tensors(). Metal path only: without
+    // Metal load_tensors() throws.
     void set_mmap_weights(bool on) { mmap_weights_ = on; }
     bool mmap_weights() const { return mmap_weights_; }
 
@@ -275,7 +278,7 @@ public:
     qinf::engine::ExpertDiscovery discover_experts() const;
     qinf::engine::ExpertStore* expert_store() const { return expert_store_.get(); }
     const qinf::layers::IExpertBanks* expert_banks() const;
-    // Bytes of the main weights buffer (0 before load_tensors).
+    // Bytes of the weights buffers (0 before load_tensors).
     size_t weights_buffer_bytes() const;
     // Weights this model will hold resident, in bytes: every tensor except the
     // ones left to the store (when expert streaming is requested), an MTP head
@@ -324,7 +327,7 @@ private:
     ggml_backend_t backend_cpu_;
     ggml_backend_t backend_metal_;
     ggml_backend_sched_t sched_;
-    ggml_backend_buffer_t weights_buffer_;
+    std::vector<ggml_backend_buffer_t> weights_buffers_;   // one copy, or one per mapped piece (mmap_weights_)
     bool mmap_weights_ = false;
 
     // Host-mapped tensors: their own no_alloc context, one CPU buffer each

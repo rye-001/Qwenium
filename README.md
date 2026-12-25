@@ -141,6 +141,9 @@ Treat them as private.
 - `/health` reports counters, and answers 503 when the engine can no longer
   serve.
 - `--request-trace FILE` logs timings and cache use per request, without text.
+- `--mmap-weights` reads the weights from the model file's own pages instead of a
+  copy: ready in seconds, and after 3 idle minutes macOS can use the memory for
+  other programs. The next request brings the model back in about 2 s.
 - `--tune NAME[=VALUE]` (repeatable) holds the knobs that help to find a bug and
   that nobody needs daily: `pld-ngram`, `pld-max-draft`, `suffix-max-match`,
   `suffix-min-match`, `suffix-max-draft`, `suffix-max-indexed`, `suffix-length`,
