@@ -275,6 +275,11 @@ private:
                               const std::vector<int32_t>& positions,
                               const QsaPlanTensors& qsa);
     QsaAttnParams qsa_params() const;
+    // Prompt chunks of kSharedReadingTokens and more read their K/V rows together (layers/qsa,
+    // ggml_qsa_attn), when the backend can. Shorter passes fill too few tiles to gain; the verify
+    // passes (at most kMaxVerify tokens) stay on the one-list-per-token kernel with the decode steps.
+    static constexpr uint32_t kSharedReadingTokens = 32;
+    bool shared_reading_ = false;
     QsaPlanParams qsa_plan_params() const;
     // One KV row per decode token: the cache position of its slot. The step's
     // `positions` must equal it (text only: rope position == KV row).

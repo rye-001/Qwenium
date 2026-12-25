@@ -16,6 +16,11 @@
 //   5. ggml_flash_attn_ext_rows over the WHOLE cache with those rows;
 //   6. sigmoid gate, output projection.
 //
+// Reading a prompt chunk (QsaAttnParams::shared_reading): step 5 is one
+// ggml_qsa_attn (patches/0013) that takes the picked blocks and the tail as
+// they are. The query heads of one K/V head and 4 neighbouring tokens read
+// their rows together. Same rows per token, other rounding.
+//
 // Why its own module, not a mask parameter on attention: the selection is a
 // row list fed to a different kernel (flash_attn_ext_rows), with its own
 // state (the indexer cache) and an indexer sub-network — a different signal
@@ -29,6 +34,7 @@
 // Unit test: tests/unit/test_qsa.cpp
 
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "attention.h"     // MRopeSections, build_rope_gated
 
 #include <cstdint>
@@ -59,7 +65,16 @@ struct QsaAttnParams {
     int   context_length;
     float rms_eps;
     MRopeSections mrope;
+    // Neighbouring tokens read their rows together (ggml_qsa_attn). For prompt
+    // chunks, on a backend that qsa_shared_reading_supported() accepts.
+    bool shared_reading = false;
 };
+
+// Can `backend` run ggml_qsa_attn for these heads, K/V cells of kv_type and a
+// context of up to n_ctx_max rows? On Metal: GPUs with matrix units (M5 on),
+// F16 cells, heads of 256, 8 query heads per K/V head, blocks of 4 rows.
+bool qsa_shared_reading_supported(ggml_backend_t backend, const QsaAttnParams& hp, ggml_type kv_type,
+                                  uint32_t n_ctx_max, uint32_t kpool, uint32_t top_blocks);
 
 // The per-step plan as graph tensors (shared by every QSA layer of the graph).
 struct QsaPlanTensors {

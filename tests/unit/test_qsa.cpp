@@ -311,3 +311,69 @@ TEST(Qsa, RoomToGrowDoesNotChangeABit) {
     ggml_backend_free(be);
 #endif
 }
+
+// Reading a chunk with shared_reading gives every token the attention of its own row list, wherever the
+// chunk starts in a block. CPU backend; ggml_qsa_attn itself is tested on Metal in test_qsa_attn.cpp.
+TEST(Qsa, SharedReadingIsTheSameAttention) {
+    ggml_backend_t be = ggml_backend_cpu_init();
+    constexpr int E = 32, D = 16, H = 4, Hkv = 2, Di = 16, Hi = 2, Ctx = 512, Pool = 4, Top = 16;
+    std::mt19937 rng(21);
+    std::normal_distribution<float> normal;
+    const auto random = [&](int64_t n, float s) { std::vector<float> v(static_cast<size_t>(n)); for (float& x : v) x = s * normal(rng); return v; };
+    const auto wq = random(E * 2 * H * D, .2f), wk = random(E * Hkv * D, .2f), wv = random(E * Hkv * D, .2f), wo = random(H * D * E, .1f),
+               iq = random(E * Hi * Di, .2f), ik = random(E * Di, .2f), x0 = random(E * 64, 1.f), kv0 = random(Hkv * D * Ctx, 1.f),
+               ix0 = random(Di * Ctx, 1.f), ones = std::vector<float>(D, 1.f);
+    std::vector<ggml_fp16_t> kv16(kv0.size());
+    ggml_fp32_to_fp16_row(kv0.data(), kv16.data(), static_cast<int64_t>(kv0.size()));
+
+    const auto run = [&](uint32_t row0, int T, bool shared) {
+        std::vector<uint32_t> slot(T, 0), row(T);
+        for (int t = 0; t < T; ++t) row[t] = row0 + t;
+        const QsaStepPlan plan = make_qsa_plan(slot, row, Ctx, Pool, Top, 1);
+        ggml_init_params p{ 2048 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context* ctx = ggml_init(p);
+        const auto t2 = [&](int a, int b) { return ggml_new_tensor_2d(ctx, GGML_TYPE_F32, a, b); };
+        const auto t1 = [&](int a) { return ggml_new_tensor_1d(ctx, GGML_TYPE_F32, a); };
+        ggml_tensor* x = t2(E, T);
+        QsaAttnWeights qw{t2(E, 2 * H * D), t1(D), t2(E, Hkv * D), t1(D), t2(E, Hkv * D), t2(H * D, E),
+                          t2(E, Hi * Di), t2(E, Di), t1(Di), t1(Di)};
+        ggml_tensor* kv_k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Hkv * D, Ctx, 1);
+        ggml_tensor* kv_v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Hkv * D, Ctx, 1);
+        ggml_tensor* ix_k = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, Di, Ctx, 1);
+        ggml_tensor* ix_v = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, Di, Ctx, 1);
+        ggml_tensor* pos  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
+        ggml_cgraph* gf = ggml_new_graph(ctx);
+        const QsaPlanTensors pt = build_qsa_plan_tensors(ctx, gf, plan);
+        QsaAttnParams hp{D, H, Hkv, D, Hi, Di, 10000.0f, Ctx, kEps, MRopeSections{}};
+        hp.shared_reading = shared;
+        ggml_tensor* out = build_qsa_attention(ctx, gf, x, qw, hp, kv_k, kv_v, ix_k, ix_v, pt, pos, 0);
+        ggml_build_forward_expand(gf, out);
+        bool used = false;
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) used = used || ggml_graph_node(gf, i)->op == GGML_OP_QSA_ATTN;
+        EXPECT_EQ(used, shared && plan.n_pool > 0);   // no complete block yet: nothing to share
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+        const auto set = [](ggml_tensor* t, const std::vector<float>& v) { ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t)); };
+        set(x, x0); set(qw.q, wq); set(qw.k, wk); set(qw.v, wv); set(qw.out, wo); set(qw.idx_q, iq); set(qw.idx_k, ik);
+        set(qw.q_norm, ones); set(qw.k_norm, ones); set(qw.idx_q_norm, ones); set(qw.idx_k_norm, ones);
+        ggml_backend_tensor_set(kv_k, kv16.data(), 0, ggml_nbytes(kv_k)); ggml_backend_tensor_set(kv_v, kv16.data(), 0, ggml_nbytes(kv_v));
+        set(ix_k, ix0); set(ix_v, ix0);
+        const std::vector<int32_t> positions(row.begin(), row.end());
+        ggml_backend_tensor_set(pos, positions.data(), 0, ggml_nbytes(pos));
+        StepContext step; step.gf = gf;
+        QsaPlanInput(plan).set_input(step);
+        EXPECT_EQ(ggml_backend_graph_compute(be, gf), GGML_STATUS_SUCCESS);
+        std::vector<float> got(static_cast<size_t>(E * T));
+        ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return got;
+    };
+    for (int T : {2, 5, 33, 64})
+        for (uint32_t row0 : {0u, 30u, 200u, 201u, 203u}) {
+            const std::vector<float> a = run(row0, T, false), b = run(row0, T, true);
+            float largest = 0, diff = 0;
+            for (size_t i = 0; i < a.size(); ++i) { largest = std::max(largest, std::fabs(a[i])); diff = std::max(diff, std::fabs(a[i] - b[i])); }
+            EXPECT_LT(diff, 1e-3f * largest) << T << " tokens from row " << row0;
+        }
+    ggml_backend_free(be);
+}

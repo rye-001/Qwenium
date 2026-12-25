@@ -33,6 +33,62 @@ ggml_tensor* flat_rows(ggml_context* ctx, ggml_tensor* cache) {
     return ggml_view_2d(ctx, cache, cache->ne[0], cache->ne[1] * cache->ne[2], cache->nb[1], 0);
 }
 
+// Step 5 with one row list per token: the picked blocks' member rows plus the
+// tail. top / score are null while the slot has no complete block.
+ggml_tensor* attend_own_lists(ggml_context* ctx, ggml_tensor* Q, ggml_tensor* K, ggml_tensor* V,
+                              ggml_tensor* top, ggml_tensor* score, const QsaPlanTensors& plan,
+                              float kq_scale, int il)
+{
+    const int64_t d = Q->ne[0], H = Q->ne[1], T = Q->ne[2], kp = plan.kpool;
+    ggml_tensor* sel_rows = plan.tail_rows;                                           // I32 [n_sel, T]
+    // The tail mask is an F32 input, so no cast here; the one cast to F16 is below.
+    ggml_tensor* sel_mask = plan.tail_mask;                                           // F32 [n_sel, T]
+    if (top) {
+        ggml_tensor* rows = ggml_get_rows(ctx, plan.pool_members, ggml_reshape_1d(ctx, top, plan.n_top * T));
+        rows = ggml_reshape_2d(ctx, rows, kp * plan.n_top, T);                        // [kp·n_top, T]
+
+        // A picked block is live when visible: its score is finite (≥ 0), an
+        // invisible one is −inf. log(clamp(s + 1, 0, 1)) maps that to 0 / −inf.
+        ggml_tensor* ts = ggml_get_rows(ctx, ggml_reshape_3d(ctx, score, 1, plan.n_pool, T), top); // [1, n_top, T]
+        // log(clamp(s + 1, 0, 1)) is 0 for s >= 0 and -inf for s = -inf, and min(s, 0)
+        // is the same two values (a visible score is a rectified sum, never negative):
+        // one node instead of three.
+        ggml_tensor* live = ggml_clamp(ctx, ts, -INFINITY, 0.0f);
+        live = ggml_reshape_2d(ctx, ggml_repeat_4d(ctx, live, kp, plan.n_top, T, 1), kp * plan.n_top, T);
+        sel_rows = ggml_concat(ctx, rows, plan.tail_rows, 0);
+        sel_mask = ggml_concat(ctx, live, sel_mask, 0);
+    }
+    const int64_t n_sel = sel_rows->ne[0];
+    ggml_tensor* mask = ggml_reshape_4d(ctx, ggml_cast(ctx, sel_mask, GGML_TYPE_F16), n_sel, 1, 1, T);
+    // A concat result is already contiguous; the cont would be a copy kernel for nothing.
+    if (!ggml_is_contiguous(sel_rows)) sel_rows = ggml_cont(ctx, sel_rows);
+    // With no complete block yet, sel_rows IS the qsa_tail_rows input: renaming it would hide the slot.
+    if (plan.n_pool > 0) name_q(sel_rows, "qsa_rows", il);
+    ggml_tensor* kh = ggml_permute(ctx, K, 0, 2, 1, 3);                               // [d, R, Hkv]
+    ggml_tensor* vh = ggml_permute(ctx, V, 0, 2, 1, 3);
+    ggml_tensor* q4 = ggml_reshape_4d(ctx, Q, d, 1, H, T);                                       // one slice per token
+    // Metal's row-list kernel gathers each slice's K/V rows into scratch first:
+    // 2·d·n_sel·Hkv bytes per token for K and again for V (~4.7 MB/token here).
+    // Over a whole prefill that is tens of GB, so attend kAttnChunk queries at
+    // a time; each chunk's scratch is freed before the next (llama.cpp
+    // "run attention in sub-ubatch chunks").
+    std::vector<ggml_tensor*> parts;
+    for (int64_t t0 = 0; t0 < T; t0 += kAttnChunk) {
+        const int64_t c = std::min<int64_t>(kAttnChunk, T - t0);
+        ggml_tensor* qc = ggml_view_4d(ctx, q4, d, 1, H, c, q4->nb[1], q4->nb[2], q4->nb[3], t0 * q4->nb[3]);
+        ggml_tensor* mc = ggml_view_4d(ctx, mask, n_sel, 1, 1, c, mask->nb[1], mask->nb[2], mask->nb[3], t0 * mask->nb[3]);
+        ggml_tensor* rc = ggml_view_2d(ctx, sel_rows, n_sel, c, sel_rows->nb[1], t0 * sel_rows->nb[1]);
+        parts.push_back(ggml_flash_attn_ext_rows(ctx, qc, kh, vh, mc, rc, kq_scale, 0.0f, 0.0f));
+    }
+    while (parts.size() > 1) {                                                        // [d, H, 1, c] along dim 3
+        std::vector<ggml_tensor*> next;
+        for (size_t i = 0; i + 1 < parts.size(); i += 2) next.push_back(ggml_concat(ctx, parts[i], parts[i + 1], 3));
+        if (parts.size() % 2) next.push_back(parts.back());
+        parts.swap(next);
+    }
+    return parts[0];
+}
+
 }  // namespace
 
 QsaPlanTensors build_qsa_plan_tensors(ggml_context* ctx, ggml_cgraph* gf, const QsaStepPlan& p)
@@ -54,6 +110,26 @@ QsaPlanTensors build_qsa_plan_tensors(ggml_context* ctx, ggml_cgraph* gf, const 
         t.pool_mask    = input(ctx, gf, GGML_TYPE_F16, p.n_pool, T, "qsa_pool_mask");
     }
     return t;
+}
+
+bool qsa_shared_reading_supported(ggml_backend_t backend, const QsaAttnParams& hp, ggml_type kv_type,
+                                  uint32_t n_ctx_max, uint32_t kpool, uint32_t top_blocks)
+{
+    if (kv_type != GGML_TYPE_F16) return false;   // the op is defined for F16 cells only
+    // The op at its largest: every block of a full context in the pool. Only shapes, no data.
+    constexpr int64_t T = 4;
+    const int64_t n_pool = n_ctx_max / kpool, n_top = std::min<int64_t>(n_pool, top_blocks);
+    ggml_context* ctx = ggml_init({16 * ggml_tensor_overhead(), nullptr, true});
+    ggml_tensor* kv = ggml_new_tensor_3d(ctx, kv_type, hp.n_embd_head, hp.n_head_kv, n_ctx_max);
+    ggml_tensor* op = ggml_qsa_attn(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hp.n_embd_head, hp.n_head, T), kv, kv,
+                                    ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_top, T),
+                                    ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_pool, T),
+                                    ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool, n_pool),
+                                    ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool - 1, T),
+                                    ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kpool - 1, T), 1.0f);
+    const bool ok = ggml_backend_supports_op(backend, op);
+    ggml_free(ctx);
+    return ok;
 }
 
 ggml_tensor* build_qsa_attention(ggml_context* ctx, ggml_cgraph* gf, ggml_tensor* x,
@@ -113,10 +189,9 @@ ggml_tensor* build_qsa_attention(ggml_context* ctx, ggml_cgraph* gf, ggml_tensor
         ggml_build_forward_expand(gf, iv_all);
     }
 
-    // ── 4. Score visible blocks, keep the top ones, add the tail ────────────
-    ggml_tensor* sel_rows = plan.tail_rows;                                           // I32 [n_sel, T]
-    // The tail mask is an F32 input, so no cast here; the one cast to F16 is below.
-    ggml_tensor* sel_mask = plan.tail_mask;                                           // F32 [n_sel, T]
+    // ── 4. Score visible blocks, keep the top ones ──────────────────────────
+    ggml_tensor* top   = nullptr;                                                     // I32 [n_top, T]
+    ggml_tensor* score = nullptr;                                                     // F32 [n_pool, T]
     if (plan.n_pool > 0) {
         ggml_tensor* pk = ggml_reshape_3d(ctx, ggml_get_rows(ctx, iv_all, plan.pool_rep), di, 1, plan.n_pool);
         ggml_tensor* qi = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w.idx_q, x), di, Hi, T);
@@ -125,58 +200,21 @@ ggml_tensor* build_qsa_attention(ggml_context* ctx, ggml_cgraph* gf, ggml_tensor
         // Uniform head weights 1/sqrt(d): the reference sums the rectified head scores.
         ggml_tensor* hw = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, Hi, T),
                                     1.0f / std::sqrt(static_cast<float>(di)));
-        ggml_tensor* score = ggml_lightning_indexer(ctx, qi, pk, hw, plan.pool_mask);  // [n_pool, T]
+        score = ggml_lightning_indexer(ctx, qi, pk, hw, plan.pool_mask);  // [n_pool, T]
         name_q(score, "qsa_score", il);
 
-        ggml_tensor* top = ggml_top_k(ctx, score, plan.n_top);                       // I32 [n_top, T]
-        ggml_tensor* rows = ggml_get_rows(ctx, plan.pool_members, ggml_reshape_1d(ctx, top, plan.n_top * T));
-        rows = ggml_reshape_2d(ctx, rows, kp * plan.n_top, T);                        // [kp·n_top, T]
-
-        // A picked block is live when visible: its score is finite (≥ 0), an
-        // invisible one is −inf. log(clamp(s + 1, 0, 1)) maps that to 0 / −inf.
-        ggml_tensor* ts = ggml_get_rows(ctx, ggml_reshape_3d(ctx, score, 1, plan.n_pool, T), top); // [1, n_top, T]
-        // log(clamp(s + 1, 0, 1)) is 0 for s >= 0 and -inf for s = -inf, and min(s, 0)
-        // is the same two values (a visible score is a rectified sum, never negative):
-        // one node instead of three.
-        ggml_tensor* live = ggml_clamp(ctx, ts, -INFINITY, 0.0f);
-        live = ggml_reshape_2d(ctx, ggml_repeat_4d(ctx, live, kp, plan.n_top, T, 1), kp * plan.n_top, T);
-
-        sel_rows = ggml_concat(ctx, rows, plan.tail_rows, 0);
-        sel_mask = ggml_concat(ctx, live, sel_mask, 0);
+        top = ggml_top_k(ctx, score, plan.n_top);
     }
-    const int64_t n_sel = sel_rows->ne[0];
-    ggml_tensor* mask = ggml_reshape_4d(ctx, ggml_cast(ctx, sel_mask, GGML_TYPE_F16), n_sel, 1, 1, T);
-    // A concat result is already contiguous; the cont would be a copy kernel for nothing.
-    if (!ggml_is_contiguous(sel_rows)) sel_rows = ggml_cont(ctx, sel_rows);
-    // With no complete block yet, sel_rows IS the qsa_tail_rows input: renaming it would hide the slot.
-    if (plan.n_pool > 0) name_q(sel_rows, "qsa_rows", il);
 
     // ── 5. Attention over the whole cache, each token its own rows ──────────
     const int64_t R = kv_k->ne[1] * kv_k->ne[2];
-    ggml_tensor* kh = ggml_permute(ctx, ggml_reshape_3d(ctx, k_all, d, Hkv, R), 0, 2, 1, 3);   // [d, R, Hkv]
-    ggml_tensor* vh = ggml_permute(ctx, ggml_reshape_3d(ctx, v_all, d, Hkv, R), 0, 2, 1, 3);
-    ggml_tensor* q4 = ggml_reshape_4d(ctx, Q, d, 1, H, T);                                       // one slice per token
-    // Metal's row-list kernel gathers each slice's K/V rows into scratch first:
-    // 2·d·n_sel·Hkv bytes per token for K and again for V (~4.7 MB/token here).
-    // Over a whole prefill that is tens of GB, so attend kAttnChunk queries at
-    // a time; each chunk's scratch is freed before the next (llama.cpp
-    // "run attention in sub-ubatch chunks").
     const float kq_scale = 1.0f / std::sqrt(static_cast<float>(d));
-    std::vector<ggml_tensor*> parts;
-    for (int64_t t0 = 0; t0 < T; t0 += kAttnChunk) {
-        const int64_t c = std::min<int64_t>(kAttnChunk, T - t0);
-        ggml_tensor* qc = ggml_view_4d(ctx, q4, d, 1, H, c, q4->nb[1], q4->nb[2], q4->nb[3], t0 * q4->nb[3]);
-        ggml_tensor* mc = ggml_view_4d(ctx, mask, n_sel, 1, 1, c, mask->nb[1], mask->nb[2], mask->nb[3], t0 * mask->nb[3]);
-        ggml_tensor* rc = ggml_view_2d(ctx, sel_rows, n_sel, c, sel_rows->nb[1], t0 * sel_rows->nb[1]);
-        parts.push_back(ggml_flash_attn_ext_rows(ctx, qc, kh, vh, mc, rc, kq_scale, 0.0f, 0.0f));
-    }
-    while (parts.size() > 1) {                                                        // [d, H, 1, c] along dim 3
-        std::vector<ggml_tensor*> next;
-        for (size_t i = 0; i + 1 < parts.size(); i += 2) next.push_back(ggml_concat(ctx, parts[i], parts[i + 1], 3));
-        if (parts.size() % 2) next.push_back(parts.back());
-        parts.swap(next);
-    }
-    ggml_tensor* att = parts[0];
+    ggml_tensor* Qt = ggml_reshape_3d(ctx, Q, d, H, T);
+    ggml_tensor* Kr = ggml_reshape_3d(ctx, k_all, d, Hkv, R);
+    ggml_tensor* Vr = ggml_reshape_3d(ctx, v_all, d, Hkv, R);
+    ggml_tensor* att = hp.shared_reading && top
+        ? ggml_qsa_attn(ctx, Qt, Kr, Vr, top, score, plan.pool_members, plan.tail_rows, plan.tail_mask, kq_scale)
+        : attend_own_lists(ctx, Qt, Kr, Vr, top, score, plan, kq_scale, il);
     name_q(att, "qsa_attn", il);
     ggml_tensor* cur = ggml_reshape_2d(ctx, att, d * H, T);
 

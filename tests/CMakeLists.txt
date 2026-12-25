@@ -1817,6 +1817,7 @@ add_executable(qwen4-module-tests
     unit/test_ngram_row_prefetch.cpp
     unit/test_qsa_plan_input.cpp
     unit/test_qsa.cpp
+    unit/test_qsa_attn.cpp
 )
 target_link_libraries(qwen4-module-tests PRIVATE
     GTest::gtest_main

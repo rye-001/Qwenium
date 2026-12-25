@@ -236,9 +236,11 @@ Qwen4ForwardPass::Qwen4ForwardPass(const Model& model, const ModelMetadata* meta
     ngram_history_.by_slot.assign(max_batch_size, {});
 
     bind_weights();
+    shared_reading_ = model_.has_metal_backend() &&
+        qsa_shared_reading_supported(backend, qsa_params(), kv_type, context_len, cfg_.kpool, cfg_.indexer_top_k / cfg_.kpool);
 
     std::cout << "[qwen4] " << n_kv << " QSA attention layers (top " << cfg_.indexer_top_k << " of blocks of "
-              << cfg_.kpool << ", ctx " << context_len << "), "
+              << cfg_.kpool << ", ctx " << context_len << (shared_reading_ ? ", shared reading" : "") << "), "
               << n_dn << " DeltaNet layers, hc=" << cfg_.hc << ", n-gram layer " << cfg_.ngram_layer
               << (cfg_.base.has_mtp_head() ? ", MTP head held out" : "") << std::endl;
 }
@@ -559,7 +561,9 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
         ggml_tensor* cur = nullptr;
         if (!ssm) {
             // QSA: the attention layers bypass qwen35_family's mixer (E4).
-            cur = build_qsa_attention(ctx, gf, a.mixed, layers_[il].qsa, qsa_params(),
+            QsaAttnParams qp = qsa_params();
+            qp.shared_reading = shared_reading_ && !decode && !batch_ && !keeping_ && n_tok >= kSharedReadingTokens;
+            cur = build_qsa_attention(ctx, gf, a.mixed, layers_[il].qsa, qp,
                                       kv_cache_->get_k_cache_tensor(kv_idx), kv_cache_->get_v_cache_tensor(kv_idx),
                                       idx_cache_->get_k_cache_tensor(kv_idx), idx_cache_->get_v_cache_tensor(kv_idx),
                                       qsa, inp_pos, static_cast<int>(il));
