@@ -121,8 +121,9 @@ QweniumServerIntegration::QweniumServerIntegration(const std::string& model_path
             const uint64_t idx_dim = kv.get_uint32("qwen4exp.attention.indexer.key_length");
             const uint64_t hc = kv.get_uint32("qwen4exp.hyper_connection.count");
             const uint64_t elem = ggml_type_size(kv_type_) / ggml_blck_size(kv_type_);   // blck 1 for F32/F16
+            // The head's indexer cache is F16 (2 bytes a number); the residual ring is F32.
             expert_streaming->drafter_bytes += static_cast<uint64_t>(max_slots_) *
-                (n_ctx * 2 * kvd * elem + n_ctx * 2 * idx_dim * 4 + uint64_t(kMtpRingRows) * hc * md.embedding_length * 4);
+                (n_ctx * 2 * kvd * elem + n_ctx * 2 * idx_dim * 2 + uint64_t(kMtpRingRows) * hc * md.embedding_length * 4);
         }
         if (const std::string refusal = qinf::engine::expert_streaming_prepare(model_, *expert_streaming);
             !refusal.empty())

@@ -97,7 +97,7 @@ QsaPlanTensors build_qsa_plan_tensors(ggml_context* ctx, ggml_cgraph* gf, const 
 
 // x: the block input [n_embd, T]. kv_k / kv_v: this layer's KV cache tensors
 // ([n_head_kv·d, n_ctx_max, n_slots], F16 or quantized). idx_k / idx_v: this
-// layer's indexer cache tensors ([idx_d, n_ctx_max, n_slots], F32: raw keys /
+// layer's indexer cache tensors ([idx_d, n_ctx_max, n_slots], F16: raw keys /
 // pooled keys). Returns the attention output [n_embd, T].
 ggml_tensor* build_qsa_attention(ggml_context* ctx, ggml_cgraph* gf, ggml_tensor* x,
                                  const QsaAttnWeights& w, const QsaAttnParams& hp,

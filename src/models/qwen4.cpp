@@ -214,10 +214,12 @@ Qwen4ForwardPass::Qwen4ForwardPass(const Model& model, const ModelMetadata* meta
                                                   n_embd_kv, n_embd_kv, kv_type, kv_type, backend);
     // E3: the QSA indexer cache — same append semantics and row layout as the
     // KV cache, so it is a second simple_kv_cache: K = raw indexer key per row,
-    // V = pooled block key (written at each block's last row).
+    // V = pooled block key (written at each block's last row). F16 like the KV
+    // rows, 5 KB per token instead of 10; get_rows returns F32, so the graph is
+    // the same. Only blocks with nearly equal scores can change places.
     idx_cache_ = std::make_unique<simple_kv_cache>(static_cast<uint32_t>(n_kv), context_len, max_batch_size,
                                                    cfg_.indexer_dim, cfg_.indexer_dim,
-                                                   GGML_TYPE_F32, GGML_TYPE_F32, backend);
+                                                   GGML_TYPE_F16, GGML_TYPE_F16, backend);
 
     const uint32_t d_inner  = cfg_.base.ssm_inner_size;
     const uint32_t v_heads  = cfg_.base.ssm_time_step_rank;

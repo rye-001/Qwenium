@@ -7,13 +7,17 @@
 // Run: ./qwen3-layer-tests --gtest_filter="KVCache*"
 
 #include <gtest/gtest.h>
+#include <atomic>
 #include <cmath>
+#include <filesystem>
 #include <numeric>
 #include <stdexcept>
 #include <vector>
+#include <unistd.h>
 
 #include "../../src/state/kv_cache_simple.h"
 #include "../../src/state/layer_state.h"
+#include "../../src/session/conv_store.h"
 #include "../../src/session/snapshot_io.h"
 
 #include "ggml.h"
@@ -284,6 +288,114 @@ TEST(KVCacheTypeTest, RestoreSameKvTypeRoundTrips) {
     qinf::session::SnapshotReader r(w.buffer().data(), w.buffer().size());
     EXPECT_NO_THROW(b.deserialize_slot(r, 0));
     EXPECT_EQ(b.get_pos(0), 4u);
+    ggml_backend_free(backend);
+}
+
+// ── Rows written under one indexer element type are never read under another ──
+//
+// The QSA indexer cache is F16 (models/qwen4.cpp, 2026-12-24), and its rows reach
+// the disk through the conversation store, which stores them as opaque bytes. What
+// decides whether a written node may be read back is the producer identity: a
+// cache's element types go into its path_tag(), which session/slot_snapshot.cpp's
+// make_snapshot_header puts in CompatHeader::build_path_tag, and that identity is
+// both the directory the nodes live in and the bytes compared against every node
+// header. Pinned here in the order the chain runs, model-free: the dtype reaches
+// the tag, a store opened under the F16 tag starts anyway and sees none of the F32
+// nodes, and an F32 node found in the F16 namespace is dropped rather than read.
+
+namespace {
+
+using qinf::session::ConvStore;
+
+struct TempStoreDir {
+    std::string path;
+    TempStoreDir() {
+        static std::atomic<int> serial{0};
+        path = testing::TempDir() + "kv_indexer_rows_" + std::to_string(::getpid()) + "_" +
+               std::to_string(serial++);
+        std::filesystem::remove_all(path);
+    }
+    ~TempStoreDir() { std::filesystem::remove_all(path); }
+};
+
+// The part of a producer identity that depends on the model and on the caches,
+// as make_snapshot_header fills it. Only build_path_tag differs between the two.
+qinf::session::CompatHeader indexer_identity(uint64_t path_tag) {
+    qinf::session::CompatHeader h;
+    h.weights_hash = 42;
+    h.block_count = 1;
+    h.build_path_tag = path_tag;
+    return h;
+}
+
+}  // namespace
+
+TEST(KVCacheTypeTest, IndexerRowsWrittenUnderAnotherElementTypeAreRefused) {
+    ggml_backend_t backend = ggml_backend_cpu_init();
+    // Indexer-shaped: one layer, 128 numbers a key, as models/qwen4.cpp builds it.
+    constexpr uint32_t IDX_DIM = 128, CTX = 64;
+    simple_kv_cache f32(1, CTX, 1, IDX_DIM, IDX_DIM, GGML_TYPE_F32, GGML_TYPE_F32, backend);
+    simple_kv_cache f16(1, CTX, 1, IDX_DIM, IDX_DIM, GGML_TYPE_F16, GGML_TYPE_F16, backend);
+
+    // The store's rows are opaque bytes, so the cache's own row size is the whole
+    // claim about how many bytes a token's rows occupy on disk: half under F16.
+    ASSERT_EQ(f32.row_bytes(), static_cast<size_t>(IDX_DIM) * 2 * sizeof(float));
+    ASSERT_EQ(f16.row_bytes(), f32.row_bytes() / 2);
+    // And the element type reaches the identity: a different type is a different
+    // path_tag, which is the field the header's build_path_tag is built from.
+    ASSERT_NE(f32.path_tag(), f16.path_tag());
+
+    const std::vector<int32_t> toks = {11, 12, 13, 14, 15, 16, 17, 18};
+    TempStoreDir d;
+    ConvStore::Options opt;
+    opt.dir = d.path;
+    opt.max_bytes = 1ull << 30;
+    opt.identity = indexer_identity(f32.path_tag());
+
+    // A conversation stored while the indexer cache was F32: four tokens' worth of
+    // rows, i.e. what an F32 build would have written for the same conversation.
+    std::string f32_ns, f32_node;
+    {
+        ConvStore old_store(opt);
+        EXPECT_TRUE(old_store.save(toks, 0, 4, std::vector<uint8_t>(f32.row_bytes() * 4, 3), {}));
+        old_store.drain();
+        ASSERT_EQ(old_store.stats().nodes, 1u);
+        f32_ns = old_store.namespace_dir();
+        f32_node = old_store.path_of({old_store.prefix_hash(toks, 4), 4});
+    }
+    ASSERT_FALSE(f32_node.empty());
+
+    // Reopened by the build whose indexer cache is F16. An old store on disk must
+    // not stop the server: it starts, in its own namespace, with no nodes to read.
+    ConvStore::Options f16_opt = opt;
+    f16_opt.identity = indexer_identity(f16.path_tag());
+    ConvStore fresh(f16_opt);
+    EXPECT_NE(fresh.namespace_dir(), f32_ns)
+        << "the indexer's element type did not reach the namespace: nodes written "
+           "under F32 rows would be loaded as F16 rows";
+    EXPECT_TRUE(fresh.lookup(toks).empty());
+    EXPECT_EQ(fresh.stats().nodes, 0u);
+    bool exists = false;
+    EXPECT_EQ(fresh.parent_end(toks, 4, exists), 0u);
+    EXPECT_FALSE(exists);
+    // The F32 bytes are still there and still bounded by the cap — as another
+    // identity's files, never as this build's rows, and not deleted either.
+    EXPECT_EQ(fresh.stats().bytes, static_cast<uint64_t>(std::filesystem::file_size(f32_node)));
+    EXPECT_EQ(fresh.stats().dropped, 0u);
+
+    // Worst case: an F32 node turns up inside the F16 namespace. It is dropped at
+    // startup rather than read — the header carries the identity bytes.
+    std::error_code ec;
+    std::filesystem::create_directories(fresh.namespace_dir(), ec);
+    std::filesystem::copy_file(f32_node, std::filesystem::path(fresh.namespace_dir()) /
+                                             std::filesystem::path(f32_node).filename(),
+                               std::filesystem::copy_options::overwrite_existing, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    ConvStore misplaced(f16_opt);
+    EXPECT_EQ(misplaced.stats().nodes, 0u);
+    EXPECT_EQ(misplaced.stats().dropped, 1u);
+    EXPECT_TRUE(misplaced.lookup(toks).empty());
+
     ggml_backend_free(backend);
 }
 

@@ -38,8 +38,8 @@
 //
 // State owned:
 //   simple_kv_cache  — 10 attention layers (F16)
-//   simple_kv_cache  — the QSA indexer cache: raw indexer key per row (K),
-//                      pooled block key at each block's last row (V)
+//   simple_kv_cache  — the QSA indexer cache (F16): raw indexer key per row
+//                      (K), pooled block key at each block's last row (V)
 //   DeltaNetState    — 30 DeltaNet layers (recurrent + conv)
 //   DeltaNetState    — 1 conv-only row: the n-gram conv history, [hc·n_embd × 9]
 //                      per slot (D4's "second conv row"; its recurrent part is a
@@ -229,7 +229,9 @@ public:
     // Every row store a restore from disk must write: the KV and the indexer cache,
     // and with the MTP head on, the head's two. The list is part of the compat
     // header, so a node written with the head is never read without it, nor the
-    // other way round.
+    // other way round. Their element types go into the same header through
+    // path_tag(), so rows written while the indexer was F32 are never read as
+    // F16 rows.
     std::vector<simple_kv_cache*> snapshot_kv_caches() override {
         if (mtp_ring_) return {kv_cache_.get(), idx_cache_.get(), mtp_kv_.get(), mtp_idx_.get()};
         return {kv_cache_.get(), idx_cache_.get()};
@@ -390,7 +392,7 @@ private:
     void require_committed(const std::vector<uint32_t>& slots, const char* what) const;
 
     std::unique_ptr<simple_kv_cache> kv_cache_;
-    std::unique_ptr<simple_kv_cache> idx_cache_;      // QSA indexer cache (E3)
+    std::unique_ptr<simple_kv_cache> idx_cache_;      // QSA indexer cache (E3), F16
     std::unique_ptr<DeltaNetState>   dn_state_;
     std::unique_ptr<DeltaNetState>   ngram_state_;
     NgramHistory                     ngram_history_;

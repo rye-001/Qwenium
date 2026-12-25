@@ -145,8 +145,18 @@ prompt chunk of 32 tokens or more reads them with `ggml_qsa_attn` instead
 (**shared reading**, 2026-12-24, below and §10), and one of 256 tokens or more
 runs its routed experts as one `ggml_moe_swiglu` (**one visit per expert**,
 2026-12-24, below and §10).
-The indexer cache is a second `simple_kv_cache` (raw key per row, pooled key at
-each block's last row); per-step block tables come from `graph_inputs/qsa_plan_input`.
+The indexer cache is a second `simple_kv_cache` (**F16**, 2026-12-24: raw key per
+row, pooled key at each block's last row); per-step block tables come from
+`graph_inputs/qsa_plan_input`. `ggml_get_rows` returns F32 whatever the source
+type, so the pooling and the lightning indexer still see F32, and only blocks
+with nearly equal scores can change places; rows written while the cache was F32 are
+never read as F16, because the caches' `path_tag()` — indexer included — is part
+of `CompatHeader::build_path_tag`, which names the conversation store's
+namespace (§6). Against F32 on the real model (UD-IQ4_XS, M5 Pro, one program,
+public text): the text's negative log-likelihood moves by +0.0028 ± 0.0037 per
+token after 8 K, −0.0053 ± 0.0039 after 27 K and +0.0068 ± 0.0048 after 60 K, KL
+0.014–0.015, as large as a change of rounding (§10); same speed; 640 MB instead
+of 1,280 MB for 128 K tokens (local: `~/qwenium-traces/indexer-f16`).
 Context up to **128 K per slot**. Its decode step is cut to fewer kernel
 dispatches (2026-12-11, §10): the DeltaNet layer writes its state as a fusable
 view (every DeltaNet recipe), the recipe passes the merged projection tensors
@@ -1213,11 +1223,12 @@ A Gemma-style assistant drafter (target hidden + its own KV) would fit the same
 shape; not built. `Qwen4ForwardPass` implements it (`qwen4_mtp.cpp`), only after
 `enable_mtp_head`; off, no node is added to any graph and no memory is held (the
 head's weights are loaded with the model either way).
-- *State kinds.* Head K/V and indexer caches (`n_slots × ctx`, the trunk's K/V
-  type; append semantics, addressed by row), and a **residual ring**: a
-  `FeatureRing` of F32 rows (32 KB a row, 4096 rows a slot) that every trunk graph
-  (prefill chunk, head-less chunk, decode, persistent decode, verify,
-  verify_batch) writes with one `set_rows`; nothing is read back. Head row p is
+- *State kinds.* Head K/V (`n_slots × ctx`, the trunk's K/V type) and the head's
+  indexer cache (**F16**, as the trunk's; append semantics, addressed by row),
+  and a **residual ring**: a `FeatureRing` of F32 rows (32 KB a row, 4096 rows a
+  slot) that every trunk graph (prefill chunk, head-less chunk, decode,
+  persistent decode, verify, verify_batch) writes with one `set_rows`; nothing is
+  read back. Head row p is
   (token at p, residual of row p−1); tokens come from `NgramHistory`.
 - *Own graph arena and scheduler* (`GraphArena::swap` and a swapped typed-input
   set around a head pass), so a head pass never resets the trunk's retained
@@ -1822,7 +1833,8 @@ and a 50–80 K conversation then re-prefilled cold (50–80 s). The store keeps
 slot state on disk and reads it back.
 - *Nodes* (`session/conv_store`, pure std; test `tests/unit/test_conv_store.cpp`).
   A tree. A node covers BOS-free positions `[begin, end)`: token ids, the KV rows
-  and QSA indexer rows written there (~31 KB per token on Qwen4), and the whole
+  and QSA indexer rows written there (~26 KB per token on Qwen4 since the
+  indexer cache went F16; ~31 KB while it was F32), and the whole
   recurrent state at `end` (DeltaNet + n-gram conv, 66 MB). Its parent is the
   node ending at `begin`; its key is (FNV-1a of `tokens[0, end)`, `end`). The
   n-gram token history is rebuilt from the ids
@@ -1922,8 +1934,9 @@ slot state on disk and reads it back.
   34 K of 132 K prompt tokens against 95 K (31 s against 85 s).
 - *Cost.* Copying a node takes 4–27 ms (66–192 MB, between prefill steps or at
   release); a restore of 11.7 K tokens 0.11 s, of 25.6 K 0.18–0.23 s, against 25 s
-  of prefill. Disk: a written node is one 66 MB state plus ~31 KB per token; the
-  states were most of the disk before nodes were held. Host RAM: the write queue
+  of prefill. Disk: a written node is one 66 MB state plus ~31 KB per token (as
+  measured, with the indexer cache F32); the states were most of the disk before
+  nodes were held. Host RAM: the write queue
   and the held nodes; no new GPU memory.
 
 **Fast compaction (`--fast-compaction`, off by default; needs `--chat-prefix-cache`; Qwen4 only; 2026-12-17).**
@@ -3351,8 +3364,7 @@ Current, verified against the tree at time of writing:
   `TransformerBlock`. The decode node-count guard
   (`validate_deltanet_decode_batch_size`) uses Qwen 3.6's measured constants;
   Qwen4's graph is larger per layer (hyper-connection mixers), and only B=3 was
-  exercised. QSA: the indexer cache is F32 (1.3 GB at 128 K/slot; F16 would
-  halve it); `layers/qsa` repeats ~25 lines of the gated-attention prologue;
+  exercised. QSA: `layers/qsa` repeats ~25 lines of the gated-attention prologue;
   a prompt longer than the context prefills fully before failing at the first
   decode row (llama.cpp refuses it up front); `snapshot_kv_cache` returns the KV
   cache but not the indexer cache, so `--prefix-cache` (disk) is not usable

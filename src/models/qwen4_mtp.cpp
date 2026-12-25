@@ -135,11 +135,12 @@ void Qwen4ForwardPass::enable_mtp_head(uint32_t ring_rows)
     ggml_backend_t backend = model_.has_metal_backend() ? model_.get_backend_metal() : model_.get_backend_cpu();
     const uint32_t n_ctx = kv_cache_->get_n_ctx_max();
     const uint32_t n_embd_kv = meta_.attention_head_count_kv * meta_.attention_key_length;
-    // The head's K/V takes the trunk's element type; its indexer cache is F32 like the trunk's.
+    // The head's K/V takes the trunk's element type; its indexer cache is F16
+    // like the trunk's.
     mtp_kv_ = std::make_unique<simple_kv_cache>(1u, n_ctx, n_slots_, n_embd_kv, n_embd_kv,
                                                 kv_type_, kv_type_, backend);
     mtp_idx_ = std::make_unique<simple_kv_cache>(1u, n_ctx, n_slots_, cfg_.indexer_dim, cfg_.indexer_dim,
-                                                 GGML_TYPE_F32, GGML_TYPE_F32, backend);
+                                                 GGML_TYPE_F16, GGML_TYPE_F16, backend);
     mtp_ring_ = std::make_unique<FeatureRing>(1u, mtp_hidden_width(), ring_rows, n_slots_, backend, GGML_TYPE_F32);
     mtp_arena_ = std::make_unique<GraphArena>();
     if (model_.has_metal_backend()) {
