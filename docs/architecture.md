@@ -2704,7 +2704,9 @@ head, no sampling. Two bounds: elision is *token*-level (a forced string with
 multiple tokenizations still branches at the token level, so it falls back to
 a normal step), and it is **CLI-only today** — the server decode loop needs a
 batch-aware `decode_step` variant that doesn't exist yet (TODO at the top of
-the server's decode path in `engine_adapter.cpp`).
+the server's decode path in `engine_adapter.cpp`). The chat arms the sink only
+on a recipe whose `feed_tokens_supported()` is true, so a recipe without it
+(Qwen 2/3 dense) decodes every token the normal way.
 
 Two known bugs are documented in the code and bounded **safe-by-direction**
 (only ever too permissive, never blocking a legal token); the correct fix for

@@ -588,7 +588,11 @@ for (size_t i = 0; i < raw_vocab.size(); ++i) {
             // (grammar-determined, no forward pass). Drained below in the
             // same order, with the same stop/print/history handling the
             // returned token gets. Grammar state is already advanced inside.
+            // Elision rides feed_tokens, so the sink is offered only to a
+            // recipe that has it; every other recipe decodes normally.
             std::vector<int32_t> forced_run;
+            std::vector<int32_t>* forced_sink =
+                forward_pass->feed_tokens_supported() ? &forced_run : nullptr;
 
             for (int i = 0; i < args.max_tokens; ++i) {
                 std::string decoded_token = tokenizer->decode(next_token_id);
@@ -609,7 +613,7 @@ for (size_t i = 0; i < raw_vocab.size(); ++i) {
                     forward_pass.get(), scheduler, sampler.get(),
                     next_token_id, session_slot,
                     all_tokens, decoded_vocab, vocab_size,
-                    /*force_dense=*/false, &forced_run,
+                    /*force_dense=*/false, forced_sink,
                     graph_cache.get());
 
                 // Drain forced-elided tokens (chronologically before the
