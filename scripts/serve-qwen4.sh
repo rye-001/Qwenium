@@ -10,6 +10,7 @@
 # The binary is $QWENIUM_SERVER, else build-metal/bin/qwenium-server, else
 # build/bin/qwenium-server. The log is appended to ~/qwenium-traces/server.log
 # ($QWENIUM_SERVER_LOG overrides the path). Stop it with Ctrl-C or SIGTERM.
+# QWENIUM_SHORT_LIST= (empty) starts without --short-list, for a build that does not know it.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -28,7 +29,9 @@ fi
 
 model="models/Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
 drafter="models/Qwen4-35B-A3B-DFlash2/dari-agent/dari-agent-Q8_0-tap.gguf"
-for file in "$model" "$drafter"; do
+# The small copy of the model's output matrix (make-short-list, about 3 % faster writing). Made for this model file only.
+short_list="${QWENIUM_SHORT_LIST-models/Qwen4-35B-A3B/UD-IQ4_XS/short-list-768.gguf}"
+for file in "$model" "$drafter" ${short_list:+"$short_list"}; do
     if [[ ! -f "$file" ]]; then
         echo "serve-qwen4.sh: expected the file $root/$file, actual: not found" >&2
         exit 1
@@ -43,6 +46,7 @@ echo "serve-qwen4.sh: $server, log $log" >&2
 exec "$server" \
     -m "$model" -c 131072 -s 2 \
     --draft-model "$drafter" \
+    ${short_list:+--short-list "$short_list"} \
     --fast-compaction \
     --conv-store "$HOME/qwenium-cache/conv-store" --conv-store-max-gb 50 \
     --request-trace "$traces/requests.jsonl" \
