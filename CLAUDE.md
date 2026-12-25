@@ -20,6 +20,8 @@ bootstrap for every session.
   the doc lists the triggers). An unapproved architecture drift or a stale doc
   is a review-rejectable defect, same as a failing gate.
 
+**Speed or memory research:** read [`docs/how-we-research.md`](docs/how-we-research.md) first; it is how we work, from idea to commit.
+
 ## Architecture Direction
 
 The engine is being refactored from a monolithic, model-specific design toward
