@@ -25,10 +25,15 @@
 // still be prefilled in full and fail on the first decode row, so the bound is
 // prompt + 1 <= context — the server's guard uses the same bound.
 //
+// The same header carries the decode-side half of the same budget — how many
+// rows may still be written — as two pure functions the CLI decode loops read
+// instead of counting KV rows themselves.
+//
 // Unit test: tests/unit/test_prompt_budget.cpp.
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -47,4 +52,20 @@ inline void require_prompt_fits(std::size_t prompt_tokens,
             "prompt too large; expected: <= " + std::to_string(context_length - 1) +
             " tokens, actual: " + std::to_string(prompt_tokens));
     }
+}
+
+// KV rows still writable on a slot holding `rows_written` rows under a
+// `context_length` ceiling: clamped at 0, and unbounded when the ceiling is 0
+// ("no limit").
+inline std::size_t rows_left(std::size_t rows_written,
+                             std::uint32_t context_length) {
+    if (context_length == 0) return std::numeric_limits<std::size_t>::max();
+    return rows_written >= context_length ? 0 : context_length - rows_written;
+}
+
+// Whether a speculative step may start with `room` rows left: it writes one row
+// for its own token plus one per draft token, and the draft length is chosen
+// inside SpeculativeDecoder, so the only safe bound is declining to start.
+inline bool room_for_speculation(std::size_t room, std::size_t widest_draft) {
+    return room > widest_draft;
 }

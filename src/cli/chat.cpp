@@ -287,6 +287,10 @@ for (size_t i = 0; i < raw_vocab.size(); ++i) {
         // would still inject a spurious empty turn and push slot 1 off pos 0 —
         // which also robs the first user turn of its BOS. Guard on the content.
         if (!system_content.empty() && !system_tokens.empty()) {
+            // Refused before the prefill, and outside the per-turn try below on
+            // purpose: there is no conversation to reset, so a session that
+            // cannot hold its own system prompt ends here, exit 1.
+            require_prompt_fits(system_tokens.size(), args.context_length);
             log_tokens(system_tokens);
             all_tokens.insert(all_tokens.end(), system_tokens.begin(), system_tokens.end());
 

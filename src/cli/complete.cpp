@@ -239,6 +239,24 @@ int run_complete(
             spec = copy_spec.get();
         }
 
+        // The most KV rows one verify batch can write on this run, from the same
+        // flags the draft sources are built from. copy_mode caps its own draft,
+        // so it needs no margin; the other sources are capped inside
+        // SpeculativeDecoder, so the loop can only decline to start the step.
+        std::size_t widest_draft = 0;
+        if (use_speculative && !copy_mode) {
+            if (mtp_mode) {
+                widest_draft = static_cast<std::size_t>(args.mtp_max_draft) + 1;
+            } else if (args.speculative_mode == "suffix") {
+                widest_draft = static_cast<std::size_t>(
+                    qinf::suffix_decoding_config_from_flags(
+                        args.suffix_max_match_len, args.suffix_min_match_len,
+                        args.suffix_max_draft, args.suffix_max_indexed_tokens).max_draft);
+            } else {
+                widest_draft = static_cast<std::size_t>(args.pld_max_draft);
+            }
+        }
+
         // The persistent decode graph's cache, built before the first prefill so that
         // --expert-cache-gb can size its scheduler with the main one (decode-only
         // state: prefill does not read the KV write mode).
@@ -284,6 +302,12 @@ int run_complete(
         std::vector<int32_t> prompt_tokens_for_pld = tokens;  // Original prompt
         std::vector<int32_t> generated_tokens;
 
+        // "length" when a bound (-n, or a context that is full) cut the reply;
+        // empty when it ended on its own (EOS, a stop string, an accepting
+        // grammar state). Reported below, so a cut-off reply is not read as a whole one.
+        std::string finish_reason;
+        int i = 0;   // the plain loop's counter; also its "-n was reached" flag
+
         // Speculative bridge for single-prompt mode (slot 0)
         SpeculativeBridge bridge{forward_pass.get(), scheduler};
 
@@ -313,21 +337,36 @@ int run_complete(
                 tokens.push_back(t);
                 generated_tokens.push_back(t);
                 print_token(s);
-                return static_cast<int>(generated_tokens.size()) < args.max_tokens;
+                // -n is the only non-EOS reason to stop emitting, and it is a
+                // bound: the reply is reported as cut, as it is below.
+                if (static_cast<int>(generated_tokens.size()) >= args.max_tokens) {
+                    finish_reason = "length";
+                    return false;
+                }
+                return true;
             };
             int32_t unfed = next_token_id;
             bool more = args.max_tokens > 0 && emit_token(unfed);
             while (more) {
-                const uint32_t rows = forward_pass->get_cache_pos(0);
-                const uint32_t ctx  = static_cast<uint32_t>(args.context_length);
-                const bool drafted = rows + 1 < ctx && spec->copy_step(
+                // The verify writes one row per draft token on top of the row
+                // the anchor token still needs, so the draft is capped to what
+                // is left minus one (copy_step resizes it, and returns false at 0).
+                const std::size_t room =
+                    rows_left(forward_pass->get_cache_pos(0), args.context_length);
+                const bool drafted = room >= 2 && spec->copy_step(
                     prompt_tokens_for_pld, generated_tokens,
-                    std::min(forward_pass->max_verify_tokens(), ctx - rows) - 1,
+                    std::min<std::size_t>(forward_pass->max_verify_tokens(), room) - 1,
                     [&](const std::vector<int32_t>& t) { return forward_pass->verify_tokens(t, 0, scheduler); },
                     [&](uint32_t keep) { forward_pass->commit_verified(keep, 0, scheduler); },
                     [&](std::vector<float>& row) { return (int32_t)sampler->sample(row, tokens, vocab); },
                     [&](int32_t t) { unfed = t; more = emit_token(t); return more; });
                 if (!drafted) {
+                    // No draft, or not enough room for one. A plain step writes
+                    // exactly one row, so it needs exactly one row.
+                    if (room < 1) {
+                        finish_reason = "length";
+                        break;
+                    }
                     unfed = decode_step(
                         forward_pass.get(), scheduler, sampler.get(), unfed, 0,
                         tokens, vocab, vocab_size,
@@ -336,7 +375,7 @@ int run_complete(
                 }
             }
         } else
-        for (int i = 0; i < args.max_tokens; ++i) {
+        for (; i < args.max_tokens; ++i) {
             std::string decoded_token = tokenizer->decode(next_token_id);
 
             if (next_token_id == eos_token_id || decoded_token == im_end_str || decoded_token == eos_str) {
@@ -353,8 +392,21 @@ int run_complete(
                 break;
             }
 
+            // The context is full. Everything generated so far has been printed;
+            // stop here rather than letting the KV cache throw on the next row.
+            if (rows_left(forward_pass->get_cache_pos(0), args.context_length) < 1) {
+                finish_reason = "length";
+                break;
+            }
+
             // --- Speculative step ---
-            if (use_speculative) {
+            // Near the edge of the context the step is a plain one: the draft
+            // length is chosen inside the decoder, so it is bounded here, before
+            // the step starts, as InferenceServer::any_slot_near_context_edge does.
+            if (use_speculative &&
+                room_for_speculation(
+                    rows_left(forward_pass->get_cache_pos(0), args.context_length),
+                    widest_draft)) {
                 const uint32_t slot = 0;
 
                 // Normal decode for current token. MTP additionally captures
@@ -488,6 +540,11 @@ int run_complete(
                 /*force_dense=*/false, /*forced_run=*/nullptr,
                 graph_cache.get());
         }
+        // The loop ran out of -n rather than ending on EOS, a stop string or the
+        // grammar: the reply was cut by a bound, so it is reported as one.
+        if (finish_reason.empty() && args.max_tokens > 0 && i >= args.max_tokens) {
+            finish_reason = "length";
+        }
         end_single_generation:
         auto t_decode_end = Clock::now();
 
@@ -583,6 +640,9 @@ int run_complete(
         }
         if (mtp_sched) ggml_backend_sched_free(mtp_sched);
 
+        if (!finish_reason.empty()) {
+            std::cerr << "\n[Finish reason] " << finish_reason << std::endl;
+        }
         std::cout << "\n--- End of Generation ---" << std::endl;
         return 0;
     }
