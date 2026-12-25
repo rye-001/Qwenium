@@ -1556,7 +1556,7 @@ speculation, §5, which samples every row).
 
 **Runaway guard (`--no-repetition-guard` turns it off; 2026-12-10).** Qwen
 Code sends `max_tokens` 32768–64000, so a generation that falls into a loop
-ran to the 300 s timeout (14,619 tokens of one repeated block in the
+ran to the timeout, then 300 s (14,619 tokens of one repeated block in the
 2026-12-08 trace). `deliver_token` — the one place every path (first token,
 batched, speculative) delivers through — checks every 64 generated tokens
 whether the generated tokens (never the prompt) end in one block of
@@ -1571,8 +1571,8 @@ timed_out + repetition + failed). The client sees `finish_reason: "length"`
 `http_server.cpp`): the answer was cut off. Tokens already streamed stay
 streamed. The slot's KV is released like any other finish.
 
-**The request timeout charges the steps a request takes part in (300 s;
-2026-12-13).** `InferenceRequest::charged` is added up by the inference thread,
+**The request timeout charges the steps a request takes part in (600 s since
+2026-12-25, 300 before: a full reply of 32,768 tokens takes ~380 s; 2026-12-13).** `InferenceRequest::charged` is added up by the inference thread,
 and `request_timed_out` is `charged > Config::request_timeout`. Charged:
 placing the request on a slot (restore, fork copy, and the whole of a
 monolithic prefill: image, `--prefix-cache`,
@@ -1587,16 +1587,16 @@ and two cold prefills (81 K and 61.5 K tokens) cut two decoding requests at
   step's cost grows with the batch, so neighbours still spend some of a
   request's budget (bounded by `max_slots`), but a runaway generation is not
   given n times longer for having company.
-- **There is no wall-clock bound.** Every admitted request is cut after 300 s
+- **There is no wall-clock bound.** Every admitted request is cut after 600 s
   of its own steps, so slots turn over and the FIFO queue drains. The one wait
   without a bound is a long prefill behind a continuing stream of shorter ones
   (shortest-remaining-first, above). A non-streamed client that gave up is
   noticed only at the reply, so its request can run on for nobody, up to its own
-  300 s.
+  600 s.
 - The clock is `Config::awake_clock` (default `awake_clock_now()`:
   `CLOCK_UPTIME_RAW` on macOS, `CLOCK_MONOTONIC` on Linux — both stop while
   asleep). `std::chrono::steady_clock` keeps counting through system sleep on
-  macOS, so a lid closed for >300 s used to time out every request in flight
+  macOS, so a lid closed for longer than the timeout used to time out every request in flight
   (four with `elapsed` 920–1093 s on 2026-12-09).
 - `[server-stop]` prints `elapsed=` (wall), `awake=` (on a slot, asleep time
   excluded) and `charged=` (what the timeout used).

@@ -1508,7 +1508,7 @@ qinf::InferenceServer::Config make_server_config(const qinf::server::ServerOptio
     config.max_slots = integration.max_slots();
     config.max_queue_depth = 100;
     config.max_context = integration.max_ctx_per_slot();  // fail-loud guard on prompt size
-    config.request_timeout = std::chrono::seconds(300);
+    config.request_timeout = std::chrono::seconds(600);   // a full reply of 32,768 tokens takes ~380 s
     config.chat_prefix_cache = opt.chat_prefix_cache;  // on unless --no-chat-prefix-cache
     config.slot_fork = opt.slot_fork;                  // on unless --tune no-slot-fork
     config.slot_checkpoints = opt.slot_checkpoints;    // --tune slot-checkpoints (default 8)
