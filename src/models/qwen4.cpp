@@ -744,6 +744,16 @@ ggml_cgraph* Qwen4ForwardPass::build_prefill_graph(const std::vector<int32_t>& t
     if (flat->type != GGML_TYPE_F32) flat = ggml_cast(ctx, flat, GGML_TYPE_F32);   // one-trip streams, every position kept
     ggml_tensor* res_out = ggml_reshape_3d(ctx, flat, n_embd, hc, flat->ne[1]);
     HcMix head = build_hc_mix(ctx, res_out, hc_view(hc_head_), meta_.rms_norm_eps, -1);
+    if (listing_) {
+        const ShortListScores s = build_short_list_head(ctx, short_list_, model_.get_output_weight(), head.mixed);
+        for (const auto& [t, name] : {std::pair{head.mixed, "final_norm"}, {s.ids, "short_ids"}, {s.rough, "short_rough"},
+                                      {s.scores, "short_scores"}}) {
+            set_tensor_name(gf, t, name);
+            ggml_set_output(t);
+            ggml_build_forward_expand(gf, t);
+        }
+        return gf;
+    }
     build_output_head_prenormed(gf, head.mixed);
     return gf;
 }
@@ -828,9 +838,15 @@ ForwardPassBase::KeptVerifyStats Qwen4ForwardPass::kept_verify_stats() const
 struct Qwen4ForwardPass::KeptScope {
     Qwen4ForwardPass* f;
     KeptGraphs::Entry& e;
-    KeptScope(Qwen4ForwardPass* pass, KeptGraphs::Entry& entry) : f(pass), e(entry) { swap(true); }
+    bool listed;
+    KeptScope(Qwen4ForwardPass* pass, KeptGraphs::Entry& entry, bool with_list) : f(pass), e(entry), listed(with_list) { swap(true); }
     ~KeptScope() { swap(false); }
-    void swap(bool on) { f->arena_.swap(e.arena); std::swap(f->graph_inputs_, e.inputs); f->keeping_ = on; }
+    void swap(bool on) {
+        f->arena_.swap(e.arena);
+        std::swap(f->graph_inputs_, e.inputs);
+        f->keeping_ = on;
+        f->listing_ = on && listed;
+    }
 };
 
 // Not kept: a pass whose graph depends on more than its shape (expert streaming's scheduler hook, a
@@ -864,7 +880,7 @@ void Qwen4ForwardPass::reserve_kept_checks()
         as_verify(true);
         try {
             for (auto& e : kept->entries()) {
-                const KeptScope scope(this, *e);
+                const KeptScope scope(this, *e, static_cast<bool>(short_list_));   // the larger of the two forms
                 ggml_cgraph* gf = build_prefill_graph(tokens, static_cast<int>(base), 0);
                 if (const size_t used = ggml_used_mem(arena_.ctx()); used > kKeptArenaBytes / 4 * 3)
                     throw std::runtime_error("qwen4exp kept checks: a graph of " + std::to_string(kKeptTokens) +
@@ -886,7 +902,7 @@ void Qwen4ForwardPass::reserve_kept_checks()
 
 // The verify pass on a kept graph: same graph as run_prefill's plus room to grow, same bits
 // (test_qwen4_copy_speculation). The caller has set staging_.
-std::vector<float> Qwen4ForwardPass::run_kept_check(const std::vector<int32_t>& tokens, uint32_t slot)
+ggml_cgraph* Qwen4ForwardPass::run_kept_check(const std::vector<int32_t>& tokens, uint32_t slot, bool listed)
 {
     const uint32_t n = static_cast<uint32_t>(tokens.size()), base = get_cache_pos(slot);
     const std::vector<uint32_t> slots(n, slot);
@@ -907,9 +923,9 @@ std::vector<float> Qwen4ForwardPass::run_kept_check(const std::vector<int32_t>& 
         }
     }
     KeptGraphs::Entry& e = kept_->take(DecodeShapeKey{{slot, sh.n_tokens, sh.n_new, sh.n_pool, sh.n_top, sh.tail_len,
-                                                       taps_ ? 1 : 0, mtp_ring_ ? 1 : 0}});
+                                                       taps_ ? 1 : 0, mtp_ring_ ? 1 : 0, listed ? 1 : 0}});
     {
-        const KeptScope scope(this, e);
+        const KeptScope scope(this, e, listed);
         if (!e.gf) {
             ggml_backend_sched_reset(e.sched);
             ggml_cgraph* gf = build_prefill_graph(tokens, static_cast<int>(base), slot);
@@ -925,11 +941,84 @@ std::vector<float> Qwen4ForwardPass::run_kept_check(const std::vector<int32_t>& 
     unsettled_ = {};   // replayed: the states stand where this check began
     replayed_ = replay_commits_;
     advance_cache(n, slot);
-    return get_output_logits(e.gf);
+    return e.gf;
 }
 
 std::vector<float> Qwen4ForwardPass::verify_tokens(const std::vector<int32_t>& tokens, uint32_t slot,
                                                    ggml_backend_sched_t scheduler)
+{
+    std::vector<float> logits;
+    verify_around(tokens, slot, scheduler, [&] {
+        logits = can_keep_check(slot, static_cast<uint32_t>(tokens.size()))
+                     ? get_output_logits(run_kept_check(tokens, slot, /*listed=*/false))
+                     : run_prefill(tokens, get_rope_pos(slot), slot, scheduler);
+    });
+    return logits;
+}
+
+// ── IShortList ───────────────────────────────────────────────────────────────
+
+void Qwen4ForwardPass::set_short_list(const ShortListHead& head)
+{
+    if (!head) throw std::runtime_error("qwen4exp short list: slot 'head' expected its tensors, actual null");
+    if (kept_) throw std::runtime_error("qwen4exp short list: expected before the check graphs are reserved, actual after");
+    if (!short_list_supported(model_.get_backend_metal(), model_.get_output_weight()))
+        throw std::runtime_error("qwen4exp short list: output matrix expected a type the backend scores by listed rows (q6_K on Metal), actual " +
+                                 std::string(ggml_type_name(model_.get_output_weight()->type)));
+    short_list_ = head;
+}
+
+IShortList::Listed Qwen4ForwardPass::verify_tokens_listed(const std::vector<int32_t>& tokens, uint32_t slot,
+                                                          ggml_backend_sched_t scheduler)
+{
+    if (!can_verify_listed(slot, static_cast<uint32_t>(tokens.size())))
+        throw std::runtime_error("qwen4exp listed verify: can_verify_listed expected=true actual=false (slot " +
+                                 std::to_string(slot) + ", " + std::to_string(tokens.size()) + " tokens)");
+    Listed out;
+    verify_around(tokens, slot, scheduler, [&] {
+        ggml_cgraph* gf = run_kept_check(tokens, slot, /*listed=*/true);
+        const auto read = [gf](const char* name, auto& to) {
+            ggml_tensor* t = ggml_graph_get_tensor(gf, name);
+            if (!t) throw std::runtime_error(std::string("qwen4exp listed verify: tensor '") + name + "' expected in the graph, actual missing");
+            to.resize(static_cast<size_t>(ggml_nelements(t)));
+            ggml_backend_tensor_get(t, to.data(), 0, ggml_nbytes(t));
+        };
+        read("short_ids", out.ids);
+        read("short_rough", out.rough);
+        read("short_scores", out.scores);
+        read("final_norm", listed_states_);
+    });
+    return out;
+}
+
+std::vector<float> Qwen4ForwardPass::whole_scores(ggml_backend_sched_t scheduler)
+{
+    if (listed_states_.empty())
+        throw std::runtime_error("qwen4exp whole scores: expected a listed verify before, actual none");
+    reset_context();
+    ggml_cgraph* gf = new_graph();
+    ggml_tensor* output = model_.get_output_weight();
+    ggml_tensor* x = ggml_new_tensor_2d(arena_.ctx(), GGML_TYPE_F32, output->ne[0],
+                                        static_cast<int64_t>(listed_states_.size()) / output->ne[0]);
+    ggml_set_input(x);
+    ggml_set_name(x, "listed_states");
+    ggml_tensor* logits = ggml_mul_mat(arena_.ctx(), output, x);
+    ggml_set_name(logits, "logits");
+    ggml_build_forward_expand(gf, logits);
+    ggml_backend_sched_reset(scheduler);
+    if (!ggml_backend_sched_alloc_graph(scheduler, gf))
+        throw std::runtime_error("qwen4exp whole scores: allocating " + std::to_string(x->ne[1]) +
+                                 " positions expected to succeed, actual failure");
+    ggml_backend_tensor_set(x, listed_states_.data(), 0, ggml_nbytes(x));
+    qinf::engine::require_compute_success(ggml_backend_sched_graph_compute(scheduler, gf), "whole scores");
+    std::vector<float> all = get_output_logits(gf);
+    ggml_backend_sched_reset(scheduler);   // the caller may be about to use it
+    listed_states_.clear();
+    return all;
+}
+
+void Qwen4ForwardPass::verify_around(const std::vector<int32_t>& tokens, uint32_t slot, ggml_backend_sched_t scheduler,
+                                     const std::function<void()>& pass)
 {
     const uint32_t n = static_cast<uint32_t>(tokens.size());
     if (n < 1 || n > kMaxVerify)
@@ -942,12 +1031,12 @@ std::vector<float> Qwen4ForwardPass::verify_tokens(const std::vector<int32_t>& t
     reserve_verify_staging();
     settle_sched_ = scheduler;
     replayed_ = false;
+    listed_states_.clear();
 
     const uint32_t base = get_cache_pos(slot);
     const bool slice = slice_prefill_head();
     set_slice_prefill_head(false);   // every row of the verify is read
     staging_ = true;
-    std::vector<float> logits;
     {   // The draft is known: page its n-gram rows in while the verify graph is built.
         const int64_t rope = get_rope_pos(slot);
         std::vector<int64_t> kv(n);
@@ -955,8 +1044,7 @@ std::vector<float> Qwen4ForwardPass::verify_tokens(const std::vector<int32_t>& t
         prefetch_ngram_rows(tokens, std::vector<uint32_t>(n, slot), kv);
     }
     try {
-        logits = can_keep_check(slot, n) ? run_kept_check(tokens, slot)
-                                         : run_prefill(tokens, get_rope_pos(slot), slot, scheduler);
+        pass();
     } catch (...) {
         staging_ = false;
         set_slice_prefill_head(slice);
@@ -965,7 +1053,6 @@ std::vector<float> Qwen4ForwardPass::verify_tokens(const std::vector<int32_t>& t
     staging_ = false;
     set_slice_prefill_head(slice);
     staged_ = {{slot, base, n, 0}};
-    return logits;
 }
 
 // Several slots' rows in one decode-style graph: one token/position/slot row per

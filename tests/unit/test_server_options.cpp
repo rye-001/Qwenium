@@ -161,6 +161,17 @@ TEST(ServerOptions, DraftModelAloneMeansDflash) {
     expect_error({"--speculative", "dflash"}, "--speculative dflash: expected --draft-model");
 }
 
+TEST(ServerOptions, ShortListNeedsAKeptCheckOfGuesses) {
+    const ServerOptions o = parse({"--draft-model", "D.gguf", "--short-list", "S.gguf"}).options;
+    EXPECT_EQ(o.short_list_path, "S.gguf");
+    EXPECT_TRUE(parse({}).options.short_list_path.empty());
+    EXPECT_TRUE(parse({"--speculative", "suffix", "--short-list", "S.gguf"}).error.empty());
+    EXPECT_NE(parse({"--short-list", "S.gguf"}).error.find("--short-list: expected --speculative"), std::string::npos);
+    EXPECT_NE(parse({"--speculative", "pld", "--short-list", "S.gguf"}).error.find("--short-list: expected --speculative"), std::string::npos);
+    EXPECT_NE(parse({"--speculative", "suffix", "--short-list", "S.gguf", "--expert-cache-gb", "8"}).error.find("--short-list: expected no --expert-cache-gb"),
+              std::string::npos);
+}
+
 TEST(ServerOptions, TheDailyCommandParses) {
     const OptionsResult r = parse({"-m", "M.gguf", "-c", "131072", "-s", "2", "--host", "localhost", "-p", "18096",
                                    "--draft-model", "D.gguf",

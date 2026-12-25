@@ -35,6 +35,15 @@ TokenDist Sampler::final_distribution(std::vector<float>&, const std::vector<int
     throw std::runtime_error("Sampler::final_distribution: sampler expected one that exposes its distribution, actual one that does not");
 }
 
+TokenDist Sampler::final_distribution_sparse(std::vector<float>&, const std::vector<int32_t>&,
+                                             const std::vector<int32_t>&) {
+    throw std::runtime_error("Sampler::final_distribution_sparse: sampler expected one that exposes its distribution, actual one that does not");
+}
+
+float Sampler::lowest_drawable(const std::vector<float>&) const {
+    throw std::runtime_error("Sampler::lowest_drawable: takes_lists() expected=true actual=false");
+}
+
 double Sampler::uniform01() {
     throw std::runtime_error("Sampler::uniform01: sampler expected one with a random generator, actual one without");
 }
@@ -314,7 +323,7 @@ void TemperatureSampler::constrain(std::vector<float>& logits, const std::vector
     apply_repetition_penalty(logits, last_tokens);
 }
 
-TokenDist TemperatureSampler::shape(std::vector<float>& logits) const {
+TokenDist TemperatureSampler::shape(std::vector<float>& logits, const std::vector<int32_t>* ids) const {
     const size_t vocab_size = logits.size();
     for (size_t i = 0; i < vocab_size; ++i)
         logits[i] /= temperature_;
@@ -354,7 +363,7 @@ TokenDist TemperatureSampler::shape(std::vector<float>& logits) const {
     d.probs.reserve(sorted.size());
     for (const auto& p : sorted) {
         float e = expf(p.second - max_l);
-        d.ids.push_back(p.first);
+        d.ids.push_back(ids ? (*ids)[static_cast<size_t>(p.first)] : p.first);
         d.probs.push_back(e);
         sum_exp += e;
     }
@@ -389,90 +398,55 @@ TokenDist TemperatureSampler::final_distribution(std::vector<float>& logits,
     return shape(logits);
 }
 
-int32_t TemperatureSampler::sample_sparse(std::vector<float>& sparse_logits,
-                                           const std::vector<int32_t>& valid_ids,
-                                           const std::vector<int32_t>& last_tokens) {
-    if (sparse_logits.empty())
+TokenDist TemperatureSampler::final_distribution_sparse(std::vector<float>& scores,
+                                                         const std::vector<int32_t>& ids,
+                                                         const std::vector<int32_t>& last_tokens) {
+    if (scores.empty())
         throw std::runtime_error("sample_sparse: empty logits; expected: non-empty, actual: 0");
-    if (sparse_logits.size() != valid_ids.size())
+    if (scores.size() != ids.size())
         throw std::runtime_error("sample_sparse: sparse_logits.size() != valid_ids.size(); expected: equal, actual: "
-                                 + std::to_string(sparse_logits.size()) + " vs "
-                                 + std::to_string(valid_ids.size()));
+                                 + std::to_string(scores.size()) + " vs "
+                                 + std::to_string(ids.size()));
 
-    apply_bans_sparse(sparse_logits, valid_ids);
-    Sampler::apply_repetition_penalty_sparse(sparse_logits, valid_ids, last_tokens,
-                                              repetition_penalty_, repetition_lookback_);
+    apply_bans_sparse(scores, ids);
+    Sampler::apply_repetition_penalty_sparse(scores, ids, last_tokens, repetition_penalty_, repetition_lookback_);
 
-    auto check_id = [&](size_t j) -> int32_t {
-        if (j >= valid_ids.size())
-            throw std::runtime_error("sample_sparse: argmax index out of range; expected: < "
-                                     + std::to_string(valid_ids.size()) + ", actual: "
-                                     + std::to_string(j));
-        const int32_t id = valid_ids[j];
+    TokenDist d;
+    if (temperature_ <= 0.0f) {
+        const auto best = std::max_element(scores.begin(), scores.end());
+        d = {{ids[static_cast<size_t>(best - scores.begin())]}, {1.0f}};
+    } else {
+        d = shape(scores, &ids);
+    }
+    for (const int32_t id : d.ids)
         if (id < 0)
             throw std::runtime_error("sample_sparse: returned id from valid_ids is negative; expected: >= 0, actual: "
                                      + std::to_string(id));
-        return id;
-    };
+    return d;
+}
 
-    if (temperature_ <= 0.0f) {
-        const size_t j = static_cast<size_t>(
-            std::distance(sparse_logits.begin(),
-                          std::max_element(sparse_logits.begin(), sparse_logits.end())));
-        return check_id(j);
-    }
+int32_t TemperatureSampler::sample_sparse(std::vector<float>& sparse_logits,
+                                           const std::vector<int32_t>& valid_ids,
+                                           const std::vector<int32_t>& last_tokens) {
+    const TokenDist d = final_distribution_sparse(sparse_logits, valid_ids, last_tokens);
+    if (temperature_ <= 0.0f) return d.ids[0];
+    std::discrete_distribution<> dist(d.probs.begin(), d.probs.end());
+    return d.ids[static_cast<size_t>(dist(gen_))];
+}
 
-    const size_t k = sparse_logits.size();
-    for (size_t j = 0; j < k; ++j)
-        sparse_logits[j] /= temperature_;
+// A list holds a few thousand words; ranking more than this many of them is no draw it was made for.
+static constexpr int kMaxListTopK = 128;
 
-    // sorted holds (position j in sparse_logits, logit value)
-    std::vector<std::pair<size_t, float>> sorted;
-    sorted.reserve(k);
-    for (size_t j = 0; j < k; ++j)
-        sorted.emplace_back(j, sparse_logits[j]);
-    std::sort(sorted.begin(), sorted.end(),
-              [](const auto& a, const auto& b) { return a.second > b.second; });
+bool TemperatureSampler::takes_lists() const {
+    return !grammar_ && !pruned_vocab_ && banned_tokens().empty() && repetition_penalty_ == 1.0f &&
+           (temperature_ <= 0.0f || (top_k_ > 0 && top_k_ <= kMaxListTopK));
+}
 
-    if (top_k_ > 0 && static_cast<size_t>(top_k_) < sorted.size())
-        sorted.resize(static_cast<size_t>(top_k_));
-
-    if (top_p_ > 0.0f && top_p_ < 1.0f) {
-        const float max_l = sorted[0].second;
-        float sum_exp = 0.0f;
-        for (const auto& p : sorted) sum_exp += expf(p.second - max_l);
-        float cum = 0.0f;
-        size_t cutoff = sorted.size();
-        for (size_t i = 0; i < sorted.size(); ++i) {
-            cum += expf(sorted[i].second - max_l) / sum_exp;
-            if (cum >= top_p_) { cutoff = i + 1; break; }
-        }
-        sorted.resize(cutoff);
-    }
-
-    if (min_p_ > 0.0f) {
-        // p >= min_p * p_max  <=>  logit >= logit_max + ln(min_p); `sorted` is
-        // descending, so the survivors are a prefix (sorted[0] always stays).
-        const float floor_l = sorted[0].second + logf(min_p_);
-        size_t cutoff = sorted.size();
-        for (size_t i = 1; i < sorted.size(); ++i)
-            if (sorted[i].second < floor_l) { cutoff = i; break; }
-        sorted.resize(cutoff);
-    }
-
-    const float max_l = sorted[0].second;
-    float sum_exp = 0.0f;
-    std::vector<float> probs;
-    probs.reserve(sorted.size());
-    for (const auto& p : sorted) {
-        float e = expf(p.second - max_l);
-        probs.push_back(e);
-        sum_exp += e;
-    }
-    for (float& p : probs) p /= sum_exp;
-
-    std::discrete_distribution<> dist(probs.begin(), probs.end());
-    return check_id(sorted[static_cast<size_t>(dist(gen_))].first);
+float TemperatureSampler::lowest_drawable(const std::vector<float>& scores) const {
+    if (temperature_ <= 0.0f) return *std::max_element(scores.begin(), scores.end());
+    const auto best = top_k_by_logit(scores, std::min(static_cast<size_t>(top_k_), scores.size()));
+    const float last = best.back().second;                             // top_k
+    return min_p_ > 0.0f ? std::max(last, best[0].second + temperature_ * logf(min_p_)) : last;
 }
 
 // --- L1 snapshot: mt19937 engine state ---

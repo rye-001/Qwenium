@@ -32,12 +32,14 @@ inline SpeculativeDecoder::SampledVerify make_sampled_verify(
     std::function<void(const compaction::SnapshotOpener&)> on_opened = {}) {
     SpeculativeDecoder::SampledVerify sv;
     sv.temperature = sampler.temperature();
-    sv.dist = [&sampler, opener, &vocab](std::vector<float>& row) {
-        if (opener) {
-            const int32_t forced = opener->forced_next();
-            if (forced >= 0) return TokenDist{{forced}, {1.0f}};
-        }
+    const auto forced = [opener]() -> int32_t { return opener ? opener->forced_next() : -1; };
+    sv.dist = [&sampler, forced, &vocab](std::vector<float>& row) {
+        if (const int32_t t = forced(); t >= 0) return TokenDist{{t}, {1.0f}};
         return sampler.final_distribution(row, {}, vocab);
+    };
+    sv.dist_listed = [&sampler, forced](std::vector<float>& scores, const std::vector<int32_t>& ids) {
+        if (const int32_t t = forced(); t >= 0) return TokenDist{{t}, {1.0f}};
+        return sampler.final_distribution_sparse(scores, ids, {});
     };
     sv.uniform = [&sampler] { return sampler.uniform01(); };
     sv.accept = [&sampler, opener, on_opened](int32_t token) {

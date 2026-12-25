@@ -65,7 +65,8 @@ QweniumServerIntegration::QweniumServerIntegration(const std::string& model_path
                       bool gguf_sampling,
                       const std::string& draft_model_path,
                       bool want_mtp_head,
-                      qinf::engine::ExpertStreamingRequest* expert_streaming)
+                      qinf::engine::ExpertStreamingRequest* expert_streaming,
+                      const std::string& short_list_path)
 : max_ctx_per_slot_(max_ctx_per_slot),
       max_slots_(max_slots < 1 ? 1 : (max_slots > MAX_SLOTS ? MAX_SLOTS : max_slots)),
       kv_type_(kv_type) {
@@ -224,6 +225,9 @@ QweniumServerIntegration::QweniumServerIntegration(const std::string& model_path
                                      "head's rows), actual: " + prefix_cache_dir);
         load_mtp_head();
     }
+
+    // Before anything reserves the kept check graphs: they have the list's head.
+    if (!short_list_path.empty()) load_short_list(short_list_path);
 
     // Reserve memory for the maximum batch size to prevent reallocation
     // errors.
@@ -759,8 +763,11 @@ void QweniumServerIntegration::prepare_slot(int slot_id, const qinf::InferenceRe
 }
 
 int32_t QweniumServerIntegration::pick_token(int slot_id, std::vector<float>& logits, const std::vector<int32_t>& context) {
-    auto& sampler = *slot_samplers_[slot_id];
-    int32_t tok = sampler.sample(logits, context, vocab_);
+    return settle_pick(slot_id, slot_samplers_[slot_id]->sample(logits, context, vocab_));
+}
+
+// What follows every sampled token, whichever way it was sampled.
+int32_t QweniumServerIntegration::settle_pick(int slot_id, int32_t tok) {
     if (auto& opener = slot_openers_[slot_id]) {
         tok = opener->next(tok);
         if (opener->opened()) {
@@ -771,8 +778,26 @@ int32_t QweniumServerIntegration::pick_token(int slot_id, std::vector<float>& lo
             opener.reset();
         }
     }
-    sampler.accept_token(tok);
+    slot_samplers_[slot_id]->accept_token(tok);
     return tok;
+}
+
+qinf::ScoreRows QweniumServerIntegration::verify_rows(int slot_id, const std::vector<int32_t>& tokens) {
+    const uint32_t slot = static_cast<uint32_t>(slot_id), n = static_cast<uint32_t>(tokens.size());
+    const qinf::Sampler& sampler = *slot_samplers_[slot_id];
+    if (!lister_ || !sampler.takes_lists() || !lister_->can_verify_listed(slot, n))
+        return forward_pass_->verify_tokens(tokens, slot, scheduler_);
+    IShortList::Listed l = lister_->verify_tokens_listed(tokens, slot, scheduler_);
+    listed_checks_++;
+    const size_t width = l.scores.size() / n;
+    for (size_t at = 0; at < l.scores.size(); at += width) {
+        const std::vector<float> row(l.scores.begin() + static_cast<std::ptrdiff_t>(at),
+                                     l.scores.begin() + static_cast<std::ptrdiff_t>(at + width));
+        if (qinf::short_list_holds(row.data(), l.rough.data() + at, width, sampler.lowest_drawable(row))) continue;
+        listed_fallbacks_++;
+        return lister_->whole_scores(scheduler_);
+    }
+    return {std::move(l.scores), std::move(l.ids)};
 }
 
 void QweniumServerIntegration::check_fresh_slot(int slot_id, int start_pos) {
@@ -1185,12 +1210,13 @@ bool QweniumServerIntegration::run_copy_step(int slot_id, const std::vector<int3
             });
     const bool stepped = spec_->copy_step(
         prompt_tokens, generated_tokens, std::min(forward_pass_->max_verify_tokens(), ctx - rows) - 1,
-        [&](const std::vector<int32_t>& tokens) {
-            return forward_pass_->verify_tokens(tokens, slot, scheduler_);
-        },
+        [&](const std::vector<int32_t>& tokens) { return verify_rows(slot_id, tokens); },
         [&](uint32_t keep) { forward_pass_->commit_verified(keep, slot, scheduler_); },
         [&](std::vector<float>& row) { return pick_token(slot_id, row, {}); },   // as run_batched_decode
-        emit, slot, sv ? &*sv : nullptr);
+        emit, slot, sv ? &*sv : nullptr,
+        [&](std::vector<float>& scores, const std::vector<int32_t>& ids) {
+            return settle_pick(slot_id, slot_samplers_[slot_id]->sample_sparse(scores, ids, {}));
+        });
     if (slot_openers_[slot_id] && slot_openers_[slot_id]->opened()) slot_openers_[slot_id].reset();
     if (stepped && hybrid_ && hybrid_->last_source(slot) == qinf::HybridDraft::Source::Drafter) {
         const auto d = spec_->last_draft(slot);
@@ -1272,6 +1298,7 @@ void QweniumServerIntegration::log_speculative_stats() {
                   << " drafter_ms_per_call=" << (drafter_calls_ ? 1e3 * drafter_seconds_ / static_cast<double>(drafter_calls_) : 0.0);
     if (const auto kept = forward_pass_->kept_verify_stats(); kept.kept > 0)
         std::cout << " kept_check_hits=" << kept.hits << " kept_check_misses=" << kept.misses;
+    if (lister_) std::cout << " listed_checks=" << listed_checks_ << " listed_fallbacks=" << listed_fallbacks_;
     std::cout << std::endl;
 }
 
@@ -1552,7 +1579,8 @@ std::unique_ptr<QweniumServerIntegration> load_integration(const qinf::server::S
                                       opt.prefix_cache_dir, opt.kv_type, opt.gguf_sampling,
                                       opt.draft_model_path,
                                       opt.speculative && opt.speculative_mode == "mtp",
-                                      opt.expert_cache_set ? &expert_request : nullptr);
+                                      opt.expert_cache_set ? &expert_request : nullptr,
+                                      opt.short_list_path);
     QweniumServerIntegration& integration = *loaded;
     if (opt.flash_attn && !integration.enable_flash_attn()) return nullptr;
     if (opt.use_persistent_graph(integration.architecture()) && !integration.enable_persistent_graph(opt.persistent_graph))

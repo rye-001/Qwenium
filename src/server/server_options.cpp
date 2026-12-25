@@ -207,6 +207,13 @@ const std::vector<Row>& table() {
          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.draft_model_path = v; },
          "  --draft-model PATH        DFlash2 drafter GGUF (must carry dflash.target_feature_tap). "
          "Alone it means --speculative dflash; with any other --speculative mode it is refused\n"},
+        {"--short-list", nullptr, Kind::Text, 0, 0, nullptr,
+         nullptr, nullptr, nullptr, nullptr, false,
+         [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.short_list_path = v; },
+         "  --short-list PATH         A small copy of the output matrix (GGUF, made for this model file by "
+         "make-short-list; qwen4exp). A check of guesses then scores only the few thousand words it picks, "
+         "when the request's sampling needs no others (top_k 1..128, no grammar, no penalty) and the list "
+         "holds by its own measure; otherwise every word, as without it\n"},
         {"--draft-sampling", nullptr, Kind::Choice, 0, 0, "match|sampled",
          nullptr, nullptr, nullptr, nullptr, false,
          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.draft_sampling = v; },
@@ -481,6 +488,10 @@ std::string check_combinations(const ServerOptions& o, const std::vector<bool>& 
         return "--speculative dflash: expected --draft-model, actual: not given";
     if (!o.draft_model_path.empty() && !dflash)
         return "--draft-model: expected no --speculative or --speculative dflash, actual: " + mode;
+    if (!o.short_list_path.empty() && !(o.speculative && o.speculative_mode != "pld"))
+        return "--short-list: expected --speculative suffix, dflash or mtp (it shortens the check of guesses), actual: " + mode;
+    if (!o.short_list_path.empty() && o.expert_cache_set)
+        return "--short-list: expected no --expert-cache-gb (its checks are not kept, so they score every word), actual: given";
     if (dflash && o.suffix_length == "tau")
         return "--tune suffix-length: expected 'value' with --speculative dflash (it chooses between copy "
                "and the drafter by value), actual 'tau'";

@@ -37,6 +37,20 @@ void QweniumServerIntegration::load_mtp_head() {
               << kMtpRingRows << " rows a slot); the head follows every prefill chunk." << std::endl;
 }
 
+void QweniumServerIntegration::load_short_list(const std::string& path) {
+    lister_ = dynamic_cast<IShortList*>(forward_pass_.get());
+    if (!lister_)
+        throw std::runtime_error("--short-list: architecture '" + model_.get_metadata().architecture +
+                                 "' expected to verify with a short list (IShortList), actual: it does not");
+    if (!model_.has_metal_backend())
+        throw std::runtime_error("--short-list: expected the Metal backend, actual: not available");
+    short_list_file_ = std::make_unique<ShortListFile>(path, model_.get_backend_metal(), model_.get_output_weight());
+    lister_->set_short_list(short_list_file_->head());
+    std::cout << "Short list ON (--short-list " << path << "): " << short_list_file_->head().n_list << " of "
+              << model_.get_output_weight()->ne[1] << " words a token, picked from " << short_list_file_->head().rough->ne[0]
+              << " directions, " << (short_list_file_->bytes() >> 20) << " MiB" << std::endl;
+}
+
 void QweniumServerIntegration::load_drafter(const std::string& path, const Dflash2Config& config) {
     auto* taps = dynamic_cast<IFeatureTaps*>(forward_pass_.get());
     if (!taps || !taps->supports_feature_tap(config.tap))

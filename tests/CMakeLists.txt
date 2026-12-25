@@ -217,6 +217,21 @@ target_link_libraries(tf-logits-dump PRIVATE
     ggml
 )
 
+# The small copy of an output matrix for qwenium-server --short-list, made once per model file from example texts.
+if(APPLE)
+    add_executable(make-short-list
+        ${PROJECT_SOURCE_DIR}/scripts/make_short_list.cpp
+    )
+    target_link_libraries(make-short-list PRIVATE
+        qinf-orchestration
+        qinf-models
+        qinf-loader
+        qinf-engine
+        ggml
+        "-framework Accelerate"
+    )
+endif()
+
 # Define the standalone order management test (Non-GTest)
 add_executable(order-mngmt-test
     integration/test_order_management_generation.cpp
@@ -1835,6 +1850,7 @@ add_executable(qwen4-module-tests
     unit/test_hyper_connection.cpp
     unit/test_hc_mix.cpp
     unit/test_rotated_matrix.cpp
+    unit/test_short_list_head.cpp
     unit/test_ngram_embedding.cpp
     unit/test_ngram_rows_input.cpp
     unit/test_ngram_row_prefetch.cpp
@@ -2421,6 +2437,19 @@ add_executable(token-dist-tests unit/test_token_dist.cpp)
 target_link_libraries(token-dist-tests PRIVATE GTest::gtest_main sampling)
 target_compile_features(token-dist-tests PRIVATE cxx_std_17)
 gtest_discover_tests(token-dist-tests)
+
+# score_rows.h (--short-list): a list of scored words gives the draws of the whole row, or says it may not.
+add_executable(score-rows-tests unit/test_score_rows.cpp)
+target_link_libraries(score-rows-tests PRIVATE GTest::gtest_main sampling)
+target_include_directories(score-rows-tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_features(score-rows-tests PRIVATE cxx_std_17)
+gtest_discover_tests(score-rows-tests)
+
+# short_list_file (--short-list): the file fits the output matrix it was made for, and no other. No model.
+add_executable(short-list-file-tests unit/test_short_list_file.cpp)
+target_link_libraries(short-list-file-tests PRIVATE GTest::gtest_main qinf-models ggml)
+target_compile_features(short-list-file-tests PRIVATE cxx_std_17)
+gtest_discover_tests(short-list-file-tests)
 
 # HybridDraft (--speculative dflash): copy first, drafter when copy is poor.
 add_executable(hybrid-draft-tests unit/test_hybrid_draft.cpp)

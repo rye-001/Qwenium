@@ -14,6 +14,7 @@ add_library(qinf-layers STATIC
     ngram_embedding.cpp   # Qwen4 n-gram hash embedding
     qsa.cpp               # Qwen4 QSA sparse attention
     rotated_matrix.cpp    # matrices kept twice, in whole numbers for prompts
+    short_list_head.cpp   # the output matrix for a few words, picked by a small copy
     transformer_block.cpp
 )
 

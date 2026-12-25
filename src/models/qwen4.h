@@ -55,6 +55,7 @@
 #include "forward_pass_base.h"
 #include "i_feature_taps.h"
 #include "i_mtp_head.h"
+#include "i_short_list.h"
 #include "graph_arena.h"
 #include "kept_graphs.h"
 #include "qwen35.h"                 // Qwen35Config
@@ -70,6 +71,7 @@
 #include "../graph_inputs/qsa_plan_input.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -93,7 +95,7 @@ struct Qwen4Config {
     static Qwen4Config from_metadata(const ModelMetadata& meta);
 };
 
-class Qwen4ForwardPass : public ForwardPassBase, public IFeatureTaps, public IMtpHead {
+class Qwen4ForwardPass : public ForwardPassBase, public IFeatureTaps, public IMtpHead, public IShortList {
 public:
     Qwen4ForwardPass(const Model&         model,
                      const ModelMetadata* metadata,
@@ -143,6 +145,12 @@ public:
     std::vector<float> verify_tokens(const std::vector<int32_t>& tokens, uint32_t slot,
                                      ggml_backend_sched_t scheduler) override;
     void commit_verified(uint32_t keep, uint32_t slot, ggml_backend_sched_t scheduler) override;
+
+    // ── IShortList: kept check graphs only ─────────────────────────────────
+    void set_short_list(const ShortListHead& head) override;
+    bool can_verify_listed(uint32_t slot, uint32_t n) const override { return short_list_ && can_keep_check(slot, n); }
+    Listed verify_tokens_listed(const std::vector<int32_t>& tokens, uint32_t slot, ggml_backend_sched_t scheduler) override;
+    std::vector<float> whole_scores(ggml_backend_sched_t scheduler) override;
 
     uint32_t max_verify_slots() const override { return kMaxVerifySlots; }
     std::vector<float> verify_batch(const std::vector<VerifyRequest>& requests,
@@ -375,7 +383,17 @@ private:
     struct KeptScope;
     bool can_keep_check(uint32_t slot, uint32_t n) const;
     void reserve_kept_checks();
-    std::vector<float> run_kept_check(const std::vector<int32_t>& tokens, uint32_t slot);
+    // Runs it; the caller reads the outputs. `listed`: with the short-list head instead of the whole one.
+    ggml_cgraph* run_kept_check(const std::vector<int32_t>& tokens, uint32_t slot, bool listed);
+
+    // What every one-slot verify does around its pass (checks, staging, the note for the commit).
+    void verify_around(const std::vector<int32_t>& tokens, uint32_t slot, ggml_backend_sched_t scheduler,
+                       const std::function<void()>& pass);
+
+    // set_short_list: a kept check then has two forms, each under its own key.
+    ShortListHead      short_list_;
+    bool               listing_ = false;        // set with keeping_ while a check with the short-list head is built
+    std::vector<float> listed_states_;          // the normed states of the last listed verify, for whole_scores
 
     // The requests of the verify pass awaiting its commit, in request order;
     // empty when none. row0: the request's first row in the pass. A one-token

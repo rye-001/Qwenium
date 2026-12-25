@@ -6,6 +6,7 @@
 add_library(qinf-models STATIC
     forward_pass_base.cpp
     kept_graphs.cpp       # a few finished graphs, run again by shape
+    short_list_file.cpp   # the small copy of an output matrix (--short-list)
     qwen3.cpp
     qwen35.cpp
     qwen35_family.cpp

@@ -60,6 +60,7 @@ struct ServerOptions {
     bool speculative = false;
     std::string speculative_mode = "pld";  // pld | mtp | suffix | dflash
     std::string draft_model_path;
+    std::string short_list_path;           // --short-list; empty = every word is scored
     int pld_ngram_size = 3;
     int pld_max_draft = 5;
     // -1 = the architecture's default (qwen4exp 2, else 1). Depth 1 because on

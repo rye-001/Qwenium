@@ -54,6 +54,8 @@
 #include "sampling/draft_source.h"
 #include "models/i_mtp_draftable.h"
 #include "models/dflash2_drafter.h"  // --draft-model
+#include "models/short_list_file.h"  // --short-list
+#include "models/i_short_list.h"
 #include "models/i_mtp_head.h"      // --speculative mtp on qwen4exp
 #include "models/mtp_head_drafter.h"
 #include "sampled_verify.h"         // --draft-sampling sampled
@@ -87,11 +89,15 @@ public:
                           bool gguf_sampling = true,
                           const std::string& draft_model_path = "",
                           bool want_mtp_head = false,
-                          qinf::engine::ExpertStreamingRequest* expert_streaming = nullptr);
+                          qinf::engine::ExpertStreamingRequest* expert_streaming = nullptr,
+                          const std::string& short_list_path = "");
 
     // --speculative mtp on qwen4exp: the recipe's own head (IMtpHead).
     void load_mtp_head();
     bool head_enabled() const { return head_ != nullptr; }
+
+    // --short-list: the small copy of the output matrix, given to the recipe (IShortList).
+    void load_short_list(const std::string& path);
 
     // --draft-model: the DFlash2 drafter and the target's feature taps.
     void load_drafter(const std::string& path, const Dflash2Config& config);
@@ -256,6 +262,7 @@ private:
     // speculative one (not Qwen4) comes through here, so a draft is verified
     // against the token really used.
     int32_t pick_token(int slot_id, std::vector<float>& logits, const std::vector<int32_t>& context);
+    int32_t settle_pick(int slot_id, int32_t tok);
 
     // Caller holds model_mutex_.
     void check_fresh_slot(int slot_id, int start_pos);
@@ -353,6 +360,12 @@ private:
 
     Model model_;
     std::unique_ptr<ForwardPassBase> forward_pass_;
+    // --short-list: both null when not given. The file owns the tensors lister_'s graphs read.
+    std::unique_ptr<ShortListFile> short_list_file_;
+    IShortList* lister_ = nullptr;
+    uint64_t listed_checks_ = 0, listed_fallbacks_ = 0;   // the second: a list did not hold, every word was scored
+    // The pass of one copy step: listed scores when the slot's sampler and the pass allow it and every row holds.
+    qinf::ScoreRows verify_rows(int slot_id, const std::vector<int32_t>& tokens);
     // --draft-model: null when not given. features_ is the forward pass's ring;
     // hybrid_ points into spec_'s draft source (--speculative dflash).
     std::unique_ptr<Dflash2Drafter> drafter_;

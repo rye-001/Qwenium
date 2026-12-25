@@ -392,6 +392,100 @@ TEST(Qwen4CopySpeculation, KeptGraphsGiveTheBitsOfNewOnes) {
     EXPECT_GT(stats.hits, stats.misses);
 }
 
+// ── Listed checks (IShortList) ─────────────────────────────────────────────
+//
+// The same rounds with every word scored and with a short list. The small copy here is a poor one (the first
+// 64 numbers of each word), so which words it picks means nothing; their scores must be the whole matrix's,
+// whole_scores must give every word's, and the states must be the same bits.
+TEST(Qwen4CopySpeculation, ListedChecksScoreTheirWordsAsTheWholeMatrixDoes) {
+    if (FILE* f = std::fopen(model_path().c_str(), "rb")) std::fclose(f);
+    else GTEST_SKIP() << "model absent: " << model_path();
+    if (!g_model) {
+        register_builtin_models();
+        g_model = new Model();
+        g_model->load_metadata(model_path());
+        g_model->load_tensors();
+    }
+    if (!short_list_supported(g_model->get_backend_metal(), g_model->get_output_weight()))
+        GTEST_SKIP() << "output matrix of type " << ggml_type_name(g_model->get_output_weight()->type) << " has no kernel for listed rows";
+    std::ifstream in(text_path(), std::ios::binary);
+    ASSERT_TRUE(in) << "prompt text not found: " << text_path();
+    std::stringstream ss;
+    ss << in.rdbuf();
+    const std::vector<int32_t> text = g_model->get_tokenizer()->encode(ss.str());
+    ASSERT_GT(text.size(), 4000u);
+    ggml_backend_sched_t sched = g_model->get_scheduler();
+
+    const ggml_tensor* output = g_model->get_output_weight();
+    const int64_t n = output->ne[0], words = output->ne[1], k = 64;
+    ggml_context* ctx = ggml_init({3 * ggml_tensor_overhead(), nullptr, true});
+    ShortListHead head;
+    head.down   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, k);
+    head.rough  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, words);
+    head.margin = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, words);
+    head.n_list = 1000;
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, g_model->get_backend_metal());
+    {
+        std::vector<float> down(n * k), rough(k * words), margin(words), row(n);
+        for (int64_t i = 0; i < k; ++i) down[i * n + i] = 1.0f;
+        std::vector<uint8_t> raw(ggml_nbytes(output));
+        ggml_backend_tensor_get(output, raw.data(), 0, raw.size());
+        for (int64_t r = 0; r < words; ++r) {
+            ggml_get_type_traits(output->type)->to_float(raw.data() + r * output->nb[1], row.data(), n);
+            std::copy_n(row.begin(), k, rough.begin() + r * k);
+        }
+        ggml_backend_tensor_set(head.down, down.data(), 0, ggml_nbytes(head.down));
+        ggml_backend_tensor_set(head.rough, rough.data(), 0, ggml_nbytes(head.rough));
+        ggml_backend_tensor_set(head.margin, margin.data(), 0, ggml_nbytes(head.margin));
+    }
+
+    std::vector<std::vector<float>> logits;
+    State states[2];
+    for (const bool listed : {false, true}) {
+        Qwen4ForwardPass fp(*g_model, &g_model->get_metadata(), 8192, 2, GGML_TYPE_F16);
+        if (listed) {
+            EXPECT_FALSE(fp.can_verify_listed(0, 4));
+            EXPECT_THROW(fp.verify_tokens_listed({1, 2}, 0, sched), std::runtime_error);
+            fp.set_short_list(head);
+        }
+        fp.reserve_verify_staging();
+        if (listed) {
+            EXPECT_THROW(fp.set_short_list(head), std::runtime_error) << "the kept graphs have their form";
+            EXPECT_FALSE(fp.can_verify_listed(0, 4)) << "too short a context for a kept graph";
+        }
+        fp.run_prefill(std::vector<int32_t>(text.begin(), text.begin() + 2990), 0, 0, sched);
+        const size_t bytes = fp.kept_verify_stats().bytes;
+        for (int round = 0; round < 12; ++round) {
+            const uint32_t pos = fp.get_cache_pos(0), rows = 2 + round % 5;
+            const std::vector<int32_t> fed(text.begin() + pos, text.begin() + pos + rows);
+            if (!listed || round % 4 == 3) {   // both forms of a check in one conversation
+                const std::vector<float> all = fp.verify_tokens(fed, 0, sched);
+                if (!listed) logits.push_back(all);
+                else EXPECT_EQ(diff(all, logits[round]).n_diff, 0u) << "round " << round;
+            } else {
+                ASSERT_TRUE(fp.can_verify_listed(0, rows));
+                const IShortList::Listed l = fp.verify_tokens_listed(fed, 0, sched);
+                ASSERT_EQ(l.ids.size(), rows * 1000u);
+                ASSERT_EQ(l.scores.size(), l.ids.size());
+                ASSERT_EQ(l.rough.size(), l.ids.size());
+                for (size_t i = 0; i < l.ids.size(); ++i)
+                    ASSERT_NEAR(l.scores[i], logits[round][i / 1000 * words + l.ids[i]], 1e-3) << "round " << round << ", place " << i;
+                if (round % 4 == 1) {
+                    EXPECT_LT(diff(fp.whole_scores(sched), logits[round]).max_abs, 1e-3) << "round " << round;
+                    EXPECT_THROW(fp.whole_scores(sched), std::runtime_error) << "once per listed verify";
+                }
+            }
+            fp.commit_verified(1 + round % rows, 0, sched);
+        }
+        states[listed] = capture_slot(fp, 0);
+        if (listed) { EXPECT_EQ(fp.kept_verify_stats().bytes, bytes) << "a kept graph grew its memory after the reserve"; }
+    }
+    EXPECT_EQ(diff(states[1].dn, states[0].dn).n_diff, 0u);
+    EXPECT_EQ(diff(states[1].ng, states[0].ng).n_diff, 0u);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+}
+
 // ── Several slots in one pass (verify_batch / commit_batch) ────────────────
 
 double state_diff(const State& a, const State& b) {
