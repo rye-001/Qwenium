@@ -51,6 +51,7 @@ Request cold_request(size_t n = 6) {
     r.turns.resize(2 + n);
     r.turns.push_back(turn("user", std::string(kDirective)));
     r.turns.push_back("assistant\n<think></think>");
+    for (size_t i = 0; i < r.turns.size(); ++i) r.turn_begin.push_back(i * 100);
     r.user_parts = {{kTyped, kReminder}};
     return r;
 }
@@ -152,22 +153,51 @@ TEST(FastCompactionMatch, EditedHistoryFallsBack) {
     auto body = history();
     body.erase(body.begin() + 3, body.begin() + 5);
     EXPECT_TRUE(match(cold_request(), {slot(0, body)}, kRoom).cuts.empty());
-    // A slot that stops short of the request.
-    body = history();
-    body.pop_back();
-    EXPECT_TRUE(match(cold_request(), {slot(0, body)}, kRoom).cuts.empty());
 }
 
-TEST(FastCompactionMatch, AShortSlotIsToldApartFromADifferentOne) {
-    // The request ends with a tool result the slot has not been sent.
+TEST(FastCompactionMatch, WhatAShortSlotNeverSawIsLeftToAppend) {
+    // The request ends with a tool result and a reply the slot does not have.
     auto body = history();
     body.resize(4);
     Match m = match(cold_request(), {slot(0, body)}, kRoom);
-    EXPECT_TRUE(m.cuts.empty());
-    EXPECT_EQ(m.reason, "slot 0: stops 2 turn(s) short of the request's 6");
-    // Short and different: the difference is what is reported.
+    ASSERT_EQ(m.cuts.size(), 1u) << m.reason;
+    EXPECT_EQ(m.cuts[0].turns, 5u);       // the slot's system turn and four of the history
+    EXPECT_EQ(m.cuts[0].tokens, 500u);
+    EXPECT_EQ(m.cuts[0].next, 6u);        // behind the request's two system turns: the tool result
+    // Another slot that holds all of it is the better one, whichever comes first.
+    for (bool first : {true, false}) {
+        const Slot a = slot(0, body), b = slot(1, history());
+        m = match(cold_request(), first ? std::vector<Slot>{a, b} : std::vector<Slot>{b, a}, kRoom);
+        ASSERT_EQ(m.cuts.size(), 1u) << m.reason;
+        EXPECT_EQ(m.cuts[0].slot, 1);
+    }
+    // What is appended needs room too.
+    m = match(cold_request(), {slot(0, body)}, Limits{9699, 1000, 8000});
+    EXPECT_EQ(m.reason, "slot 0: too full: 500 kept + 1200 appended + 8000 reserved > 9699");
+    EXPECT_EQ(match(cold_request(), {slot(0, body)}, Limits{9700, 1000, 8000}).cuts.size(), 1u);
+}
+
+TEST(FastCompactionMatch, AShortSlotWithTooLittleOrAnotherTurnFallsBack) {
+    // Three turns are no evidence; four of a much longer history are too few.
+    auto body = history();
+    body.resize(3);
+    EXPECT_EQ(match(cold_request(), {slot(0, body)}, kRoom).reason,
+              "slot 0: holds only the first 3 of 6 history turns (300 tokens missing)");
+    Request longer = cold_request();
+    longer.turns.insert(longer.turns.end() - 2, 8, turn("tool", "x"));
+    for (size_t i = longer.turn_begin.size(); i < longer.turns.size(); ++i) longer.turn_begin.push_back(i * 100);
+    body = history();
+    body.resize(4);
+    EXPECT_EQ(match(longer, {slot(0, body)}, kRoom).reason,
+              "slot 0: holds only the first 4 of 14 history turns (1000 tokens missing)");
+    // Short and different, in the middle or in its last turn: never cut before the difference.
+    body[3] = turn("assistant", "<think></think>something else");
+    EXPECT_EQ(match(cold_request(), {slot(0, body)}, kRoom).reason,
+              "slot 0: history turn 3 of 6 differs (assistant), and the slot stops 2 turn(s) short");
+    body = history();
+    body.resize(4);
     body[2] = turn("user", "something else");
-    m = match(cold_request(), {slot(0, body)}, kRoom);
+    const Match m = match(cold_request(), {slot(0, body)}, kRoom);
     EXPECT_EQ(m.reason, "slot 0: history turn 2 of 6 differs (user), and the slot stops 2 turn(s) short");
 }
 

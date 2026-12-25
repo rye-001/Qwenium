@@ -306,11 +306,16 @@ bool InferenceServer::use_conversation_slot(const InferenceRequest& req, std::ve
     const std::vector<int32_t>& res = slot_resident_tokens_[best.slot];
     const std::string& last_kept = held[held_at[best.slot]].turns[best.turns - 1];
     std::vector<int32_t> tail;
-    if (shared) {   // the request's own turns from the first one the slot does not hold
+    const size_t directive = ask.turns.size() - 2;   // the request's turn after its history
+    if (shared || best.next < directive) {   // the request's own turns from the first one the slot does not hold
         if (const std::string end = compaction::turn_end(last_kept); !end.empty()) tail = raw_tokenize_(end);
-        tail.insert(tail.end(), tokens.begin() + static_cast<long>(ask.turn_begin[best.next]), tokens.end());
-    } else {
-        tail = raw_tokenize_(compaction::instruction_tail(ask, last_kept));
+        tail.insert(tail.end(), tokens.begin() + static_cast<long>(ask.turn_begin[best.next]),
+                    shared ? tokens.end() : tokens.begin() + static_cast<long>(ask.turn_begin[directive]));
+    }
+    if (!shared) {
+        const std::string& before = best.next < directive ? ask.turns[directive - 1] : last_kept;
+        const std::vector<int32_t> instruction = raw_tokenize_(compaction::instruction_tail(ask, before));
+        tail.insert(tail.end(), instruction.begin(), instruction.end());
     }
     std::vector<int32_t> next(res.begin(), res.begin() + static_cast<long>(best.tokens));
     next.insert(next.end(), tail.begin(), tail.end());
