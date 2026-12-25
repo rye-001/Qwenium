@@ -1026,9 +1026,11 @@ drafts lose). The `--tune suffix-*` knobs override its defaults.
 *Draft length by expected value* (`sampling/draft_value.h`; `--tune suffix-length=
 value`, the default since 2026-12-13). A draft of d tokens is worth
 (1 + E[accepted]) / cost(d + 1) plain steps. The most valuable prefix of the
-path is proposed, or nothing if none beats 1.0. cost(K) is the measured
-verify-plus-commit curve (M5 Pro: 1.32 at K = 2, 1.57 at 4, 2.05 at 8, 3.40 at
-16). E[accepted] comes from a static table of measured acceptance by **region**
+path is proposed, or nothing if none beats 1.0. cost(K) is the measured cost of
+a round (M5 Pro, 2026-12-25: 1.32 at K = 2, 1.57 at 4, 1.96 at 8, then 2.74 at 9
+and 3.60 at 16: beyond 8 tokens a check is no kept graph, scores every word, and
+ggml takes another kernel). So a draft of 8 or more is proposed only when it is
+nearly sure. E[accepted] comes from a static table of measured acceptance by **region**
 (thinking, answer text, tool call), matched suffix length, the path token's
 share and whether more than one occurrence backs it: the path's own shares are
 far too sure (one occurrence reads 1.0). The region is set by the latest
@@ -1271,13 +1273,20 @@ identical in all 18 replies, same memory. `--draft-sampling sampled` was not mea
 Data: `~/qwenium-traces/drafter-list` (local).
 
 *Choosing* (`sampling/hybrid_draft.h`). Copy first, by value as above; a copy
-draft worth **1.6** plain steps or more is used as it is. Otherwise the drafter
+draft worth **2.2** plain steps or more is used as it is (1.6 until 2026-12-25 and
+with sampled guesses). Otherwise the drafter
 runs, its probabilities become acceptance through a measured table (guess 1,
 2, 3+ by the drafter's own probability), and the step takes the most valuable
-of copy, drafter and nothing, with the drafter pass (0.3 plain steps) counted
-in every choice. Table and threshold were measured on 16 prompts, one user,
-one drafter file: re-measure with `tests/perf/hybrid_gate` (arm `calib<θ>`)
-for another.
+of copy, drafter and nothing, with the drafter pass (0.2 plain steps; 0.3 with
+sampled guesses) counted in every choice. The acceptance table was measured on 16
+prompts, one drafter file: re-measure with `tests/perf/hybrid_gate` (arm `calib<θ>`)
+for another. The round costs and the two numbers were renewed on 2026-12-25: eight of
+our own Qwen Code task chats (7,232 words of the model's own, up to 26 K tokens deep), the
+same given text written by the engine with the old and the new numbers, 94.6 → 96.1 tok/s
+(+1.6 %; per chat −0.7 to +5.3 %, seven of eight faster). Knowing the request's random
+numbers before the guess, and dropping wrong guesses half-way through a check, were worked
+out on the same chats and are not built (+0.3 to 0.4 %, under 3 %). Data:
+`~/qwenium-traces/early-judge` (local).
 
 *Limits.* A sole decoding slot only (2+ slots take the copy path above);
 grammar and banned-token slots do not speculate, as before. A rewound slot
@@ -1298,7 +1307,7 @@ forked or rewound slot kept the drafter's acceptance (0.55–0.56 against
 `cost` and `run`, option `--expert-cache-gb N`): the resident constants stay.** A plain step is ~40 ms
 instead of ~17; a DFlash2 pass is 0.13 plain steps (resident 0.30), an MTP pass 0.07 / 0.12 at depth 1 / 2
 (0.16 / 0.28), and a verify pass of 8 / 16 tokens costs 2.2–2.7 / 4.2–4.9 plain steps (resident 2.05 / 3.40
-in the table). Re-valuing with those numbers moved neither the gate (dflash 1.55x over copy against 1.57x
+in the table of that day). Re-valuing with those numbers moved neither the gate (dflash 1.55x over copy against 1.57x
 with the resident ones; mtp 1.375x against 1.377x) nor the server (greedy text identical; tok/s 3–5% lower),
 so `HybridDraftConfig` takes no streaming parameter. The mechanism that was tried is not kept.
 

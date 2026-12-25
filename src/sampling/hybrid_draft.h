@@ -122,12 +122,15 @@ struct HybridDraftConfig {
         c.table = sampled ? &kQwen4MtpSampledAccept : &kQwen4MtpAccept;
         return c;
     }
-    // DFlash2: today's table and numbers with the match rule; with sampled guesses
-    // the table measured for them, same theta and cost (tuned 1.3 / 1.6 / 2.0 on
-    // A and B: 1.6 was best).
+    // DFlash2. Match rule: a pass is 3.2 ms of 16.3 (0.2), and copy is taken as it is
+    // from 2.2 (2026-12-25, eight of our own task chats replayed word by word with the
+    // cost table of draft_value.h: 1.6 / 1.8 / 2.0 / 2.2 / 2.5 give +1.7 / 2.0 / 2.1 /
+    // 2.2 / 2.2 %; chosen on half of the chats, +2.1 % on the other half). Sampled
+    // guesses keep the numbers tuned with them (1.3 / 1.6 / 2.0 on A and B: 1.6).
     static HybridDraftConfig for_dflash(bool sampled) {
         HybridDraftConfig c;
         c.table = sampled ? &kQwen4Dflash2SampledAccept : &kQwen4Dflash2Accept;
+        if (!sampled) { c.theta = 2.2; c.drafter_cost = 0.2; }
         return c;
     }
 };
