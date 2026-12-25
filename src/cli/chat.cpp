@@ -3,7 +3,6 @@
 #include <chrono>
 #include <functional>
 #include <iostream>
-#include <fstream>
 
 #include "chat.h"
 #include "chat_input.h"
@@ -258,22 +257,9 @@ for (size_t i = 0; i < raw_vocab.size(); ++i) {
                       << vencoder->mm_tokens_for(image_bitmap) << " soft tokens)\n";
         }
 
-        // System Prompt Prefill
-        std::string system_content;
-        std::string sys_prompt_file = args.system_prompt;
-        if (!sys_prompt_file.empty()) {
-            // std::ifstream file("system_prompt.txt");
-            // std::ifstream file("tests/system_prompt_order_mngmt.txt");
-            // std::ifstream file("tests/system_prompt_account_mngmt.txt");
-            std::ifstream file(sys_prompt_file);
-            if (file) {
-                std::stringstream buffer;
-                buffer << file.rdbuf();
-                system_content = buffer.str();
-            } else {
-                 std::cerr << "Warning: Could not open system_prompt.txt. Using empty system prompt." << std::endl;
-            }
-        }
+        // System Prompt Prefill — the flag's value IS the prompt text, byte
+        // for byte; nothing is opened.
+        std::string system_content = args.system_prompt;
         chat_history.push_back({"system", system_content});
         std::cout << "System Prompt: " << system_content << std::endl;
 

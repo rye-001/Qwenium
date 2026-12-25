@@ -36,15 +36,14 @@ done
 WORK="$(mktemp -d /tmp/qinf_prefix_smoke.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
 CACHE_DIR="$WORK/cache"
-SYS_FILE="$WORK/system.txt"
-printf 'You are a terse assistant. Always answer in one short sentence.' >"$SYS_FILE"
+SYS='You are a terse assistant. Always answer in one short sentence.'
 echo "Cache dir: $CACHE_DIR"
 
 run_chat() {  # $1 = label; writes the assistant answer to stdout, full log to file
   local label="$1" log="$WORK/$1.log"
   printf '%s\n\nexit\n' "$PROMPT" | \
     "$CLI" "$MODEL" --chat -t 0 -n 80 \
-      --system-prompt "$SYS_FILE" --prefix-cache "$CACHE_DIR" >"$log" 2>&1 || {
+      --system-prompt "$SYS" --prefix-cache "$CACHE_DIR" >"$log" 2>&1 || {
         echo "FAIL: $label CLI exited non-zero" >&2; sed -n '1,40p' "$log" >&2; exit 1; }
   awk '!p { i=index($0,"Assistant: "); if (i){ print substr($0,i+11); p=1; next } }
        p { if ($0 ~ /^\[Timing\]/) exit; print }' "$log"

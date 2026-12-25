@@ -55,7 +55,8 @@ void print_usage(const char* program_name) {
     std::cout << "  --chat                  Enter interactive chat mode\n";
     std::cout << "  --ctx-size N            KV cache context size in tokens (default: 4096)\n";
     std::cout << "  --vocab-prune-list-path FILE Path to keep_list.bin for vocab pruning\n";
-    std::cout << "  --system-prompt PROMPT  System prompt to guide the assistant's behavior in chat mode\n";
+    std::cout << "  --system-prompt TEXT    System prompt TEXT to guide the assistant's behavior in chat mode;\n";
+    std::cout << "                          to pass a file's contents: \"$(cat FILE)\"\n";
     std::cout << "  --grammar-file FILE     Path to a GBNF grammar file for constrained sampling\n";
     std::cout << "  --hide-thinking         (chat) Suppress the Gemma 4 thought channel (shown dimmed by default)\n";
     std::cout << "  --log-tokens-to FILE    Append all processed token IDs to a file\n";
