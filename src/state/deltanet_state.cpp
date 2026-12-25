@@ -168,9 +168,65 @@ DeltaNetStage DeltaNetState::stage(uint32_t dn_idx, uint32_t group, uint32_t row
     return s;
 }
 
+// ── Replay (a check's accepted words run at the start of the next check) ──────
+
+void DeltaNetState::enable_replay(uint32_t max_tokens) {
+    if (max_tokens == 0)
+        throw std::runtime_error("deltanet_state: enable_replay: max_tokens expected > 0, actual 0");
+    if (!replays_.empty()) {
+        if (replays_[0].max_tokens == max_tokens) return;
+        throw std::runtime_error("deltanet_state: enable_replay: max_tokens expected " +
+            std::to_string(replays_[0].max_tokens) + " (already enabled), actual " + std::to_string(max_tokens));
+    }
+    if (hp_.head_k_dim != hp_.head_v_dim || hp_.conv_kernel < 2)
+        throw std::runtime_error("deltanet_state: enable_replay: expected head_k_dim == head_v_dim and conv_kernel >= 2, actual " +
+            std::to_string(hp_.head_k_dim) + " / " + std::to_string(hp_.head_v_dim) + " and " + std::to_string(hp_.conv_kernel));
+    struct ggml_init_params params = {
+        /* .mem_size   = */ (static_cast<size_t>(hp_.n_dn_layers) * 4 + 8) * ggml_tensor_overhead(),
+        /* .mem_buffer = */ nullptr,
+        /* .no_alloc   = */ true,
+    };
+    std::unique_ptr<ggml_context, void(*)(ggml_context*)> ctx(ggml_init(params), ggml_free);
+    if (!ctx) throw std::runtime_error("deltanet_state: enable_replay: ggml_init failed");
+    std::vector<DeltaNetReplay> all(hp_.n_dn_layers);
+    for (DeltaNetReplay& r : all) {
+        r.k    = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, hp_.head_k_dim, hp_.num_v_heads, max_tokens);
+        r.v    = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, hp_.head_v_dim, hp_.num_v_heads, max_tokens);
+        r.gb   = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 1, hp_.num_v_heads, 2 * static_cast<int64_t>(max_tokens));
+        r.conv = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, hp_.conv_channels, hp_.conv_kernel - 1 + max_tokens);
+        r.max_tokens = max_tokens;
+    }
+    replay_buf_.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_get_default_buffer_type(hp_.backend)));
+    if (!replay_buf_) throw std::runtime_error("deltanet_state: enable_replay: failed to allocate backend buffer");
+    ggml_backend_buffer_clear(replay_buf_.get(), 0);
+    replay_ctx_ = std::move(ctx);
+    replays_ = std::move(all);
+}
+
+DeltaNetReplay DeltaNetState::replay(uint32_t dn_idx) const {
+    if (dn_idx >= replays_.size())
+        throw std::runtime_error("deltanet_state: replay: dn_idx expected < " + std::to_string(replays_.size()) +
+            " (0: enable_replay did not run), actual " + std::to_string(dn_idx));
+    return replays_[dn_idx];
+}
+
+void DeltaNetState::seed_replay(uint32_t slot) {
+    validate_slot(slot, "seed_replay");
+    const size_t hist = hp_.conv_kernel - 1, cc = hp_.conv_channels;
+    std::vector<float> state(conv_slot_floats_), cols(conv_slot_floats_);
+    for (uint32_t il = 0; il < hp_.n_dn_layers; ++il) {
+        const DeltaNetReplay r = replay(il);
+        get_conv(il, slot, state.data());
+        for (size_t c = 0; c < cc; ++c)
+            for (size_t t = 0; t < hist; ++t) cols[t * cc + c] = state[c * hist + t];
+        ggml_backend_tensor_set(r.conv, cols.data(), 0, cols.size() * sizeof(float));
+    }
+}
+
 // ── Direct read / write ───────────────────────────────────────────────────────
 
 void DeltaNetState::get_recurrent(uint32_t dn_idx, uint32_t slot, float* dst) const {
+    if (before_access_) before_access_();
     GGML_ASSERT(dn_idx < hp_.n_dn_layers);
     GGML_ASSERT(slot   < hp_.n_slots);
     ggml_backend_tensor_get(rec_tensors_[dn_idx], dst,
@@ -179,6 +235,7 @@ void DeltaNetState::get_recurrent(uint32_t dn_idx, uint32_t slot, float* dst) co
 }
 
 void DeltaNetState::set_recurrent(uint32_t dn_idx, uint32_t slot, const float* src) {
+    if (before_access_) before_access_();
     GGML_ASSERT(dn_idx < hp_.n_dn_layers);
     GGML_ASSERT(slot   < hp_.n_slots);
     ggml_backend_tensor_set(rec_tensors_[dn_idx], src,
@@ -187,6 +244,7 @@ void DeltaNetState::set_recurrent(uint32_t dn_idx, uint32_t slot, const float* s
 }
 
 void DeltaNetState::get_conv(uint32_t dn_idx, uint32_t slot, float* dst) const {
+    if (before_access_) before_access_();
     GGML_ASSERT(dn_idx < hp_.n_dn_layers);
     GGML_ASSERT(slot   < hp_.n_slots);
     if (conv_slot_floats_ == 0) return;
@@ -196,6 +254,7 @@ void DeltaNetState::get_conv(uint32_t dn_idx, uint32_t slot, float* dst) const {
 }
 
 void DeltaNetState::set_conv(uint32_t dn_idx, uint32_t slot, const float* src) {
+    if (before_access_) before_access_();
     GGML_ASSERT(dn_idx < hp_.n_dn_layers);
     GGML_ASSERT(slot   < hp_.n_slots);
     if (conv_slot_floats_ == 0) return;

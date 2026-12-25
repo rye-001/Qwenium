@@ -137,7 +137,9 @@ public:
     void reserve_verify_staging() override;
     KeptVerifyStats kept_verify_stats() const override;
     // Test hook: off builds every verify graph anew at exact sizes, as a prefill does. Same bits either way.
-    void set_keep_verify_graphs(bool on) { keep_checks_ = on; if (!on) kept_.reset(); }
+    void set_keep_verify_graphs(bool on) { settle(); keep_checks_ = on; if (!on) kept_.reset(); }
+    // Test hook, before the first verify: off commits every verify in a pass of its own.
+    void set_replay_commits(bool on) { settle(); replay_commits_ = on; kept_.reset(); }
     std::vector<float> verify_tokens(const std::vector<int32_t>& tokens, uint32_t slot,
                                      ggml_backend_sched_t scheduler) override;
     void commit_verified(uint32_t keep, uint32_t slot, ggml_backend_sched_t scheduler) override;
@@ -195,6 +197,7 @@ public:
             all_cleared = all_cleared && s.cleared;
         }
         if (all_cleared) staged_.clear();
+        if (unsettled_.keep > 0 && unsettled_.slot == slot_idx) unsettled_ = {};
         kv_cache_->clear_slot(slot_idx);
         idx_cache_->clear_slot(slot_idx);
         dn_state_->clear_slot(slot_idx);
@@ -365,6 +368,20 @@ private:
     // The multi-slot pass under construction (verify_batch); null otherwise.
     const std::vector<Staged>* batch_ = nullptr;
     void commit_staged(const std::vector<uint32_t>& keep, ggml_backend_sched_t scheduler);
+
+    // Commits that ride along (replay_commits_, kept check graphs only): commit_verified only
+    // notes how many words were kept, and the slot's next check runs them ahead of its own
+    // (DeltaNetReplay). It saves a GPU pass and a CPU-GPU round trip per round. Until then the
+    // recurrent states are `keep` words behind the KV position; settle(), the commit as a pass
+    // of its own, comes before every other pass and, through DeltaNetState::set_before_access,
+    // before anyone reads or writes them from outside.
+    struct Unsettled { uint32_t slot = 0, keep = 0; };   // keep 0: the states are current
+    Unsettled unsettled_;
+    bool      replay_commits_ = true;
+    bool      replayed_ = false;          // the verify awaiting its commit left its words in the replay buffers
+    uint32_t  replay_keep_ = 0;           // what the check about to run replays (ReplayRowsInput)
+    ggml_backend_sched_t settle_sched_ = nullptr;   // the caller's, from the last verify
+    void settle();
     // Fail-loud: no pass may touch a slot whose verify is uncommitted.
     void require_committed(const std::vector<uint32_t>& slots, const char* what) const;
 

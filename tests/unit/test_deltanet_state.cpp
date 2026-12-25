@@ -71,6 +71,28 @@ TEST_F(DeltaNetStateTest, InheritsLayerState) {
     EXPECT_GT(ls->memory_bytes(), 0u);
 }
 
+// ── Before-access hook ────────────────────────────────────────────────────────
+
+// Every way in from the CPU goes through the hook first, so an owner whose state is
+// behind can bring it up to date there.
+TEST_F(DeltaNetStateTest, EveryReadAndWriteCallsTheHookFirst) {
+    int calls = 0;
+    state_->set_before_access([&] { ++calls; });
+    std::vector<float> rec(rec_floats_), conv(conv_floats_);
+    const auto called = [&](const char* what) { EXPECT_GT(calls, 0) << what; calls = 0; };
+    state_->get_recurrent(0, 0, rec.data());         called("get_recurrent");
+    state_->set_recurrent(0, 0, rec.data());         called("set_recurrent");
+    state_->get_conv(0, 0, conv.data());             called("get_conv");
+    state_->set_conv(0, 0, conv.data());             called("set_conv");
+    const CheckpointId id = state_->checkpoint(0);   called("checkpoint");
+    state_->restore(id);                             called("restore");
+    state_->restore_into(id, 1);                     called("restore_into");
+    state_->clone_slot(0, 1);                        called("clone_slot");
+    state_->clear_slot(1);                           called("clear_slot");
+    state_->release(id);
+    EXPECT_EQ(calls, 0) << "releasing touches no state";
+}
+
 // ── Initial state is zeroed ───────────────────────────────────────────────────
 
 TEST_F(DeltaNetStateTest, RecurrentStateStartsZeroed) {

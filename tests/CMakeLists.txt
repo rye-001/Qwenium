@@ -2356,6 +2356,11 @@ target_link_libraries(feature-tap-rows-input-tests PRIVATE GTest::gtest_main qin
 target_compile_features(feature-tap-rows-input-tests PRIVATE cxx_std_17)
 gtest_discover_tests(feature-tap-rows-input-tests)
 
+add_executable(replay-rows-input-tests unit/test_replay_rows_input.cpp)
+target_link_libraries(replay-rows-input-tests PRIVATE GTest::gtest_main qinf-graph-inputs ggml)
+target_compile_features(replay-rows-input-tests PRIVATE cxx_std_17)
+gtest_discover_tests(replay-rows-input-tests)
+
 add_executable(qwen4-mtp-head-tests unit/test_qwen4_mtp_head.cpp)
 target_link_libraries(qwen4-mtp-head-tests PRIVATE
     GTest::gtest_main qinf-models qinf-engine qinf-loader qinf-snapshot ggml)

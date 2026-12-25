@@ -4,6 +4,7 @@
 #include "../engine/model.h"
 #include "../graph_inputs/qsa_plan_input.h"
 #include "../graph_inputs/feature_tap_rows_input.h"
+#include "../graph_inputs/replay_rows_input.h"
 #include "../qinf_error.h"
 #include "../engine/graph_compute.h"
 
@@ -234,6 +235,8 @@ Qwen4ForwardPass::Qwen4ForwardPass(const Model& model, const ModelMetadata* meta
         1u, max_batch_size, 1u, 1u, 1u, cfg_.hc * m.embedding_length,
         static_cast<uint32_t>(sh.history() + 1), backend});
     ngram_history_.by_slot.assign(max_batch_size, {});
+    dn_state_->set_before_access([this] { settle(); });
+    ngram_state_->set_before_access([this] { settle(); });
 
     bind_weights();
     shared_reading_ = model_.has_metal_backend() &&
@@ -460,12 +463,28 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
 {
     ggml_context* ctx = arena_.ctx();
     const float eps = meta_.rms_norm_eps;
+    const NgramShape sh = ngram_shape();
+    // A kept check graph replays the words the check before it kept (values, so one graph serves every count).
+    const bool replaying = keeping_ && replay_commits_;
+    ggml_tensor *replay_n = nullptr, *replay_dn_cols = nullptr, *replay_ngram_cols = nullptr;
+    if (replaying) {
+        auto input = [&](const char* name, int64_t n) {
+            ggml_tensor* t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
+            ggml_set_input(t);
+            set_tensor_name(gf, t, name);
+            ggml_build_forward_expand(gf, t);
+            return t;
+        };
+        replay_n          = input(ReplayRowsInput::n_, 1);
+        replay_dn_cols    = input(ReplayRowsInput::dn_cols_, dn_state_->conv_kernel() - 1);
+        replay_ngram_cols = input(ReplayRowsInput::ngram_cols_, sh.history());
+        graph_inputs_.add(std::make_unique<ReplayRowsInput>(replay_keep_, kKeptTokens));
+    }
     const Qwen35LayerCommon lc{
         ctx, gf, &cfg_.base, &meta_, kv_cache_.get(), dn_state_.get(),
         &moe_hp_, /*use_flash=*/false, policy_.routing_source(), DeltaNetOutGate::Sigmoid,
         /*prefill_mask=*/nullptr, /*dn_fused_gates=*/!reads_intermediates(),
-        /*dn_staged=*/staging_, /*dn_stage_group=*/0, /*dn_stage_row0=*/0, expert_banks_};
-    const NgramShape sh = ngram_shape();
+        /*dn_staged=*/staging_ && !replaying, /*dn_stage_group=*/0, /*dn_stage_row0=*/0, expert_banks_, replay_n, replay_dn_cols};
     const int64_t hc_dim = static_cast<int64_t>(cfg_.hc) * meta_.embedding_length;
 
     // Feature taps: where this step's rows go in the ring (an input value).
@@ -525,6 +544,12 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
             ggml_tensor* state_in = row_of(step_slots[0]);
             for (size_t b = 1; b < step_slots.size(); ++b)
                 state_in = ggml_concat(ctx, state_in, row_of(step_slots[b]), 2);
+            if (replaying) {   // the history after the replayed words, out of what the check before staged
+                ggml_tensor* staged = ngram_state_->stage(0).conv;
+                state_in = ggml_reshape_3d(ctx, ggml_get_rows(ctx,
+                    ggml_view_2d(ctx, staged, hc_dim, sh.history() + kKeptTokens, hc_dim * ggml_element_size(staged), 0),
+                    replay_ngram_cols), hc_dim, sh.history(), 1);
+            }
 
             ggml_tensor* new_state = nullptr;
             ggml_tensor* history_and_new = nullptr;
@@ -602,6 +627,7 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
 ggml_cgraph* Qwen4ForwardPass::build_prefill_graph(const std::vector<int32_t>& tokens, int pos,
                                                    uint32_t slot_idx, bool want_logits)
 {
+    if (!keeping_) settle();
     reset_context();
     ggml_cgraph* gf = new_graph();
     ggml_context* ctx = arena_.ctx();
@@ -670,6 +696,7 @@ ggml_cgraph* Qwen4ForwardPass::build_decoding_graph(const std::vector<int32_t>& 
                                                     const std::vector<uint32_t>& slots,
                                                     const std::vector<int32_t>&  positions)
 {
+    settle();
     reset_context();
     ggml_cgraph* gf = new_graph();
     ggml_context* ctx = arena_.ctx();
@@ -727,6 +754,7 @@ void Qwen4ForwardPass::reserve_verify_staging()
 {
     dn_state_->enable_staging(kMaxVerify, kMaxVerifySlots);
     ngram_state_->enable_staging(kMaxVerify, kMaxVerifySlots);
+    if (keep_checks_ && replay_commits_ && !expert_banks_) dn_state_->enable_replay(kKeptTokens);
     if (keep_checks_ && !expert_banks_ && !kept_) reserve_kept_checks();
 }
 
@@ -810,6 +838,16 @@ std::vector<float> Qwen4ForwardPass::run_kept_check(const std::vector<int32_t>& 
     const QsaPlanShape sh = make_qsa_plan_shape(slots, std::vector<uint32_t>(positions.begin(), positions.end()),
                                                 pp.n_ctx_max, pp.kpool, pp.top_blocks, pp.n_pos, kSpareBlocks);
     // The slot is baked in (its DeltaNet and n-gram state rows); so are the rings, on or off.
+    if (replay_commits_) {
+        if (unsettled_.keep > 0 && unsettled_.slot != slot) settle();   // one slot's words at a time
+        replay_keep_ = unsettled_.keep;
+        if (replay_keep_ == 0) {   // the states are current: a chain starts from their conv windows
+            dn_state_->seed_replay(slot);
+            std::vector<float> history(ngram_state_->conv_slot_floats());
+            ngram_state_->get_conv(0, slot, history.data());
+            ggml_backend_tensor_set(ngram_state_->stage(0).conv, history.data(), 0, history.size() * sizeof(float));
+        }
+    }
     KeptGraphs::Entry& e = kept_->take(DecodeShapeKey{{slot, sh.n_tokens, sh.n_new, sh.n_pool, sh.n_top, sh.tail_len,
                                                        taps_ ? 1 : 0, mtp_ring_ ? 1 : 0}});
     {
@@ -826,6 +864,8 @@ std::vector<float> Qwen4ForwardPass::run_kept_check(const std::vector<int32_t>& 
         set_decode_inputs(e.gf, tokens, slots, positions);
     }
     qinf::engine::require_compute_success(ggml_backend_sched_graph_compute(e.sched, e.gf), "verify (kept graph)");
+    unsettled_ = {};   // replayed: the states stand where this check began
+    replayed_ = replay_commits_;
     advance_cache(n, slot);
     return get_output_logits(e.gf);
 }
@@ -842,6 +882,8 @@ std::vector<float> Qwen4ForwardPass::verify_tokens(const std::vector<int32_t>& t
                                  " expected no uncommitted verify, actual one of slot " +
                                  std::to_string(staged_.front().slot));
     reserve_verify_staging();
+    settle_sched_ = scheduler;
+    replayed_ = false;
 
     const uint32_t base = get_cache_pos(slot);
     const bool slice = slice_prefill_head();
@@ -905,6 +947,8 @@ std::vector<float> Qwen4ForwardPass::verify_batch(const std::vector<VerifyReques
                                  ", actual " + std::to_string(tokens.size()));
     dn_state_->enable_staging(kMaxVerify, kMaxVerifySlots);
     ngram_state_->enable_staging(kMaxVerify, kMaxVerifySlots);
+    settle();   // before the pass stages its own words
+    replayed_ = false;
     prefetch_ngram_rows(tokens, slots, std::vector<int64_t>(positions.begin(), positions.end()));
 
     reset_context();
@@ -977,6 +1021,15 @@ void Qwen4ForwardPass::commit_staged(const std::vector<uint32_t>& keep, ggml_bac
             throw std::runtime_error("qwen4exp commit: slot 'keep' expected 1.." + std::to_string(staged_[g].n) +
                                      " (slot " + std::to_string(staged_[g].slot) + "), actual " +
                                      std::to_string(keep[g]));
+    if (replayed_) {   // the next check of the slot takes them along
+        replayed_ = false;
+        const Staged p = staged_.front();
+        staged_.clear();
+        if (p.cleared) return;
+        unsettled_ = {p.slot, keep[0]};
+        set_cache_pos(p.base + keep[0], p.slot);
+        return;
+    }
     reset_context();
     ggml_cgraph* gf = new_graph();
     ggml_context* ctx = arena_.ctx();
@@ -1008,6 +1061,30 @@ void Qwen4ForwardPass::commit_staged(const std::vector<uint32_t>& keep, ggml_bac
     for (size_t g = 0; g < staged_.size(); ++g)
         if (!staged_[g].cleared) set_cache_pos(staged_[g].base + keep[g], staged_[g].slot);
     staged_.clear();
+}
+
+void Qwen4ForwardPass::settle()
+{
+    if (unsettled_.keep == 0) return;
+    const Unsettled u = unsettled_;
+    unsettled_ = {};
+    reset_context();
+    ggml_cgraph* gf = new_graph();
+    ggml_context* ctx = arena_.ctx();
+    for (uint32_t i = 0; i < dn_state_->n_dn_layers(); ++i)
+        build_deltanet_replay_commit(ctx, gf, dn_state_.get(), i, u.slot, u.keep);
+    const NgramShape sh = ngram_shape();
+    ggml_tensor* conv_all = ngram_state_->conv_tensor(0);
+    const int64_t hc_dim = static_cast<int64_t>(cfg_.hc) * meta_.embedding_length;
+    build_ngram_history_commit(ctx, gf, ngram_state_->stage(0).conv,
+        ggml_view_2d(ctx, conv_all, hc_dim, sh.history(), hc_dim * ggml_element_size(conv_all), static_cast<size_t>(u.slot) * conv_all->nb[1]),
+        sh, u.keep, u.keep);
+    ggml_backend_sched_reset(settle_sched_);
+    if (!ggml_backend_sched_alloc_graph(settle_sched_, gf))
+        throw std::runtime_error("qwen4exp settle: allocating the commit of " + std::to_string(u.keep) +
+                                 " tokens of slot " + std::to_string(u.slot) + " expected to succeed, actual failure");
+    qinf::engine::require_compute_success(ggml_backend_sched_graph_compute(settle_sched_, gf), "settle");
+    ggml_backend_sched_reset(settle_sched_);   // the caller may be about to use it
 }
 
 // ── Persistent decode graph (exact width) ────────────────────────────────────
@@ -1055,6 +1132,7 @@ std::vector<uint32_t> Qwen4ForwardPass::decode_kv_rows(const std::vector<uint32_
 DecodeShapeKey Qwen4ForwardPass::decode_shape_key(const std::vector<uint32_t>& slots,
                                                   const std::vector<int32_t>& positions)
 {
+    settle();   // a retained graph runs without build_decoding_graph; this resets the arena, so it is rebuilt
     const QsaPlanParams pp = qsa_plan_params();
     const QsaPlanShape sh = make_qsa_plan_shape(slots, decode_kv_rows(slots, positions), pp.n_ctx_max,
                                                 pp.kpool, pp.top_blocks, pp.n_pos);

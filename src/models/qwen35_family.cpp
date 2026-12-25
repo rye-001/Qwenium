@@ -171,6 +171,12 @@ ggml_tensor* build_qwen35_mixer_prefill(
     if (cfg.is_ssm_layer(il)) {
         DeltaNetStage stage;
         if (c.dn_staged) stage = c.dn_state->stage(dn_idx, c.dn_stage_group, c.dn_stage_row0);
+        DeltaNetReplay replay;
+        if (c.dn_replay_n) {
+            replay = c.dn_state->replay(dn_idx);
+            replay.n_rep = c.dn_replay_n;
+            replay.cols  = c.dn_replay_cols;
+        }
         cur = build_deltanet_layer(
             c.ctx, c.gf, cur, c.dn_state, dn_idx, slot_idx, n_tokens,
             blk.attn_qkv_weight, blk.attn_gate_weight,
@@ -190,7 +196,8 @@ ggml_tensor* build_qwen35_mixer_prefill(
             static_cast<int>(il),
             c.dn_out_gate,
             deltanet_shape(c, blk),
-            c.dn_staged ? &stage : nullptr);
+            c.dn_staged ? &stage : nullptr,
+            c.dn_replay_n ? &replay : nullptr);
     } else {
         // Without it build_gated_attention would make a per-layer mask that no
         // recipe of this family registers an input for: never filled.
