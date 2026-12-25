@@ -254,10 +254,44 @@ Qwen4ForwardPass::Qwen4ForwardPass(const Model& model, const ModelMetadata* meta
         for (const HcWeights* hw : {&w.hc_attn, &w.hc_ffn})
             one_trip_ = one_trip_ && hc_one_trip_supported(backend, *hw, m.embedding_length, cfg_.hc);
 
+    rotate_matrices(backend);
+
     std::cout << "[qwen4] " << n_kv << " QSA attention layers (top " << cfg_.indexer_top_k << " of blocks of "
-              << cfg_.kpool << ", ctx " << context_len << (shared_reading_ ? ", shared reading" : "") << (one_visit_ ? ", one-visit experts" : "") << (one_trip_ ? ", one-trip streams" : "") << "), "
+              << cfg_.kpool << ", ctx " << context_len << (shared_reading_ ? ", shared reading" : "") << (one_visit_ ? ", one-visit experts" : "") << (one_trip_ ? ", one-trip streams" : "") << (rotated_ ? ", whole-number matrices" : "") << "), "
               << n_dn << " DeltaNet layers, hc=" << cfg_.hc << ", n-gram layer " << cfg_.ngram_layer
               << (cfg_.base.has_mtp_head() ? ", MTP head held out" : "") << std::endl;
+}
+
+void Qwen4ForwardPass::rotate_matrices(ggml_backend_t backend)
+{
+    if (!model_.has_metal_backend()) return;
+    const int32_t d = static_cast<int32_t>(meta_.attention_key_length);
+    const int32_t n_z   = static_cast<int32_t>(cfg_.base.ssm_inner_size);
+    const int32_t n_qkv = n_z + static_cast<int32_t>(2 * cfg_.base.ssm_group_count * cfg_.base.ssm_state_size);
+    std::vector<RotatedSource> sources;   // three per layer: attn, shexp gate + up, shexp down
+    for (uint32_t il = 0; il < n_main_layers_; ++il) {
+        const LayerWeights& L = layers_[il];
+        // Streamed experts mean that memory is short: no second copies then.
+        if (!L.blk.moe_exp_gate_weight->data) return;
+        if (cfg_.base.is_full_attention_layer(il))
+            sources.push_back({{L.qsa.q, L.qsa.k, L.qsa.v},
+                               {2 * d * static_cast<int32_t>(meta_.attention_head_count),
+                                d * static_cast<int32_t>(meta_.attention_head_count_kv),
+                                d * static_cast<int32_t>(meta_.attention_head_count_kv)}});
+        else if (L.qkv_gate)
+            sources.push_back({{L.qkv_gate}, {n_qkv, n_z}});
+        else
+            sources.push_back({{L.blk.attn_qkv_weight, L.blk.attn_gate_weight}, {n_qkv, n_z}});
+        const ggml_tensor* gate = L.blk.moe_shexp_gate_w;
+        sources.push_back({{gate, L.blk.moe_shexp_up_weight},
+                           {static_cast<int32_t>(gate->ne[1]), static_cast<int32_t>(L.blk.moe_shexp_up_weight->ne[1])}});
+        sources.push_back({{L.blk.moe_shexp_down_weight}, {static_cast<int32_t>(L.blk.moe_shexp_down_weight->ne[1])}});
+    }
+    for (const RotatedSource& s : sources)
+        if (!rotated_matrix_supported(backend, s)) return;
+    rotated_ = std::make_unique<RotatedMatrices>(backend, sources);
+    for (uint32_t il = 0; il < n_main_layers_; ++il)
+        rotated_layers_.push_back({rotated_->at(3 * il), rotated_->at(3 * il + 1), rotated_->at(3 * il + 2)});
 }
 
 void Qwen4ForwardPass::bind_weights()
@@ -496,7 +530,8 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
     moe_hp.one_visit = one_visit_ && !expert_banks_ && !reads_intermediates() && !decode && !batch_ && !keeping_ &&
                        n_tok >= kOneVisitTokens;
     const bool one_trip = one_trip_ && !reads_intermediates() && !decode && !batch_ && !keeping_ && n_tok >= kOneTripTokens;
-    const Qwen35LayerCommon lc{
+    const bool rotated = rotated_ && !reads_intermediates() && !decode && !batch_ && !keeping_ && n_tok >= kRotatedTokens;
+    Qwen35LayerCommon lc{
         ctx, gf, &cfg_.base, &meta_, kv_cache_.get(), dn_state_.get(),
         &moe_hp, /*use_flash=*/false, policy_.routing_source(), DeltaNetOutGate::Sigmoid,
         /*prefill_mask=*/nullptr, /*dn_fused_gates=*/!reads_intermediates(),
@@ -590,6 +625,7 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
         // The n-gram layer adds to the streams in F32; from there on only the mixes read them.
         if (one_trip && il == cfg_.ngram_layer) res = ggml_cast(ctx, res, GGML_TYPE_F16);
 
+        lc.rotated = rotated ? &rotated_layers_[il] : nullptr;
         const TransformerBlock blk = block_for(il);
         const bool ssm = cfg_.base.is_ssm_layer(il);
         const uint32_t dn_idx = ssm ? static_cast<uint32_t>(dn_layer_map_[il]) : 0u;
@@ -607,7 +643,9 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
             // QSA: the attention layers bypass qwen35_family's mixer (E4).
             QsaAttnParams qp = qsa_params();
             qp.shared_reading = shared_reading_ && !decode && !batch_ && !keeping_ && n_tok >= kSharedReadingTokens;
-            cur = build_qsa_attention(ctx, gf, a.mixed, layers_[il].qsa, qp,
+            QsaAttnWeights qw = layers_[il].qsa;
+            qw.qkv_rotated = rotated ? &rotated_layers_[il].attn : nullptr;
+            cur = build_qsa_attention(ctx, gf, a.mixed, qw, qp,
                                       kv_cache_->get_k_cache_tensor(kv_idx), kv_cache_->get_v_cache_tensor(kv_idx),
                                       idx_cache_->get_k_cache_tensor(kv_idx), idx_cache_->get_v_cache_tensor(kv_idx),
                                       qsa, inp_pos, static_cast<int>(il));

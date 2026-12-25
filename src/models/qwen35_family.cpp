@@ -75,7 +75,8 @@ int effective_n_rot(const Qwen35LayerCommon& c) {
 }
 
 DeltaNetShape deltanet_shape(const Qwen35LayerCommon& c, const TransformerBlock& blk) {
-    return DeltaNetShape{blk.attn_qkv_gate_merged, blk.ssm_beta_alpha_merged, c.dn_fused_gates};
+    return DeltaNetShape{blk.attn_qkv_gate_merged, blk.ssm_beta_alpha_merged, c.dn_fused_gates,
+                         c.rotated && c.rotated->attn ? &c.rotated->attn : nullptr};
 }
 
 DeltaNetLayer::Hparams deltanet_hparams(const Qwen35LayerCommon& c) {
@@ -150,7 +151,9 @@ ggml_tensor* build_qwen35_ffn(const Qwen35LayerCommon& c,
                  blk.moe_shexp_gate,
                  *c.moe_hp,
                  c.routing,
-                 c.banks);
+                 c.banks,
+                 c.rotated && c.rotated->shexp_gate_up ? &c.rotated->shexp_gate_up : nullptr,
+                 c.rotated && c.rotated->shexp_down ? &c.rotated->shexp_down : nullptr);
     return moe.build(c.ctx, c.gf, cur, phase, static_cast<int>(il));
 }
 

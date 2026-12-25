@@ -13,6 +13,7 @@ add_library(qinf-layers STATIC
     hyper_connection.cpp  # Qwen4 multi-stream residual
     ngram_embedding.cpp   # Qwen4 n-gram hash embedding
     qsa.cpp               # Qwen4 QSA sparse attention
+    rotated_matrix.cpp    # matrices kept twice, in whole numbers for prompts
     transformer_block.cpp
 )
 

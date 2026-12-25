@@ -36,6 +36,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "attention.h"     // MRopeSections, build_rope_gated
+#include "rotated_matrix.h"
 
 #include <cstdint>
 
@@ -52,6 +53,9 @@ struct QsaAttnWeights {
     ggml_tensor* idx_k      = nullptr;  // [n_embd, idx_d]
     ggml_tensor* idx_q_norm = nullptr;  // [idx_d]
     ggml_tensor* idx_k_norm = nullptr;  // [idx_d]
+    // q, k and v in whole numbers (layers/rotated_matrix), parts [q, k, v], used in their place. For
+    // prompt chunks; other rounding. Null = off.
+    const RotatedMatrix* qkv_rotated = nullptr;
 };
 
 struct QsaAttnParams {

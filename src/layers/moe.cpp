@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 // Expert dispatch is three batched ggml_mul_mat_id calls per layer (gate / up /
 // down), each backed by a native Metal MUL_MAT_ID kernel, so the C-level launch
@@ -147,7 +148,9 @@ MoELayer::MoELayer(
     ggml_tensor* w_sh_norm,
     const Hparams& hp,
     RoutingSource routing,
-    const qinf::layers::IExpertBanks* banks)
+    const qinf::layers::IExpertBanks* banks,
+    const RotatedMatrix* sh_gate_up_rotated,
+    const RotatedMatrix* sh_down_rotated)
     : w_router_(w_router)
     , w_exp_gate_(w_exp_gate)
     , w_exp_up_(w_exp_up)
@@ -159,6 +162,8 @@ MoELayer::MoELayer(
     , hp_(hp)
     , routing_(routing)
     , banks_(banks)
+    , sh_gate_up_rotated_(sh_gate_up_rotated)
+    , sh_down_rotated_(sh_down_rotated)
 {
     if (hp_.has_shared_expert) {
         if (!w_sh_gate_ || !w_sh_up_ || !w_sh_down_) {
@@ -230,10 +235,23 @@ ggml_tensor* MoELayer::build(
     }
 
     // Shared expert: standard SwiGLU FFN on all tokens
-    ggml_tensor* sh_gate_out = ggml_mul_mat(ctx, w_sh_gate_, input);
-    ggml_tensor* sh_up_out   = ggml_mul_mat(ctx, w_sh_up_,   input);
+    ggml_tensor* sh_gate_out = nullptr;
+    ggml_tensor* sh_up_out   = nullptr;
+    if (sh_gate_up_rotated_) {
+        const std::vector<ggml_tensor*> parts = build_rotated_mul_mat(ctx, *sh_gate_up_rotated_, input);
+        if (parts.size() != 2)
+            throw std::runtime_error("moe_layer: slot \"sh_gate_up_rotated\" expected 2 parts (gate, up), actual " +
+                                     std::to_string(parts.size()) + " (layer " + std::to_string(il) + ")");
+        sh_gate_out = parts[0];
+        sh_up_out   = parts[1];
+    } else {
+        sh_gate_out = ggml_mul_mat(ctx, w_sh_gate_, input);
+        sh_up_out   = ggml_mul_mat(ctx, w_sh_up_,   input);
+    }
     ggml_tensor* sh_act      = ggml_mul(ctx, ggml_silu(ctx, sh_gate_out), sh_up_out);
-    ggml_tensor* sh_down_out = ggml_mul_mat(ctx, w_sh_down_, sh_act);
+    ggml_tensor* sh_down_out = sh_down_rotated_
+        ? build_rotated_mul_mat(ctx, *sh_down_rotated_, sh_act).at(0)
+        : ggml_mul_mat(ctx, w_sh_down_, sh_act);
     moe_set_name(gf, sh_down_out, "moe_shared_out", il);
 
     // Per-token scalar gate: w_sh_norm_ is [n_embd], mul_mat gives [1, n_tokens],

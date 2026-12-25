@@ -293,6 +293,14 @@ private:
     // from the n-gram layer on (layers/hyper_connection, ggml_hc_mix), when the backend can.
     static constexpr uint32_t kOneTripTokens = 32;
     bool one_trip_ = false;
+    // Prompt chunks of kRotatedTokens and more multiply the input projections of a layer and its
+    // shared expert in whole numbers (layers/rotated_matrix, ggml_mul_mat_rot), when the backend can
+    // and the experts are resident. Second copies of those weights, 1.07 GB. The output projections
+    // (ssm_out, attn_output) stay: their results are too small a sum of large parts.
+    static constexpr uint32_t kRotatedTokens = 128;
+    std::unique_ptr<RotatedMatrices> rotated_;
+    std::vector<RotatedLayer> rotated_layers_;
+    void rotate_matrices(ggml_backend_t backend);
     QsaPlanParams qsa_plan_params() const;
     // One KV row per decode token: the cache position of its slot. The step's
     // `positions` must equal it (text only: rope position == KV row).

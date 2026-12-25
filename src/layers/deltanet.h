@@ -26,6 +26,7 @@
 // Unit test: tests/unit/test_deltanet.cpp
 
 #include "layer.h"
+#include "rotated_matrix.h"
 #include "../state/deltanet_state.h"
 #include "ggml.h"
 
@@ -62,6 +63,9 @@ struct DeltaNetShape {
     // ops. A recipe leaves it off when the pass reads intermediate values, and
     // only Qwen4 sets it.
     bool         fused_gates = false;
+    // qkv and z in whole numbers (layers/rotated_matrix), parts [qkv, z]: one product instead of two, for a
+    // prompt chunk. Other rounding than w_qkv and w_gate. Null = off; only Qwen4 sets it.
+    const RotatedMatrix* qkvz_rotated = nullptr;
 };
 
 // ── Free function (internal / legacy call sites) ──────────────────────────────

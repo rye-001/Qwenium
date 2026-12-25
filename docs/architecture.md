@@ -146,7 +146,9 @@ prompt chunk of 32 tokens or more reads them with `ggml_qsa_attn` instead
 runs its routed experts as one `ggml_moe_swiglu` (**one visit per expert**,
 2026-12-24, below and §10). A chunk of 32 tokens or more also mixes its streams
 with one `ggml_hc_mix` per mixer and carries them as **F16** from the n-gram layer on
-(**one-trip streams**, 2026-12-24, below and §10).
+(**one-trip streams**, 2026-12-24, below and §10), and one of 128 tokens or more
+multiplies the input projections of its layers and the shared expert in **8-bit whole
+numbers** (`layers/rotated_matrix`, 2026-12-24, below and §10).
 The indexer cache is a second `simple_kv_cache` (**F16**, 2026-12-24: raw key per
 row, pooled key at each block's last row); per-step block tables come from
 `graph_inputs/qsa_plan_input`. `ggml_get_rows` returns F32 whatever the source
@@ -235,6 +237,20 @@ feature ring of the MTP head and the final mixer get F32 back. Asked once, at lo
 (`hc_one_trip_supported`: matrix units, 4 streams, Q8_0 `down_inject`, Q6_K `up`; the
 start line then says "one-trip streams"). The separate steps on F32 streams stay the way
 for everything else, as with the experts; expert banks do not matter here.
+The **input projections** of a chunk of 128 tokens or more (DeltaNet qkv and Z gate, QSA q,
+k and v) and its shared expert run as `ggml_mul_mat_rot` (`patches/0018`,
+`layers/rotated_matrix`): W·x = (W·H)·(H·x) with the Hadamard matrix H, both sides rounded
+to 8 bits. `RotatedMatrices` holds W·H as a **second copy of those weights** (I8, 1.07 GB,
+made from the loaded tensors in ~0.4 s when the recipe is constructed); matrices of the same
+x are stacked, so x is rotated once per layer half. The layer modules take the copies as
+optional pointers (`DeltaNetShape::qkvz_rotated`, `QsaAttnWeights::qkv_rotated`, two trailing
+arguments of `MoELayer`, handed through `Qwen35LayerCommon::rotated`), null for every other
+recipe. **The output projections are left out on purpose**: `ssm_out` and `attn_output` come
+out 4 to 7 % off that way. Asked once, at load (`rotated_matrix_supported`: matrix units,
+512 or 2,048 columns; the start line then says "whole-number matrices"); no copies when the
+experts are streamed, because memory is short then. Everything else keeps the file's
+matrices: shorter chunks, decode steps, verify passes and kept check graphs, the MTP head,
+passes that read intermediates.
 
 **Gemma 4 global-layer RoPE (2026-12-08).** Gemma 4's global layers use
 proportional RoPE: the full 512-dim head, with `rope_freqs.weight` (one tensor
@@ -374,8 +390,10 @@ adds `qsa_attn`, the attention of a prompt chunk whose tokens read their rows
 together, `0014` `moe_swiglu`, the routed experts of a prompt chunk in one
 visit per expert, `0015` `hc_mix`, a hyper-connection mixer in one op, with F16
 streams in `dsv4_hc_post` (all three CPU, Metal; Qwen4, §10), `0016` lets
-`moe_swiglu` add up in F16 on Metal, and `0017` runs `GATED_DELTA_NET` in blocks of
-tokens on Metal for long passes of every DeltaNet recipe (both no new op, §10).
+`moe_swiglu` add up in F16 on Metal, `0017` runs `GATED_DELTA_NET` in blocks of
+tokens on Metal for long passes of every DeltaNet recipe (both no new op, §10), and
+`0018` adds `mul_mat_rot`, a matrix product in rotated 8-bit whole numbers (CPU, Metal;
+used by Qwen4, §10).
 Patch-not-fork was a
 deliberate call: reproducible builds, no merge treadmill, upstream optional.
 
@@ -416,7 +434,7 @@ Every directory in `src/` is concept-named; each module's unit test lives at
 
 | Directory | Concept | Key files |
 |---|---|---|
-| `src/layers/` | Layer modules — graph-building ML primitives | `attention` (GQA, QK-norm, RoPE/p-RoPE — p-RoPE takes optional frequency factors, softcap, sliding-window mask), `ffn` (SwiGLU/GEGLU), `moe` (top-k routing, 3× `mul_mat_id` or, for a prompt chunk on request, one `moe_swiglu`; shared expert), `deltanet` (gated delta rule; the state write-back is the plain view the backend fuses into `GATED_DELTA_NET`, for every recipe; `DeltaNetShape` carries the merged qkv+z and beta+alpha tensors when the GGUF stores them merged — Qwen4 only — for one matmul each on one-token passes), `norm` (RMSNorm + Gemma `(1+w)` variant), `ple` (per-layer embeddings: the once-per-pass per-layer inputs and the post-FFN gated injection — the real Gemma 4-family flow, first hosted by `gemma_embedding2`; rewritten 2026-10-07, the earlier block-entry `build_ple` matched no real model), `transformer_block` (standard block assembly), `hyper_connection` (Qwen4's 4-stream residual: the gated low-rank mixer before a block and the 2·sigmoid scatter after it, on ggml's fused `dsv4_hc_pre_gated`/`dsv4_hc_post`; for a prompt chunk on request one `hc_mix` on F16 streams), `qsa` (Qwen4's sparse attention: gated-attention prologue, KV + indexer-cache writes by absolute row, block pooling, lightning-indexer top-k selection; `qsa_attn` for a prompt chunk, where the backend has it, else `flash_attn_ext_rows` in 128-query chunks), `expert_banks` (the interface `IExpertBanks` — the one thing the MoE builders know of expert streaming: which tensor stands in for a layer's expert weights in a pass; implemented by `engine/expert_store`, `layers/` does not depend on `engine/`; `moe` adds `moe_build_slot_idx` / `moe_expert_operand`, §5), `ngram_embedding` (Qwen4's n-gram table gather + key/query gate + dilated depthwise conv into the residual — not Gemma's `ple`; the conv history is passed in and returned); `deltanet` takes a `DeltaNetOutGate` (Silu / Sigmoid for Qwen4) and `DeltaNetShape::fused_gates` (Qwen4: the decay and beta gates, and the sigmoid output gate with its norm, as one patched op each — same bits as the plain chain; off when the pass reads intermediates, §10) |
+| `src/layers/` | Layer modules — graph-building ML primitives | `attention` (GQA, QK-norm, RoPE/p-RoPE — p-RoPE takes optional frequency factors, softcap, sliding-window mask), `ffn` (SwiGLU/GEGLU), `moe` (top-k routing, 3× `mul_mat_id` or, for a prompt chunk on request, one `moe_swiglu`; shared expert), `deltanet` (gated delta rule; the state write-back is the plain view the backend fuses into `GATED_DELTA_NET`, for every recipe; `DeltaNetShape` carries the merged qkv+z and beta+alpha tensors when the GGUF stores them merged — Qwen4 only — for one matmul each on one-token passes), `norm` (RMSNorm + Gemma `(1+w)` variant), `ple` (per-layer embeddings: the once-per-pass per-layer inputs and the post-FFN gated injection — the real Gemma 4-family flow, first hosted by `gemma_embedding2`; rewritten 2026-10-07, the earlier block-entry `build_ple` matched no real model), `transformer_block` (standard block assembly), `hyper_connection` (Qwen4's 4-stream residual: the gated low-rank mixer before a block and the 2·sigmoid scatter after it, on ggml's fused `dsv4_hc_pre_gated`/`dsv4_hc_post`; for a prompt chunk on request one `hc_mix` on F16 streams), `qsa` (Qwen4's sparse attention: gated-attention prologue, KV + indexer-cache writes by absolute row, block pooling, lightning-indexer top-k selection; `qsa_attn` for a prompt chunk, where the backend has it, else `flash_attn_ext_rows` in 128-query chunks), `rotated_matrix` (matrices kept a second time as rotated 8-bit whole numbers for `mul_mat_rot`; owns the copies, knows no model; `deltanet`, `qsa` and `moe` take them as optional pointers — Qwen4's prompt chunks only, §10), `expert_banks` (the interface `IExpertBanks` — the one thing the MoE builders know of expert streaming: which tensor stands in for a layer's expert weights in a pass; implemented by `engine/expert_store`, `layers/` does not depend on `engine/`; `moe` adds `moe_build_slot_idx` / `moe_expert_operand`, §5), `ngram_embedding` (Qwen4's n-gram table gather + key/query gate + dilated depthwise conv into the residual — not Gemma's `ple`; the conv history is passed in and returned); `deltanet` takes a `DeltaNetOutGate` (Silu / Sigmoid for Qwen4) and `DeltaNetShape::fused_gates` (Qwen4: the decay and beta gates, and the sigmoid output gate with its norm, as one patched op each — same bits as the plain chain; off when the pass reads intermediates, §10) |
 | `src/models/` | Recipes + registry | one file per family (`qwen3`, `qwen35`, `qwen36`, `qwen4`, `gemma1`–`gemma4`, and the encoder `gemma_embedding2`), `i_embedding_output` (the embedding capability: build per-token vectors, report the pooling — §6), `i_feature_taps` (the capability a drafter needs: write chosen layers' hidden features per position; Qwen4 only) + `i_mtp_head` (Qwen4's own MTP head as a drafter: a stateful seam beside `i_mtp_draftable`, §5) + `mtp_head_drafter` (its logits → a guess, match or drawn) + `draft_guess` (the guess type both drafters return) + `dflash2_drafter` (the DFlash2 drafter GGUF: load and refuse, project features to its K/V, one 8-row block pass, selector walk; never a target, not in the registry, §5), `model_registry` (GGUF arch string → factory + tensor-inventory validator), `forward_pass_base` (the recipe interface plus the graph scaffolding recipes share: embed, output head, the Seam B image splice, decode masks and Gemma's per-window prefill masks — each of which builds nodes *and* declares the typed input they consume; per-step arming lives here too. Context and run-time policy were extracted out to `graph_arena` / `decode_policy`), `i_image_embeddable` (Seam B, §7 — implemented by `gemma3`, `gemma4`, `qwen36`, `qwen35`, and the encoder `gemma_embedding2`), `graph_arena` (the per-pass ggml context + metadata buffer, held not inherited; counts its resets as a `generation()`), `decode_shape_key` (the recipe-supplied persistent-decode shape key, a plain integer list, §5), `kept_graphs` (a few finished graphs, each with its own arena, inputs and scheduler, run again by shape key; Qwen4's one-slot verify passes, §5), `decode_policy` (the pass's run-time policy as one value; its defaults are the byte-reproducible path), `qwen35_family` (what the two Qwen 3.5-family hybrids share: typed-input declarations and the layer body, with the FFN as a parameter. Since 2026-12-05 (D1) its two blocks are public on their own, without the residual wiring — `build_qwen35_mixer_{prefill,decode}` (DeltaNet or gated attention) and `build_qwen35_ffn` — so a recipe that wires the residual differently, Qwen4's hyper-connections, runs the same blocks; the plain layer calls them in the same node order, gated byte-identical on Qwen 3.5-0.8B, Qwen 3.6 35B-A3B and gemma-3-1b), `i_mtp_draftable` (MTP/NextN draft capability — qwen36 only; see §5; qwen35 binds NextN weights when the GGUF carries a head, e.g. Qwen 3.8, but does not yet draft from it) |
 | `src/graph_inputs/` | Typed graph inputs — named tensors a recipe declares and a setter fills at run time | `tokens`, `positions`, `replay_rows` (the words a kept check replays first, §5), `feature_tap_rows` (where a step's rows go in the feature ring), `mrope_positions` (4 components/token, component-major — Qwen 3.5 family), `attn_mask` (causal/sliding/bidi-span), `bidirectional_mask` (an encoder's: open, or a band |q − k| ≤ radius), `sparse_head`, `output_ids`, `image_embeddings`, `gather_indices`, `qsa_plan` (Qwen4: the per-step QSA block tables — absolute rows, blocks to pool, visible-block mask, tail rows; row lists padded to 256; the tail mask is F32. Prefill carries its plan; decode **recomputes** it from the step on every `set_input`, which is what lets a retained decode graph be refilled. `make_qsa_plan_shape` gives the plan's sizes alone — the persistent graph's key. `spare_step` gives a plan room to grow, masked, same bits — the kept check graphs, §5), `ngram_rows` (Qwen4: records the step's tokens at their KV rows in a per-slot `NgramHistory`, then hashes each token with its two predecessors into 16 table rows — llama.cpp's rule; `plan_ngram_rows` gives the same rows without recording, for a caller that knows the tokens before the graph is built), `ngram_row_prefetch` (a pool of 16 threads that touches the pages of those rows in the host-mapped table, so a cold table's faults overlap instead of stalling the 4-thread CPU gather one after another; read-only, the gather reads the same bytes; it times its own touches and stands down while the table is warm — two jobs under 8 µs a row, then 15 offers skipped and one probe — because touching resident pages only competes with the gather for cores: −3..−5 % warm prefill when it did not) |
 | `src/state/` | What persists across tokens | `kv_cache_simple` (append semantics, O(1) truncate, per-slot batch axis, cross-layer KV sharing), `feature_ring` (a drafter's per-slot ring of the target's features, position-addressed, never saved, §9), `recurrent_state` + `deltanet_state` (overwrite semantics, checkpoint/restore), `token_sequence_section` |
@@ -3120,6 +3138,30 @@ doctrine, each rule earned by a measurement:
   tok/s (first request of the first start 1,696, G there 1,821), same memory. **Tried:** half-size
   numbers with relaxed precision, another 23 ms per chunk for an error of 5e-4: not taken.
   Data: `~/qwenium-traces/reading-map/blocks` (local).
+- **Matrices in rotated whole numbers (2026-12-24, kept; Qwen4's prompt chunks).**
+  The ordinary matrices were ~270 of 1,048 ms per chunk, and unpacking their 5-bit weights
+  the limit (above). The M5's matrix units multiply I8 1.6 times as fast as F16, but one
+  scale per row and per token is coarse where a few numbers stick out. `ggml_mul_mat_rot`
+  rotates both sides by the Hadamard matrix first (known from quantization work, e.g. QuaRot,
+  arXiv 2404.00456): on real inputs that makes the results 1.8 to 2.7 times as exact
+  (`attn_qkv_gate` 4.8e-3 instead of 1.0e-2, `attn_v` 8.7e-3 instead of 2.4e-2). The weights lie
+  ready as I8, so nothing is unpacked; a token is rotated by one SIMD group in its registers
+  (0.08 ms per 2,048 tokens), tiles are 128 tokens by 64 rows over the whole length.
+  Qwen4's own matrices, 2,048 tokens, against ggml's kernels: `attn_qkv_gate` 4.92 → 2.05 ms,
+  `attn_q` 2.90 → 1.36, shared expert 0.25 → 0.18 per matrix. **The output projections stay as
+  they are:** `ssm_out` comes out 6.9 % off (4.2 % without the rotation), `attn_output` 4.4 %,
+  probably because their results are small sums of large parts; that gives up 28 ms. M5 Pro 48 GB,
+  AC, UD-IQ4_XS, the two ways in turn in one process, medians of 5 pairs: 1,048 → 929 ms per
+  2,048-token chunk at 8 K (+12.8 % tok/s), 1,107 → 986 at 25 K (+12.2 %); 1,000 tokens +11.4 %, 512 +10.0 %, 256 +7.8 %, 128
+  +2.5 %, hence the limit of 128. Server, 10 K-token prompts, old and new in turn, second
+  starts: 1,936–1,992 → 2,116–2,247 tok/s (first starts 1,845–1,958 → 1,949–2,242), 22 → 23 GB;
+  writing as before. Quality against the file's matrices, 4,096
+  scored positions each: negative log-likelihood +0.0009 ± 0.0056 per token on prose and
+  −0.0004 ± 0.0026 on code, KL distance 0.026 and 0.009, about 1.4 times what rounding one single
+  step once does there (0.018 and 0.007). Price: 1.07 GB. **Not bit-identical**; the same
+  bits for a token in every chunk length and every run (`RotatedMatrix.*`). Lossless packing of
+  the Q8_0 matrices was looked at and dropped: they hold 7.4 of 8 bits. Data:
+  `~/qwenium-traces/reading-map/whole-numbers/rotated` (local).
 - **Qwen4 cold prefill, where the time goes (2026-12-11, nothing kept).** An
   8 K-token prompt (4 chunks, UD-Q2_K_XL, M5 Pro, 1 slot) takes 6.8 s of graph
   compute; each group was removed in turn (timing only, numbers ignored, an

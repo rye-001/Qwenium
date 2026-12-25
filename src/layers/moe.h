@@ -33,6 +33,7 @@
 
 #include "expert_banks.h"
 #include "layer.h"
+#include "rotated_matrix.h"
 #include "routing_trace.h"
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -129,7 +130,12 @@ public:
         RoutingSource routing = RoutingSource::Router,
         // Non-null = the expert tensors above are shape-only stubs and the
         // banks supply the operands (see moe_build_slot_idx). Null = today's graph.
-        const qinf::layers::IExpertBanks* banks = nullptr);
+        const qinf::layers::IExpertBanks* banks = nullptr,
+        // The shared expert in whole numbers (layers/rotated_matrix): gate_up with parts
+        // [gate, up], and down. Used in place of w_sh_*, for prompt chunks; other
+        // rounding. Null = off, each on its own.
+        const RotatedMatrix* sh_gate_up_rotated = nullptr,
+        const RotatedMatrix* sh_down_rotated = nullptr);
 
     // Build the MoE subgraph. Phase is accepted for interface uniformity;
     // MoE has one graph shape (no prefill/decode distinction).
@@ -157,4 +163,6 @@ private:
     Hparams       hp_;
     RoutingSource routing_;
     const qinf::layers::IExpertBanks* banks_;
+    const RotatedMatrix* sh_gate_up_rotated_;
+    const RotatedMatrix* sh_down_rotated_;
 };

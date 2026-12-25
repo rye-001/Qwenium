@@ -151,14 +151,29 @@ ggml_tensor* build_qsa_attention(ggml_context* ctx, ggml_cgraph* gf, ggml_tensor
                                  std::to_string(idx_k->ne[0]) + " (layer " + std::to_string(il) + ")");
 
     // ── 1. Gated attention prologue (as build_gated_attention) ──────────────
-    ggml_tensor* qfull = ggml_mul_mat(ctx, w.q, x);                                   // [2·H·d, T]
+    ggml_tensor *qfull = nullptr, *kfull = nullptr, *vfull = nullptr;                 // [2·H·d, T], [d·Hkv, T] twice
+    if (w.qkv_rotated) {
+        const std::vector<ggml_tensor*> parts = build_rotated_mul_mat(ctx, *w.qkv_rotated, x);
+        if (parts.size() != 3 || parts[0]->ne[0] != 2 * H * d || parts[1]->ne[0] != d * Hkv || parts[2]->ne[0] != d * Hkv)
+            throw std::runtime_error("build_qsa_attention: slot \"qkv_rotated\" expected parts of " + std::to_string(2 * H * d) + ", " +
+                                     std::to_string(d * Hkv) + " and " + std::to_string(d * Hkv) + " rows, actual " +
+                                     std::to_string(parts.size()) + " parts, the first of " + std::to_string(parts[0]->ne[0]) +
+                                     " (layer " + std::to_string(il) + ")");
+        qfull = parts[0];
+        kfull = parts[1];
+        vfull = parts[2];
+    } else {
+        qfull = ggml_mul_mat(ctx, w.q, x);
+        kfull = ggml_mul_mat(ctx, w.k, x);
+        vfull = ggml_mul_mat(ctx, w.v, x);
+    }
     const size_t es = ggml_element_size(qfull);
     ggml_tensor* Q = ggml_view_3d(ctx, qfull, d, H, T, es * d * 2, es * d * 2 * H, 0);
     Q = ggml_mul(ctx, ggml_rms_norm(ctx, Q, hp.rms_eps), w.q_norm);
     ggml_tensor* gate = ggml_cont_2d(ctx, ggml_view_3d(ctx, qfull, d, H, T, es * d * 2, es * d * 2 * H, es * d), d * H, T);
-    ggml_tensor* K = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w.k, x), d, Hkv, T);
+    ggml_tensor* K = ggml_reshape_3d(ctx, kfull, d, Hkv, T);
     K = ggml_mul(ctx, ggml_rms_norm(ctx, K, hp.rms_eps), w.k_norm);
-    ggml_tensor* V = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w.v, x), d, Hkv, T);
+    ggml_tensor* V = ggml_reshape_3d(ctx, vfull, d, Hkv, T);
     Q = build_rope_gated(ctx, Q, inp_pos, hp.n_rot, hp.context_length, hp.freq_base, hp.mrope);
     K = build_rope_gated(ctx, K, inp_pos, hp.n_rot, hp.context_length, hp.freq_base, hp.mrope);
 

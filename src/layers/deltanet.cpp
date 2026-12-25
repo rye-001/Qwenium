@@ -72,7 +72,16 @@ ggml_tensor* build_deltanet_layer(
     const bool merged = n_seq_tokens == 1;
     ggml_tensor* qkv_mixed = nullptr;
     ggml_tensor* z         = nullptr;
-    if (merged && shape.w_qkvz) {
+    if (shape.qkvz_rotated) {
+        const std::vector<ggml_tensor*> parts = build_rotated_mul_mat(ctx, *shape.qkvz_rotated, cur);
+        if (parts.size() != 2 || parts[0]->ne[0] != conv_channels || parts[1]->ne[0] != d_inner)
+            throw std::runtime_error(
+                "build_deltanet_layer: slot \"qkvz_rotated\" expected parts of " + std::to_string(conv_channels) + " and " +
+                std::to_string(d_inner) + " rows, actual " + std::to_string(parts.size()) + " parts, the first of " +
+                std::to_string(parts[0]->ne[0]) + " (layer " + std::to_string(il) + ")");
+        qkv_mixed = parts[0];
+        z         = parts[1];
+    } else if (merged && shape.w_qkvz) {
         if (shape.w_qkvz->ne[1] != conv_channels + d_inner)
             throw std::runtime_error(
                 "build_deltanet_layer: slot \"w_qkvz\" expected " + std::to_string(conv_channels + d_inner) +
