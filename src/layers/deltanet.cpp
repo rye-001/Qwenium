@@ -227,18 +227,21 @@ ggml_tensor* build_deltanet_layer(
     // ggml_deltanet_pre_state. Output packs Q and K into one tensor; we view
     // it back into separate Q and K to keep the gated_delta_net call site
     // unchanged. See patches/0004 (CPU) and patches/0005 (Metal).
+    // The recurrence repeats the K heads over the V heads itself; only the staging
+    // and replay buffers hold them repeated.
+    const int64_t n_qk = stage || replay ? num_v_heads : num_k_heads;
     ggml_tensor* qk_packed = ggml_deltanet_pre_state(ctx,
-        q_conv, k_conv, num_v_heads, rms_norm_eps);
+        q_conv, k_conv, static_cast<int>(n_qk), rms_norm_eps);
     dn_set_name(gf, qk_packed, "dn_qk_packed", il);
     if (replay) put(replay_window, replay->conv, 0);             // which moves to the front
 
     q_conv = ggml_view_4d(ctx, qk_packed,
-        head_k_dim, num_v_heads, n_seq_tokens, n_seqs,
+        head_k_dim, n_qk, n_seq_tokens, n_seqs,
         qk_packed->nb[1], qk_packed->nb[2], qk_packed->nb[3], 0);
     k_conv = ggml_view_4d(ctx, qk_packed,
-        head_k_dim, num_v_heads, n_seq_tokens, n_seqs,
+        head_k_dim, n_qk, n_seq_tokens, n_seqs,
         qk_packed->nb[1], qk_packed->nb[2], qk_packed->nb[3],
-        static_cast<size_t>(head_k_dim) * num_v_heads * ggml_element_size(qk_packed));
+        static_cast<size_t>(head_k_dim) * n_qk * ggml_element_size(qk_packed));
 
     // ── 6. Gated delta-net recurrence (fused op) ──────────────────────────────
 

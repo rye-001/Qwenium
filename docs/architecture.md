@@ -373,8 +373,10 @@ Metal top-k write its picks in column order (§5, kept check graphs) and `0013`
 adds `qsa_attn`, the attention of a prompt chunk whose tokens read their rows
 together, `0014` `moe_swiglu`, the routed experts of a prompt chunk in one
 visit per expert, `0015` `hc_mix`, a hyper-connection mixer in one op, with F16
-streams in `dsv4_hc_post` (all three CPU, Metal; Qwen4, §10), and `0016` lets
-`moe_swiglu` add up in F16 on Metal (no new op). Patch-not-fork was a
+streams in `dsv4_hc_post` (all three CPU, Metal; Qwen4, §10), `0016` lets
+`moe_swiglu` add up in F16 on Metal, and `0017` runs `GATED_DELTA_NET` in blocks of
+tokens on Metal for long passes of every DeltaNet recipe (both no new op, §10).
+Patch-not-fork was a
 deliberate call: reproducible builds, no merge treadmill, upstream optional.
 
 **Pinned at `b13175`** (`757b728aa`, bumped 2026-12-12 from `b12541`; upstream
@@ -3090,6 +3092,34 @@ doctrine, each rule earned by a measurement:
   (1.22× alone with 4-bit weights, −7 ms of 1,137 in the model: unpacking Q5_K is what
   takes the time there); making the inputs F16 inside the matrix kernel (0.85×). Data:
   `~/qwenium-traces/reading-map/half` (local).
+- **The DeltaNet recurrence in blocks of tokens (2026-12-24, kept; every DeltaNet recipe).**
+  ggml's Metal kernel walks a pass token by token on the ordinary cores: 156 of 1,138 ms
+  per Qwen4 chunk. Inside a block of 32 tokens a token's dependence on the ones before it
+  is a triangular system without the state in it, so `patches/0017` makes its inverse and
+  the factors of the output for all blocks at once, then takes the state from block to
+  block with five small matrix products on the matrix units (128 chains: 32 heads by 32
+  rows of the state). It sits inside the op (`ggml_metal_op_gated_delta_net_use_blocks`):
+  passes of 96 tokens and more, one sequence, one decay per head, 128 numbers per head, no
+  replay, GPUs with matrix units. The tokens behind the last whole block, decode steps,
+  verify and kept check passes, other GPUs and the CPU keep the walk. `DeltaNet` now hands
+  over Q and K once per K head and lets the op repeat them (staging and replay buffers
+  still hold them repeated), so two V heads share a block's products. **More exact than the
+  walk**, 4e-7 against 1e-5 of the output on three layers of real numbers, because it stays
+  F32 and leaves out matmul2d's `relaxed_precision`: with that flag, which ggml's matrix
+  kernels set, F32 operands are shortened and the output is off by 1e-3. Not the same bits
+  as the walk; the same bits in every run and for a pass cut at a block edge, so chunks of
+  1,024 and 2,048 tokens still agree (`GatedDeltaNetBlocks.*`). Scratch 17 MB per chunk.
+  M5 Pro 48 GB, AC, both ways in turn in one process, medians of 5 pairs: Qwen4 UD-IQ4_XS at
+  8 K 1,126 → 1,048 ms per 2,048-token chunk (+7.4 % tok/s; the shared keys gave another
+  12 ms before that), 1,000 tokens +5.0 %, 512 +3.7 %, 128 +0.8 %, 64 −1 %, hence the limit
+  of 96. Chunks of 1,024: Qwen3.5-0.8B +7.8 %, Qwen3.5-9B +1.6 %, Qwen3.8-9B +2.7 %,
+  Qwen3.6-35B-A3B +5.4 %. Quality over 2,048 scored positions: KL distance 5e-7 to 8e-7 for
+  the dense ones, 1.5e-3 for Qwen3.6; Qwen4, 4,096 positions, −0.003 ± 0.004 per token and
+  0.019, as much as any rounding moves it. Server, 10 K-token prompts, one-trip streams and
+  this together against the build before both, old and new in turn: 1,595–1,626 → 1,944–1,992
+  tok/s (first request of the first start 1,696, G there 1,821), same memory. **Tried:** half-size
+  numbers with relaxed precision, another 23 ms per chunk for an error of 5e-4: not taken.
+  Data: `~/qwenium-traces/reading-map/blocks` (local).
 - **Qwen4 cold prefill, where the time goes (2026-12-11, nothing kept).** An
   8 K-token prompt (4 chunks, UD-Q2_K_XL, M5 Pro, 1 slot) takes 6.8 s of graph
   compute; each group was removed in turn (timing only, numbers ignored, an

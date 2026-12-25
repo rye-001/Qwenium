@@ -681,6 +681,23 @@ target_link_libraries(deltanet-tests PRIVATE
 target_compile_features(deltanet-tests PRIVATE cxx_std_17)
 gtest_discover_tests(deltanet-tests)
 
+# GATED_DELTA_NET in blocks of tokens on Metal (patches/0017) against the
+# recurrence in double precision. No model file needed.
+add_executable(gated-delta-net-blocks-tests
+    unit/test_gated_delta_net_blocks.cpp
+)
+
+target_link_libraries(gated-delta-net-blocks-tests PRIVATE
+    GTest::gtest_main
+    ggml
+)
+if(GGML_USE_METAL)
+    target_link_libraries(gated-delta-net-blocks-tests PRIVATE ggml-metal)
+endif()
+
+target_compile_features(gated-delta-net-blocks-tests PRIVATE cxx_std_17)
+gtest_discover_tests(gated-delta-net-blocks-tests)
+
 # PR 4.2.A — equivalence test for ggml_deltanet_post_state (qinf-patched ggml op).
 # Exercises the fused op against the chained 4-op reference (rms_norm + mul +
 # silu + mul). Parameterized over CPU and Metal backends; the Metal case
