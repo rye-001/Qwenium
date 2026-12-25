@@ -283,6 +283,10 @@ private:
     // passes (at most kMaxVerify tokens) stay on the one-list-per-token kernel with the decode steps.
     static constexpr uint32_t kSharedReadingTokens = 32;
     bool shared_reading_ = false;
+    // Prompt chunks of kOneVisitTokens and more visit an expert once for all its tokens
+    // (layers/moe, ggml_moe_swiglu), when the backend can and the weights are resident.
+    static constexpr uint32_t kOneVisitTokens = 256;
+    bool one_visit_ = false;
     QsaPlanParams qsa_plan_params() const;
     // One KV row per decode token: the cache position of its slot. The step's
     // `positions` must equal it (text only: rope position == KV row).

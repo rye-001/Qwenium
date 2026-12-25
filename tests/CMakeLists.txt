@@ -774,9 +774,10 @@ endif()
 target_compile_features(deltanet-pre-state-tests PRIVATE cxx_std_17)
 gtest_discover_tests(deltanet-pre-state-tests)
 
-# MoELayer tests (PR 3.M.1-3) — no model file needed.
+# MoELayer tests (PR 3.M.1-3) and its one-visit op ggml_moe_swiglu — no model file needed.
 add_executable(moe-tests
     unit/test_moe.cpp
+    unit/test_moe_swiglu.cpp
 )
 
 target_link_libraries(moe-tests PRIVATE
@@ -784,6 +785,9 @@ target_link_libraries(moe-tests PRIVATE
     qinf-layers
     ggml
 )
+if(GGML_USE_METAL)
+    target_link_libraries(moe-tests PRIVATE ggml-metal)
+endif()
 
 target_compile_features(moe-tests PRIVATE cxx_std_17)
 gtest_discover_tests(moe-tests)

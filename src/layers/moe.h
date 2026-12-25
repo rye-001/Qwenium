@@ -6,9 +6,13 @@
 //   per-expert SwiGLU FFN dispatch via three batched ggml_mul_mat_id calls
 //   (native Metal MUL_MAT_ID; launch count is O(1) in n_experts),
 //   and optional sigmoid-gated shared expert blending.
+//   Reading a prompt chunk (Hparams::one_visit): the three products, the
+//   activation and the weighted sum are one ggml_moe_swiglu (patches/0014),
+//   which opens an expert once for all its tokens. Same sum, other rounding.
 // Public surface:
 //     MoELayer::build() — unified entry point; Phase arg is accepted for
-//       interface uniformity but MoE has no phase-dependent graph topology.
+//       interface uniformity, the recipe decides about one_visit.
+//     moe_one_visit_supported() — can a backend run ggml_moe_swiglu for these weights
 // State owned: none — stateless, all expert weights are passed by the caller.
 // Invariants:
 //   - All tensors are appended to the caller's ggml_cgraph; no ggml_context
@@ -31,6 +35,7 @@
 #include "layer.h"
 #include "routing_trace.h"
 #include "ggml.h"
+#include "ggml-backend.h"
 
 #include <cstdint>
 
@@ -83,6 +88,14 @@ ggml_tensor* moe_expert_operand(const qinf::layers::IExpertBanks* banks,
                                 ggml_tensor*  w,
                                 int64_t       n_ids);
 
+// Can `backend` run ggml_moe_swiglu (MoELayer::Hparams::one_visit) with expert
+// weights of these types and shapes?
+bool moe_one_visit_supported(ggml_backend_t     backend,
+                             const ggml_tensor* w_exp_gate,
+                             const ggml_tensor* w_exp_up,
+                             const ggml_tensor* w_exp_down,
+                             int                top_k);
+
 class MoELayer {
 public:
     struct Hparams {
@@ -90,6 +103,10 @@ public:
         int  top_k;               // routed experts per token
         int  ffn_dim;             // expert intermediate dimension
         bool has_shared_expert;   // whether a shared expert is added
+        // Routed experts as one ggml_moe_swiglu. For prompt chunks, on a backend that
+        // moe_one_visit_supported() accepts; not with expert banks. The graph then has
+        // no moe_exp_* and moe_weighted tensors.
+        bool one_visit = false;
     };
 
     // All weight tensors are borrowed references; MoELayer does not own them.
@@ -125,6 +142,10 @@ public:
         int           il);     // physical layer index (for tensor naming)
 
 private:
+    // The routed experts token by token: three ggml_mul_mat_id and the weighted sum.
+    ggml_tensor* build_routed(ggml_context* ctx, ggml_cgraph* gf, ggml_tensor* input,
+                              ggml_tensor* expert_idx, ggml_tensor* expert_weights, int il);
+
     ggml_tensor* w_router_;
     ggml_tensor* w_exp_gate_;
     ggml_tensor* w_exp_up_;

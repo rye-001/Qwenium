@@ -16,7 +16,10 @@
 // Qwen 3.6 and dropped it — and the option could not actually be switched off
 // (OFF hit an #error). Both were deleted 2026-08-29. If MoE dispatch is ever
 // revisited, the candidate is patching ggml-metal's MUL_MAT_ID kernel for sparse
-// routing, not a graph-level fusion (CLAUDE.md, ggml constraints).
+// routing, not a graph-level fusion (CLAUDE.md, ggml constraints). Since
+// 2026-12-24 a Qwen4 prompt chunk takes a kernel of our own instead of the three
+// calls (Hparams::one_visit, patches/0014); what pays there is opening an expert
+// once for its ~64 tokens, which a decode step's 8 picks do not have.
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
@@ -114,6 +117,25 @@ ggml_tensor* moe_expert_operand(const qinf::layers::IExpertBanks* banks,
     return banks->operand(il, w, n_ids);
 }
 
+bool moe_one_visit_supported(ggml_backend_t     backend,
+                             const ggml_tensor* w_exp_gate,
+                             const ggml_tensor* w_exp_up,
+                             const ggml_tensor* w_exp_down,
+                             int                top_k)
+{
+    // The op with the shapes of the real one, no data.
+    constexpr int64_t T = 32;
+    ggml_context* ctx = ggml_init({16 * ggml_tensor_overhead(), nullptr, true});
+    auto like = [&](const ggml_tensor* w) { return ggml_new_tensor_3d(ctx, w->type, w->ne[0], w->ne[1], w->ne[2]); };
+    ggml_tensor* op = ggml_moe_swiglu(ctx, like(w_exp_gate), like(w_exp_up), like(w_exp_down),
+                                      ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w_exp_gate->ne[0], T),
+                                      ggml_new_tensor_2d(ctx, GGML_TYPE_I32, top_k, T),
+                                      ggml_new_tensor_2d(ctx, GGML_TYPE_F32, top_k, T));
+    const bool ok = ggml_backend_supports_op(backend, op);
+    ggml_free(ctx);
+    return ok;
+}
+
 MoELayer::MoELayer(
     ggml_tensor* w_router,
     ggml_tensor* w_exp_gate,
@@ -144,6 +166,9 @@ MoELayer::MoELayer(
                 "moe_layer: has_shared_expert=true but shared expert weights are null");
         }
     }
+    if (hp_.one_visit && banks_)
+        throw std::runtime_error(
+            "moe_layer: one_visit expected false with expert banks (the store needs ggml_mul_mat_id to read its places), actual true");
 }
 
 ggml_tensor* MoELayer::build(
@@ -158,7 +183,6 @@ ggml_tensor* MoELayer::build(
     const int64_t n_tokens = input->ne[1];
     const int     n_exp    = hp_.n_experts;
     const int     top_k    = hp_.top_k;
-    const int64_t ffn_dim  = hp_.ffn_dim;
 
     // ── 1. Routing logits and top-k gating ────────────────────────────────────
 
@@ -192,6 +216,50 @@ ggml_tensor* MoELayer::build(
     // Apply softmax over top-k weights per token to normalize routing weights
     ggml_tensor* expert_weights = ggml_soft_max(ctx, expert_logits);
     moe_set_name(gf, expert_weights, "moe_weights", il);
+
+    // ── 2 + 3. The routed experts and their weighted sum ──────────────────────
+    ggml_tensor* routed_out = hp_.one_visit
+        ? ggml_moe_swiglu(ctx, w_exp_gate_, w_exp_up_, w_exp_down_, input, expert_idx, expert_weights)
+        : build_routed(ctx, gf, input, expert_idx, expert_weights, il);
+    moe_set_name(gf, routed_out, "moe_routed_out", il);
+
+    // ── 4. Shared expert (optional) ───────────────────────────────────────────
+
+    if (!hp_.has_shared_expert) {
+        return routed_out;
+    }
+
+    // Shared expert: standard SwiGLU FFN on all tokens
+    ggml_tensor* sh_gate_out = ggml_mul_mat(ctx, w_sh_gate_, input);
+    ggml_tensor* sh_up_out   = ggml_mul_mat(ctx, w_sh_up_,   input);
+    ggml_tensor* sh_act      = ggml_mul(ctx, ggml_silu(ctx, sh_gate_out), sh_up_out);
+    ggml_tensor* sh_down_out = ggml_mul_mat(ctx, w_sh_down_, sh_act);
+    moe_set_name(gf, sh_down_out, "moe_shared_out", il);
+
+    // Per-token scalar gate: w_sh_norm_ is [n_embd], mul_mat gives [1, n_tokens],
+    // sigmoid maps to (0,1), ggml_mul broadcasts over [n_embd, n_tokens].
+    ggml_tensor* sh_gate_logit = ggml_mul_mat(ctx, w_sh_norm_, input);
+    ggml_tensor* sh_gate       = ggml_sigmoid(ctx, sh_gate_logit);
+    ggml_tensor* sh_contribution = ggml_mul(ctx, sh_down_out, sh_gate);
+    moe_set_name(gf, sh_contribution, "moe_shared_contrib", il);
+
+    ggml_tensor* combined = ggml_add(ctx, routed_out, sh_contribution);
+    moe_set_name(gf, combined, "moe_combined", il);
+
+    return combined;
+}
+
+ggml_tensor* MoELayer::build_routed(
+    ggml_context* ctx,
+    ggml_cgraph*  gf,
+    ggml_tensor*  input,
+    ggml_tensor*  expert_idx,
+    ggml_tensor*  expert_weights,
+    int           il)
+{
+    const int64_t n_embd   = input->ne[0];
+    const int64_t n_tokens = input->ne[1];
+    const int     top_k    = hp_.top_k;
 
     // ── 2. Expert dispatch via ggml_mul_mat_id ────────────────────────────────
     //
@@ -257,30 +325,5 @@ ggml_tensor* MoELayer::build(
             static_cast<size_t>(k) * weighted->nb[1]);
         routed_out = ggml_add(ctx, routed_out, expert_k);
     }
-    moe_set_name(gf, routed_out, "moe_routed_out", il);
-
-    // ── 4. Shared expert (optional) ───────────────────────────────────────────
-
-    if (!hp_.has_shared_expert) {
-        return routed_out;
-    }
-
-    // Shared expert: standard SwiGLU FFN on all tokens
-    ggml_tensor* sh_gate_out = ggml_mul_mat(ctx, w_sh_gate_, input);
-    ggml_tensor* sh_up_out   = ggml_mul_mat(ctx, w_sh_up_,   input);
-    ggml_tensor* sh_act      = ggml_mul(ctx, ggml_silu(ctx, sh_gate_out), sh_up_out);
-    ggml_tensor* sh_down_out = ggml_mul_mat(ctx, w_sh_down_, sh_act);
-    moe_set_name(gf, sh_down_out, "moe_shared_out", il);
-
-    // Per-token scalar gate: w_sh_norm_ is [n_embd], mul_mat gives [1, n_tokens],
-    // sigmoid maps to (0,1), ggml_mul broadcasts over [n_embd, n_tokens].
-    ggml_tensor* sh_gate_logit = ggml_mul_mat(ctx, w_sh_norm_, input);
-    ggml_tensor* sh_gate       = ggml_sigmoid(ctx, sh_gate_logit);
-    ggml_tensor* sh_contribution = ggml_mul(ctx, sh_down_out, sh_gate);
-    moe_set_name(gf, sh_contribution, "moe_shared_contrib", il);
-
-    ggml_tensor* combined = ggml_add(ctx, routed_out, sh_contribution);
-    moe_set_name(gf, combined, "moe_combined", il);
-
-    return combined;
+    return routed_out;
 }

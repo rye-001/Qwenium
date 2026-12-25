@@ -242,8 +242,13 @@ Qwen4ForwardPass::Qwen4ForwardPass(const Model& model, const ModelMetadata* meta
     shared_reading_ = model_.has_metal_backend() &&
         qsa_shared_reading_supported(backend, qsa_params(), kv_type, context_len, cfg_.kpool, cfg_.indexer_top_k / cfg_.kpool);
 
+    one_visit_ = model_.has_metal_backend();
+    for (const LayerWeights& w : layers_)
+        one_visit_ = one_visit_ && moe_one_visit_supported(backend, w.blk.moe_exp_gate_weight, w.blk.moe_exp_up_weight,
+                                                           w.blk.moe_exp_down_weight, moe_hp_.top_k);
+
     std::cout << "[qwen4] " << n_kv << " QSA attention layers (top " << cfg_.indexer_top_k << " of blocks of "
-              << cfg_.kpool << ", ctx " << context_len << (shared_reading_ ? ", shared reading" : "") << "), "
+              << cfg_.kpool << ", ctx " << context_len << (shared_reading_ ? ", shared reading" : "") << (one_visit_ ? ", one-visit experts" : "") << "), "
               << n_dn << " DeltaNet layers, hc=" << cfg_.hc << ", n-gram layer " << cfg_.ngram_layer
               << (cfg_.base.has_mtp_head() ? ", MTP head held out" : "") << std::endl;
 }
@@ -480,9 +485,12 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
         replay_ngram_cols = input(ReplayRowsInput::ngram_cols_, sh.history());
         graph_inputs_.add(std::make_unique<ReplayRowsInput>(replay_keep_, kKeptTokens));
     }
+    MoELayer::Hparams moe_hp = moe_hp_;
+    moe_hp.one_visit = one_visit_ && !expert_banks_ && !reads_intermediates() && !decode && !batch_ && !keeping_ &&
+                       n_tok >= kOneVisitTokens;
     const Qwen35LayerCommon lc{
         ctx, gf, &cfg_.base, &meta_, kv_cache_.get(), dn_state_.get(),
-        &moe_hp_, /*use_flash=*/false, policy_.routing_source(), DeltaNetOutGate::Sigmoid,
+        &moe_hp, /*use_flash=*/false, policy_.routing_source(), DeltaNetOutGate::Sigmoid,
         /*prefill_mask=*/nullptr, /*dn_fused_gates=*/!reads_intermediates(),
         /*dn_staged=*/staging_ && !replaying, /*dn_stage_group=*/0, /*dn_stage_row0=*/0, expert_banks_, replay_n, replay_dn_cols};
     const int64_t hc_dim = static_cast<int64_t>(cfg_.hc) * meta_.embedding_length;

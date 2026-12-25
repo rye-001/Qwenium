@@ -13,6 +13,8 @@
 #include <cmath>
 #include <cstdint>
 #include <numeric>
+#include <random>
+#include <stdexcept>
 #include <vector>
 
 #include "../../src/layers/moe.h"
@@ -281,4 +283,74 @@ TEST_F(MoELayerTest, OutputShapeMatchesInput) {
     ggml_free(g_ctx);
     ggml_backend_buffer_free(w_buf2);
     ggml_free(w_ctx);
+}
+
+// ── One visit per expert (Hparams::one_visit) ─────────────────────────────────
+
+namespace {
+
+struct NoBanks : qinf::layers::IExpertBanks {
+    bool serves(int) const override { return true; }
+    int cache_places(int) const override { return N_EXPERTS; }
+    bool uses_cache(int, int64_t) const override { return true; }
+    ggml_tensor* operand(int, const ggml_tensor* w, int64_t) const override { return const_cast<ggml_tensor*>(w); }
+};
+
+}  // namespace
+
+// The layer gives the same output with one ggml_moe_swiglu as with three
+// ggml_mul_mat_id. CPU backend; the Metal kernels are tested in test_moe_swiglu.cpp.
+TEST_F(MoELayerTest, OneVisitGivesTheSameOutput) {
+    constexpr int T = 7;
+    ggml_context* w_ctx = ggml_init({64 * ggml_tensor_overhead(), nullptr, true});
+    ggml_tensor* in     = ggml_new_tensor_2d(w_ctx, GGML_TYPE_F32, N_EMBD, T);
+    ggml_tensor* router = ggml_new_tensor_2d(w_ctx, GGML_TYPE_F32, N_EMBD, N_EXPERTS);
+    ggml_tensor* gate   = ggml_new_tensor_3d(w_ctx, GGML_TYPE_F32, N_EMBD, FFN_DIM, N_EXPERTS);
+    ggml_tensor* up     = ggml_new_tensor_3d(w_ctx, GGML_TYPE_F32, N_EMBD, FFN_DIM, N_EXPERTS);
+    ggml_tensor* down   = ggml_new_tensor_3d(w_ctx, GGML_TYPE_F32, FFN_DIM, N_EMBD, N_EXPERTS);
+    ggml_tensor* sgate  = ggml_new_tensor_2d(w_ctx, GGML_TYPE_F32, N_EMBD, FFN_DIM);
+    ggml_tensor* sup    = ggml_new_tensor_2d(w_ctx, GGML_TYPE_F32, N_EMBD, FFN_DIM);
+    ggml_tensor* sdown  = ggml_new_tensor_2d(w_ctx, GGML_TYPE_F32, FFN_DIM, N_EMBD);
+    ggml_tensor* snorm  = ggml_new_tensor_1d(w_ctx, GGML_TYPE_F32, N_EMBD);
+    ggml_backend_buffer_t w_buf = ggml_backend_alloc_ctx_tensors(w_ctx, backend_);
+    std::mt19937 rng(5);
+    std::normal_distribution<float> normal(0.0f, 0.5f);
+    for (ggml_tensor* t : {in, router, gate, up, down, sgate, sup, sdown, snorm}) {
+        std::vector<float> d(ggml_nelements(t));
+        for (float& x : d) x = normal(rng);
+        ggml_backend_tensor_set(t, d.data(), 0, ggml_nbytes(t));
+    }
+
+    std::vector<float> got[2];
+    for (bool one_visit : {false, true}) {
+        ggml_context* ctx = ggml_init({256 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
+        ggml_cgraph* gf = ggml_new_graph(ctx);
+        MoELayer layer(router, gate, up, down, sgate, sup, sdown, snorm,
+                       MoELayer::Hparams{N_EXPERTS, TOP_K, FFN_DIM, /*has_shared_expert=*/true, one_visit});
+        ggml_tensor* out = layer.build(ctx, gf, in, Phase::Prefill, /*il=*/0);
+        int visits = 0, products = 0;
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            visits   += ggml_graph_node(gf, i)->op == GGML_OP_MOE_SWIGLU;
+            products += ggml_graph_node(gf, i)->op == GGML_OP_MUL_MAT_ID;
+        }
+        EXPECT_EQ(visits, one_visit ? 1 : 0);
+        EXPECT_EQ(products, one_visit ? 0 : 3);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend_);
+        ASSERT_EQ(ggml_backend_graph_compute(backend_, gf), GGML_STATUS_SUCCESS);
+        got[one_visit].resize(ggml_nelements(out));
+        ggml_backend_tensor_get(out, got[one_visit].data(), 0, ggml_nbytes(out));
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+    for (size_t i = 0; i < got[0].size(); ++i) EXPECT_NEAR(got[0][i], got[1][i], 1e-5f) << "at " << i;
+
+    ggml_backend_buffer_free(w_buf);
+    ggml_free(w_ctx);
+}
+
+TEST_F(MoELayerTest, OneVisitRefusesExpertBanks) {
+    const NoBanks banks;
+    const MoELayer::Hparams hp{N_EXPERTS, TOP_K, FFN_DIM, /*has_shared_expert=*/false, /*one_visit=*/true};
+    EXPECT_THROW(MoELayer(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, hp,
+                          RoutingSource::Router, &banks), std::runtime_error);
 }
