@@ -206,6 +206,7 @@ public:
         }
         if (all_cleared) staged_.clear();
         if (unsettled_.keep > 0 && unsettled_.slot == slot_idx) unsettled_ = {};
+        if (row_step_ > 0) fresh_.at(slot_idx) = true;   // the next conversation may need less room
         kv_cache_->clear_slot(slot_idx);
         idx_cache_->clear_slot(slot_idx);
         dn_state_->clear_slot(slot_idx);
@@ -223,7 +224,16 @@ public:
     uint32_t get_cache_pos(uint32_t slot_idx) const override {
         return kv_cache_->get_pos(slot_idx);
     }
+    // Room per slot (qwen4_rows.cpp).
+    bool grow_slots_by(uint32_t step) override;
+    void make_room(uint32_t slot, uint32_t rows) override;
+    const SlotRows& slot_rows() const { return slot_rows_; }
+    // "" = the slot may grow; else why not: what growing takes and 1 GiB to spare must be available.
+    static std::string slot_room_refusal(uint32_t slot, uint32_t have, uint32_t want, uint64_t need_bytes, uint64_t available_bytes);
+
     void clone_slot(uint32_t src_slot, uint32_t dst_slot, uint32_t n_tokens) override {
+        if (row_step_ > 0 && src_slot != dst_slot) fresh_.at(dst_slot) = true;
+        make_room(dst_slot, n_tokens);
         kv_cache_->clone_slot(src_slot, dst_slot, n_tokens);
         idx_cache_->clone_slot(src_slot, dst_slot, n_tokens);
         dn_state_->clone_slot(src_slot, dst_slot);
@@ -423,6 +433,15 @@ private:
 
     std::unique_ptr<simple_kv_cache> kv_cache_;
     std::unique_ptr<simple_kv_cache> idx_cache_;      // QSA indexer cache (E3), F16
+    // Room per slot (qwen4_rows.cpp): the layout all row tables share. QsaPlanInput
+    // holds a pointer to slot_rows_.
+    std::vector<simple_kv_cache*> row_tables() const;
+    void set_slot_rows(const SlotRows& next, bool keep);
+    SlotRows          slot_rows_;
+    uint32_t          row_step_ = 0;         // 0: every slot has all its room from the start
+    std::vector<bool> fresh_;                // the slot was emptied since its room was last asked for
+    bool              reserving_ = false;    // graphs are built to be measured, not run
+    bool              rows_broken_ = false;
     std::unique_ptr<DeltaNetState>   dn_state_;
     std::unique_ptr<DeltaNetState>   ngram_state_;
     NgramHistory                     ngram_history_;

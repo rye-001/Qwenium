@@ -127,6 +127,7 @@ void Qwen4ForwardPass::enable_mtp_head(uint32_t ring_rows)
     if (cfg_.base.nextn_predict_layers != 1)
         refuse("the file's 'nextn_predict_layers'", "1", std::to_string(cfg_.base.nextn_predict_layers));
     if (mtp_ring_) refuse("state", "off", "already enabled");
+    if (row_step_ > 0) refuse("the slots' room", "all of it (the head goes on before grow_slots_by)", "growing already");
     if (ring_rows < 2 * kMtpChunk)
         refuse("parameter 'ring_rows'", ">= " + std::to_string(2 * kMtpChunk), std::to_string(ring_rows));
 
@@ -288,6 +289,7 @@ void Qwen4ForwardPass::mtp_write_ring(ggml_cgraph* gf, ggml_tensor* res, uint32_
 
 void Qwen4ForwardPass::mtp_run(const MtpPass& ps, std::vector<float>* logits, std::vector<float>* hidden_out)
 {
+    if (!ps.reserve_only) make_room(ps.slot, ps.row0 + static_cast<uint32_t>(ps.tokens.size()));
     // The head builds in its own arena and typed inputs: the trunk's retained
     // decode graph lives in the main ones.
     struct Scope {
@@ -318,7 +320,7 @@ void Qwen4ForwardPass::mtp_run(const MtpPass& ps, std::vector<float>* logits, st
     std::vector<uint32_t> slots(n, ps.slot), rows(n);
     std::vector<int32_t> positions(n);
     for (uint32_t i = 0; i < n; ++i) { rows[i] = ps.row0 + i; positions[i] = static_cast<int32_t>(ps.row0 + i); }
-    const QsaStepPlan plan = make_qsa_plan(slots, rows, pp.n_ctx_max, pp.kpool, pp.top_blocks, pp.n_pos);
+    const QsaStepPlan plan = make_qsa_plan(slots, rows, slot_rows_, pp.kpool, pp.top_blocks, pp.n_pos);
     const QsaPlanTensors qsa = build_qsa_plan_tensors(ctx, gf, plan);
     graph_inputs_.add(std::make_unique<QsaPlanInput>(pp));
     add_routing_replay_input();
@@ -507,7 +509,7 @@ std::vector<std::vector<float>> Qwen4ForwardPass::mtp_dump(uint32_t slot, uint32
             refuse("cache element type", "F16 or F32", ggml_type_name(t->type));
         const size_t bytes = static_cast<size_t>(rows) * t->nb[1];
         std::vector<uint8_t> raw(bytes);
-        ggml_backend_tensor_get(t, raw.data(), static_cast<size_t>(slot) * t->nb[2], bytes);
+        ggml_backend_tensor_get(t, raw.data(), static_cast<size_t>(slot_rows_.first.at(slot)) * t->nb[1], bytes);
         const size_t n = static_cast<size_t>(rows) * t->ne[0];
         std::vector<float> f(n);
         if (t->type == GGML_TYPE_F16) ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t*>(raw.data()), f.data(), n);

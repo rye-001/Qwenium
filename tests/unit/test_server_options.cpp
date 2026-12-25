@@ -68,12 +68,12 @@ TEST(ServerOptions, ChatPrefixCacheAndPersistentGraphDefaults) {
     EXPECT_TRUE(parse({"--fast-compaction", "--conv-store", "d"}).error.empty());   // no flag needed any more
 }
 
-// D3: each of the 13 knobs is `--tune`, with the range and meaning it had as a flag.
+// D3: each knob is `--tune`, with the range and meaning it had as a flag (slot-room never was one).
 TEST(ServerOptions, TuneKnobsSetTheirFields) {
     ServerOptions o = parse({"--tune", "pld-ngram=4", "--tune", "pld-max-draft=7", "--tune", "suffix-max-match=20",
                              "--tune", "suffix-min-match=3", "--tune", "suffix-max-draft=9",
                              "--tune", "suffix-max-indexed=1000", "--tune", "mtp-max-draft=3",
-                             "--tune", "prefill-decode-steps=6", "--tune", "slot-checkpoints=16"}).options;
+                             "--tune", "prefill-decode-steps=6", "--tune", "slot-checkpoints=16", "--tune", "slot-room=8192"}).options;
     EXPECT_EQ(o.pld_ngram_size, 4);
     EXPECT_EQ(o.pld_max_draft, 7);
     EXPECT_EQ(o.suffix_max_match_len, 20);
@@ -83,6 +83,7 @@ TEST(ServerOptions, TuneKnobsSetTheirFields) {
     EXPECT_EQ(o.mtp_max_draft, 3);
     EXPECT_EQ(o.prefill_decode_steps, 6u);
     EXPECT_EQ(o.slot_checkpoints, 16u);
+    EXPECT_EQ(o.slot_room, 8192);
     EXPECT_TRUE(o.slot_checkpoints_set);
 
     o = parse({"--tune", "no-slot-fork", "--tune", "no-prefill-interleave"}).options;
@@ -98,6 +99,8 @@ TEST(ServerOptions, TuneKnobsSetTheirFields) {
     o = parse({}).options;
     EXPECT_EQ(o.pld_ngram_size, 3);
     EXPECT_EQ(o.slot_checkpoints, 8u);
+    EXPECT_EQ(o.slot_room, 16384);
+    EXPECT_EQ(parse({"--tune", "slot-room=0"}).options.slot_room, 0);
     EXPECT_TRUE(o.multi_speculation);
     EXPECT_TRUE(o.prefill_interleave);
 }
@@ -110,6 +113,7 @@ TEST(ServerOptions, TuneChecksNamesRangesAndValues) {
     expect_error({"--tune", "pld-ngram"}, "--tune pld-ngram: expected a value (--tune pld-ngram=N), actual: none");
     expect_error({"--tune", "prefill-decode-steps=65"}, "--tune prefill-decode-steps: expected an integer in [1, 64]");
     expect_error({"--tune", "slot-checkpoints=0"}, "--tune slot-checkpoints: expected an integer in [1, 64]");
+    expect_error({"--tune", "slot-room=-1"}, "--tune slot-room: expected an integer in [0, 1048576]");
     expect_error({"--tune", "suffix-length=x"}, "--tune suffix-length: expected value or tau, actual 'x'");
     expect_error({"--tune", "no-slot-fork=1"}, "--tune no-slot-fork: expected no value (a switch), actual '1'");
     expect_error({"--tune"}, "--tune: expected a value, actual: end of arguments");
@@ -117,7 +121,7 @@ TEST(ServerOptions, TuneChecksNamesRangesAndValues) {
     const std::string listed = parse({"--tune", "x"}).error;
     for (const std::string& name : qinf::server::server_tune_names())
         EXPECT_NE(listed.find(name), std::string::npos) << name;
-    EXPECT_EQ(qinf::server::server_tune_names().size(), 13u);
+    EXPECT_EQ(qinf::server::server_tune_names().size(), 14u);
 }
 
 // Every flag that was removed or moved is refused with its replacement, never ignored.

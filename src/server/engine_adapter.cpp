@@ -650,8 +650,8 @@ void QweniumServerIntegration::configure_server(qinf::InferenceServer& server) {
             conv_store_,
             [this](int slot_id, size_t begin, size_t end) { return conv_capture(slot_id, begin, end); },
             [this](int slot_id, size_t begin, const std::vector<int32_t>& tokens,
-                   const std::vector<uint8_t>& rows, const std::vector<uint8_t>* state) {
-                conv_load(slot_id, begin, tokens, rows, state);
+                   const std::vector<uint8_t>& rows, const std::vector<uint8_t>* state, size_t prompt_tokens) {
+                conv_load(slot_id, begin, tokens, rows, state, prompt_tokens);
             });
 
     server.set_get_cache_pos([this](int slot_id) {
@@ -943,6 +943,7 @@ std::unique_ptr<qinf::PrefillJob> QweniumServerIntegration::begin_prefill_job(
                 "), actual " + std::to_string(pos));
         prev = pos;
     }
+    make_room_for_prompt(slot_id, forward_pass_->get_cache_pos(slot_id) + seq.size());
     qinf::prefill_plan::Inputs in;
     in.n = seq.size();
     in.base = base;
@@ -981,6 +982,7 @@ int QweniumServerIntegration::run_prefill(int slot_id, const std::vector<int32_t
         with_bos.insert(with_bos.end(), tokens.begin(), tokens.end());
     }
     const std::vector<int32_t>& seq = prepend_bos ? with_bos : tokens;
+    make_room_for_prompt(slot_id, forward_pass_->get_cache_pos(slot_id) + seq.size());
 
     // The engine's run_prefill, like the prefix-cache path below: the same
     // build → alloc → inputs → compute → advance sequence this function used
@@ -1417,9 +1419,16 @@ qinf::InferenceServer::ConvPieces QweniumServerIntegration::conv_capture(int slo
     return {std::move(span.rows), std::move(span.state)};
 }
 
+void QweniumServerIntegration::make_room_for_prompt(int slot_id, size_t rows) {
+    constexpr size_t kReplyRoom = 4096;   // a longer reply makes room for itself
+    forward_pass_->make_room(static_cast<uint32_t>(slot_id),
+                             static_cast<uint32_t>(std::min(rows + kReplyRoom, static_cast<size_t>(max_ctx_per_slot_))));
+}
+
 void QweniumServerIntegration::conv_load(int slot_id, size_t begin, const std::vector<int32_t>& tokens,
-               const std::vector<uint8_t>& rows, const std::vector<uint8_t>* state) {
+               const std::vector<uint8_t>& rows, const std::vector<uint8_t>* state, size_t prompt_tokens) {
     std::lock_guard<std::mutex> lock(model_mutex_);
+    if (begin == 0) make_room_for_prompt(slot_id, (conv_bos_id() >= 0 ? 1 : 0) + prompt_tokens);
     if (!head_ || !state) {
         qinf::snapshot::load_span(*forward_pass_, static_cast<uint32_t>(slot_id), conv_bos_id(),
                                   begin, tokens, rows, state);
@@ -1559,6 +1568,12 @@ qinf::InferenceServer::Config make_server_config(const qinf::server::ServerOptio
     return config;
 }
 
+void QweniumServerIntegration::enable_slot_room(uint32_t step) {
+    if (forward_pass_->grow_slots_by(step))
+        std::cout << "Slot room: every slot starts with " << step << " tokens of K/V and grows by as many (--tune slot-room=" << step
+                  << "; 0 = all " << max_ctx_per_slot_ << " from the start)" << std::endl;
+}
+
 std::unique_ptr<QweniumServerIntegration> load_integration(const qinf::server::ServerOptions& opt) {
     const bool dflash = opt.speculative && opt.speculative_mode == "dflash";
 
@@ -1607,5 +1622,8 @@ std::unique_ptr<QweniumServerIntegration> load_integration(const qinf::server::S
         return nullptr;
     // Everything the server allocates at start exists now: the real total against the cap.
     if (!integration.check_expert_streaming()) return nullptr;
+    // Every graph is reserved for full slots; from here on they hold only what they need. Not with
+    // streamed experts: their memory was checked against the total above.
+    if (opt.slot_room > 0 && !opt.expert_cache_set) integration.enable_slot_room(static_cast<uint32_t>(opt.slot_room));
     return loaded;
 }

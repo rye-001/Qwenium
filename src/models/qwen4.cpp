@@ -212,6 +212,7 @@ Qwen4ForwardPass::Qwen4ForwardPass(const Model& model, const ModelMetadata* meta
     const uint32_t n_embd_kv = m.attention_head_count_kv * m.attention_key_length;
     kv_cache_ = std::make_unique<simple_kv_cache>(static_cast<uint32_t>(n_kv), context_len, max_batch_size,
                                                   n_embd_kv, n_embd_kv, kv_type, kv_type, backend);
+    slot_rows_ = kv_cache_->rows();
     // E3: the QSA indexer cache — same append semantics and row layout as the
     // KV cache, so it is a second simple_kv_cache, K-only: a row holds its raw
     // indexer key, a block's last row the block's pooled key (layers/qsa). F16
@@ -691,6 +692,7 @@ ggml_cgraph* Qwen4ForwardPass::build_prefill_graph(const std::vector<int32_t>& t
     const int64_t n_embd = meta_.embedding_length;
     const int64_t hc     = cfg_.hc;
     require_committed({slot_idx}, "prefill");
+    make_room(slot_idx, get_cache_pos(slot_idx) + n_tok);
     // Page in this chunk's n-gram rows while the graph is built, allocated and filled (the rows are the same as set_input's).
     prefetch_chunk_rows(tokens, slot_idx, pos);
 
@@ -700,7 +702,7 @@ ggml_cgraph* Qwen4ForwardPass::build_prefill_graph(const std::vector<int32_t>& t
     QsaStepPlan plan = make_qsa_plan(std::vector<uint32_t>(n_tok, slot_idx), [&] {
         std::vector<uint32_t> r(n_tok);
         for (uint32_t t = 0; t < n_tok; ++t) r[t] = row0 + t;
-        return r; }(), kv_cache_->get_n_ctx_max(), cfg_.kpool, cfg_.indexer_top_k / cfg_.kpool,
+        return r; }(), slot_rows_, cfg_.kpool, cfg_.indexer_top_k / cfg_.kpool,
         static_cast<uint32_t>(n_pos_per_token()), keeping_ ? kSpareBlocks : 0);
     const QsaPlanTensors qsa = build_qsa_plan_tensors(ctx, gf, plan);
     if (keeping_) {   // run again for later steps: the plan is recomputed from each one
@@ -708,7 +710,7 @@ ggml_cgraph* Qwen4ForwardPass::build_prefill_graph(const std::vector<int32_t>& t
         pp.spare_step = kSpareBlocks;
         graph_inputs_.add(std::make_unique<QsaPlanInput>(pp));
     } else {
-        graph_inputs_.add(std::make_unique<QsaPlanInput>(std::move(plan)));
+        graph_inputs_.add(std::make_unique<QsaPlanInput>(std::move(plan), &slot_rows_));
     }
     graph_inputs_.add(std::make_unique<NgramRowsInput>(cfg_.hash, ngram_history_, slot_idx, ngram_prefetch_.get()));
     if (cfg_.base.mrope_sections.active)
@@ -769,6 +771,7 @@ ggml_cgraph* Qwen4ForwardPass::build_decoding_graph(const std::vector<int32_t>& 
     ggml_context* ctx = arena_.ctx();
     const uint32_t n_batch = static_cast<uint32_t>(tokens.size());
     require_committed(slots, "decode");
+    for (uint32_t s : slots) make_room(s, get_cache_pos(s) + 1);
 
     ggml_tensor* inpL = embedding(gf, tokens);
     set_tensor_name(gf, inpL, "inpL");
@@ -780,7 +783,7 @@ ggml_cgraph* Qwen4ForwardPass::build_decoding_graph(const std::vector<int32_t>& 
 
     register_qwen35_common_inputs(graph_inputs_, cfg_.base);
     const QsaPlanParams plan_params = qsa_plan_params();
-    const QsaStepPlan plan = make_qsa_plan(slots, decode_kv_rows(slots, positions), plan_params.n_ctx_max,
+    const QsaStepPlan plan = make_qsa_plan(slots, decode_kv_rows(slots, positions), slot_rows_,
                                            plan_params.kpool, plan_params.top_blocks, plan_params.n_pos);
     const QsaPlanTensors qsa = build_qsa_plan_tensors(ctx, gf, plan);
     // The plan is RECOMPUTED from each step's slots and rows (not carried from
@@ -875,6 +878,7 @@ void Qwen4ForwardPass::reserve_kept_checks()
             kv_cache_->set_pos(on ? base : pos, 0);
             set_slice_prefill_head(on ? false : slice);
             staging_ = on;
+            reserving_ = on;   // sized for the end of the context, not run: no slot needs that room
         };
         as_verify(true);
         try {
@@ -904,6 +908,7 @@ void Qwen4ForwardPass::reserve_kept_checks()
 ggml_cgraph* Qwen4ForwardPass::run_kept_check(const std::vector<int32_t>& tokens, uint32_t slot, bool listed)
 {
     const uint32_t n = static_cast<uint32_t>(tokens.size()), base = get_cache_pos(slot);
+    make_room(slot, base + n);   // before the key: more room is another layout, another graph
     const std::vector<uint32_t> slots(n, slot);
     std::vector<int32_t>  positions(n);   // text only: rope position == KV row
     std::iota(positions.begin(), positions.end(), static_cast<int32_t>(base));
@@ -922,7 +927,8 @@ ggml_cgraph* Qwen4ForwardPass::run_kept_check(const std::vector<int32_t>& tokens
         }
     }
     KeptGraphs::Entry& e = kept_->take(DecodeShapeKey{{slot, sh.n_tokens, sh.n_new, sh.n_pool, sh.n_top, sh.tail_len,
-                                                       taps_ ? 1 : 0, mtp_ring_ ? 1 : 0, listed ? 1 : 0}});
+                                                       taps_ ? 1 : 0, mtp_ring_ ? 1 : 0, listed ? 1 : 0,
+                                                       static_cast<int64_t>(slot_rows_.version)}});
     {
         const KeptScope scope(this, e, listed);
         if (!e.gf) {
@@ -1089,6 +1095,7 @@ std::vector<float> Qwen4ForwardPass::verify_batch(const std::vector<VerifyReques
     if (tokens.size() > kMaxVerify)
         throw std::runtime_error("qwen4exp verify_batch: total tokens expected <= " + std::to_string(kMaxVerify) +
                                  ", actual " + std::to_string(tokens.size()));
+    for (const Staged& p : plan_rows) make_room(p.slot, p.base + p.n);
     dn_state_->enable_staging(kMaxVerify, kMaxVerifySlots);
     ngram_state_->enable_staging(kMaxVerify, kMaxVerifySlots);
     settle();   // before the pass stages its own words
@@ -1107,7 +1114,7 @@ std::vector<float> Qwen4ForwardPass::verify_batch(const std::vector<VerifyReques
     register_qwen35_common_inputs(graph_inputs_, cfg_.base);
     const QsaPlanParams pp = qsa_plan_params();
     const QsaStepPlan plan = make_qsa_plan(slots, std::vector<uint32_t>(positions.begin(), positions.end()),
-                                           pp.n_ctx_max, pp.kpool, pp.top_blocks, pp.n_pos);
+                                           slot_rows_, pp.kpool, pp.top_blocks, pp.n_pos);
     const QsaPlanTensors qsa = build_qsa_plan_tensors(ctx, gf, plan);
     graph_inputs_.add(std::make_unique<QsaPlanInput>(pp));
     add_routing_replay_input();
@@ -1237,6 +1244,7 @@ QsaPlanParams Qwen4ForwardPass::qsa_plan_params() const
 {
     QsaPlanParams p;
     p.n_ctx_max  = kv_cache_->get_n_ctx_max();
+    p.rows       = &slot_rows_;
     p.kpool      = cfg_.kpool;
     p.top_blocks = cfg_.indexer_top_k / cfg_.kpool;
     p.n_pos      = static_cast<uint32_t>(n_pos_per_token());
@@ -1271,24 +1279,26 @@ std::vector<uint32_t> Qwen4ForwardPass::decode_kv_rows(const std::vector<uint32_
 //   tail_len  the padded tail of the row list
 //   n_sel     n_top·kpool + tail_len: the flash_attn_ext_rows row-list width
 //   kpool, n_pos  constant per model; listed so a key is self-describing
+//   version   the layout of the slots' rows: the graph names tables of that layout
 // Every other per-step quantity (tokens, positions, KV rows, QSA row lists and
 // masks) is an input VALUE refilled by set_decode_inputs.
 DecodeShapeKey Qwen4ForwardPass::decode_shape_key(const std::vector<uint32_t>& slots,
                                                   const std::vector<int32_t>& positions)
 {
     settle();   // a retained graph runs without build_decoding_graph; this resets the arena, so it is rebuilt
+    for (uint32_t s : slots) make_room(s, get_cache_pos(s) + 1);   // before the key, as in run_kept_check
     const QsaPlanParams pp = qsa_plan_params();
     const QsaPlanShape sh = make_qsa_plan_shape(slots, decode_kv_rows(slots, positions), pp.n_ctx_max,
                                                 pp.kpool, pp.top_blocks, pp.n_pos);
-    // The last entry is the fused-gates choice: a graph built with it is not the graph a readout needs.
+    // reads_intermediates is the fused-gates choice: a graph built with it is not the graph a readout needs.
     return DecodeShapeKey{{sh.n_tokens, sh.n_new, sh.n_pool, sh.n_top, sh.tail_len, sh.n_sel(), sh.n_pos, sh.kpool,
-                           reads_intermediates() ? 0 : 1}};
+                           reads_intermediates() ? 0 : 1, static_cast<int64_t>(slot_rows_.version)}};
 }
 
 void Qwen4ForwardPass::verify_decode_graph_shape(ggml_cgraph* gf, const DecodeShapeKey& key)
 {
-    if (key.v.size() != 9)
-        throw std::runtime_error("qwen4exp: decode shape key expected 9 entries, actual " + key.describe());
+    if (key.v.size() != 10)
+        throw std::runtime_error("qwen4exp: decode shape key expected 10 entries, actual " + key.describe());
     const int64_t n_tokens = key.v[0], n_new = key.v[1], n_pool = key.v[2], tail_len = key.v[4];
 
     auto need = [&](const char* name, int dim, int64_t want) {

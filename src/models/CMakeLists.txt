@@ -13,6 +13,7 @@ add_library(qinf-models STATIC
     qwen36.cpp
     qwen4.cpp
     qwen4_mtp.cpp         # Qwen4's NextN block as a drafter (IMtpHead)
+    qwen4_rows.cpp        # Qwen4's slots take memory as they fill (make_room)
     gemma1.cpp
     gemma2.cpp
     gemma3.cpp

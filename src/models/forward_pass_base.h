@@ -304,6 +304,18 @@ public:
             ? kPrefillChunk : 0;
     }
 
+    // ── Room per slot ───────────────────────────────────────────────────────
+    // A recipe may hold less memory for a slot than its context ceiling and give it
+    // more as it fills. grow_slots_by(step) switches that on, in steps of `step`
+    // rows: after everything is reserved, before the first token. False = this recipe
+    // (or a context of one step) keeps all rows from the start; only Qwen4 grows.
+    // make_room(slot, rows): `slot` is about to hold `rows` rows in all. A recipe's own
+    // passes ask for what they write; a caller that knows the whole prompt asks for it
+    // at once, so that its rows move only once. Throws, with nothing changed, when the
+    // machine has not got the memory.
+    virtual bool grow_slots_by(uint32_t /*step*/) { return false; }
+    virtual void make_room(uint32_t /*slot*/, uint32_t /*rows*/) {}
+
     // A hint, given right before the feed_tokens / run_prefill call that reads the
     // tokens in front of them: `tokens`, starting at position `pos`, are what `slot`
     // reads after that call. A recipe may use the time that call spends on the GPU

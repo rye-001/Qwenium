@@ -109,6 +109,10 @@ public:
     // False = print was done, the caller exits. True without a store.
     bool check_expert_streaming();
 
+    // Slots take K/V memory in steps of `step` tokens as they fill, when the recipe can (Qwen4,
+    // ForwardPassBase::grow_slots_by). After everything else that reserves graphs.
+    void enable_slot_room(uint32_t step);
+
     // --expert-cache-gb: after a prefill pass the store fills each layer's cache with the experts
     // the pass used (the next turn of that conversation then starts warm). While ANOTHER slot is
     // busy those caches belong to its decode: a long prompt's pass would replace the experts it
@@ -421,7 +425,11 @@ private:
     qinf::InferenceServer::ConvPieces conv_capture(int slot_id, size_t begin, size_t end);
 
     void conv_load(int slot_id, size_t begin, const std::vector<int32_t>& tokens,
-                   const std::vector<uint8_t>& rows, const std::vector<uint8_t>* state);
+                   const std::vector<uint8_t>& rows, const std::vector<uint8_t>* state, size_t prompt_tokens);
+
+    // Room for a prompt that ends at `rows` rows, and for the first part of its reply, in one go
+    // (ForwardPassBase::make_room). Inference thread, model_mutex_ held.
+    void make_room_for_prompt(int slot_id, size_t rows);
 
     // Save every recurrent state of the slot as its checkpoint at `pos`,
     // replacing one already there.

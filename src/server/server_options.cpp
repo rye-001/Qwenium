@@ -332,6 +332,14 @@ const std::vector<Knob>& tune_table() {
           "boundaries. 1 or 2 = the previous behaviour (the last "
           "prompt end and the reuse boundary). Each costs one "
           "recurrent state of host RAM (~63 MB on Qwen4)\n"}, "N"},
+        {{"slot-room", nullptr, Kind::Integer, 0, 1048576, nullptr,
+          nullptr, nullptr, nullptr, nullptr, false,
+          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.slot_room = n; },
+          "    slot-room=N             On Qwen4: a slot's K/V memory "
+          "starts at N tokens and grows by N as its conversation "
+          "does (~22.5 KB per token; a multiple of 4). Default "
+          "16384; 0 = room for the whole context (-c) in every "
+          "slot from the start. Not with --expert-cache-gb\n"}, "N"},
     };
     return knobs;
 }

@@ -3420,7 +3420,7 @@ struct ConvFake {
                 return p;
             },
             [this, &pos](int slot, size_t begin, const Tokens& t, const std::vector<uint8_t>& rows,
-                         const std::vector<uint8_t>* state) {
+                         const std::vector<uint8_t>* state, size_t /*prompt_tokens*/) {
                 if (fail_loads > 0) {
                     --fail_loads;
                     throw qinf::session::ConvStoreError("conv store: fake: rows expected, actual none");

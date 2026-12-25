@@ -10,9 +10,12 @@
 // member's raw key (the other rows keep theirs, layers/qsa), and rotated
 // to its FIRST member's position; a step re-pools only the blocks it completes.
 //
-// Rows are ABSOLUTE in the flattened cache: slot·n_ctx_max + kv_row. That is
-// what lets one batched decode graph serve several slots with no gather: the
-// attention reads the whole cache and each token names its own rows.
+// Rows are ABSOLUTE in the flattened cache: the slot's first row (state/slot_rows;
+// slot·n_ctx_max while every slot has all its room) + kv_row. That is what lets one
+// batched decode graph serve several slots with no gather: the attention reads the
+// whole cache and each token names its own rows. It also means that a row number
+// past a slot's room would hit another slot's rows or no memory at all, and no
+// kernel looks: QsaPlanInput refuses to upload such a plan, whichever pass made it.
 //
 // Positions are text positions (rope position == kv row). Images (where the
 // two diverge) are not supported by the Qwen4 recipe yet; it refuses them.
@@ -20,6 +23,7 @@
 // Unit test: tests/unit/test_qsa_plan_input.cpp
 
 #include "graph_input.h"
+#include "../state/slot_rows.h"
 
 #include <cstdint>
 #include <vector>
@@ -46,6 +50,11 @@ struct QsaStepPlan {
     std::vector<uint16_t> pool_mask;      // F16 [n_pool · T]  0 visible / −inf
     std::vector<int32_t>  tail_rows;      // [tail_len · T]   padding = the token's own row
     std::vector<float>    tail_mask;      // F32 [tail_len · T], 0 keep / -inf drop (F32: it is concatenated with the F32 pool mask in the graph)
+
+    // The first slot whose rows do not all fit its room, -1 = they do. A plan that only
+    // sizes a graph (a reservation at the end of the context) may not fit.
+    int32_t  misfit = -1;
+    uint64_t rows_version = 0;   // SlotRows::version the row numbers were made with
 
     uint32_t n_sel() const { return n_top * kpool + tail_len; }
 };
@@ -83,10 +92,16 @@ QsaStepPlan make_qsa_plan(const std::vector<uint32_t>& slot_of,
                           uint32_t n_ctx_max, uint32_t kpool,
                           uint32_t top_blocks, uint32_t n_pos,
                           uint32_t spare_step = 0);
+QsaStepPlan make_qsa_plan(const std::vector<uint32_t>& slot_of,
+                          const std::vector<uint32_t>& row_of,
+                          const SlotRows& rows, uint32_t kpool,
+                          uint32_t top_blocks, uint32_t n_pos,
+                          uint32_t spare_step = 0);
 
 // What make_qsa_plan needs besides the step itself.
 struct QsaPlanParams {
     uint32_t n_ctx_max   = 0;
+    const SlotRows* rows = nullptr;   // the recipe's live layout; null = slot·n_ctx_max
     uint32_t kpool       = 0;
     uint32_t top_blocks  = 0;
     uint32_t n_pos       = 1;
@@ -101,10 +116,14 @@ struct QsaPlanParams {
 //    decode graph) is refilled with this step's rows, not the build step's.
 //    The recomputed plan must have the sizes the graph was built for; a
 //    mismatch throws naming the slot, expected and actual bytes.
+// Both modes refuse a plan with a row outside its slot's room, and, given the live
+// layout, a graph built before that layout last changed (it names tables that are gone).
 class QsaPlanInput : public GraphInput {
 public:
-    explicit QsaPlanInput(QsaStepPlan plan) : plan_(std::move(plan)) {}
-    explicit QsaPlanInput(QsaPlanParams params) : params_(params), recompute_(true) {}
+    explicit QsaPlanInput(QsaStepPlan plan, const SlotRows* live = nullptr)
+        : plan_(std::move(plan)), built_version_(plan_.rows_version) { params_.rows = live; }
+    explicit QsaPlanInput(QsaPlanParams params)
+        : params_(params), recompute_(true), built_version_(params.rows ? params.rows->version : 0) {}
     void set_input(const StepContext& step) override;
     const char* slot_name() const override { return "qsa_step_rows"; }
     // The plan uploaded last (the build-time plan in fixed mode).
@@ -114,4 +133,5 @@ private:
     QsaStepPlan   plan_;
     QsaPlanParams params_;
     bool          recompute_ = false;
+    uint64_t      built_version_ = 0;
 };

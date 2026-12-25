@@ -29,8 +29,8 @@ curl -s http://localhost:8080/v1/chat/completions \
 ```
 
 `-c` is the context per slot (default 2048) and `-s` the number of concurrent
-requests (1–10, default 10). Both cost memory. `--help` on either binary lists
-every flag.
+requests (1–10, default 10). Both cost memory; on Qwen4 a slot takes it as its
+conversation grows. `--help` on either binary lists every flag.
 
 > The server has no authentication and listens on every network your machine is
 > on. Add `--host 127.0.0.1` to keep it to this machine.
@@ -145,7 +145,7 @@ Treat them as private.
   that nobody needs daily: `pld-ngram`, `pld-max-draft`, `suffix-max-match`,
   `suffix-min-match`, `suffix-max-draft`, `suffix-max-indexed`, `suffix-length`,
   `mtp-max-draft`, `no-multi-speculation`, `prefill-decode-steps`,
-  `no-prefill-interleave`, `no-slot-fork` and `slot-checkpoints`. Before December
+  `no-prefill-interleave`, `no-slot-fork`, `slot-room` and `slot-checkpoints`. Before December
   22, 2026 each was a flag of its own; the old flag is refused and names its
   replacement.
 - `--conversational`, the `conversation_id` field and `/v1/conversations` were

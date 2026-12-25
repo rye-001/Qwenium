@@ -1106,6 +1106,19 @@ target_compile_definitions(qwen4-short-prefill-tests PRIVATE
 target_compile_features(qwen4-short-prefill-tests PRIVATE cxx_std_17)
 gtest_discover_tests(qwen4-short-prefill-tests)
 
+# Qwen4 slots that take memory as they fill: the same bits as slots with all their
+# room. Real model; self-skips when absent.
+add_executable(qwen4-slot-room-tests
+    unit/test_qwen4_slot_room.cpp
+)
+target_link_libraries(qwen4-slot-room-tests PRIVATE
+    GTest::gtest_main qinf-models qinf-engine qinf-loader qinf-snapshot ggml)
+target_compile_definitions(qwen4-slot-room-tests PRIVATE
+    QINF_MODELS_DIR="${PROJECT_SOURCE_DIR}/models"
+    QINF_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_compile_features(qwen4-slot-room-tests PRIVATE cxx_std_17)
+gtest_discover_tests(qwen4-slot-room-tests)
+
 # Prefill output-ID slice (last-token LM-head elision). No-model fail-loud
 # unit tests run unconditionally; the qwen35 + gemma1 bit-identical /
 # composition differentials self-skip when their model is absent.
@@ -1854,6 +1867,7 @@ add_executable(qwen4-module-tests
     unit/test_ngram_embedding.cpp
     unit/test_ngram_rows_input.cpp
     unit/test_ngram_row_prefetch.cpp
+    unit/test_slot_rows.cpp
     unit/test_qsa_plan_input.cpp
     unit/test_qsa.cpp
     unit/test_qsa_attn.cpp
@@ -1862,6 +1876,7 @@ target_link_libraries(qwen4-module-tests PRIVATE
     GTest::gtest_main
     qinf-layers
     qinf-graph-inputs
+    qinf-state
     ggml
 )
 if(GGML_USE_METAL)
@@ -2297,7 +2312,7 @@ set_tests_properties(server-refuses-removed-conversational PROPERTIES
     PASS_REGULAR_EXPRESSION "--conversational: removed")
 add_test(NAME server-tune-lists-names COMMAND qwenium-server --tune bogus=1)
 set_tests_properties(server-tune-lists-names PROPERTIES
-    PASS_REGULAR_EXPRESSION "--tune: expected one of pld-ngram, .*slot-checkpoints, actual 'bogus'")
+    PASS_REGULAR_EXPRESSION "--tune: expected one of pld-ngram, .*slot-checkpoints, slot-room, actual 'bogus'")
 add_test(NAME server-rejects-flag-without-value COMMAND qwenium-server --ctx)
 set_tests_properties(server-rejects-flag-without-value PROPERTIES
     PASS_REGULAR_EXPRESSION "--ctx: expected a value")

@@ -46,6 +46,7 @@ struct ServerOptions {
     bool prefill_interleave = true;
     size_t prefill_decode_steps = 0;     // 0 = by time share
     size_t slot_checkpoints = 8;
+    long long slot_room = 16384;   // --tune slot-room: tokens a slot's K/V grows by; 0 = all from the start
     bool slot_checkpoints_set = false;
     std::string token_log_path;
     std::string request_trace_path;
