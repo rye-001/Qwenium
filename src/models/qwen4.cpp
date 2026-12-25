@@ -180,7 +180,8 @@ Qwen4ForwardPass::Qwen4ForwardPass(const Model& model, const ModelMetadata* meta
     n_slots_ = max_batch_size;
 
     // E1 (2026-12-05): Qwen4 runs QSA sparse attention, so its context is bounded
-    // by memory, not by an O(n²) attention. 128 K per slot is the tested ceiling.
+    // by memory, not by an O(n²) attention. 192 K per slot is the tested ceiling; the reading
+    // kernel's marks (patches/0013: a bit per row in 32 KB of threadgroup memory) end just below 256 K.
     QINF_ASSERT(context_len <= kMaxContext,
         "Qwen4ForwardPass: parameter 'context_len' expected <= " + std::to_string(kMaxContext) +
         ", actual " + std::to_string(context_len));

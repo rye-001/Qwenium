@@ -226,6 +226,7 @@ struct ExpertMemoryInputs {
 struct ExpertMemoryLimits {
     uint64_t ram_bytes = 0;
     uint64_t available_bytes = 0;            // what macOS reports as available now
+    uint64_t wired_bytes = 0;                // held on the whole Mac, the GPU's buffers included (0 elsewhere)
     double   ram_cap_fraction = 0.65;        // of RAM, whole process
     uint64_t available_margin_bytes = 6ull * 1024 * 1024 * 1024;
 };

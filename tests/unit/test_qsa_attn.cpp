@@ -258,16 +258,19 @@ TEST(QsaAttn, MetalReadsTheRowsOfEveryToken) {
     ggml_backend_free(be);
 }
 
-// A context of 128 K tokens needs 16 KB of marks. Beyond the 32 KB a threadgroup has, the op is refused, never run wrong.
+// A context of 128 K tokens needs 16 KB of marks, 192 K (the recipe's ceiling) 24 KB. Beyond the 32 KB a threadgroup has, the op is refused, never run wrong.
 TEST(QsaAttn, MetalPoolSizes) {
     ggml_backend_t be = ggml_backend_metal_init();
     ASSERT_NE(be, nullptr);
     if (!metal_can(be, 64)) { ggml_backend_free(be); GTEST_SKIP() << "this GPU has no matrix units"; }
     EXPECT_TRUE(metal_can(be, 32768));
+    EXPECT_TRUE(metal_can(be, 49152));
     EXPECT_FALSE(metal_can(be, 65536));
-    const Chunk c{14, 131072, 512, run_of_rows(131072 - 14, 14)};
-    const Data d = make_data(c, 9);
-    EXPECT_LT(worst_token(exact(c, d), run(be, c, d, false), c.n_tokens), 1.5e-3);
+    for (const int rows : {131072, 196608}) {
+        const Chunk c{14, rows, 512, run_of_rows(rows - 14, 14)};
+        const Data d = make_data(c, 9);
+        EXPECT_LT(worst_token(exact(c, d), run(be, c, d, false), c.n_tokens), 1.5e-3) << rows << " rows";
+    }
     ggml_backend_free(be);
 }
 #endif

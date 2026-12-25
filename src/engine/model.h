@@ -280,6 +280,8 @@ public:
     const qinf::layers::IExpertBanks* expert_banks() const;
     // Bytes of the weights buffers (0 before load_tensors).
     size_t weights_buffer_bytes() const;
+    // Those of them that lie in the mapped files (set_mmap_weights); 0 for a copy.
+    size_t mapped_weight_bytes() const { return mmap_weights_ ? weights_buffer_bytes() : 0; }
     // Weights this model will hold resident, in bytes: every tensor except the
     // ones left to the store (when expert streaming is requested), an MTP head
     // left out (set_load_mtp_head) and the host-mapped ones, from the

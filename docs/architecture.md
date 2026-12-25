@@ -168,7 +168,7 @@ public text): the text's negative log-likelihood moves by +0.0028 ± 0.0037 per
 token after 8 K, −0.0053 ± 0.0039 after 27 K and +0.0068 ± 0.0048 after 60 K, KL
 0.014–0.015, as large as a change of rounding (§10); same speed; half the
 memory (local: `~/qwenium-traces/indexer-f16`).
-Context up to **128 K per slot**. Its decode step is cut to fewer kernel
+Context up to **192 K per slot** (`kMaxContext`; 128 K until 2026-12-25, below). Its decode step is cut to fewer kernel
 dispatches (2026-12-11, §10): the DeltaNet layer writes its state as a fusable
 view (every DeltaNet recipe), the recipe passes the merged projection tensors
 its GGUF stores (`DeltaNetShape`), and `qsa` builds its selection mask with the
@@ -180,6 +180,18 @@ next-token sets are the same with the same leader; tokenizer identical over
 124,194 tokens; needle retrieval exact at 25 % and 75 % depth of 124 K;
 3 concurrent server slots = solo. Prefill ~850 tok/s at 124 K (llama.cpp ~900),
 decode 38–48 tok/s (llama.cpp 64), peak footprint 27 GB at 124 K. `--persistent-graph` reuses its decode graph at exact width (bit-identical, +4–5 % on one stream; §5, §10).
+
+**192 K per slot (2026-12-25).** The ceiling is memory and one kernel: the reading
+attention (`patches/0013`) marks a slot's rows in threadgroup memory, a bit a row, 24 of
+32 KB at 192 K, and `supports_op` refuses it just below 256 K. Measured (M5 Pro 48 GB, AC,
+UD-IQ4_XS, DFlash2, `-c 196608 -s 2 --mmap-weights`, public text): a cold prompt of
+192,254 tokens is read in 122 s (1,572 tok/s), written after at 35 ms a round; from the
+conversation store the same slot is back in 1.3 s (7.6 GB). The server holds 22.8 GiB after
+the start and 30.4 at most with two conversations of 167 K; swap did not grow. Facts hidden
+at 2, 27 and 98 % of 166,762 tokens: 3 of 3 with thinking on. Without thinking the model
+takes such a question for a prompt injection, at 53 K and 107 K too. The K/V tag carries
+the context size, so conversations saved under another `-c` are read again. Local data:
+`~/qwenium-traces/ctx192`.
 
 **Chunked prefill (2026-12-06, E2).** `ForwardPassBase::run_prefill` splits a
 prompt longer than `kPrefillChunk` (2048) into head-less `feed_tokens` chunks
@@ -2883,12 +2895,14 @@ checked in total before serving; the CLI keeps full slots):
   does not fit its slot's room and a graph built for an older layout; the layout's version
   is part of both graph keys (kept checks, persistent decode). Metal memory is wired, so
   growing first asks what the machine can give (`query_expert_memory_limits`, 1 GiB to
-  spare) and otherwise fails that request by name with nothing changed.
+  spare; after a sleep under `--mmap-weights` without the model's own pages, which macOS
+  then counts as available, `available_beside_weights`) and otherwise fails that request by name with nothing changed.
 - *Same bits* as full slots, all passes, both backends (`test_slot_rows`; real model:
   `test_qwen4_slot_room`). *Cost and gain* (M5 Pro 48 GB, AC,
   UD-IQ4_XS, DFlash2, `-c 131072 -s 2`, public text, full slots against growing ones in one
   build): memory wired by the server 26.6 → 21.7 GiB after the start, 26.9 → 22.7 at a 47 K
-  conversation; same texts, same speed; a move of 32–64 K rows takes 0.07–0.12 s. Replayed
+  conversation; same texts, same speed; a move of 32–64 K rows takes 0.07–0.12 s, of two
+  slots with 180 K rows together 0.9 s. Replayed
   over 1,841 requests of real work: 2.1 GiB of tables half of the time and 3.9 at 90 %
   instead of 5.6, a move every 6 requests, 0.13 % of the server's time. The peak with two
   full conversations is what it was.

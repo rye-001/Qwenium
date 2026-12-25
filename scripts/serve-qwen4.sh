@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# serve-qwen4.sh -- the daily server: Qwen4-35B-A3B UD-IQ4_XS, 2 slots, 128 K context,
+# serve-qwen4.sh -- the daily server: Qwen4-35B-A3B UD-IQ4_XS, 2 slots, 192 K context,
 # the DFlash2 drafter, fast compaction, the conversation store and the request trace.
 # The paths are relative to the repository root, whatever directory this runs from.
 #
@@ -10,6 +10,7 @@
 # The binary is $QWENIUM_SERVER, else build-metal/bin/qwenium-server, else
 # build/bin/qwenium-server. The log is appended to ~/qwenium-traces/server.log
 # ($QWENIUM_SERVER_LOG overrides the path). Stop it with Ctrl-C or SIGTERM.
+# A build from before the 192 K ceiling (December 25, 2026) refuses the context: add -c 131072.
 # QWENIUM_SHORT_LIST= (empty) starts without --short-list, for a build that does not know it.
 set -euo pipefail
 
@@ -50,7 +51,7 @@ mkdir -p "$traces" "$HOME/qwenium-cache/conv-store" "$(dirname "$log")"
 
 echo "serve-qwen4.sh: $server, log $log" >&2
 exec "$server" \
-    -m "$model" -c 131072 -s 2 \
+    -m "$model" -c 196608 -s 2 \
     --draft-model "$drafter" \
     ${short_list:+--short-list "$short_list"} \
     ${mapped:+--mmap-weights} \

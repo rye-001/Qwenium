@@ -210,3 +210,12 @@ TEST(SlotRoomRefusal, NamesTheSlotAndTheNumbers) {
     EXPECT_NE(no.find("32768 tokens expected 2048 MiB"), std::string::npos) << no;
     EXPECT_NE(no.find("actual 2047 MiB"), std::string::npos) << no;
 }
+
+// A server that slept: macOS counts the mapped model as available, though the next pass takes all of it back.
+TEST(SlotRoomRefusal, ASleepingModelIsNotAvailableMemory) {
+    constexpr uint64_t G = uint64_t(1) << 30;
+    EXPECT_EQ(Qwen4ForwardPass::available_beside_weights(9 * G, 25 * G, 18 * G), 9 * G);    // awake: held, so not in the 9
+    EXPECT_EQ(Qwen4ForwardPass::available_beside_weights(27 * G, 4 * G, 18 * G), 9 * G);    // asleep
+    EXPECT_EQ(Qwen4ForwardPass::available_beside_weights(10 * G, 4 * G, 18 * G), 0u);       // asleep, another program took the memory
+    EXPECT_EQ(Qwen4ForwardPass::available_beside_weights(10 * G, 4 * G, 0), 10 * G);        // a copy is never counted as available
+}

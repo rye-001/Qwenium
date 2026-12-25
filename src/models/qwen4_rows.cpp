@@ -1,6 +1,6 @@
 // qwen4_rows.cpp — Qwen4's slots take memory as their conversations grow.
 //
-// Every slot may hold up to the context ceiling (128 K rows, 22.5 KB each), few do.
+// Every slot may hold up to the context ceiling (192 K rows, 22.5 KB each), few do.
 // After grow_slots_by(step) a slot has room for a whole number of steps, and
 // make_room() gives it more before a pass writes past its end. All tables that are
 // addressed by the same row numbers (K, V, indexer keys, the MTP head's) change
@@ -45,6 +45,12 @@ std::string Qwen4ForwardPass::slot_room_refusal(uint32_t slot, uint32_t have, ui
     return "qwen4exp: slot " + std::to_string(slot) + ": room for " + std::to_string(want) + " tokens expected " +
            std::to_string((need_bytes + kSpareBytes) >> 20) + " MiB of available memory, actual " + std::to_string(available_bytes >> 20) +
            " MiB (the slot has room for " + std::to_string(have) + ")";
+}
+
+uint64_t Qwen4ForwardPass::available_beside_weights(uint64_t available_bytes, uint64_t wired_bytes, uint64_t mapped_weight_bytes)
+{
+    if (wired_bytes >= mapped_weight_bytes) return available_bytes;   // the GPU holds them: not counted as available
+    return available_bytes - std::min(available_bytes, mapped_weight_bytes);
 }
 
 std::vector<simple_kv_cache*> Qwen4ForwardPass::row_tables() const
@@ -101,7 +107,9 @@ void Qwen4ForwardPass::make_room(uint32_t slot, uint32_t rows)
         // The new rows, and for a moment one layer twice.
         const uint64_t need = static_cast<uint64_t>(next.total() - slot_rows_.total()) * row_bytes +
                               static_cast<uint64_t>(next.total()) * (row_bytes / kv_cache_->get_n_layers());
-        const std::string no = slot_room_refusal(slot, have, want, need, qinf::engine::query_expert_memory_limits().available_bytes);
+        const qinf::engine::ExpertMemoryLimits mac = qinf::engine::query_expert_memory_limits();
+        const std::string no = slot_room_refusal(slot, have, want, need,
+                                                 available_beside_weights(mac.available_bytes, mac.wired_bytes, model_.mapped_weight_bytes()));
         if (!no.empty()) {
             fresh_[slot] = fresh;
             throw std::runtime_error(no);

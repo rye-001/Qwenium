@@ -6,7 +6,7 @@ Qwenium runs Qwen and Gemma models on Apple Silicon. It is written in C++ on
 [ggml](https://github.com/ggml-org/ggml) and Metal, and ships as an
 OpenAI-compatible server, a CLI and a library. It is built for two jobs:
 
-- **A local backend for coding agents.** Qwen 4 35B-A3B with up to 128K tokens
+- **A local backend for coding agents.** Qwen 4 35B-A3B with up to 192K tokens
   of context on a 48 GB MacBook, with tool calling, and with conversations that
   stay warm in memory and on disk, so a turn reads only what is new.
 - **Answers you can check.** Attention, expert routing and token choices can be
@@ -45,7 +45,7 @@ conversation grows. `--help` on either binary lists every flag.
 
 The chat prefix cache is on by default, and so is the persistent decode graph on
 Qwen 4. `scripts/serve-qwen4.sh` holds the whole daily command (Qwen 4 IQ4_XS, two
-slots, 128K, the drafter below, the conversation store, the request trace);
+slots, 192K, the drafter below, the conversation store, the request trace);
 arguments after it override its own, and `--help` lists every flag.
 
 Point any OpenAI-compatible agent at `http://localhost:8080/v1`. Developed
@@ -58,7 +58,7 @@ reused, and half of the prompts read in under 1.5 seconds.
 
 | Model | Design | Images | Tools | Memory (quant) |
 |---|---|:-:|:-:|---|
-| **Qwen 4** 35B-A3B | DeltaNet + sparse attention + MoE, 128K context | – | ✓ | ~16 GB (Q2_K_XL) ¹ |
+| **Qwen 4** 35B-A3B | DeltaNet + sparse attention + MoE, 192K context | – | ✓ | ~16 GB (Q2_K_XL) ¹ |
 | **Qwen 3.6** 35B-A3B | DeltaNet + attention + MoE | ✓ | ✓ | 13–16 GB (Q2–Q3) |
 | **Qwen 3.5 / 3.8** 0.8B–27B | DeltaNet + attention | ✓ | ✓ | 1.4–14 GB |
 | **Qwen 2.5 / 3** | Transformer | – | Qwen 3 | 0.6–9 GB |

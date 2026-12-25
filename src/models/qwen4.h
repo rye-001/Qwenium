@@ -22,7 +22,7 @@
 // QSA sparse attention (layers/qsa, E1–E5 2026-12-05): each full-attention
 //   layer keeps a query's top 2048 tokens (512 blocks of 4, chosen by a
 //   lightning indexer) plus its own partial block, read with
-//   flash_attn_ext_rows from an F16 KV cache. Context up to 128 K per slot.
+//   flash_attn_ext_rows from an F16 KV cache. Context up to 192 K per slot.
 //
 // Not yet supported, fail-loud: images, the NextN/MTP head (held out of the
 //   stack), slot snapshots and the checkpoint-style speculative rollback
@@ -230,6 +230,9 @@ public:
     const SlotRows& slot_rows() const { return slot_rows_; }
     // "" = the slot may grow; else why not: what growing takes and 1 GiB to spare must be available.
     static std::string slot_room_refusal(uint32_t slot, uint32_t have, uint32_t want, uint64_t need_bytes, uint64_t available_bytes);
+    // Available memory without the model's own pages: under --mmap-weights a server that slept has let go of them, macOS
+    // counts them as available, and the pass that follows takes them all back. Asleep = the Mac holds less wired than they are.
+    static uint64_t available_beside_weights(uint64_t available_bytes, uint64_t wired_bytes, uint64_t mapped_weight_bytes);
 
     void clone_slot(uint32_t src_slot, uint32_t dst_slot, uint32_t n_tokens) override {
         if (row_step_ > 0 && src_slot != dst_slot) fresh_.at(dst_slot) = true;
@@ -368,7 +371,7 @@ private:
     HcWeights    hc_head_;
     NgramWeights ngram_w_;
 
-    static constexpr uint32_t kMaxContext = 131072;   // E1: 128 K per slot
+    static constexpr uint32_t kMaxContext = 196608;   // 192 K per slot (E1 2026-12-05: 128 K)
     // The pending token plus up to 15 drafted. Above 16 rows ggml-metal runs
     // the dense weights through mul_mm, whose results differ from the narrower
     // kernels' by whole logit units on some positions (measured, K = 17).
