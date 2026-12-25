@@ -110,7 +110,8 @@ void simple_kv_cache::init_cache() {
         const bool is_ref = !sharing_.empty() && sharing_[il].is_reference;
         if (is_ref) continue;  // bind below
         k_cache[il] = ggml_new_tensor_3d(ctx.get(), type_k, n_embd_k, n_ctx_max, n_batch_max);
-        v_cache[il] = ggml_new_tensor_3d(ctx.get(), type_v, n_embd_v, n_ctx_max, n_batch_max);
+        if (n_embd_v > 0)   // 0: a K-only cache, v_cache[il] stays null
+            v_cache[il] = ggml_new_tensor_3d(ctx.get(), type_v, n_embd_v, n_ctx_max, n_batch_max);
     }
 
     // Choose buffer type based on backend availability
@@ -296,13 +297,14 @@ void simple_kv_cache::clone_slot(uint32_t src_slot, uint32_t dst_slot, uint32_t 
         k_src->buffer = k_cache[il]->buffer;
         k_dst->buffer = k_cache[il]->buffer;
 
+        ggml_backend_tensor_copy(k_src, k_dst);
+        if (!v_cache[il]) continue;   // K-only
         ggml_tensor * v_src = ggml_view_2d(scratch_ctx, v_cache[il], n_embd_v, n_tokens, v_cache[il]->nb[1], src_slot * v_cache[il]->nb[2]);
         ggml_tensor * v_dst = ggml_view_2d(scratch_ctx, v_cache[il], n_embd_v, n_tokens, v_cache[il]->nb[1], dst_slot * v_cache[il]->nb[2]);
 
         v_src->buffer = v_cache[il]->buffer;
         v_dst->buffer = v_cache[il]->buffer;
 
-        ggml_backend_tensor_copy(k_src, k_dst);
         ggml_backend_tensor_copy(v_src, v_dst);
     }
     
@@ -320,7 +322,7 @@ uint64_t simple_kv_cache::path_tag() const {
         std::to_string(static_cast<int>(type_k)) + "|tv" +
         std::to_string(static_cast<int>(type_v)) + "|ctx" +
         std::to_string(n_ctx_max) + "|salt" +
-        std::to_string(path_salt_);
+        std::to_string(path_salt_) + (n_embd_v == 0 ? "|k-only" : "");
     return static_cast<uint64_t>(std::hash<std::string>{}(s));
 }
 
@@ -346,12 +348,12 @@ void simple_kv_cache::serialize_slot(qinf::session::SnapshotWriter& w,
         ggml_tensor* k = k_cache[il];
         ggml_tensor* v = v_cache[il];
         const size_t k_bytes = static_cast<size_t>(N) * k->nb[1];
-        const size_t v_bytes = static_cast<size_t>(N) * v->nb[1];
+        const size_t v_bytes = v ? static_cast<size_t>(N) * v->nb[1] : 0;   // K-only: an empty V block
         std::vector<uint8_t> kbuf(k_bytes), vbuf(v_bytes);
         ggml_backend_tensor_get(k, kbuf.data(),
                                 static_cast<size_t>(slot) * k->nb[2], k_bytes);
-        ggml_backend_tensor_get(v, vbuf.data(),
-                                static_cast<size_t>(slot) * v->nb[2], v_bytes);
+        if (v) ggml_backend_tensor_get(v, vbuf.data(),
+                                       static_cast<size_t>(slot) * v->nb[2], v_bytes);
         w.put_bytes(kbuf.data(), k_bytes);
         w.put_bytes(vbuf.data(), v_bytes);
     }
@@ -360,7 +362,7 @@ void simple_kv_cache::serialize_slot(qinf::session::SnapshotWriter& w,
 size_t simple_kv_cache::row_bytes() const {
     size_t n = 0;
     for (uint32_t il = 0; il < n_layers; ++il)
-        if (!is_reference_layer(il)) n += k_cache[il]->nb[1] + v_cache[il]->nb[1];
+        if (!is_reference_layer(il)) n += k_cache[il]->nb[1] + (v_cache[il] ? v_cache[il]->nb[1] : 0);
     return n;
 }
 
@@ -382,6 +384,7 @@ void simple_kv_cache::read_rows(uint32_t slot, uint32_t r0, uint32_t r1, uint8_t
     for (uint32_t il = 0; il < n_layers; ++il) {
         if (is_reference_layer(il)) continue;
         for (ggml_tensor* t : {k_cache[il], v_cache[il]}) {
+            if (!t) continue;   // K-only
             const size_t bytes = n * t->nb[1];
             ggml_backend_tensor_get(t, out, static_cast<size_t>(slot) * t->nb[2] + r0 * t->nb[1], bytes);
             out += bytes;
@@ -396,6 +399,7 @@ void simple_kv_cache::write_rows(uint32_t slot, uint32_t r0, uint32_t r1, const 
     for (uint32_t il = 0; il < n_layers; ++il) {
         if (is_reference_layer(il)) continue;
         for (ggml_tensor* t : {k_cache[il], v_cache[il]}) {
+            if (!t) continue;   // K-only
             const size_t bytes = n * t->nb[1];
             ggml_backend_tensor_set(t, in, static_cast<size_t>(slot) * t->nb[2] + r0 * t->nb[1], bytes);
             in += bytes;
@@ -435,7 +439,7 @@ void simple_kv_cache::deserialize_slot(qinf::session::SnapshotReader& r,
         ggml_tensor* k = k_cache[il];
         ggml_tensor* v = v_cache[il];
         const size_t k_bytes = static_cast<size_t>(N) * k->nb[1];
-        const size_t v_bytes = static_cast<size_t>(N) * v->nb[1];
+        const size_t v_bytes = v ? static_cast<size_t>(N) * v->nb[1] : 0;
         std::vector<uint8_t> kbuf, vbuf;
         r.get_bytes(kbuf);
         r.get_bytes(vbuf);
@@ -448,8 +452,8 @@ void simple_kv_cache::deserialize_slot(qinf::session::SnapshotReader& r,
         }
         ggml_backend_tensor_set(k, kbuf.data(),
                                 static_cast<size_t>(slot) * k->nb[2], k_bytes);
-        ggml_backend_tensor_set(v, vbuf.data(),
-                                static_cast<size_t>(slot) * v->nb[2], v_bytes);
+        if (v) ggml_backend_tensor_set(v, vbuf.data(),
+                                       static_cast<size_t>(slot) * v->nb[2], v_bytes);
     }
     positions[slot] = N;
 }

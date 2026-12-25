@@ -135,7 +135,7 @@ bool qsa_shared_reading_supported(ggml_backend_t backend, const QsaAttnParams& h
 ggml_tensor* build_qsa_attention(ggml_context* ctx, ggml_cgraph* gf, ggml_tensor* x,
                                  const QsaAttnWeights& w, const QsaAttnParams& hp,
                                  ggml_tensor* kv_k, ggml_tensor* kv_v,
-                                 ggml_tensor* idx_k, ggml_tensor* idx_v,
+                                 ggml_tensor* idx,
                                  const QsaPlanTensors& plan, ggml_tensor* inp_pos, int il)
 {
     const int64_t d = hp.n_embd_head, H = hp.n_head, Hkv = hp.n_head_kv;
@@ -145,10 +145,10 @@ ggml_tensor* build_qsa_attention(ggml_context* ctx, ggml_cgraph* gf, ggml_tensor
     if (T != plan.n_tokens)
         throw std::runtime_error("build_qsa_attention: x tokens expected plan.n_tokens (" + std::to_string(plan.n_tokens) +
                                  "), actual " + std::to_string(T) + " (layer " + std::to_string(il) + ")");
-    if (kv_k->ne[0] != d * Hkv || idx_k->ne[0] != di)
+    if (kv_k->ne[0] != d * Hkv || idx->ne[0] != di)
         throw std::runtime_error("build_qsa_attention: cache rows expected kv " + std::to_string(d * Hkv) + " / idx " +
                                  std::to_string(di) + ", actual " + std::to_string(kv_k->ne[0]) + " / " +
-                                 std::to_string(idx_k->ne[0]) + " (layer " + std::to_string(il) + ")");
+                                 std::to_string(idx->ne[0]) + " (layer " + std::to_string(il) + ")");
 
     // ── 1. Gated attention prologue (as build_gated_attention) ──────────────
     ggml_tensor *qfull = nullptr, *kfull = nullptr, *vfull = nullptr;                 // [2·H·d, T], [d·Hkv, T] twice
@@ -184,12 +184,12 @@ ggml_tensor* build_qsa_attention(ggml_context* ctx, ggml_cgraph* gf, ggml_tensor
     ggml_build_forward_expand(gf, v_all);
 
     // ── 3. Indexer cache: raw keys, then pool the blocks this step completes
+    // (the pooled key goes over the raw key of the block's last row)
     ggml_tensor* k_raw  = ggml_mul_mat(ctx, w.idx_k, x);                              // [di, T]
-    ggml_tensor* ik_all = ggml_set_rows(ctx, flat_rows(ctx, idx_k), k_raw, plan.step_rows);
-    ggml_build_forward_expand(gf, ik_all);
-    ggml_tensor* iv_all = flat_rows(ctx, idx_v);
+    ggml_tensor* idx_all = ggml_set_rows(ctx, flat_rows(ctx, idx), k_raw, plan.step_rows);
+    ggml_build_forward_expand(gf, idx_all);
     if (plan.n_new > 0) {
-        ggml_tensor* mem = ggml_get_rows(ctx, ik_all, plan.new_members);              // [di, kp·n_new]
+        ggml_tensor* mem = ggml_get_rows(ctx, idx_all, plan.new_members);              // [di, kp·n_new]
         mem = ggml_reshape_3d(ctx, mem, di, kp, plan.n_new);
         ggml_tensor* pooled = nullptr;
         for (int64_t k = 0; k < kp; ++k) {
@@ -200,15 +200,15 @@ ggml_tensor* build_qsa_attention(ggml_context* ctx, ggml_cgraph* gf, ggml_tensor
         pooled = ggml_mul(ctx, ggml_rms_norm(ctx, pooled, hp.rms_eps), w.idx_k_norm);
         pooled = build_rope_gated(ctx, ggml_reshape_3d(ctx, pooled, di, 1, plan.n_new), plan.new_pos,
                                   hp.n_rot, hp.context_length, hp.freq_base, hp.mrope);
-        iv_all = ggml_set_rows(ctx, iv_all, ggml_reshape_2d(ctx, pooled, di, plan.n_new), plan.new_rep);
-        ggml_build_forward_expand(gf, iv_all);
+        idx_all = ggml_set_rows(ctx, idx_all, ggml_reshape_2d(ctx, pooled, di, plan.n_new), plan.new_rep);
+        ggml_build_forward_expand(gf, idx_all);
     }
 
     // ── 4. Score visible blocks, keep the top ones ──────────────────────────
     ggml_tensor* top   = nullptr;                                                     // I32 [n_top, T]
     ggml_tensor* score = nullptr;                                                     // F32 [n_pool, T]
     if (plan.n_pool > 0) {
-        ggml_tensor* pk = ggml_reshape_3d(ctx, ggml_get_rows(ctx, iv_all, plan.pool_rep), di, 1, plan.n_pool);
+        ggml_tensor* pk = ggml_reshape_3d(ctx, ggml_get_rows(ctx, idx_all, plan.pool_rep), di, 1, plan.n_pool);
         ggml_tensor* qi = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w.idx_q, x), di, Hi, T);
         qi = ggml_mul(ctx, ggml_rms_norm(ctx, qi, hp.rms_eps), w.idx_q_norm);
         qi = build_rope_gated(ctx, qi, inp_pos, hp.n_rot, hp.context_length, hp.freq_base, hp.mrope);

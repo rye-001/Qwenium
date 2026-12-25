@@ -149,18 +149,25 @@ with one `ggml_hc_mix` per mixer and carries them as **F16** from the n-gram lay
 (**one-trip streams**, 2026-12-24, below and §10), and one of 128 tokens or more
 multiplies the input projections of its layers and the shared expert in **8-bit whole
 numbers** (`layers/rotated_matrix`, 2026-12-24, below and §10).
-The indexer cache is a second `simple_kv_cache` (**F16**, 2026-12-24: raw key per
-row, pooled key at each block's last row); per-step block tables come from
+The indexer cache is a second `simple_kv_cache`, **F16** and **K-only** (`n_embd_v` = 0,
+2026-12-25): one row per token holds its raw key, and a block's last row the block's
+pooled key, written over that token's raw key. A raw key is only read to complete its own
+block, and the block's last token always arrives in the step that does so; the rows in
+front of a cut keep their raw keys, so a rewind, a fork or a restore into a complete block
+needs nothing more (`test_qsa`, `ARewindIntoACompleteBlockLeavesNoTrace`). Until then the
+two kinds had a table each, 640 instead of 320 MB per 128 K slot, three quarters of the
+second never written. Per-step block tables come from
 `graph_inputs/qsa_plan_input`. `ggml_get_rows` returns F32 whatever the source
 type, so the pooling and the lightning indexer still see F32, and only blocks
 with nearly equal scores can change places; rows written while the cache was F32 are
 never read as F16, because the caches' `path_tag()` — indexer included — is part
 of `CompatHeader::build_path_tag`, which names the conversation store's
-namespace (§6). Against F32 on the real model (UD-IQ4_XS, M5 Pro, one program,
+namespace (§6); a K-only cache has a tag of its own, so the rows of the two tables
+are not read as today's either. Against F32 on the real model (UD-IQ4_XS, M5 Pro, one program,
 public text): the text's negative log-likelihood moves by +0.0028 ± 0.0037 per
 token after 8 K, −0.0053 ± 0.0039 after 27 K and +0.0068 ± 0.0048 after 60 K, KL
-0.014–0.015, as large as a change of rounding (§10); same speed; 640 MB instead
-of 1,280 MB for 128 K tokens (local: `~/qwenium-traces/indexer-f16`).
+0.014–0.015, as large as a change of rounding (§10); same speed; half the
+memory (local: `~/qwenium-traces/indexer-f16`).
 Context up to **128 K per slot**. Its decode step is cut to fewer kernel
 dispatches (2026-12-11, §10): the DeltaNet layer writes its state as a fusable
 view (every DeltaNet recipe), the recipe passes the merged projection tensors
@@ -504,6 +511,15 @@ still needs the source mapping and the destination buffer live at the same
 instant, so peak stays ≈ 2× model size for any model large enough that the
 copy dominates (measured: 9B peak unchanged at ~10.6 GB). Capacity-plan
 loading against 2× and serving against 1× on the default path.
+
+**An MTP head nobody asked for stays in the file (2026-12-25).** Every recipe holds the
+trailing NextN blocks out of its stack, and only `--speculative mtp` reads them.
+`Model::set_load_mtp_head(false)`, set by the server and the CLI in every other mode before
+the load, leaves those blocks' tensors out of the weights buffer and of
+`resident_weight_bytes()` (Qwen4 UD-IQ4_XS: 566 MiB; the log names it). The default is to
+load them, so tools and tests that enable the head themselves need no change. The CPU-only
+load path has no filter and loads everything. Turning the head on without its weights is
+refused by tensor name.
 
 **Host-mapped tensors are never copied (2026-12-05).** A recipe can name
 tensors that stay in the mapped file (`register_host_mapped_tensors` in
@@ -1321,8 +1337,9 @@ rows per slot, a catch-up, a step), unlike the stateless `IMtpDraftable` of
 Qwen 3.6, whose head reads one hidden row and keeps a private KV for one call.
 A Gemma-style assistant drafter (target hidden + its own KV) would fit the same
 shape; not built. `Qwen4ForwardPass` implements it (`qwen4_mtp.cpp`), only after
-`enable_mtp_head`; off, no node is added to any graph and no memory is held (the
-head's weights are loaded with the model either way).
+`enable_mtp_head`; off, no node is added to any graph and no memory is held: the
+server and the CLI leave the head's weights in the file unless `--speculative mtp`
+asks for them (`Model::set_load_mtp_head`, §5).
 - *State kinds.* Head K/V (`n_slots × ctx`, the trunk's K/V type) and the head's
   indexer cache (**F16**, as the trunk's; append semantics, addressed by row),
   and a **residual ring**: a `FeatureRing` of F32 rows (32 KB a row, 4096 rows a
@@ -1933,8 +1950,8 @@ and a 50–80 K conversation then re-prefilled cold (50–80 s). The store keeps
 slot state on disk and reads it back.
 - *Nodes* (`session/conv_store`, pure std; test `tests/unit/test_conv_store.cpp`).
   A tree. A node covers BOS-free positions `[begin, end)`: token ids, the KV rows
-  and QSA indexer rows written there (~26 KB per token on Qwen4 since the
-  indexer cache went F16; ~31 KB while it was F32), and the whole
+  and QSA indexer rows written there (~23 KB per token on Qwen4 since the
+  indexer cache has one table; ~26 KB with two, ~31 KB while it was F32), and the whole
   recurrent state at `end` (DeltaNet + n-gram conv, 66 MB). Its parent is the
   node ending at `begin`; its key is (FNV-1a of `tokens[0, end)`, `end`). The
   n-gram token history is rebuilt from the ids

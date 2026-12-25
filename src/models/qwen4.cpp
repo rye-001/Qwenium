@@ -213,12 +213,11 @@ Qwen4ForwardPass::Qwen4ForwardPass(const Model& model, const ModelMetadata* meta
     kv_cache_ = std::make_unique<simple_kv_cache>(static_cast<uint32_t>(n_kv), context_len, max_batch_size,
                                                   n_embd_kv, n_embd_kv, kv_type, kv_type, backend);
     // E3: the QSA indexer cache — same append semantics and row layout as the
-    // KV cache, so it is a second simple_kv_cache: K = raw indexer key per row,
-    // V = pooled block key (written at each block's last row). F16 like the KV
-    // rows, 5 KB per token instead of 10; get_rows returns F32, so the graph is
-    // the same. Only blocks with nearly equal scores can change places.
+    // KV cache, so it is a second simple_kv_cache, K-only: a row holds its raw
+    // indexer key, a block's last row the block's pooled key (layers/qsa). F16
+    // like the KV rows, 2.5 KB per token; get_rows returns F32.
     idx_cache_ = std::make_unique<simple_kv_cache>(static_cast<uint32_t>(n_kv), context_len, max_batch_size,
-                                                   cfg_.indexer_dim, cfg_.indexer_dim,
+                                                   cfg_.indexer_dim, /*n_embd_v=*/0u,
                                                    GGML_TYPE_F16, GGML_TYPE_F16, backend);
 
     const uint32_t d_inner  = cfg_.base.ssm_inner_size;
@@ -647,7 +646,7 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
             qw.qkv_rotated = rotated ? &rotated_layers_[il].attn : nullptr;
             cur = build_qsa_attention(ctx, gf, a.mixed, qw, qp,
                                       kv_cache_->get_k_cache_tensor(kv_idx), kv_cache_->get_v_cache_tensor(kv_idx),
-                                      idx_cache_->get_k_cache_tensor(kv_idx), idx_cache_->get_v_cache_tensor(kv_idx),
+                                      idx_cache_->get_k_cache_tensor(kv_idx),
                                       qsa, inp_pos, static_cast<int>(il));
         } else if (batch_) {
             // One DeltaNet chain per request, over its rows.

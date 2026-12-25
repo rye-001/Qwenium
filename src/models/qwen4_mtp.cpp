@@ -139,7 +139,7 @@ void Qwen4ForwardPass::enable_mtp_head(uint32_t ring_rows)
     // like the trunk's.
     mtp_kv_ = std::make_unique<simple_kv_cache>(1u, n_ctx, n_slots_, n_embd_kv, n_embd_kv,
                                                 kv_type_, kv_type_, backend);
-    mtp_idx_ = std::make_unique<simple_kv_cache>(1u, n_ctx, n_slots_, cfg_.indexer_dim, cfg_.indexer_dim,
+    mtp_idx_ = std::make_unique<simple_kv_cache>(1u, n_ctx, n_slots_, cfg_.indexer_dim, /*n_embd_v=*/0u,
                                                  GGML_TYPE_F16, GGML_TYPE_F16, backend);
     mtp_ring_ = std::make_unique<FeatureRing>(1u, mtp_hidden_width(), ring_rows, n_slots_, backend, GGML_TYPE_F32);
     mtp_arena_ = std::make_unique<GraphArena>();
@@ -357,7 +357,7 @@ void Qwen4ForwardPass::mtp_run(const MtpPass& ps, std::vector<float>* logits, st
     HcMix a = build_hc_mix(ctx, res, hc_view(mtp_layer_.hc_attn), eps, il);
     ggml_tensor* cur = build_qsa_attention(ctx, gf, a.mixed, mtp_layer_.qsa, qsa_params(),
                                            mtp_kv_->get_k_cache_tensor(0), mtp_kv_->get_v_cache_tensor(0),
-                                           mtp_idx_->get_k_cache_tensor(0), mtp_idx_->get_v_cache_tensor(0),
+                                           mtp_idx_->get_k_cache_tensor(0),
                                            qsa, inp_pos, il);
     res = build_hc_combine(ctx, res, cur, a.inject, il);
     HcMix f = build_hc_mix(ctx, res, hc_view(mtp_layer_.hc_ffn), eps, il);
@@ -502,7 +502,7 @@ std::vector<std::vector<float>> Qwen4ForwardPass::mtp_dump(uint32_t slot, uint32
     if (!mtp_ring_) refuse("state", "enabled", "off");
     std::vector<std::vector<float>> out;
     for (ggml_tensor* t : {mtp_kv_->get_k_cache_tensor(0), mtp_kv_->get_v_cache_tensor(0),
-                           mtp_idx_->get_k_cache_tensor(0), mtp_idx_->get_v_cache_tensor(0)}) {
+                           mtp_idx_->get_k_cache_tensor(0)}) {
         if (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_F32)
             refuse("cache element type", "F16 or F32", ggml_type_name(t->type));
         const size_t bytes = static_cast<size_t>(rows) * t->nb[1];

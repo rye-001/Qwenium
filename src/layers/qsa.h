@@ -9,7 +9,10 @@
 //      absolute row, so one graph serves any mix of slots);
 //   3. indexer: raw key k_raw = norm-free W_ik·x written per row; blocks this
 //      step completes are pooled (mean → RMSNorm → RoPE at the first member)
-//      into the last member's row of the indexer cache's pooled half;
+//      into the last member's row, over its raw key. A raw key is only read to
+//      complete its own block, and the last member always arrives in the step
+//      that does so: one row per token holds both kinds, and a rewind into a
+//      block still finds the raw keys in front of the cut;
 //   4. every visible block scored by ggml_lightning_indexer
 //      (Σ_heads relu(q_h·k) / sqrt(d)), top-k blocks taken, their member rows
 //      plus the token's own tail form its row list (padding masked −inf);
@@ -100,11 +103,11 @@ struct QsaStepPlan;
 QsaPlanTensors build_qsa_plan_tensors(ggml_context* ctx, ggml_cgraph* gf, const QsaStepPlan& plan);
 
 // x: the block input [n_embd, T]. kv_k / kv_v: this layer's KV cache tensors
-// ([n_head_kv·d, n_ctx_max, n_slots], F16 or quantized). idx_k / idx_v: this
-// layer's indexer cache tensors ([idx_d, n_ctx_max, n_slots], F16: raw keys /
-// pooled keys). Returns the attention output [n_embd, T].
+// ([n_head_kv·d, n_ctx_max, n_slots], F16 or quantized). idx: this layer's
+// indexer cache tensor ([idx_d, n_ctx_max, n_slots], F16; step 3 above).
+// Returns the attention output [n_embd, T].
 ggml_tensor* build_qsa_attention(ggml_context* ctx, ggml_cgraph* gf, ggml_tensor* x,
                                  const QsaAttnWeights& w, const QsaAttnParams& hp,
                                  ggml_tensor* kv_k, ggml_tensor* kv_v,
-                                 ggml_tensor* idx_k, ggml_tensor* idx_v,
+                                 ggml_tensor* idx,
                                  const QsaPlanTensors& plan, ggml_tensor* inp_pos, int il);

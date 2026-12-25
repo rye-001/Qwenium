@@ -4,6 +4,7 @@
 // matrix, without its fingerprint, or with tensors that do not fit. CPU backend, small made-up tensors.
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <cstdio>
 #include <cstring>
@@ -39,7 +40,7 @@ struct Output {
 };
 
 struct File {
-    std::string path = ::testing::TempDir() + "short_list_test.gguf";
+    std::string path = ::testing::TempDir() + "short_list_test_" + std::to_string(::getpid()) + ".gguf";
     File(const std::string& fingerprint, int64_t words = 200, bool margin = true) {
         ggml_context* ctx = ggml_init({1 << 20, nullptr, false});
         gguf_context* g = gguf_init_empty();

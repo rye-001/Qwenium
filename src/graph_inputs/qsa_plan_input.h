@@ -6,7 +6,8 @@
 // grouped in blocks of `kpool` consecutive rows. A token at row r
 //   - sees the complete blocks b < (r+1)/kpool  ("visible pools"),
 //   - always attends its own tail: rows r, r−1, …, r−((r+1)%kpool − 1).
-// A block's pooled indexer key is stored in its LAST member's row and rotated
+// A block's pooled indexer key is stored in its LAST member's row, over that
+// member's raw key (the other rows keep theirs, layers/qsa), and rotated
 // to its FIRST member's position; a step re-pools only the blocks it completes.
 //
 // Rows are ABSOLUTE in the flattened cache: slot·n_ctx_max + kv_row. That is
@@ -71,8 +72,9 @@ QsaPlanShape make_qsa_plan_shape(const std::vector<uint32_t>& slot_of,
 //  - n_pool is rounded up to a multiple of spare_step. A spare block is masked for
 //    every token, so it is never chosen;
 //  - n_new is the most blocks a step of this many rows can complete, wherever it
-//    starts. A surplus one pools the first scored block again, into that block's
-//    FIRST row, which never holds a key (a key lives in its block's last row).
+//    starts. A surplus one (at most one a slot) pools the first scored block's
+//    rows into the last row of the slot's OPEN block: nobody sees that row before
+//    the block is complete, and completing it writes the row anew.
 // The sizes then depend on n_tokens per slot and the rounded n_pool alone, and the
 // attention's result is the same bits as without spare room (test_qsa). Below
 // top_blocks n_top still grows with the context, so the plan stays exact.

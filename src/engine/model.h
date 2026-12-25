@@ -186,6 +186,13 @@ struct TransformerBlock {
     struct ggml_tensor* nextn_hnorm             = nullptr; // nextn.hnorm.weight            [n_embd]
     struct ggml_tensor* nextn_shared_head_norm  = nullptr; // nextn.shared_head_norm.weight [n_embd]
 };
+
+namespace qinf::engine {
+// Every tensor of the file's NextN (MTP) head blocks, the last `nextn_predict_layers` ones; empty
+// for a file without a head.
+std::vector<std::string> mtp_head_tensors(const ModelMetadata& meta);
+}  // namespace qinf::engine
+
 class Model {
 public:
     Model();
@@ -260,14 +267,20 @@ public:
     // resident weights (the head's graph reads them directly, never the banks). Decide before
     // discover_experts() / load_tensors(); off = they are stubs, never loaded.
     void set_expert_nextn_resident(bool on) { expert_nextn_resident_ = on; }
+    // The NextN (MTP) head's blocks: every recipe holds them out of its stack, only --speculative mtp
+    // reads them. false = load_tensors() leaves them in the file (Qwen4: 566 MiB of GPU memory less).
+    // Decide before load_tensors(); no effect on a file without a head, nor on the CPU-only load path,
+    // which has no filter. Default true: whoever loads a model without saying gets all of it.
+    void set_load_mtp_head(bool on) { load_mtp_head_ = on; }
     qinf::engine::ExpertDiscovery discover_experts() const;
     qinf::engine::ExpertStore* expert_store() const { return expert_store_.get(); }
     const qinf::layers::IExpertBanks* expert_banks() const;
     // Bytes of the main weights buffer (0 before load_tensors).
     size_t weights_buffer_bytes() const;
     // Weights this model will hold resident, in bytes: every tensor except the
-    // ones left to the store (when expert streaming is requested) and the
-    // host-mapped ones, from the inventory — callable before load_tensors().
+    // ones left to the store (when expert streaming is requested), an MTP head
+    // left out (set_load_mtp_head) and the host-mapped ones, from the
+    // inventory — callable before load_tensors().
     size_t resident_weight_bytes() const;
 
     // Total trainable parameters, summed from the tensor inventory (every
@@ -326,6 +339,7 @@ private:
     // context, never given a buffer) and the store that serves them.
     size_t                                   expert_cache_bytes_ = 0;
     bool                                     expert_nextn_resident_ = false;
+    bool                                     load_mtp_head_ = true;
     ggml_context*                            expert_stub_context_ = nullptr;
     std::unique_ptr<qinf::engine::ExpertStore> expert_store_;
 

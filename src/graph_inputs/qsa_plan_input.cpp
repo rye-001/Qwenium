@@ -133,9 +133,21 @@ QsaStepPlan make_qsa_plan(const std::vector<uint32_t>& slot_of,
     }
     // Room to grow: surplus new blocks and masked spare blocks, all naming the first scored block.
     const RoomySizes roomy = roomy_sizes(p.n_new, p.n_pool, kpool, top_blocks, spare_step, span);
-    for (; p.n_new < roomy.n_new; ++p.n_new) {
-        for (uint32_t k = 0; k < kpool; ++k) p.new_members.push_back(p.pool_members[k]);
-        p.new_rep.push_back(p.pool_members[0]);
+    if (p.n_new < roomy.n_new) {
+        // A slot is one short of its most blocks exactly when the step ends inside a block. The surplus
+        // key goes to that open block's last row. A context that ends inside the block cuts the row off;
+        // the block then never completes, so its last existing row will do.
+        for (uint32_t s : slots) {
+            const auto [first, last] = span[s];
+            const uint32_t most = (last - first + kpool) / kpool, done = (last + 1) / kpool - first / kpool;
+            if (done >= most) continue;
+            for (uint32_t k = 0; k < kpool; ++k) p.new_members.push_back(p.pool_members[k]);
+            p.new_rep.push_back(abs_row(s, std::min((last + 1) / kpool * kpool + kpool - 1, n_ctx_max - 1)));
+            ++p.n_new;
+        }
+        if (p.n_new != roomy.n_new)
+            throw std::runtime_error("make_qsa_plan: new blocks with room expected " + std::to_string(roomy.n_new) +
+                                     ", actual " + std::to_string(p.n_new));
     }
     for (; p.n_pool < roomy.n_pool; ++p.n_pool) {
         p.pool_rep.push_back(p.pool_rep[0]);

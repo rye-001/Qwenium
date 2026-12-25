@@ -80,6 +80,10 @@ inline std::string kv_type_requires_flash_refusal(ggml_type t) {
 
 class simple_kv_cache : public LayerState {
 public:
+    // n_embd_v = 0: a K-only cache, one row store per layer (Qwen4's indexer
+    // keys). It has no V tensor (get_v_cache_tensor is null; the V calls below
+    // must not be used); copies, row ranges and snapshots cover K alone, and
+    // path_tag() differs from a cache with both.
     simple_kv_cache(
         uint32_t n_layers,
         uint32_t n_ctx_max,

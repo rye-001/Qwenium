@@ -520,3 +520,52 @@ TEST_F(KVCacheTest, ARowRangeOutsideTheCacheIsRefused) {
     EXPECT_THROW(cache_->write_rows(0, 4, 2, buf.data()), std::runtime_error);
     EXPECT_THROW(cache_->write_rows(0, 0, N_CTX + 1, buf.data()), std::runtime_error);
 }
+
+// ── A K-only cache (n_embd_v = 0, Qwen4's indexer keys) ───────────────────────
+
+TEST(KVCacheKOnly, HoldsOneTableAndCopiesItEverywhere) {
+    ggml_backend_t backend = ggml_backend_cpu_init();
+    simple_kv_cache both(N_LAYERS, N_CTX, N_BATCH, N_EMBD_KV, N_EMBD_KV, GGML_TYPE_F16, GGML_TYPE_F16, backend);
+    simple_kv_cache a(N_LAYERS, N_CTX, N_BATCH, N_EMBD_KV, 0, GGML_TYPE_F16, GGML_TYPE_F16, backend);
+    simple_kv_cache b(N_LAYERS, N_CTX, N_BATCH, N_EMBD_KV, 0, GGML_TYPE_F16, GGML_TYPE_F16, backend);
+    EXPECT_EQ(a.get_v_cache_tensor(0), nullptr);
+    EXPECT_EQ(a.memory_bytes() * 2, both.memory_bytes());
+    EXPECT_EQ(a.row_bytes() * 2, both.row_bytes());
+
+    const size_t row = a.row_bytes();
+    std::vector<uint8_t> in(row * N_CTX), out(row * 7);
+    for (size_t i = 0; i < in.size(); ++i) in[i] = static_cast<uint8_t>(i * 31 + 7);
+    a.write_rows(0, 0, N_CTX, in.data());
+    std::vector<uint8_t> want(row * 7);
+    a.read_rows(0, 0, 7, want.data());
+
+    a.set_pos(7, 0);                       // a fork
+    a.clone_slot(0, 1, 7);
+    a.read_rows(1, 0, 7, out.data());
+    EXPECT_EQ(out, want);
+    EXPECT_EQ(a.get_pos(1), 7u);
+
+    qinf::session::SnapshotWriter w;       // a whole-slot snapshot
+    a.serialize_slot(w, 0);
+    qinf::session::SnapshotReader r(w.buffer().data(), w.buffer().size());
+    b.deserialize_slot(r, 1);
+    std::fill(out.begin(), out.end(), 0);
+    b.read_rows(1, 0, 7, out.data());
+    EXPECT_EQ(out, want);
+    EXPECT_EQ(b.get_pos(1), 7u);
+    ggml_backend_free(backend);
+}
+
+// Same types, same context: rows of the two layouts must still never be taken for each other.
+TEST(KVCacheKOnly, ItsRowsAreNeverReadAsATwoTableCaches) {
+    ggml_backend_t backend = ggml_backend_cpu_init();
+    simple_kv_cache both(N_LAYERS, N_CTX, N_BATCH, N_EMBD_KV, N_EMBD_KV, GGML_TYPE_F16, GGML_TYPE_F16, backend);
+    simple_kv_cache one(N_LAYERS, N_CTX, N_BATCH, N_EMBD_KV, 0, GGML_TYPE_F16, GGML_TYPE_F16, backend);
+    EXPECT_NE(both.path_tag(), one.path_tag());
+    both.advance(4, 0);
+    qinf::session::SnapshotWriter w;
+    both.serialize_slot(w, 0);
+    qinf::session::SnapshotReader r(w.buffer().data(), w.buffer().size());
+    EXPECT_THROW(one.deserialize_slot(r, 0), std::runtime_error);
+    ggml_backend_free(backend);
+}

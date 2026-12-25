@@ -198,7 +198,7 @@ TEST(QsaPlanRoom, OneShapePerTokenCountUntilTheRoomIsUsedUp) {
 }
 
 // The real part is the exact plan's; what is added is masked, names rows the slot has written, and
-// pools into a row that never holds a key.
+// pools into the last row of the slot's open block, which no one sees before the block is complete.
 TEST(QsaPlanRoom, WhatIsAddedCannotBeSeen) {
     for (uint32_t n : {1u, 3u, 5u, 8u})
         for (uint32_t row0 = 4100; row0 < 4108; ++row0) {
@@ -211,11 +211,29 @@ TEST(QsaPlanRoom, WhatIsAddedCannotBeSeen) {
             for (uint32_t t = 0; t < n; ++t)
                 for (uint32_t b = 0; b < p.n_pool; ++b)
                     ASSERT_EQ(kept(p.pool_mask[t * p.n_pool + b]), b < e.n_pool && kept(e.pool_mask[t * e.n_pool + b]));
-            for (uint32_t i = e.n_new; i < p.n_new; ++i) EXPECT_EQ(p.new_rep[i] % kPool, 0);   // a key lives in row 4k + 3
+            EXPECT_LE(p.n_new - e.n_new, 1u);
+            for (uint32_t i = e.n_new; i < p.n_new; ++i) {
+                EXPECT_EQ(p.new_rep[i], 16384 + (row0 + n) / kPool * kPool + kPool - 1);
+                EXPECT_GE(p.new_rep[i], 16384 + row0 + n);   // nothing the slot has written
+                EXPECT_EQ(std::count(p.pool_rep.begin(), p.pool_rep.end(), static_cast<int32_t>(p.new_rep[i])), 0);
+            }
             for (uint32_t i = 0; i < p.n_new; ++i) EXPECT_EQ(p.new_pos[i], p.new_members[i * kPool] % 16384);
             EXPECT_EQ(p.pool_rep.size(), p.n_pool); EXPECT_EQ(p.pool_members.size(), p.n_pool * kPool);
             for (int32_t r : p.pool_members) ASSERT_TRUE(r >= 16384 && r < static_cast<int32_t>(16384 + row0 + n));
         }
+}
+
+// The surplus key never leaves its slot: with two slots each has its own open block, and in a context
+// that ends inside a block the row stays below the slot's end (that block never completes).
+TEST(QsaPlanRoom, TheSurplusKeyStaysInItsSlot) {
+    const QsaStepPlan two = make_qsa_plan({0, 0, 1}, {4001, 4002, 9000}, 16384, kPool, 512, 1, 256);
+    ASSERT_EQ(two.n_new, 2u);
+    EXPECT_EQ(two.new_rep, (std::vector<int64_t>{4003, 16384 + 9003}));
+    const QsaStepPlan done = make_qsa_plan({0, 0, 1}, {4002, 4003, 9000}, 16384, kPool, 512, 1, 256);
+    EXPECT_EQ(done.new_rep, (std::vector<int64_t>{4003, 16384 + 9003}));   // slot 0 completes its block, slot 1 has the surplus one
+    const QsaStepPlan edge = make_qsa_plan({0}, {4097}, /*n_ctx_max=*/4098, kPool, 512, 1, 256);
+    ASSERT_EQ(edge.n_new, 1u);
+    EXPECT_EQ(edge.new_rep[0], 4097);
 }
 
 // Below top_blocks n_top still grows, so a plan with room is the exact one.

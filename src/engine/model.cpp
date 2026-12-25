@@ -19,6 +19,30 @@
 #define QWEN_DEFAULT_GRAPH_SIZE 16384
 #endif
 
+namespace qinf::engine {
+std::vector<std::string> mtp_head_tensors(const ModelMetadata& meta)
+{
+    std::vector<std::string> names;
+    const uint32_t nextn = meta.nextn_predict_layers();
+    for (uint32_t il = meta.block_count - std::min(nextn, meta.block_count); il < meta.block_count; ++il) {
+        const std::string prefix = "blk." + std::to_string(il) + ".";
+        for (const auto& [name, tm] : meta.tensor_inventory)
+            if (name.compare(0, prefix.size(), prefix) == 0) names.push_back(name);
+    }
+    return names;
+}
+}  // namespace qinf::engine
+
+namespace {
+size_t inventory_bytes(const TensorMetadata& tm)
+{
+    size_t elems = 1;
+    for (uint64_t d : tm.shape) elems *= static_cast<size_t>(d);
+    const size_t ne0 = static_cast<size_t>(tm.shape.empty() ? 1 : tm.shape[0]);
+    return ggml_row_size(tm.type, static_cast<int64_t>(ne0)) * (elems / ne0);
+}
+}  // namespace
+
 Model::Model()
     : is_loaded_(false),
       model_context_(nullptr),
@@ -219,6 +243,19 @@ void Model::load_tensors(uint32_t max_blocks, bool keep_output_head)
                 throw GGUFLoadError(metadata_.architecture + ": expert streaming expected a MoE model "
                                     "(expert tensors in the GGUF), actual none");
             exclude_set.insert(experts.stub_names.begin(), experts.stub_names.end());
+        }
+
+        // The MTP head nobody will read stays in the file.
+        if (!load_mtp_head_) {
+            size_t n = 0, bytes = 0;
+            for (const std::string& name : qinf::engine::mtp_head_tensors(metadata_)) {
+                if (!exclude_set.insert(name).second) continue;   // already left to the expert store
+                ++n;
+                bytes += inventory_bytes(metadata_.tensor_inventory.at(name));
+            }
+            if (n > 0)
+                std::cout << "MTP head left out: " << n << " tensors, " << bytes / (1024 * 1024)
+                          << " MB (only --speculative mtp reads them)" << std::endl;
         }
 
         std::unordered_map<std::string, ggml_tensor *> tensors;
@@ -499,14 +536,13 @@ size_t Model::resident_weight_bytes() const
         const auto d = qinf::engine::discover_expert_tensors(metadata_, expert_nextn_resident_);
         left_out.insert(d.stub_names.begin(), d.stub_names.end());
     }
-    size_t total = 0;
-    for (const auto& [name, tm] : metadata_.tensor_inventory) {
-        if (left_out.count(name)) continue;
-        size_t elems = 1;
-        for (uint64_t d : tm.shape) elems *= static_cast<size_t>(d);
-        total += ggml_row_size(tm.type, static_cast<int64_t>(tm.shape.empty() ? 1 : tm.shape[0])) *
-                 (elems / static_cast<size_t>(tm.shape.empty() ? 1 : tm.shape[0]));
+    if (!load_mtp_head_) {
+        const std::vector<std::string> head = qinf::engine::mtp_head_tensors(metadata_);
+        left_out.insert(head.begin(), head.end());
     }
+    size_t total = 0;
+    for (const auto& [name, tm] : metadata_.tensor_inventory)
+        if (!left_out.count(name)) total += inventory_bytes(tm);
     return total;
 }
 
@@ -582,6 +618,10 @@ void Model::assign_tensor_pointers(const std::unordered_map<std::string, ggml_te
             // §6/§11: causality means a truncated pass cannot depend on a
             // layer at or past its cutoff, so it never needs to).
             if (i >= loaded_blocks) continue;
+            // An MTP head left in the file (set_load_mtp_head): likewise nothing to bind.
+            // The CPU-only path has no filter and loads it all the same.
+            const bool head_block = i >= metadata_.block_count - metadata_.nextn_predict_layers();
+            if (head_block && !load_mtp_head_ && backend_metal_) continue;
 
             std::string prefix = "blk." + std::to_string(i) + ".";
 

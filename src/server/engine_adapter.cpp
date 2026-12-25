@@ -102,6 +102,8 @@ QweniumServerIntegration::QweniumServerIntegration(const std::string& model_path
     if (!draft_model_path.empty())
         draft_config = probe_dflash2(draft_model_path, model_.get_metadata());
 
+    model_.set_load_mtp_head(want_mtp_head);   // before the estimate below, which counts the weights
+
     // --expert-cache-gb: every refusal, with the numbers, before any weights load.
     if (expert_streaming) {
         expert_streaming->ctx_per_slot = static_cast<uint32_t>(max_ctx_per_slot_);
@@ -122,9 +124,9 @@ QweniumServerIntegration::QweniumServerIntegration(const std::string& model_path
             const uint64_t idx_dim = kv.get_uint32("qwen4exp.attention.indexer.key_length");
             const uint64_t hc = kv.get_uint32("qwen4exp.hyper_connection.count");
             const uint64_t elem = ggml_type_size(kv_type_) / ggml_blck_size(kv_type_);   // blck 1 for F32/F16
-            // The head's indexer cache is F16 (2 bytes a number); the residual ring is F32.
+            // The head's indexer cache is one F16 key a row; the residual ring is F32.
             expert_streaming->drafter_bytes += static_cast<uint64_t>(max_slots_) *
-                (n_ctx * 2 * kvd * elem + n_ctx * 2 * idx_dim * 2 + uint64_t(kMtpRingRows) * hc * md.embedding_length * 4);
+                (n_ctx * 2 * kvd * elem + n_ctx * idx_dim * 2 + uint64_t(kMtpRingRows) * hc * md.embedding_length * 4);
         }
         if (const std::string refusal = qinf::engine::expert_streaming_prepare(model_, *expert_streaming);
             !refusal.empty())

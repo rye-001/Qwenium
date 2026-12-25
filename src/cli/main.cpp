@@ -386,6 +386,7 @@ int main(int argc, char** argv) {
         // image-placeholder tokens instead of refusing it as multimodal-only.
         model.load_metadata(args.model_path, /*allow_multimodal=*/!args.mmproj_path.empty());
         model.print_metadata();
+        model.set_load_mtp_head(args.speculative && args.speculative_mode == "mtp");
         // --expert-cache-gb: every refusal with its numbers, before any weights load.
         if (const std::string refusal = expert_cache_prepare(model, args); !refusal.empty()) {
             std::cerr << refusal << std::endl;

@@ -38,8 +38,8 @@
 //
 // State owned:
 //   simple_kv_cache  — 10 attention layers (F16)
-//   simple_kv_cache  — the QSA indexer cache (F16): raw indexer key per row
-//                      (K), pooled block key at each block's last row (V)
+//   simple_kv_cache  — the QSA indexer cache (F16, K-only): raw indexer key
+//                      per row, a block's pooled key in its last row
 //   DeltaNetState    — 30 DeltaNet layers (recurrent + conv)
 //   DeltaNetState    — 1 conv-only row: the n-gram conv history, [hc·n_embd × 9]
 //                      per slot (D4's "second conv row"; its recurrent part is a
@@ -175,7 +175,7 @@ public:
     MtpRow mtp_first(uint32_t slot, int32_t pending, bool want_hidden) override;
     MtpRow mtp_next(uint32_t slot, int32_t token, const std::vector<float>& hidden, uint32_t row) override;
     // Test hook: head cache rows [0, rows) of `slot` as floats: K/V keys, V values,
-    // indexer keys, pooled block keys. F16 or F32 caches only.
+    // indexer keys (raw, and pooled in each block's last row). F16 or F32 caches only.
     std::vector<std::vector<float>> mtp_dump(uint32_t slot, uint32_t rows) const;
     // Test hook: forget every head row of `slot` (the next catch-up recomputes them from the ring).
     void mtp_discard(uint32_t slot) { mtp_forget(slot, 0); }
@@ -238,8 +238,8 @@ public:
     // and with the MTP head on, the head's two. The list is part of the compat
     // header, so a node written with the head is never read without it, nor the
     // other way round. Their element types go into the same header through
-    // path_tag(), so rows written while the indexer was F32 are never read as
-    // F16 rows.
+    // path_tag(), so rows written while the indexer was F32, or while it kept
+    // raw and pooled keys in two tables, are never read as today's rows.
     std::vector<simple_kv_cache*> snapshot_kv_caches() override {
         if (mtp_ring_) return {kv_cache_.get(), idx_cache_.get(), mtp_kv_.get(), mtp_idx_.get()};
         return {kv_cache_.get(), idx_cache_.get()};
