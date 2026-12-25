@@ -249,6 +249,42 @@ bool ShortHead::covers(int32_t token) const {
     return static_cast<uint32_t>(token) < first || static_cast<uint32_t>(token) >= vocab - last;
 }
 
+GuessWords build_guess_words(ggml_context* ctx, ggml_tensor* output, ggml_tensor* guess, const ShortHead& head,
+                             ggml_tensor* head_ids, bool whole_head, uint32_t top_k, const ShortListHead& list) {
+    const int64_t K = top_k, P = guess->ne[1];
+    const auto rows_of = [&](ggml_tensor* t, uint32_t from, uint32_t count) {
+        return ggml_view_2d(ctx, t, t->ne[0], count, t->nb[1], from * t->nb[1]);
+    };
+    const auto score_rows = [&](uint32_t from, uint32_t count) { return ggml_mul_mat(ctx, rows_of(output, from, count), guess); };
+    ggml_tensor* scores = nullptr;      // [rows scored, P]
+    ggml_tensor* listed = nullptr;      // the token id of each, per blank; null: the row says it
+    if (list) {
+        const uint32_t from_list = whole_head ? head.vocab : head.first;
+        ShortListHead part = list;
+        part.rough = rows_of(list.rough, 0, from_list);
+        const ShortListScores s = build_short_list_head(ctx, part, rows_of(output, 0, from_list), guess);
+        scores = s.scores;
+        listed = s.ids;
+        if (from_list < head.vocab) {   // the special tokens at the end are few: no list
+            ggml_tensor* ids = ggml_view_1d(ctx, head_ids, head.last, head.first * head_ids->nb[1]);
+            scores = ggml_concat(ctx, scores, score_rows(head.vocab - head.last, head.last), 0);
+            listed = ggml_concat(ctx, listed, ggml_repeat_4d(ctx, ids, head.last, P, 1, 1), 0);
+        }
+    } else {
+        scores = whole_head ? ggml_mul_mat(ctx, output, guess)
+            : ggml_concat(ctx, score_rows(0, head.first), score_rows(head.vocab - head.last, head.last), 0);
+    }
+    const int64_t V = scores->ne[0];
+    GuessWords best;
+    best.ids = ggml_top_k(ctx, scores, static_cast<int>(K));                        // rows of `scores`
+    best.scores = ggml_reshape_2d(ctx, ggml_get_rows(ctx, ggml_reshape_3d(ctx, scores, 1, V, P), best.ids), K, P);
+    if (listed)
+        best.ids = ggml_reshape_2d(ctx, ggml_get_rows(ctx, ggml_reshape_3d(ctx, listed, 1, V, P), best.ids), K, P);
+    else if (!whole_head)
+        best.ids = ggml_reshape_2d(ctx, ggml_get_rows(ctx, head_ids, ggml_reshape_1d(ctx, best.ids, K * P)), K, P);
+    return best;
+}
+
 // ── Construction ─────────────────────────────────────────────────────────────
 
 Dflash2Drafter::Dflash2Drafter(const std::string& path, const Model& target, uint32_t n_slots)
@@ -447,6 +483,19 @@ void Dflash2Drafter::project(uint32_t slot, uint32_t first, uint32_t end, const 
     compute(sched_, g.gf, "dflash2 projection");
 }
 
+void Dflash2Drafter::set_short_list(const ShortListHead& head) {
+    if (!head.down || !head.rough) refuse("short list 'head'", "its tensors", "null");
+    if (compute_bytes() != 0) refuse("short list", "before reserve()", "after");
+    if (head.rough->ne[1] != static_cast<int64_t>(head_.vocab))
+        refuse("short list words", std::to_string(head_.vocab), std::to_string(head.rough->ne[1]));
+    if (!target_->has_metal_backend() || !short_list_supported(target_->get_backend_metal(), target_->get_output_weight()))
+        refuse("short list output head", "a type the backend scores by listed rows (q6_K on Metal)",
+               ggml_type_name(target_->get_output_weight()->type));
+    short_list_ = head;
+    short_list_.margin = nullptr;
+    short_list_.n_list = std::min<int32_t>(kListWords, static_cast<int32_t>(head_.first));
+}
+
 void Dflash2Drafter::reserve(FeatureRing& features) {
     project(0, 0, kProjectRows, features);   // a full projection alone (a long prompt's window)
     // The largest merged pass (a full projection ahead of the block pass), then the block pass alone.
@@ -580,18 +629,10 @@ DraftGuess Dflash2Drafter::run_block(uint32_t slot, int32_t pending, uint32_t po
 
     // Rows 1.. of the block guess the tokens after the pending one.
     ggml_tensor* guess = ggml_view_2d(ctx, cur, H, P, cur->nb[1], cur->nb[1]);
-    ggml_tensor* head = target_->get_output_weight();
-    const auto score_rows = [&](uint32_t from, uint32_t count) {
-        return ggml_mul_mat(ctx, ggml_view_2d(ctx, head, head->ne[0], count, head->nb[1], from * head->nb[1]), guess);
-    };
-    ggml_tensor* logits = whole_head ? ggml_mul_mat(ctx, head, guess)               // [vocab, P]
-        : ggml_concat(ctx, score_rows(0, head_.first), score_rows(head_.vocab - head_.last, head_.last), 0);   // [head_.rows(), P]
-    ggml_tensor* cand = ggml_top_k(ctx, logits, static_cast<int>(K));               // I32 [K, P], rows of `logits`
-    const int64_t V = logits->ne[0];
-    ggml_tensor* unary = ggml_reshape_2d(ctx,
-        ggml_get_rows(ctx, ggml_reshape_3d(ctx, logits, 1, V, P), cand), K, P);
-    if (!whole_head)   // from rows of the short head to token ids
-        cand = ggml_reshape_2d(ctx, ggml_get_rows(ctx, head_ids_, ggml_reshape_1d(ctx, cand, K * P)), K, P);
+    const GuessWords words = build_guess_words(ctx, target_->get_output_weight(), guess, head_, head_ids_, whole_head,
+                                               cfg_.top_k, short_list_);
+    ggml_tensor* cand  = words.ids;                                                 // I32 [K, P]
+    ggml_tensor* unary = words.scores;                                              // [K, P]
     ggml_tensor* gate = ggml_mul_mat(ctx, sel_hidden_, guess);                      // [rank, P]
 
     // Predecessor embeddings per position: the pending token for the first,

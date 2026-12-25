@@ -6,7 +6,8 @@
 // small copy of the matrix — the state seen from `directions` fixed directions, that many numbers per
 // word — and only the words with the best rough scores are scored by the matrix itself.
 // The small copy is not equally wrong for all words, so each has a margin of its own on top of its rough score:
-// a word is left out only when even that much more would not bring it into the list.
+// a word is left out only when even that much more would not bring it into the list. Without margins the list goes by
+// the rough scores alone: enough for a drafter, whose missed word costs a guess and never a token.
 //
 // Contract: `scores` are the numbers of the whole head for those words (same product, last digits may
 // differ). `rough`, margin included, differs from them by an offset per token and an error; both can be measured
@@ -26,7 +27,7 @@
 struct ShortListHead {
     ggml_tensor* down   = nullptr;  // F16 [n_embd, directions]
     ggml_tensor* rough  = nullptr;  // [directions, n_vocab], any type ggml_mul_mat takes
-    ggml_tensor* margin = nullptr;  // F32 [n_vocab]
+    ggml_tensor* margin = nullptr;  // F32 [n_vocab]; null = none
     int32_t      n_list = 0;        // words per token
 
     explicit operator bool() const { return rough != nullptr; }

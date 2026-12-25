@@ -204,6 +204,8 @@ TEST(ShortListHead, RefusesTensorsThatDoNotFit) {
     h = good;
     h.margin = t(999, 1);
     EXPECT_NE(refused(h).find("slot 'margin'"), std::string::npos);
+    h.margin = nullptr;
+    EXPECT_EQ(refused(h), "") << "without margins the rough scores alone pick the words";
     h = good;
     h.n_list = 1001;
     EXPECT_NE(refused(h).find("slot 'n_list' expected 1 to 1000, actual 1001"), std::string::npos);

@@ -960,7 +960,7 @@ std::vector<float> Qwen4ForwardPass::verify_tokens(const std::vector<int32_t>& t
 
 void Qwen4ForwardPass::set_short_list(const ShortListHead& head)
 {
-    if (!head) throw std::runtime_error("qwen4exp short list: slot 'head' expected its tensors, actual null");
+    if (!head || !head.margin) throw std::runtime_error("qwen4exp short list: slot 'head' expected its tensors with margins, actual null");
     if (kept_) throw std::runtime_error("qwen4exp short list: expected before the check graphs are reserved, actual after");
     if (!short_list_supported(model_.get_backend_metal(), model_.get_output_weight()))
         throw std::runtime_error("qwen4exp short list: output matrix expected a type the backend scores by listed rows (q6_K on Metal), actual " +

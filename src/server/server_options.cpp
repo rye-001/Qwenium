@@ -213,7 +213,8 @@ const std::vector<Row>& table() {
          "  --short-list PATH         A small copy of the output matrix (GGUF, made for this model file by "
          "make-short-list; qwen4exp). A check of guesses then scores only the few thousand words it picks, "
          "when the request's sampling needs no others (top_k 1..128, no grammar, no penalty) and the list "
-         "holds by its own measure; otherwise every word, as without it\n"},
+         "holds by its own measure; otherwise every word, as without it. The --draft-model drafter picks "
+         "its words by it too\n"},
         {"--draft-sampling", nullptr, Kind::Choice, 0, 0, "match|sampled",
          nullptr, nullptr, nullptr, nullptr, false,
          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.draft_sampling = v; },

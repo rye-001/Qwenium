@@ -214,6 +214,9 @@ QweniumServerIntegration::QweniumServerIntegration(const std::string& model_path
     
     scheduler_ = model_.get_scheduler();
 
+    // Before anything reserves the kept check graphs or the drafter's passes: both have the list's head.
+    if (!short_list_path.empty()) load_short_list(short_list_path);
+
     // The drafter's taps add graph nodes, so they go on before any reserve.
     if (draft_config) load_drafter(draft_model_path, *draft_config);
     // --speculative mtp on a qwen4exp file: the head's caches and residual ring
@@ -225,9 +228,6 @@ QweniumServerIntegration::QweniumServerIntegration(const std::string& model_path
                                      "head's rows), actual: " + prefix_cache_dir);
         load_mtp_head();
     }
-
-    // Before anything reserves the kept check graphs: they have the list's head.
-    if (!short_list_path.empty()) load_short_list(short_list_path);
 
     // Reserve memory for the maximum batch size to prevent reallocation
     // errors.

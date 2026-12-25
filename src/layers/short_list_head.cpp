@@ -29,18 +29,19 @@ bool short_list_supported(ggml_backend_t backend, const ggml_tensor* output)
 
 ShortListScores build_short_list_head(ggml_context* ctx, const ShortListHead& head, ggml_tensor* output, ggml_tensor* cur)
 {
-    if (!head.down || !head.rough || !head.margin) refuse("head", "down, rough and margin", "null");
+    if (!head.down || !head.rough) refuse("head", "down and rough", "null");
     const int64_t n_vocab = output->ne[1], T = cur->ne[1];
     if (cur->ne[0] != output->ne[0] || head.down->ne[0] != output->ne[0])
         refuse("down", std::to_string(output->ne[0]) + " numbers per direction, as the output matrix and the state", shape(head.down));
     if (head.rough->ne[0] != head.down->ne[1] || head.rough->ne[1] != n_vocab)
         refuse("rough", std::to_string(head.down->ne[1]) + " x " + std::to_string(n_vocab), shape(head.rough));
-    if (head.margin->ne[0] != n_vocab || head.margin->type != GGML_TYPE_F32)
+    if (head.margin && (head.margin->ne[0] != n_vocab || head.margin->type != GGML_TYPE_F32))
         refuse("margin", std::to_string(n_vocab) + " F32 numbers", shape(head.margin));
     if (head.n_list < 1 || head.n_list > n_vocab)
         refuse("n_list", "1 to " + std::to_string(n_vocab), std::to_string(head.n_list));
 
-    ggml_tensor* all = ggml_add(ctx, ggml_mul_mat(ctx, head.rough, ggml_mul_mat(ctx, head.down, cur)), head.margin);   // [n_vocab, T]
+    ggml_tensor* all = ggml_mul_mat(ctx, head.rough, ggml_mul_mat(ctx, head.down, cur));   // [n_vocab, T]
+    if (head.margin) all = ggml_add(ctx, all, head.margin);
     ShortListScores s;
     s.ids    = ggml_top_k(ctx, all, head.n_list);
     s.scores = ggml_mul_mat_rows(ctx, output, cur, s.ids);

@@ -1253,6 +1253,23 @@ ways), server round 32.0 → 31.1 ms with the same guesses and text; 99.8 % of t
 tokens of real agent sessions are inside. On the three languages the short head
 alone would halve the hits (1.02 → 0.52); with the switch they are unchanged.
 
+*Short list for a guess* (2026-12-25, with `--short-list`, no flag of its own). The
+small copy of the output matrix that serves the checks (above) also picks the
+words of a guess: rough scores for the rows [0, 98,304), or for every row while a
+guess scores the whole head; the best 1,024 a blank meet the head itself, the last
+512 rows always do, and the best 16 of these go to the selector as before
+(`build_guess_words`; `Dflash2Drafter::set_short_list`, before `reserve`, so the
+server loads the list first). No margins, no self-check and no fallback: a missed
+word costs a guess, never a token. The directions were learned from the target's
+states, not the drafter's: directions of its own would save another 0.07 ms and
+need a second file. Measured (M5 Pro, UD-IQ4_XS, 1,881 positions, each guessed both
+ways): 3.44 → 3.10 ms per guess, 4.37 → 3.37 ms with the whole vocabulary, right
+guesses in a row −0.16 %. Through the server (the build before against this one, both
+with the flag, alternating starts, 8.5 K, three seeds a start): 27.54 → 27.18 ms a round,
+−0.5 to −1.9 % in five pairs (mean −1.3 %; the cold first pair, −3.8 %, left out), text
+identical in all 18 replies, same memory. `--draft-sampling sampled` was not measured.
+Data: `~/qwenium-traces/drafter-list` (local).
+
 *Choosing* (`sampling/hybrid_draft.h`). Copy first, by value as above; a copy
 draft worth **1.6** plain steps or more is used as it is. Otherwise the drafter
 runs, its probabilities become acceptance through a measured table (guess 1,

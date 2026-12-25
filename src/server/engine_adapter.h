@@ -96,7 +96,7 @@ public:
     void load_mtp_head();
     bool head_enabled() const { return head_ != nullptr; }
 
-    // --short-list: the small copy of the output matrix, given to the recipe (IShortList).
+    // --short-list: the small copy of the output matrix, given to the recipe (IShortList) and to the drafter.
     void load_short_list(const std::string& path);
 
     // --draft-model: the DFlash2 drafter and the target's feature taps.

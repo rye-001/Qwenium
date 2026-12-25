@@ -57,6 +57,7 @@ void QweniumServerIntegration::load_drafter(const std::string& path, const Dflas
         throw std::runtime_error("--draft-model: architecture '" + model_.get_metadata().architecture +
                                  "' expected to offer the attn_input feature tap, actual: it does not");
     drafter_ = std::make_unique<Dflash2Drafter>(path, model_, static_cast<uint32_t>(max_slots_));
+    if (short_list_file_) drafter_->set_short_list(short_list_file_->head());
     taps->enable_feature_taps(config.tap, config.target_layers, drafter_->ring_rows());
     features_ = taps->feature_ring();
     drafter_->reserve(*features_);
@@ -67,7 +68,9 @@ void QweniumServerIntegration::load_drafter(const std::string& path, const Dflas
     std::cout << ". Memory: weights " << mib(drafter_->weight_bytes()) << " MiB, compute "
               << mib(drafter_->compute_bytes()) << " MiB, K/V " << mib(drafter_->kv_bytes())
               << " MiB and feature rings " << mib(features_->bytes()) << " MiB for " << max_slots_
-              << " slot(s)" << std::endl;
+              << " slot(s)";
+    if (short_list_file_) std::cout << ". Its words come from the short list, " << Dflash2Drafter::kListWords << " a blank";
+    std::cout << std::endl;
 }
 
 bool QweniumServerIntegration::enable_speculative(const std::string& mode, int pld_ngram, int pld_max_draft,
