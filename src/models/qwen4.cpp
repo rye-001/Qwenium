@@ -249,8 +249,13 @@ Qwen4ForwardPass::Qwen4ForwardPass(const Model& model, const ModelMetadata* meta
         one_visit_ = one_visit_ && moe_one_visit_supported(backend, w.blk.moe_exp_gate_weight, w.blk.moe_exp_up_weight,
                                                            w.blk.moe_exp_down_weight, moe_hp_.top_k);
 
+    one_trip_ = model_.has_metal_backend();
+    for (const LayerWeights& w : layers_)
+        for (const HcWeights* hw : {&w.hc_attn, &w.hc_ffn})
+            one_trip_ = one_trip_ && hc_one_trip_supported(backend, *hw, m.embedding_length, cfg_.hc);
+
     std::cout << "[qwen4] " << n_kv << " QSA attention layers (top " << cfg_.indexer_top_k << " of blocks of "
-              << cfg_.kpool << ", ctx " << context_len << (shared_reading_ ? ", shared reading" : "") << (one_visit_ ? ", one-visit experts" : "") << "), "
+              << cfg_.kpool << ", ctx " << context_len << (shared_reading_ ? ", shared reading" : "") << (one_visit_ ? ", one-visit experts" : "") << (one_trip_ ? ", one-trip streams" : "") << "), "
               << n_dn << " DeltaNet layers, hc=" << cfg_.hc << ", n-gram layer " << cfg_.ngram_layer
               << (cfg_.base.has_mtp_head() ? ", MTP head held out" : "") << std::endl;
 }
@@ -490,6 +495,7 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
     MoELayer::Hparams moe_hp = moe_hp_;
     moe_hp.one_visit = one_visit_ && !expert_banks_ && !reads_intermediates() && !decode && !batch_ && !keeping_ &&
                        n_tok >= kOneVisitTokens;
+    const bool one_trip = one_trip_ && !reads_intermediates() && !decode && !batch_ && !keeping_ && n_tok >= kOneTripTokens;
     const Qwen35LayerCommon lc{
         ctx, gf, &cfg_.base, &meta_, kv_cache_.get(), dn_state_.get(),
         &moe_hp, /*use_flash=*/false, policy_.routing_source(), DeltaNetOutGate::Sigmoid,
@@ -581,12 +587,15 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
             }
         }
 
+        // The n-gram layer adds to the streams in F32; from there on only the mixes read them.
+        if (one_trip && il == cfg_.ngram_layer) res = ggml_cast(ctx, res, GGML_TYPE_F16);
+
         const TransformerBlock blk = block_for(il);
         const bool ssm = cfg_.base.is_ssm_layer(il);
         const uint32_t dn_idx = ssm ? static_cast<uint32_t>(dn_layer_map_[il]) : 0u;
         const int kv_idx = ssm ? 0 : kv_layer_map_[il];
 
-        HcMix a = build_hc_mix(ctx, res, hc_view(layers_[il].hc_attn), eps, static_cast<int>(il));
+        HcMix a = build_hc_mix(ctx, res, hc_view(layers_[il].hc_attn), eps, static_cast<int>(il), one_trip);
         if (taps_ && tap_of_layer_[il] >= 0) {
             const int64_t n_cols = tap_cols->ne[0];
             ggml_tensor* rows = ggml_view_2d(ctx, a.mixed, a.mixed->ne[0], n_cols, a.mixed->nb[1],
@@ -624,7 +633,7 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
         }
         res = build_hc_combine(ctx, res, cur, a.inject, static_cast<int>(il));
 
-        HcMix f = build_hc_mix(ctx, res, hc_view(layers_[il].hc_ffn), eps, static_cast<int>(il));
+        HcMix f = build_hc_mix(ctx, res, hc_view(layers_[il].hc_ffn), eps, static_cast<int>(il), one_trip);
         cur = build_qwen35_ffn(lc, f.mixed, blk, decode ? Phase::Decode : Phase::Prefill, il);
         res = build_hc_combine(ctx, res, cur, f.inject, static_cast<int>(il));
     }
@@ -694,6 +703,7 @@ ggml_cgraph* Qwen4ForwardPass::build_prefill_graph(const std::vector<int32_t>& t
     // Slice to the logit-producing position(s) on the flat residual, then the
     // final mixer — which is the output norm — and the LM head.
     ggml_tensor* flat = build_out_ids_slice(gf, ggml_reshape_2d(ctx, res, n_embd * hc, n_tok));
+    if (flat->type != GGML_TYPE_F32) flat = ggml_cast(ctx, flat, GGML_TYPE_F32);   // one-trip streams, every position kept
     ggml_tensor* res_out = ggml_reshape_3d(ctx, flat, n_embd, hc, flat->ne[1]);
     HcMix head = build_hc_mix(ctx, res_out, hc_view(hc_head_), meta_.rms_norm_eps, -1);
     build_output_head_prenormed(gf, head.mixed);

@@ -289,6 +289,10 @@ private:
     // (layers/moe, ggml_moe_swiglu), when the backend can and the weights are resident.
     static constexpr uint32_t kOneVisitTokens = 256;
     bool one_visit_ = false;
+    // Prompt chunks of kOneTripTokens and more mix the streams in one op and carry them as F16
+    // from the n-gram layer on (layers/hyper_connection, ggml_hc_mix), when the backend can.
+    static constexpr uint32_t kOneTripTokens = 32;
+    bool one_trip_ = false;
     QsaPlanParams qsa_plan_params() const;
     // One KV row per decode token: the cache position of its slot. The step's
     // `positions` must equal it (text only: rope position == KV row).

@@ -1816,6 +1816,7 @@ gtest_discover_tests(ple-tests)
 # hash + per-slot history (graph_inputs). Scalar references; no model file.
 add_executable(qwen4-module-tests
     unit/test_hyper_connection.cpp
+    unit/test_hc_mix.cpp
     unit/test_ngram_embedding.cpp
     unit/test_ngram_rows_input.cpp
     unit/test_ngram_row_prefetch.cpp

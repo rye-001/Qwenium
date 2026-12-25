@@ -144,7 +144,9 @@ the top 512 blocks (2048 tokens) plus its own partial block, and
 prompt chunk of 32 tokens or more reads them with `ggml_qsa_attn` instead
 (**shared reading**, 2026-12-24, below and §10), and one of 256 tokens or more
 runs its routed experts as one `ggml_moe_swiglu` (**one visit per expert**,
-2026-12-24, below and §10).
+2026-12-24, below and §10). A chunk of 32 tokens or more also mixes its streams
+with one `ggml_hc_mix` per mixer and carries them as **F16** from the n-gram layer on
+(**one-trip streams**, 2026-12-24, below and §10).
 The indexer cache is a second `simple_kv_cache` (**F16**, 2026-12-24: raw key per
 row, pooled key at each block's last row); per-step block tables come from
 `graph_inputs/qsa_plan_input`. `ggml_get_rows` returns F32 whatever the source
@@ -224,6 +226,15 @@ line then says "one-visit experts"). Three `ggml_mul_mat_id` stay the way for
 everything else: shorter chunks, decode steps, verify passes and kept check graphs,
 the MTP head, other quants, expert banks (`MoELayer` refuses the combination), passes
 that read intermediates (the op has no `moe_exp_*` tensors), and every other recipe.
+Each of the 80 **stream mixers** of a chunk of 32 tokens or more is one `ggml_hc_mix`
+(`patches/0015`, `build_hc_mix(..., one_trip)`): it reads the four streams where they
+lie and writes neither the normed streams nor the gates, each as large as the streams.
+The n-gram layer still adds to F32 streams; right after it the recipe casts them to F16,
+and `build_hc_combine` keeps that type (`ggml_dsv4_hc_post` with an F16 residual). The
+feature ring of the MTP head and the final mixer get F32 back. Asked once, at load
+(`hc_one_trip_supported`: matrix units, 4 streams, Q8_0 `down_inject`, Q6_K `up`; the
+start line then says "one-trip streams"). The separate steps on F32 streams stay the way
+for everything else, as with the experts; expert banks do not matter here.
 
 **Gemma 4 global-layer RoPE (2026-12-08).** Gemma 4's global layers use
 proportional RoPE: the full 512-dim head, with `rope_freqs.weight` (one tensor
@@ -360,8 +371,10 @@ adds two Metal kernel variants for expert matrices, `0011` opens an expert
 that several rows picked only once (both §10; no new op), `0012` makes the
 Metal top-k write its picks in column order (§5, kept check graphs) and `0013`
 adds `qsa_attn`, the attention of a prompt chunk whose tokens read their rows
-together, and `0014` `moe_swiglu`, the routed experts of a prompt chunk in one
-visit per expert (both CPU, Metal; Qwen4, §10). Patch-not-fork was a
+together, `0014` `moe_swiglu`, the routed experts of a prompt chunk in one
+visit per expert, `0015` `hc_mix`, a hyper-connection mixer in one op, with F16
+streams in `dsv4_hc_post` (all three CPU, Metal; Qwen4, §10), and `0016` lets
+`moe_swiglu` add up in F16 on Metal (no new op). Patch-not-fork was a
 deliberate call: reproducible builds, no merge treadmill, upstream optional.
 
 **Pinned at `b13175`** (`757b728aa`, bumped 2026-12-12 from `b12541`; upstream
@@ -401,7 +414,7 @@ Every directory in `src/` is concept-named; each module's unit test lives at
 
 | Directory | Concept | Key files |
 |---|---|---|
-| `src/layers/` | Layer modules — graph-building ML primitives | `attention` (GQA, QK-norm, RoPE/p-RoPE — p-RoPE takes optional frequency factors, softcap, sliding-window mask), `ffn` (SwiGLU/GEGLU), `moe` (top-k routing, 3× `mul_mat_id` or, for a prompt chunk on request, one `moe_swiglu`; shared expert), `deltanet` (gated delta rule; the state write-back is the plain view the backend fuses into `GATED_DELTA_NET`, for every recipe; `DeltaNetShape` carries the merged qkv+z and beta+alpha tensors when the GGUF stores them merged — Qwen4 only — for one matmul each on one-token passes), `norm` (RMSNorm + Gemma `(1+w)` variant), `ple` (per-layer embeddings: the once-per-pass per-layer inputs and the post-FFN gated injection — the real Gemma 4-family flow, first hosted by `gemma_embedding2`; rewritten 2026-10-07, the earlier block-entry `build_ple` matched no real model), `transformer_block` (standard block assembly), `hyper_connection` (Qwen4's 4-stream residual: the gated low-rank mixer before a block and the 2·sigmoid scatter after it, on ggml's fused `dsv4_hc_pre_gated`/`dsv4_hc_post`), `qsa` (Qwen4's sparse attention: gated-attention prologue, KV + indexer-cache writes by absolute row, block pooling, lightning-indexer top-k selection; `qsa_attn` for a prompt chunk, where the backend has it, else `flash_attn_ext_rows` in 128-query chunks), `expert_banks` (the interface `IExpertBanks` — the one thing the MoE builders know of expert streaming: which tensor stands in for a layer's expert weights in a pass; implemented by `engine/expert_store`, `layers/` does not depend on `engine/`; `moe` adds `moe_build_slot_idx` / `moe_expert_operand`, §5), `ngram_embedding` (Qwen4's n-gram table gather + key/query gate + dilated depthwise conv into the residual — not Gemma's `ple`; the conv history is passed in and returned); `deltanet` takes a `DeltaNetOutGate` (Silu / Sigmoid for Qwen4) and `DeltaNetShape::fused_gates` (Qwen4: the decay and beta gates, and the sigmoid output gate with its norm, as one patched op each — same bits as the plain chain; off when the pass reads intermediates, §10) |
+| `src/layers/` | Layer modules — graph-building ML primitives | `attention` (GQA, QK-norm, RoPE/p-RoPE — p-RoPE takes optional frequency factors, softcap, sliding-window mask), `ffn` (SwiGLU/GEGLU), `moe` (top-k routing, 3× `mul_mat_id` or, for a prompt chunk on request, one `moe_swiglu`; shared expert), `deltanet` (gated delta rule; the state write-back is the plain view the backend fuses into `GATED_DELTA_NET`, for every recipe; `DeltaNetShape` carries the merged qkv+z and beta+alpha tensors when the GGUF stores them merged — Qwen4 only — for one matmul each on one-token passes), `norm` (RMSNorm + Gemma `(1+w)` variant), `ple` (per-layer embeddings: the once-per-pass per-layer inputs and the post-FFN gated injection — the real Gemma 4-family flow, first hosted by `gemma_embedding2`; rewritten 2026-10-07, the earlier block-entry `build_ple` matched no real model), `transformer_block` (standard block assembly), `hyper_connection` (Qwen4's 4-stream residual: the gated low-rank mixer before a block and the 2·sigmoid scatter after it, on ggml's fused `dsv4_hc_pre_gated`/`dsv4_hc_post`; for a prompt chunk on request one `hc_mix` on F16 streams), `qsa` (Qwen4's sparse attention: gated-attention prologue, KV + indexer-cache writes by absolute row, block pooling, lightning-indexer top-k selection; `qsa_attn` for a prompt chunk, where the backend has it, else `flash_attn_ext_rows` in 128-query chunks), `expert_banks` (the interface `IExpertBanks` — the one thing the MoE builders know of expert streaming: which tensor stands in for a layer's expert weights in a pass; implemented by `engine/expert_store`, `layers/` does not depend on `engine/`; `moe` adds `moe_build_slot_idx` / `moe_expert_operand`, §5), `ngram_embedding` (Qwen4's n-gram table gather + key/query gate + dilated depthwise conv into the residual — not Gemma's `ple`; the conv history is passed in and returned); `deltanet` takes a `DeltaNetOutGate` (Silu / Sigmoid for Qwen4) and `DeltaNetShape::fused_gates` (Qwen4: the decay and beta gates, and the sigmoid output gate with its norm, as one patched op each — same bits as the plain chain; off when the pass reads intermediates, §10) |
 | `src/models/` | Recipes + registry | one file per family (`qwen3`, `qwen35`, `qwen36`, `qwen4`, `gemma1`–`gemma4`, and the encoder `gemma_embedding2`), `i_embedding_output` (the embedding capability: build per-token vectors, report the pooling — §6), `i_feature_taps` (the capability a drafter needs: write chosen layers' hidden features per position; Qwen4 only) + `i_mtp_head` (Qwen4's own MTP head as a drafter: a stateful seam beside `i_mtp_draftable`, §5) + `mtp_head_drafter` (its logits → a guess, match or drawn) + `draft_guess` (the guess type both drafters return) + `dflash2_drafter` (the DFlash2 drafter GGUF: load and refuse, project features to its K/V, one 8-row block pass, selector walk; never a target, not in the registry, §5), `model_registry` (GGUF arch string → factory + tensor-inventory validator), `forward_pass_base` (the recipe interface plus the graph scaffolding recipes share: embed, output head, the Seam B image splice, decode masks and Gemma's per-window prefill masks — each of which builds nodes *and* declares the typed input they consume; per-step arming lives here too. Context and run-time policy were extracted out to `graph_arena` / `decode_policy`), `i_image_embeddable` (Seam B, §7 — implemented by `gemma3`, `gemma4`, `qwen36`, `qwen35`, and the encoder `gemma_embedding2`), `graph_arena` (the per-pass ggml context + metadata buffer, held not inherited; counts its resets as a `generation()`), `decode_shape_key` (the recipe-supplied persistent-decode shape key, a plain integer list, §5), `kept_graphs` (a few finished graphs, each with its own arena, inputs and scheduler, run again by shape key; Qwen4's one-slot verify passes, §5), `decode_policy` (the pass's run-time policy as one value; its defaults are the byte-reproducible path), `qwen35_family` (what the two Qwen 3.5-family hybrids share: typed-input declarations and the layer body, with the FFN as a parameter. Since 2026-12-05 (D1) its two blocks are public on their own, without the residual wiring — `build_qwen35_mixer_{prefill,decode}` (DeltaNet or gated attention) and `build_qwen35_ffn` — so a recipe that wires the residual differently, Qwen4's hyper-connections, runs the same blocks; the plain layer calls them in the same node order, gated byte-identical on Qwen 3.5-0.8B, Qwen 3.6 35B-A3B and gemma-3-1b), `i_mtp_draftable` (MTP/NextN draft capability — qwen36 only; see §5; qwen35 binds NextN weights when the GGUF carries a head, e.g. Qwen 3.8, but does not yet draft from it) |
 | `src/graph_inputs/` | Typed graph inputs — named tensors a recipe declares and a setter fills at run time | `tokens`, `positions`, `replay_rows` (the words a kept check replays first, §5), `feature_tap_rows` (where a step's rows go in the feature ring), `mrope_positions` (4 components/token, component-major — Qwen 3.5 family), `attn_mask` (causal/sliding/bidi-span), `bidirectional_mask` (an encoder's: open, or a band |q − k| ≤ radius), `sparse_head`, `output_ids`, `image_embeddings`, `gather_indices`, `qsa_plan` (Qwen4: the per-step QSA block tables — absolute rows, blocks to pool, visible-block mask, tail rows; row lists padded to 256; the tail mask is F32. Prefill carries its plan; decode **recomputes** it from the step on every `set_input`, which is what lets a retained decode graph be refilled. `make_qsa_plan_shape` gives the plan's sizes alone — the persistent graph's key. `spare_step` gives a plan room to grow, masked, same bits — the kept check graphs, §5), `ngram_rows` (Qwen4: records the step's tokens at their KV rows in a per-slot `NgramHistory`, then hashes each token with its two predecessors into 16 table rows — llama.cpp's rule; `plan_ngram_rows` gives the same rows without recording, for a caller that knows the tokens before the graph is built), `ngram_row_prefetch` (a pool of 16 threads that touches the pages of those rows in the host-mapped table, so a cold table's faults overlap instead of stalling the 4-thread CPU gather one after another; read-only, the gather reads the same bytes; it times its own touches and stands down while the table is warm — two jobs under 8 µs a row, then 15 offers skipped and one probe — because touching resident pages only competes with the gather for cores: −3..−5 % warm prefill when it did not) |
 | `src/state/` | What persists across tokens | `kv_cache_simple` (append semantics, O(1) truncate, per-slot batch axis, cross-layer KV sharing), `feature_ring` (a drafter's per-slot ring of the target's features, position-addressed, never saved, §9), `recurrent_state` + `deltanet_state` (overwrite semantics, checkpoint/restore), `token_sequence_section` |
@@ -3046,7 +3059,37 @@ doctrine, each rule earned by a measurement:
   scored positions each: negative log-likelihood −0.0056 ± 0.0050 and +0.0015 ± 0.0033
   per token against the three products; KL distance 0.014 and 0.011, as large as the
   step to shared reading. Data: `~/qwenium-traces/reading-map/one-visit` and
-  `.../experts` (local).
+  `.../experts` (local). Since `patches/0016` (same day) the matrix units add up in F16
+  there: −40 ms per chunk, the error of the worst token 3.71e-3 instead of 3.60e-3
+  (the test allows 1.3× the three products' error, before 1.1×). The largest result of an
+  expert in 16 K tokens of prose and code is 1,121.
+- **One-trip streams: Qwen4's hyper-connection mixers in a prompt chunk (2026-12-24, kept).**
+  Mixing four streams 80 times was the largest block of small steps, ~210 of 1,270 ms:
+  the normed streams, the gates and the streams themselves went to memory and back at
+  full size, ~570 MB per mixer. `ggml_hc_mix` folds the norm's weights into the unpacked
+  matrix and its scales onto each stream's partial products (stage `down`, then `fold`),
+  and uses the gates of a tile up in threadgroup memory (`up`). Three things decided the
+  speed, all measured: (1) one tile per stream, because a tile over all four is a chain of
+  256 steps and leaves cores idle (256 rows cost 27 ms per 80 mixers at 512 tokens and
+  35 at 2,048; per stream 10 and 35); (2) 32 rows per tile in `up` (38 ms; 64 rows need
+  20 KB of threadgroup memory and take 53); (3) the four rows of the way back and the
+  norm's scales are done by the threads while the matrix units have the same numbers in
+  hand (free; as passes of their own 24 and 9 ms). Streams in F16: the largest number in
+  prose and code is 2,373, F16 ends at 65,504; BF16 was worse in the quality check.
+  **Not bit-identical** to the separate steps; error of the worst token 6.1e-4 (mix) and
+  1.4e-3 (weights) against 5.0e-4 and 2.2e-3 (`HcMix.*`); the same bits for a token in
+  every chunk length and every run. M5 Pro 48 GB, AC, UD-IQ4_XS, the two ways in turn in
+  one process, medians of 5 pairs, before `0016`: 1,272 → 1,177 ms per 2,048-token chunk
+  at 8 K (+8.1 % tok/s), 1,000 tokens +9.6 %, 512 +11.5 %, 128 +14 %, 32 +16 %; 16 tokens
+  −12 %, hence the limit of 32. With `0016`: 1,138 ms, +11.7 % together (another process);
+  at 25 K the streams alone give +6.3 %. Server, 10 K-token prompts, old and new in turn: 1,583–1,623 → 1,688–1,826 tok/s,
+  same memory. Quality of both together against ggml's own steps, 8,192 scored positions
+  each on prose and on code: negative log-likelihood −0.0041 ± 0.0029 and 0.0000 ± 0.0015
+  per token, KL distance 0.020 and 0.007; rounding one single step once moves the prose by
+  0.013 to 0.017. **What did not pay:** F16 sums in ggml's own matrix kernel for F16 inputs
+  (1.22× alone with 4-bit weights, −7 ms of 1,137 in the model: unpacking Q5_K is what
+  takes the time there); making the inputs F16 inside the matrix kernel (0.85×). Data:
+  `~/qwenium-traces/reading-map/half` (local).
 - **Qwen4 cold prefill, where the time goes (2026-12-11, nothing kept).** An
   8 K-token prompt (4 chunks, UD-Q2_K_XL, M5 Pro, 1 slot) takes 6.8 s of graph
   compute; each group was removed in turn (timing only, numbers ignored, an

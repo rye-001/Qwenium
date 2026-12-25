@@ -28,12 +28,20 @@
 //   else `down` (+ `inject` when the mixer injects) are separate. The gammas
 //   are stored folded to (1 + w) by the converter, so the norm is plain x·w.
 //
+// Reading a prompt chunk (`one_trip`): the whole mix is one ggml_hc_mix
+//   (patches/0015), which reads the streams where they lie and never writes the
+//   normed streams or the gates. Same formula, other rounding; the graph then
+//   has no hc_norm and hc_gate tensors. The residual may be F16 there:
+//   build_hc_combine keeps the residual's type. A mix that is not one_trip
+//   needs an F32 residual.
+//
 // Reference: llama.cpp src/models/qwen4exp.cpp build_hc_mix / build_hc_combine
 //   (b13015), which uses the same fused ops (ggml_dsv4_hc_pre_gated /
 //   ggml_dsv4_hc_post, both with Metal kernels at our pin b12541).
-// Unit test: tests/unit/test_hyper_connection.cpp
+// Unit tests: tests/unit/test_hyper_connection.cpp, tests/unit/test_hc_mix.cpp (one_trip)
 
 #include "ggml.h"
+#include "ggml-backend.h"
 
 #include <cstdint>
 
@@ -51,11 +59,19 @@ struct HcMix {
 };
 
 // x: the residual [n_embd, hc, T]. `il` names nodes ("hc_mixed.<il>"); -1 = head.
-// Fail-loud if the weights do not match x's shape.
+// one_trip: as one ggml_hc_mix; for prompt chunks, on a backend that
+// hc_one_trip_supported() accepts, with merged down_inject weights.
+// Fail-loud if the weights do not match x's shape, or x's type is not one the
+// chosen way can read.
 HcMix build_hc_mix(ggml_context* ctx, ggml_tensor* x, const HcWeights& w,
-                   float rms_eps, int il);
+                   float rms_eps, int il, bool one_trip = false);
+
+// Can `backend` run ggml_hc_mix with these weights (norm of any shape with
+// n_embd·hc numbers), and the scatter back, on an F16 residual?
+bool hc_one_trip_supported(ggml_backend_t backend, const HcWeights& w, int64_t n_embd, int64_t hc);
 
 // residual [n_embd, hc, T] + block_out [n_embd, T] scattered by 2·sigmoid(inject [hc, T]).
+// The result has the residual's type, F32 or F16; block_out and inject are F32.
 ggml_tensor* build_hc_combine(ggml_context* ctx, ggml_tensor* residual,
                               ggml_tensor* block_out, ggml_tensor* inject, int il);
 

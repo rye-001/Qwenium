@@ -202,8 +202,9 @@ TEST(MoeSwiglu, MetalGivesEveryTokenItsOwnExperts) {
         const std::vector<float> want = exact(c), got = run(be, c, true);
         const double visit = worst_token(want, got), ids = worst_token(want, run(be, c, false));
         EXPECT_LT(visit, 5e-3) << n << " tokens";
-        // From 32 tokens on ggml_mul_mat_id takes the matrix units too: the same F16 numbers, the same error.
-        if (n >= 32) EXPECT_LT(visit, 1.1 * ids) << n << " tokens";
+        // From 32 tokens on ggml_mul_mat_id takes the matrix units too, with the same F16 numbers. It adds them up in F32,
+        // the one visit in F16 (patches/0016): a little more error for a tenth less time.
+        if (n >= 32) EXPECT_LT(visit, 1.3 * ids) << n << " tokens";
         EXPECT_EQ(got, run(be, c, true)) << n << " tokens: a second run gave other bits";
         worst_visit = std::max(worst_visit, visit);
         worst_ids   = std::max(worst_ids, ids);

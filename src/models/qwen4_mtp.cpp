@@ -282,6 +282,7 @@ void Qwen4ForwardPass::mtp_write_ring(ggml_cgraph* gf, ggml_tensor* res, uint32_
         mtp_ring_->rows(), slot_idx, decode || batch_ ? 0u : get_cache_pos(slot_idx), "mtp_ring_rows"));
     ggml_tensor* flat = ggml_reshape_2d(ctx, res, hd, n_tok);
     ggml_tensor* rows = ggml_view_2d(ctx, flat, hd, n_cols, flat->nb[1], (n_tok - n_cols) * flat->nb[1]);
+    if (rows->type != GGML_TYPE_F32) rows = ggml_cast(ctx, rows, GGML_TYPE_F32);   // one-trip streams are F16
     ggml_build_forward_expand(gf, ggml_set_rows(ctx, mtp_ring_->layer(0), rows, cols));
 }
 
