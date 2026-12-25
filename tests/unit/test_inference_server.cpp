@@ -4308,22 +4308,30 @@ TEST(FastCompaction, ASharedRequestNoSlotHoldsIsServedAsSentAndLogged) {
     EXPECT_EQ(run.trace.find("compaction-"), std::string::npos) << run.trace;
 }
 
-TEST(FastCompaction, ARequestWithAToolResultTheSlotNeverSawIsServedAsSent) {
+// A later compaction in the middle of a tool call: the slot holds the reply that
+// made the call. The result is read as sent, then the instruction.
+TEST(FastCompaction, AColdRequestReadsAToolResultTheSlotNeverSaw) {
     const std::string path = ::testing::TempDir() + "qwenium_compaction_short.jsonl";
     InferenceServer s(compaction_config(path));
     ToyEngine e;
     wire_toy(s, e);
-    // The slot holds the reply that made the call, not the call's result.
-    e.replies = {with_end("\nhm\n</think>\n\n<tool_call>b</tool_call>"), with_end(kSummary)};
+    const std::string reply = "\nhm\n</think>\n\n<tool_call>b</tool_call>";
+    e.replies = {with_end(reply), with_end(kSummary)};
     const auto cold = cold_compaction(turn_of("assistant", "<think></think><tool_call>b</tool_call>") +
                                       turn_of("tool", "more"));
     const CompactionRun run = run_compaction(s, path, {text_request(live_history() + kGen), cold});
 
-    EXPECT_EQ(e.prefills.back().tokens.size() + static_cast<size_t>(e.prefills.back().start),
-              toy_encode(cold->prompt).size());
-    EXPECT_EQ(cold->prompt_tokens, static_cast<int>(toy_encode(cold->prompt).size()));
-    EXPECT_EQ(run.trace.find("compaction-warm"), std::string::npos) << run.trace;
-    EXPECT_NE(run.log.find("slot 0: stops 1 turn(s) short of the request's"), std::string::npos) << run.log;
+    const size_t held = toy_encode(live_history() + kGen + reply).size();
+    EXPECT_TRUE(e.rewinds.empty()) << run.log;
+    ASSERT_EQ(e.prefills.size(), 2u);
+    EXPECT_EQ(e.prefills[1].slot, e.prefills[0].slot);
+    EXPECT_EQ(e.prefills[1].start, static_cast<int>(held));
+    EXPECT_EQ(e.prefills[1].tokens,
+              toy_encode("<|im_end|>\n" + turn_of("tool", "more") + "<|im_start|>user\n" + kInstruction +
+                         "<|im_end|>\n<|im_start|>assistant\n<think></think>"));
+    EXPECT_EQ(cold->output_text, kSummary);
+    EXPECT_EQ(cold->prompt_tokens, static_cast<int>(toy_encode(cold->prompt).size()));   // as the client sent it
+    EXPECT_NE(run.trace.find("\"route\":\"compaction-warm\",\"finish\":\"stop\""), std::string::npos) << run.trace;
 }
 
 // The slot's newest saved state may be far before the cut (here: the legacy

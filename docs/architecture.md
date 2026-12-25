@@ -2110,15 +2110,19 @@ from it. It never changes the client. The decisions are pure (`server/fast_compa
   holds that history, the request becomes a warm hit on it: the slot is cut after
   the last history turn and one user turn is appended, saying what the shared
   request says (the request's own system text, "do not call tools", the
-  directive), then an empty think block. `usage.prompt_tokens` stays the count of
-  the request as sent, since the client computes its new context size from it.
+  directive), then an empty think block. A slot that has all of its history right
+  but stops before the end (a tool result it was never sent) keeps what it has, and
+  the missing turns are read as sent before that user turn (2026-12-25; until then
+  such a request was read again in full, 35 to 46 s for 58 to 69 K tokens).
+  `usage.prompt_tokens` stays the count of the request as sent, since the client
+  computes its new context size from it.
 - *Match rule.* Both sides are split at the `<|im_start|>` token and compared turn
   by turn, after the leading system turns (a cold request's differ by design; a
   shared one's must be equal, tools included, but for the reasoning effort).
-  Cold: every turn up to the end of the request must be equal. Shared: at least 4
-  turns and half of the request's tokens, and the slot that holds the most is
-  taken. "Equal" leaves out an assistant turn's
-  thinking; a user turn may hold the request's own content parts in another
+  Cold: every turn the slot has, up to the end of the request, must be equal;
+  shared: it is cut at the first that is not. Both: at least 4 turns and half of
+  the request's tokens, and the slot that holds the most is taken. "Equal"
+  leaves out an assistant turn's thinking; a user turn may hold the request's own content parts in another
   order (Qwen Code's main request moves injected context ahead of the typed text,
   its cold request does not); the first turn may differ around the identical old
   `<state_snapshot>` block. The slot may hold more turns after. At least 4 turns,
@@ -2137,9 +2141,8 @@ from it. It never changes the client. The decisions are pure (`server/fast_compa
 - *Served as sent, with the reason in the log:* no match, a tie, a busy slot, a
   slot with no room for the reply (8192 tokens, or `max_tokens` if less), or no
   saved state near enough the cut that reading from it is shorter than the request.
-  "stops N turns short" (e.g. a tool result the slot never saw) is told apart from
-  "turn i differs", and "holds only the first i of n" from both. Every recognised
-  compaction leaves one `[fast-compaction]` line, so a change in the client shows.
+  "Holds only the first i of n" (too little of it) is told apart from "turn i
+  differs". Every recognised compaction leaves one `[fast-compaction]` line, so a change in the client shows.
 - *Cost and state.* The cut is where the last prompt ended, so the prompt-end
   checkpoint sits exactly there: about 780 tokens read. Matching decodes the
   candidate slots' tokens (about 13 ms for 90 K). The slot keeps the age it had

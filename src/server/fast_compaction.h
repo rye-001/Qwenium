@@ -59,7 +59,7 @@ enum class Kind { None, Shared, Cold };
 struct Request {
     Kind kind = Kind::Cold;
     std::vector<std::string> turns;   // the whole rendered request, generation prompt included
-    std::vector<size_t> turn_begin;   // Shared: token position of each turn's <|im_start|>
+    std::vector<size_t> turn_begin;   // token position of each turn's <|im_start|>
     // The content arrays (two parts or more) of its user messages.
     std::vector<std::vector<std::string>> user_parts;
 };
@@ -230,12 +230,13 @@ inline void split_turns(const std::vector<int32_t>& tokens, int32_t marker,
 // equal without its thinking; or a user turn with the same parts in another
 // order. The first may also be the same earlier summary inside other text (the
 // client rewrites what follows it). The slot may hold more turns after the last one.
-// Cold: the client's system turns differ by design, and the slot must hold the
-// whole history.
+// Cold: the client's system turns differ by design, and every turn of the history
+// that the slot has must match.
 // Shared: the system turns must be equal but for the reasoning effort, and the
-// slot may stop or differ before the end (a tool result it was never sent, a last
-// reply rendered differently): the request's turns from there on are appended as
-// sent. It must hold at least kMinTurns turns and half of the request's tokens.
+// slot may also differ before the end (a last reply rendered differently).
+// Either slot may stop before the end (a tool result it was never sent): the
+// request's turns from there on are appended as sent. It must hold at least
+// kMinTurns turns, 1 of them the assistant's, and half of the request's tokens.
 // The slot that holds the most turns is taken.
 inline Match match(const Request& req, const std::vector<Slot>& slots, const Limits& lim) {
     using namespace detail;
@@ -245,7 +246,7 @@ inline Match match(const Request& req, const std::vector<Slot>& slots, const Lim
     const bool shared = req.kind == Kind::Shared;
     if (lead == 0 || rt.size() < lead + 2 || role(rt.back()) != "assistant" ||
         role(rt[rt.size() - 2]) != "user" || (!shared && content(rt[rt.size() - 2]) != kDirective) ||
-        (shared && req.turn_begin.size() != rt.size())) {
+        req.turn_begin.size() != rt.size()) {
         out.reason = "request: not system turns, history, directive, generation prompt";
         return out;
     }
@@ -289,7 +290,7 @@ inline Match match(const Request& req, const std::vector<Slot>& slots, const Lim
             break;
         }
         size_t missing = 0;   // tokens of the history turns the slot does not hold
-        if (shared && i < n) {
+        if (i < n && (shared || i == have)) {
             missing = req.turn_begin[lead + n] - req.turn_begin[lead + i];
             size_t replies = 0;
             for (size_t k = 0; k < i; ++k) replies += role(rt[lead + k]) == "assistant";
@@ -302,10 +303,6 @@ inline Match match(const Request& req, const std::vector<Slot>& slots, const Lim
             note(s, "history turn " + std::to_string(i) + " of " + std::to_string(n) + " differs (" +
                         std::string(role(rt[lead + i])) + ")" +
                         (have < n ? ", and the slot stops " + std::to_string(n - have) + " turn(s) short" : ""));
-            continue;
-        }
-        if (!shared && have < n) {   // e.g. the request ends with a tool result not yet sent
-            note(s, "stops " + std::to_string(n - have) + " turn(s) short of the request's " + std::to_string(n));
             continue;
         }
         if (s.busy) {
@@ -349,10 +346,11 @@ inline std::string turn_end(std::string_view last_kept) {
     return detail::ends_with(last_kept, "<|im_end|>") ? "\n" : "<|im_end|>\n";
 }
 
-// What follows the kept turns of a cold match: one user turn saying what the
+// What follows the history of a cold match: one user turn saying what the
 // client's shared request says (its own system text, no tools, the directive),
-// and a reply that starts after an empty think block. (After a shared match the
-// request's own turns follow, from Cut::next on.)
+// and a reply that starts after an empty think block. The history turns the slot
+// does not hold, Cut::next on, come before it as sent. (After a shared match all
+// of the request's own turns follow, from Cut::next on.)
 inline std::string instruction_tail(const Request& request, std::string_view last_kept) {
     using namespace detail;
     std::string out = turn_end(last_kept);
