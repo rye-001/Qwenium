@@ -1,0 +1,183 @@
+From: qwen-inference downstream
+Subject: [PATCH] metal: ggml_moe_swiglu adds up in F16
+
+The matrix units add up in F16 a tenth faster than in F32, and a tile of F16 results is stored as it
+is. The experts' results stay far below what F16 holds (Qwen4: about 1100 of 65504). The weights of
+the experts are applied when the results are added up, not before. The error of a token's result
+grows from 3.0e-3 to 3.5e-3; the rounding of the weights themselves is about 5e-2.
+
+---
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index ba81e7bff..e1d4a2b0f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -2489,7 +2489,7 @@ struct ggml_metal_moe_swiglu_scratch {
+     size_t  places;    // I32 [n_pairs] the sorted place of a pair
+     size_t  tiles;     // [max_tiles, OP_MOE_SWIGLU_CLASSES]
+     size_t  groups;    // threadgroups per class, for gate/up and then for down
+-    size_t  wide;      // F16 [n_embd, n_pairs] the inputs, later the experts' weighted outputs
++    size_t  wide;      // F16 [n_embd, n_pairs] the inputs, later the experts' outputs
+     size_t  hidden;    // F16 [n_ff, n_pairs]
+ };
+ 
+@@ -2601,13 +2601,12 @@ int ggml_metal_op_moe_swiglu(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_op_concurrency_reset(ctx);
+ 
+     for (int c = 0; c < OP_MOE_SWIGLU_CLASSES; ++c) {
+-        const int nth = begin("down", 16 << c, { ggml_metal_get_buffer_id(op->src[2]), ggml_metal_get_buffer_id(op->src[5]),
+-                behind(bid_tiles, c*s.max_tiles*sizeof(ggml_metal_moe_swiglu_tile)), bid_pairs, bid_hidden, bid_wide });
++        const int nth = begin("down", 16 << c, { ggml_metal_get_buffer_id(op->src[2]),
++                behind(bid_tiles, c*s.max_tiles*sizeof(ggml_metal_moe_swiglu_tile)), bid_hidden, bid_wide });
+ 
+         GGML_ASSERT(nth >= OP_MOE_SWIGLU_NTH);
+ 
+-        ggml_metal_encoder_set_threadgroup_memory_size(enc, 64*32*sizeof(ggml_fp16_t),       0);
+-        ggml_metal_encoder_set_threadgroup_memory_size(enc, OP_MOE_SWIGLU_MAX*sizeof(float), 1);
++        ggml_metal_encoder_set_threadgroup_memory_size(enc, 64*32*sizeof(ggml_fp16_t), 0);
+ 
+         ggml_metal_encoder_dispatch_threadgroups_indirect(enc, behind(bid_groups, (OP_MOE_SWIGLU_CLASSES + c)*3*sizeof(uint32_t)), OP_MOE_SWIGLU_NTH, 1, 1);
+     }
+@@ -2615,7 +2614,7 @@ int ggml_metal_op_moe_swiglu(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_op_concurrency_reset(ctx);
+ 
+     {
+-        begin("sum", 0, { bid_places, bid_wide, bid_dst });
++        begin("sum", 0, { ggml_metal_get_buffer_id(op->src[5]), bid_places, bid_wide, bid_dst });
+ 
+         ggml_metal_encoder_dispatch_threadgroups(enc, (args.n_tokens + 3)/4, 1, 1, args.n_embd/16, 4, 1);
+     }
+diff --git a/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal b/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
+index af6436f55..179dfedd7 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
+@@ -791,17 +791,14 @@ kernel void kernel_moe_swiglu_copy(
+     }
+ }
+ 
++// The matrix units add up in F16 here: a tenth faster than in F32, and a tile leaves as it is. The numbers stay far below
++// the 65504 that F16 holds (Qwen4: the largest result of an expert is about 1100), the error grows from 3.0e-3 to 3.5e-3 of
++// a token's result, against 5e-2 of the weights' own rounding.
++
+ // Puts the result of a tile, [R, tokens], into the rows of the tile's tokens.
+-template<typename C>
++template<short R, typename C>
+ static inline void moe_swiglu_store(thread C & c, device half * dst, int stride, int n) {
+-    FOR_UNROLL (short i = 0; i < c.get_capacity(); ++i) {
+-        if (c.is_valid_element(i)) {
+-            const auto pos = c.get_multidimensional_index(i);
+-            if ((int) pos[1] < n) {
+-                dst[(int64_t) pos[1]*stride + pos[0]] = (half) c[i];
+-            }
+-        }
+-    }
++    c.store(tensor(dst, dextents<int32_t, 2>(R, n), array<int, 2>({1, stride})));
+ }
+ 
+ template<short W>
+@@ -844,13 +841,13 @@ kernel void kernel_moe_swiglu_gate_up(
+         mpp::tensor_ops::matmul2d_descriptor(W, R, K, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+         execution_simdgroups<4>> mm;
+ 
+-    auto cg = mm.template get_destination_cooperative_tensor<TX, decltype(tg), float>();
+-    auto cu = mm.template get_destination_cooperative_tensor<TX, decltype(tu), float>();
++    auto cg = mm.template get_destination_cooperative_tensor<TX, decltype(tg), half>();
++    auto cu = mm.template get_destination_cooperative_tensor<TX, decltype(tu), half>();
+ 
+     FOR_UNROLL (short i = 0; i < cg.get_capacity(); ++i) {
+         if (cg.is_valid_element(i)) {
+-            cg[i] = 0.0f;
+-            cu[i] = 0.0f;
++            cg[i] = 0.0h;
++            cu[i] = 0.0h;
+         }
+     }
+ 
+@@ -875,30 +872,26 @@ kernel void kernel_moe_swiglu_gate_up(
+     FOR_UNROLL (short i = 0; i < cg.get_capacity(); ++i) {
+         if (cg.is_valid_element(i)) {
+             const float g = cg[i];
+-            cg[i] = g/(1.0f + exp(-g))*cu[i];
++            cg[i] = (half) (g/(1.0f + exp(-g))*(float) cu[i]);
+         }
+     }
+ 
+-    moe_swiglu_store(cg, hidden + (int64_t) tile.first*args.n_ff + r0, args.n_ff, tile.n);
++    moe_swiglu_store<R>(cg, hidden + (int64_t) tile.first*args.n_ff + r0, args.n_ff, tile.n);
+ }
+ 
+ template<short W>
+ kernel void kernel_moe_swiglu_down(
+         constant ggml_metal_kargs_moe_swiglu & args,
+         device const block_q4_K * down,
+-        device const float      * weights,
+         device const ggml_metal_moe_swiglu_tile * tiles,
+-        device const int  * pairs,
+         device       half * hidden,
+         device       half * wide,
+-        threadgroup  half  * shmem [[threadgroup(0)]],
+-        threadgroup  float * scale [[threadgroup(1)]],
++        threadgroup  half * shmem [[threadgroup(0)]],
+         uint3   tgpig [[threadgroup_position_in_grid]],
+         ushort  tiitg [[thread_index_in_threadgroup]]) {
+     constexpr int R = 64; // rows of down
+     constexpr int K = 32; // numbers of a row per step
+     static_assert(OP_MOE_SWIGLU_NTH == R*K/16, "a thread unpacks 16 numbers per step");
+-    static_assert(OP_MOE_SWIGLU_NTH >= OP_MOE_SWIGLU_MAX, "a thread fetches one weight");
+ 
+     const ggml_metal_moe_swiglu_tile tile = tiles[tgpig.x];
+ 
+@@ -921,18 +914,14 @@ kernel void kernel_moe_swiglu_down(
+         mpp::tensor_ops::matmul2d_descriptor(W, R, K, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+         execution_simdgroups<4>> mm;
+ 
+-    auto cd = mm.template get_destination_cooperative_tensor<TX, decltype(td), float>();
++    auto cd = mm.template get_destination_cooperative_tensor<TX, decltype(td), half>();
+ 
+     FOR_UNROLL (short i = 0; i < cd.get_capacity(); ++i) {
+         if (cd.is_valid_element(i)) {
+-            cd[i] = 0.0f;
++            cd[i] = 0.0h;
+         }
+     }
+ 
+-    if (tiitg < W) {
+-        scale[tiitg] = tiitg < tile.n ? weights[pairs[tile.first + tiitg]] : 0.0f;
+-    }
+-
+     for (int k = 0; k < args.n_ff; k += K) {
+         half4x4 w;
+         dequantize_q4_K(src + k/QK_K, (k%QK_K)/16 + part, w);
+@@ -950,18 +939,13 @@ kernel void kernel_moe_swiglu_down(
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+     }
+ 
+-    FOR_UNROLL (short i = 0; i < cd.get_capacity(); ++i) {
+-        if (cd.is_valid_element(i)) {
+-            cd[i] *= scale[cd.get_multidimensional_index(i)[1]];
+-        }
+-    }
+-
+-    moe_swiglu_store(cd, wide + (int64_t) tile.first*args.n_embd + r0, args.n_embd, tile.n);
++    moe_swiglu_store<R>(cd, wide + (int64_t) tile.first*args.n_embd + r0, args.n_embd, tile.n);
+ }
+ 
+-// Every token's results, added up in the order of its experts.
++// Every token's results times their weights, added up in the order of its experts.
+ kernel void kernel_moe_swiglu_sum(
+         constant ggml_metal_kargs_moe_swiglu & args,
++        device const float  * weights,
+         device const int    * places,
+         device const half4  * wide,
+         device       float4 * dst,
+@@ -976,9 +960,10 @@ kernel void kernel_moe_swiglu_sum(
+ 
+     for (int u = 0; u < args.n_used; ++u) {
+         device const half4 * src = wide + (int64_t) places[t*args.n_used + u]*(args.n_embd/4) + tpitg.x*4;
++        const float w = weights[t*args.n_used + u];
+ 
+         FOR_UNROLL (short i = 0; i < 4; ++i) {
+-            sum[i] += (float4) src[i];
++            sum[i] += w*(float4) src[i];
+         }
+     }
+ 

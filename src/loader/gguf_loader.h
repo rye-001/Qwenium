@@ -12,6 +12,9 @@
 //                                        recipe needs, correctly shaped?
 //   All three run during load_metadata, so a completed load IS acceptance. This is
 //   the engine's only architecture/inventory gate; there is no second copy.
+//   Alongside them, a metadata key starting with "prism.hadamard." is refused on
+//   sight: those files store Hadamard-rotated weights and need a matching
+//   activation transform this engine does not have (see validate_tensor_type).
 // State owned: the file mapping and the parsed directory. The mapping is handed
 //   to Model and released once weights are copied to the backend (see model.h).
 // Note: the big tokenizer arrays (vocab, merges, scores, token types) are
@@ -136,12 +139,12 @@ public:
 
     const TensorMetadata& get_tensor_metadata(const std::string& name) const;
 
-    // Base/size of the live GGUF mapping, for backing a backend buffer with the
-    // mapped pages instead of copying into a fresh one (see Model::load_tensors,
-    // mmap-weights path). Fail-loud once release_file_mapping() has run: a
-    // buffer built over a released mapping would be a use-after-munmap.
-    const void* mapped_base() const;
-    size_t      mapped_size() const;
+    // First byte of the live mapping of one file (TensorMetadata::split_idx; 0 for
+    // a single GGUF), for backing a backend buffer with the mapped pages instead
+    // of copying into a fresh one (see Model::load_tensors, mmap-weights path).
+    // Fail-loud once release_file_mapping() has run: a buffer built over a
+    // released mapping would be a use-after-munmap.
+    const void* mapped_base(uint32_t split_idx) const;
 
     // ── Split GGUFs (llama.cpp gguf-split layout) ───────────────────────────
     // A file whose metadata declares split.count = N > 1 must be the first
@@ -251,7 +254,7 @@ void validate_inventory_for_architecture(const ModelMetadata& meta);
 //
 // The live case: Prism ML's Ternary Bonsai 2 ships PQ2_0 (142) and PTQ1_0
 // (143), fork types well past GGML_TYPE_COUNT. Those files also carry a
-// prism.hadamard.* weight rotation that the runtime must mirror on
-// activations, so admitting the type id alone would not be enough to run them
-// correctly — see docs/architecture.md.
+// prism.hadamard.* weight rotation, which this loader refuses on its own: the
+// runtime would have to mirror it on activations, and it does not. Admitting
+// the type id alone would not be enough to run them correctly.
 void validate_tensor_type(const std::string& tensor_name, uint32_t type_id);

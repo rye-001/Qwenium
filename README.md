@@ -6,7 +6,7 @@ Qwenium runs Qwen and Gemma models on Apple Silicon. It is written in C++ on
 [ggml](https://github.com/ggml-org/ggml) and Metal, and ships as an
 OpenAI-compatible server, a CLI and a library. It is built for two jobs:
 
-- **A local backend for coding agents.** Qwen 4 35B-A3B with up to 128K tokens
+- **A local backend for coding agents.** Qwen 4 35B-A3B with up to 192K tokens
   of context on a 48 GB MacBook, with tool calling, and with conversations that
   stay warm in memory and on disk, so a turn reads only what is new.
 - **Answers you can check.** Attention, expert routing and token choices can be
@@ -29,8 +29,8 @@ curl -s http://localhost:8080/v1/chat/completions \
 ```
 
 `-c` is the context per slot (default 2048) and `-s` the number of concurrent
-requests (1–10, default 10). Both cost memory. `--help` on either binary lists
-every flag.
+requests (1–10, default 10). Both cost memory; on Qwen4 a slot takes it as its
+conversation grows. `--help` on either binary lists every flag.
 
 > The server has no authentication and listens on every network your machine is
 > on. Add `--host 127.0.0.1` to keep it to this machine.
@@ -45,7 +45,7 @@ every flag.
 
 The chat prefix cache is on by default, and so is the persistent decode graph on
 Qwen 4. `scripts/serve-qwen4.sh` holds the whole daily command (Qwen 4 IQ4_XS, two
-slots, 128K, the drafter below, the conversation store, the request trace);
+slots, 192K, the drafter below, the conversation store, the request trace);
 arguments after it override its own, and `--help` lists every flag.
 
 Point any OpenAI-compatible agent at `http://localhost:8080/v1`. Developed
@@ -58,7 +58,7 @@ reused, and half of the prompts read in under 1.5 seconds.
 
 | Model | Design | Images | Tools | Memory (quant) |
 |---|---|:-:|:-:|---|
-| **Qwen 4** 35B-A3B | DeltaNet + sparse attention + MoE, 128K context | – | ✓ | ~16 GB (Q2_K_XL) ¹ |
+| **Qwen 4** 35B-A3B | DeltaNet + sparse attention + MoE, 192K context | – | ✓ | ~16 GB (Q2_K_XL) ¹ |
 | **Qwen 3.6** 35B-A3B | DeltaNet + attention + MoE | ✓ | ✓ | 13–16 GB (Q2–Q3) |
 | **Qwen 3.5 / 3.8** 0.8B–27B | DeltaNet + attention | ✓ | ✓ | 1.4–14 GB |
 | **Qwen 2.5 / 3** | Transformer | – | Qwen 3 | 0.6–9 GB |
@@ -141,11 +141,14 @@ Treat them as private.
 - `/health` reports counters, and answers 503 when the engine can no longer
   serve.
 - `--request-trace FILE` logs timings and cache use per request, without text.
+- `--mmap-weights` reads the weights from the model file's own pages instead of a
+  copy: ready in seconds, and after 3 idle minutes macOS can use the memory for
+  other programs. The next request brings the model back in about 2 s.
 - `--tune NAME[=VALUE]` (repeatable) holds the knobs that help to find a bug and
   that nobody needs daily: `pld-ngram`, `pld-max-draft`, `suffix-max-match`,
   `suffix-min-match`, `suffix-max-draft`, `suffix-max-indexed`, `suffix-length`,
   `mtp-max-draft`, `no-multi-speculation`, `prefill-decode-steps`,
-  `no-prefill-interleave`, `no-slot-fork` and `slot-checkpoints`. Before December
+  `no-prefill-interleave`, `no-slot-fork`, `slot-room` and `slot-checkpoints`. Before December
   22, 2026 each was a flag of its own; the old flag is refused and names its
   replacement.
 - `--conversational`, the `conversation_id` field and `/v1/conversations` were

@@ -6,12 +6,14 @@
 add_library(qinf-models STATIC
     forward_pass_base.cpp
     kept_graphs.cpp       # a few finished graphs, run again by shape
+    short_list_file.cpp   # the small copy of an output matrix (--short-list)
     qwen3.cpp
     qwen35.cpp
     qwen35_family.cpp
     qwen36.cpp
     qwen4.cpp
     qwen4_mtp.cpp         # Qwen4's NextN block as a drafter (IMtpHead)
+    qwen4_rows.cpp        # Qwen4's slots take memory as they fill (make_room)
     gemma1.cpp
     gemma2.cpp
     gemma3.cpp

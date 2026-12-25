@@ -68,6 +68,20 @@ public:
                                   const std::vector<int32_t>& valid_ids,
                                   const std::vector<int32_t>& last_tokens) = 0;
 
+    // final_distribution() for the scores of a few words: scores[j] belongs to
+    // word ids[j]. The distribution sample_sparse() draws from.
+    virtual TokenDist final_distribution_sparse(std::vector<float>& scores,
+                                                const std::vector<int32_t>& ids,
+                                                const std::vector<int32_t>& last_tokens);
+
+    // Can this sampler draw from a list of the best words instead of all of them?
+    // False when it may read any word's score: a grammar, pruned or banned words, a
+    // repetition penalty, no small top_k.
+    virtual bool takes_lists() const { return false; }
+    // For a sampler that does: no word below this score can be drawn, given the
+    // listed scores (which hold the best words).
+    virtual float lowest_drawable(const std::vector<float>& scores) const;
+
     // Attach a grammar constraint (vocab-scan, Option B).
     void set_grammar(GrammarVocab* grammar) { grammar_ = grammar; }
 
@@ -244,6 +258,12 @@ public:
                           const std::vector<int32_t>& valid_ids,
                           const std::vector<int32_t>& last_tokens) override;
 
+    TokenDist final_distribution_sparse(std::vector<float>& scores,
+                                        const std::vector<int32_t>& ids,
+                                        const std::vector<int32_t>& last_tokens) override;
+    bool takes_lists() const override;
+    float lowest_drawable(const std::vector<float>& scores) const override;
+
     // Deterministic reproducibility: reseed the engine to a caller-chosen value
     // (e.g. an OpenAI `seed`). Omit to keep the random_device seeding the ctor
     // applies (non-deterministic — the default).
@@ -259,8 +279,9 @@ private:
     void constrain(std::vector<float>& logits, const std::vector<int32_t>& last_tokens,
                    const std::vector<std::string>& token_strs);
     // Temperature, top_k, top_p, min_p, softmax: candidates best first. The one
-    // implementation both sample() and final_distribution() use.
-    TokenDist shape(std::vector<float>& logits) const;
+    // implementation all of them use, for whole rows (ids null: a score's place is
+    // its word) and for listed ones.
+    TokenDist shape(std::vector<float>& logits, const std::vector<int32_t>* ids = nullptr) const;
     void apply_repetition_penalty(std::vector<float>& logits,
                                   const std::vector<int32_t>& last_tokens);
 

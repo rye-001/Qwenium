@@ -116,6 +116,17 @@ public:
     const std::byte* data() const { return mapped_view_; }
     size_t size() const { return file_size_; }
 
+    // The pages a mapping is made of.
+    static size_t page_size() {
+#ifdef _WIN32
+        SYSTEM_INFO info;
+        GetSystemInfo(&info);
+        return info.dwPageSize;
+#else
+        return static_cast<size_t>(sysconf(_SC_PAGESIZE));
+#endif
+    }
+
 private:
     bool is_open_ = false;
     const std::byte* mapped_view_ = nullptr;

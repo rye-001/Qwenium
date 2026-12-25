@@ -27,8 +27,8 @@ class DecodeGraphCache;
 // order, with the same stop/print/history handling it gives the return
 // value; grammar state for all of them is already advanced here). Empty on a
 // normal (branching) step. Opt-in: pass nullptr to disable (unchanged
-// behavior). Requires feed_tokens (supported recipe); otherwise the forced
-// path is skipped and the normal path runs.
+// behavior). A sink is legal only on a recipe whose feed_tokens_supported()
+// is true; resolve_decode_plan refuses it on any other recipe.
 //
 // Returns the sampled (or last forced) token ID.
 int32_t decode_step(

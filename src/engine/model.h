@@ -186,6 +186,13 @@ struct TransformerBlock {
     struct ggml_tensor* nextn_hnorm             = nullptr; // nextn.hnorm.weight            [n_embd]
     struct ggml_tensor* nextn_shared_head_norm  = nullptr; // nextn.shared_head_norm.weight [n_embd]
 };
+
+namespace qinf::engine {
+// Every tensor of the file's NextN (MTP) head blocks, the last `nextn_predict_layers` ones; empty
+// for a file without a head.
+std::vector<std::string> mtp_head_tensors(const ModelMetadata& meta);
+}  // namespace qinf::engine
+
 class Model {
 public:
     Model();
@@ -226,7 +233,10 @@ public:
     // 2x peak (the copy needs source mapping and destination buffer live at
     // the same instant) and leaves weight pages clean/file-backed rather than
     // dirty. Byte-identical by construction: same bytes, different provenance.
-    // Must be set BEFORE load_tensors(). Metal path only.
+    // Takes split GGUFs; large stretches of a file the model does not load are
+    // left out (engine/mapped_weights.h). The files must not change while the
+    // model lives. Must be set BEFORE load_tensors(). Metal path only: without
+    // Metal load_tensors() throws.
     void set_mmap_weights(bool on) { mmap_weights_ = on; }
     bool mmap_weights() const { return mmap_weights_; }
 
@@ -260,14 +270,22 @@ public:
     // resident weights (the head's graph reads them directly, never the banks). Decide before
     // discover_experts() / load_tensors(); off = they are stubs, never loaded.
     void set_expert_nextn_resident(bool on) { expert_nextn_resident_ = on; }
+    // The NextN (MTP) head's blocks: every recipe holds them out of its stack, only --speculative mtp
+    // reads them. false = load_tensors() leaves them in the file (Qwen4: 566 MiB of GPU memory less).
+    // Decide before load_tensors(); no effect on a file without a head, nor on the CPU-only load path,
+    // which has no filter. Default true: whoever loads a model without saying gets all of it.
+    void set_load_mtp_head(bool on) { load_mtp_head_ = on; }
     qinf::engine::ExpertDiscovery discover_experts() const;
     qinf::engine::ExpertStore* expert_store() const { return expert_store_.get(); }
     const qinf::layers::IExpertBanks* expert_banks() const;
-    // Bytes of the main weights buffer (0 before load_tensors).
+    // Bytes of the weights buffers (0 before load_tensors).
     size_t weights_buffer_bytes() const;
+    // Those of them that lie in the mapped files (set_mmap_weights); 0 for a copy.
+    size_t mapped_weight_bytes() const { return mmap_weights_ ? weights_buffer_bytes() : 0; }
     // Weights this model will hold resident, in bytes: every tensor except the
-    // ones left to the store (when expert streaming is requested) and the
-    // host-mapped ones, from the inventory — callable before load_tensors().
+    // ones left to the store (when expert streaming is requested), an MTP head
+    // left out (set_load_mtp_head) and the host-mapped ones, from the
+    // inventory — callable before load_tensors().
     size_t resident_weight_bytes() const;
 
     // Total trainable parameters, summed from the tensor inventory (every
@@ -311,7 +329,7 @@ private:
     ggml_backend_t backend_cpu_;
     ggml_backend_t backend_metal_;
     ggml_backend_sched_t sched_;
-    ggml_backend_buffer_t weights_buffer_;
+    std::vector<ggml_backend_buffer_t> weights_buffers_;   // one copy, or one per mapped piece (mmap_weights_)
     bool mmap_weights_ = false;
 
     // Host-mapped tensors: their own no_alloc context, one CPU buffer each
@@ -326,6 +344,7 @@ private:
     // context, never given a buffer) and the store that serves them.
     size_t                                   expert_cache_bytes_ = 0;
     bool                                     expert_nextn_resident_ = false;
+    bool                                     load_mtp_head_ = true;
     ggml_context*                            expert_stub_context_ = nullptr;
     std::unique_ptr<qinf::engine::ExpertStore> expert_store_;
 

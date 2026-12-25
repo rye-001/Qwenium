@@ -17,6 +17,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "../../src/loader/gguf_loader.h"
@@ -487,16 +488,20 @@ void put_u64(std::string& b, uint64_t v) { b.append(reinterpret_cast<const char*
 void put_u16(std::string& b, uint16_t v) { b.append(reinterpret_cast<const char*>(&v), 2); }
 void put_str(std::string& b, const std::string& s) { put_u64(b, s.size()); b += s; }
 
+// `extra_kv` / `extra_kv_count` append further metadata KVs after the three
+// above; only the rotation-refusal test uses them.
 void write_shard(const std::string& path, uint16_t split_no, uint16_t split_count,
-                 const std::vector<ShardTensor>& tensors) {
+                 const std::vector<ShardTensor>& tensors,
+                 const std::string& extra_kv = "", uint64_t extra_kv_count = 0) {
     std::string b;
     put_u32(b, 0x46554747);              // "GGUF"
     put_u32(b, 3);
     put_u64(b, tensors.size());
-    put_u64(b, 3);                       // KV count
+    put_u64(b, 3 + extra_kv_count);      // KV count
     put_str(b, "general.architecture"); put_u32(b, 8);  put_str(b, "splittest");
     put_str(b, "split.no");             put_u32(b, 2);  put_u16(b, split_no);
     put_str(b, "split.count");          put_u32(b, 2);  put_u16(b, split_count);
+    b += extra_kv;
     for (size_t i = 0; i < tensors.size(); ++i) {
         put_str(b, tensors[i].name);
         put_u32(b, 1); put_u64(b, 4);    // 1-D, 4 elements
@@ -584,6 +589,19 @@ TEST_F(SplitGGUF, TensorInTwoShardsFailsLoud) {
     EXPECT_NE(msg.find("\"a.weight\" expected in exactly one shard"), std::string::npos) << msg;
 }
 
+// A shard's own metadata is read by read_split_keys, which keeps only
+// split.count / split.no — so the rotation refusal has to run there too, or a
+// file that declares it outside shard 1 would slip through.
+TEST_F(SplitGGUF, ARotationKeyInASiblingShardIsRefused) {
+    std::string kv;
+    put_str(kv, "prism.hadamard.0.scale"); put_u32(kv, 6);   // FLOAT32
+    { float f = 1.0f; kv.append(reinterpret_cast<const char*>(&f), 4); }
+    write_shard(shard_path(dir_, 2, 2), 1, 2, {{"b.weight", 10.0f}}, kv, 1);
+    const std::string msg = load_error(shard_path(dir_, 1, 2));
+    EXPECT_NE(msg.find("prism.hadamard.0.scale"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("-00002-of-00002.gguf"), std::string::npos) << msg;
+}
+
 TEST_F(SplitGGUF, PinnedMappingOutlivesRelease) {
     GGUFLoader l;
     l.load_model(shard_path(dir_, 1, 2), false);
@@ -593,6 +611,25 @@ TEST_F(SplitGGUF, PinnedMappingOutlivesRelease) {
     EXPECT_THROW(l.get_tensor_data("a.weight"), GGUFLoadError);     // shard 1 released
 }
 
+TEST_F(SplitGGUF, EveryShardGivesItsOwnMappedBase) {
+    GGUFLoader l;
+    l.load_model(shard_path(dir_, 1, 2), false);
+    for (const auto& [name, file, value] : {std::tuple{"a.weight", 0u, 1.0f}, std::tuple{"b.weight", 1u, 10.0f}}) {
+        const auto* base = static_cast<const std::byte*>(l.mapped_base(file));
+        EXPECT_EQ(memcmp(base, "GGUF", 4), 0) << name;
+        const ptrdiff_t at = static_cast<const std::byte*>(l.get_tensor_data(name)) - base;
+        EXPECT_EQ(static_cast<uint64_t>(at), l.tensor_file_location(name).offset) << name;
+        EXPECT_EQ(first_float(base + at), value) << name;
+    }
+    try { l.mapped_base(2); FAIL() << "a shard past the last was given a base"; }
+    catch (const GGUFLoadError& e) {
+        EXPECT_NE(std::string(e.what()).find("'split_idx' expected in [0, 2), actual 2"), std::string::npos) << e.what();
+    }
+    l.release_file_mapping();
+    EXPECT_THROW(l.mapped_base(0), GGUFLoadError);
+    EXPECT_THROW(l.mapped_base(1), GGUFLoadError);
+}
+
 // ── general.sampling.* (the server's recommended-sampling defaults) ───────────
 //
 // A float temp / int32 top_k reach raw_kv with their types; a type the bag
@@ -600,7 +637,9 @@ TEST_F(SplitGGUF, PinnedMappingOutlivesRelease) {
 // absent", which would silently turn a recommended temperature into greedy.
 namespace {
 
-void write_sampling_gguf(const std::string& path, const std::string& kv_bytes, uint64_t kv_count) {
+// A one-tensor F32 GGUF carrying `general.architecture` plus the KVs in
+// `kv_bytes`. Shared by the sampling-defaults and rotation-refusal tests below.
+void write_kv_gguf(const std::string& path, const std::string& kv_bytes, uint64_t kv_count) {
     std::string b;
     put_u32(b, 0x46554747);              // "GGUF"
     put_u32(b, 3);
@@ -625,7 +664,7 @@ TEST(SamplingKeys, FloatAndInt32ReachRawKvWithTheirTypes) {
     put_str(kv, "general.sampling.temp");  put_u32(kv, 6);  { float f = 1.0f;  kv.append(reinterpret_cast<const char*>(&f), 4); }
     put_str(kv, "general.sampling.top_k"); put_u32(kv, 5);  { int32_t k = 20;  kv.append(reinterpret_cast<const char*>(&k), 4); }
     put_str(kv, "general.sampling.top_p"); put_u32(kv, 6);  { float f = 0.95f; kv.append(reinterpret_cast<const char*>(&f), 4); }
-    write_sampling_gguf(path, kv, 3);
+    write_kv_gguf(path, kv, 3);
     GGUFLoader l;
     l.load_model(path, /*validate_as_text_model=*/false);
     ModelMetadata m;
@@ -642,7 +681,7 @@ TEST(SamplingKeys, AWrongTypedKeyIsRefusedNamingItAndItsType) {
     std::string kv;
     put_str(kv, "general.sampling.temp"); put_u32(kv, 12);  // FLOAT64
     { double d = 1.0; kv.append(reinterpret_cast<const char*>(&d), 8); }
-    write_sampling_gguf(path, kv, 1);
+    write_kv_gguf(path, kv, 1);
     GGUFLoader l;
     try {
         l.load_model(path, /*validate_as_text_model=*/false);
@@ -653,5 +692,90 @@ TEST(SamplingKeys, AWrongTypedKeyIsRefusedNamingItAndItsType) {
         EXPECT_NE(msg.find("FLOAT32"), std::string::npos) << msg;
         EXPECT_LT(msg.find("expected"), msg.find("actual")) << msg;
     }
+    std::remove(path.c_str());
+}
+
+// ── prism.hadamard.* — a weight rotation we cannot mirror ────────────────────
+//
+// Such a file (LoyalAI/loyal-6gb, arch qwen35, tensor type 34) passed every
+// check before this gate: the type id was known, the architecture registered,
+// the inventory complete. The engine never applies the rotation, so it would
+// have produced gibberish rather than failing.
+
+TEST(HadamardRotationGuard, KeyIsRefusedNamingItAndWhatIsMissing) {
+    const std::string path = ::testing::TempDir() + "qinf_hadamard.gguf";
+    std::string kv;
+    put_str(kv, "prism.hadamard.0.scale"); put_u32(kv, 6);   // FLOAT32
+    { float f = 1.0f; kv.append(reinterpret_cast<const char*>(&f), 4); }
+    write_kv_gguf(path, kv, 1);
+    GGUFLoader l;
+    try {
+        l.load_model(path, /*validate_as_text_model=*/false);
+        FAIL() << "expected GGUFLoadError";
+    } catch (const GGUFLoadError& e) {
+        const std::string msg(e.what());
+        EXPECT_NE(msg.find("prism.hadamard.0.scale"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("activation transform"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("Hadamard"), std::string::npos) << msg;
+    }
+    std::remove(path.c_str());
+}
+
+// The message names the slot, the expected value, then the actual one.
+TEST(HadamardRotationGuard, RefusalNamesSlotExpectedActualInThatOrder) {
+    const std::string path = ::testing::TempDir() + "qinf_hadamard_order.gguf";
+    std::string kv;
+    put_str(kv, "prism.hadamard.0.scale"); put_u32(kv, 6);
+    { float f = 1.0f; kv.append(reinterpret_cast<const char*>(&f), 4); }
+    write_kv_gguf(path, kv, 1);
+    GGUFLoader l;
+    try {
+        l.load_model(path, /*validate_as_text_model=*/false);
+        FAIL() << "expected GGUFLoadError";
+    } catch (const GGUFLoadError& e) {
+        const std::string msg(e.what());
+        const size_t slot     = msg.find("prism.hadamard.0.scale");
+        const size_t expected = msg.find("expected");
+        const size_t actual   = msg.find("actual");
+        ASSERT_NE(slot,     std::string::npos) << msg;
+        ASSERT_NE(expected, std::string::npos) << msg;
+        ASSERT_NE(actual,   std::string::npos) << msg;
+        EXPECT_LT(slot, expected) << msg;
+        EXPECT_LT(expected, actual) << msg;
+    }
+    std::remove(path.c_str());
+}
+
+// The refusal is on the key, not on the value: an array of an element type the
+// bag does not model would otherwise be skipped in silence, turning the file
+// back into "loads".
+TEST(HadamardRotationGuard, RefusedWhateverTheValueType) {
+    const std::string path = ::testing::TempDir() + "qinf_hadamard_array.gguf";
+    std::string kv;
+    put_str(kv, "prism.hadamard.0.perm"); put_u32(kv, 9);   // ARRAY
+    put_u32(kv, 0);                                          // element type UINT8
+    put_u64(kv, 3);
+    kv.append(3, '\0');
+    write_kv_gguf(path, kv, 1);
+    GGUFLoader l;
+    EXPECT_THROW(l.load_model(path, /*validate_as_text_model=*/false), GGUFLoadError);
+    std::remove(path.c_str());
+}
+
+// The same file without the key loads exactly as before — the gate refuses one
+// key, it does not disturb the file.
+TEST(HadamardRotationGuard, SameFileWithoutTheKeyStillLoads) {
+    const std::string path = ::testing::TempDir() + "qinf_no_hadamard.gguf";
+    std::string kv;
+    put_str(kv, "qinf.hadamard.lookalike"); put_u32(kv, 6);
+    { float f = 1.0f; kv.append(reinterpret_cast<const char*>(&f), 4); }
+    write_kv_gguf(path, kv, 1);
+    GGUFLoader l;
+    l.load_model(path, /*validate_as_text_model=*/false);
+    ModelMetadata m;
+    l.extract_metadata(m);
+    EXPECT_EQ(m.architecture, "samplingtest");   // the architecture write_kv_gguf writes
+    EXPECT_FLOAT_EQ(first_float(l.get_tensor_data("a.weight")), 0.0f);
+    EXPECT_TRUE(m.raw_kv.contains("qinf.hadamard.lookalike"));
     std::remove(path.c_str());
 }

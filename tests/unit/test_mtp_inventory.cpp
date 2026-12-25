@@ -120,3 +120,22 @@ TEST(MtpInventory, NextnNotLessThanBlockCountThrows) {
     m.raw_kv.set("qwen35moe.nextn_predict_layers", (uint32_t)4);  // == block_count
     EXPECT_THROW(validate_qwen36_inventory(m), std::runtime_error);
 }
+
+// What load_tensors leaves in the file when nobody asked for the head (Model::set_load_mtp_head):
+// every tensor of the head's block, none of the main stack, and nothing in a file without a head.
+TEST(MtpInventory, TheHeadsTensorsAreTheLastBlocksAndOnlyThose) {
+    const ModelMetadata with = make_meta(/*block_count=*/9, /*nextn=*/1), without = make_meta(8, 0);
+    const std::vector<std::string> head = qinf::engine::mtp_head_tensors(with);
+    EXPECT_EQ(head.size(), with.tensor_inventory.size() - without.tensor_inventory.size());
+    EXPECT_FALSE(head.empty());
+    for (const std::string& n : head) {
+        EXPECT_EQ(n.rfind("blk.8.", 0), 0u) << n;
+        EXPECT_EQ(without.tensor_inventory.count(n), 0u) << n;
+    }
+    EXPECT_TRUE(qinf::engine::mtp_head_tensors(without).empty());
+
+    // "blk.1." must not take "blk.10." and up with it.
+    const ModelMetadata two = make_meta(/*block_count=*/2, /*nextn=*/1), twelve = make_meta(12, 1);
+    for (const std::string& n : qinf::engine::mtp_head_tensors(two)) EXPECT_EQ(n.rfind("blk.1.", 0), 0u) << n;
+    for (const std::string& n : qinf::engine::mtp_head_tensors(twelve)) EXPECT_EQ(n.rfind("blk.11.", 0), 0u) << n;
+}

@@ -26,8 +26,23 @@ void require_shape(const char* slot, ggml_tensor* t, int64_t ne0, int64_t ne1, i
 
 }  // namespace
 
+bool hc_one_trip_supported(ggml_backend_t backend, const HcWeights& w, int64_t n_embd, int64_t hc)
+{
+    if (!backend || !w.down_inject || !w.up || !w.norm) return false;
+    constexpr int64_t kTokens = 2;
+    ggml_context* ctx = ggml_init({16 * ggml_tensor_overhead(), nullptr, true});
+    ggml_tensor* x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, n_embd, hc, kTokens);
+    ggml_tensor* norm = ggml_new_tensor_2d(ctx, w.norm->type, n_embd, hc);
+    ggml_tensor* mix  = ggml_hc_mix(ctx, x, norm, w.down_inject, w.up, 1.0f, 0.0f);
+    ggml_tensor* out  = ggml_dsv4_hc_post(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, kTokens), x,
+                                          ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, kTokens), nullptr);
+    const bool ok = ggml_backend_supports_op(backend, mix) && ggml_backend_supports_op(backend, out);
+    ggml_free(ctx);
+    return ok;
+}
+
 HcMix build_hc_mix(ggml_context* ctx, ggml_tensor* x, const HcWeights& w,
-                   float rms_eps, int il)
+                   float rms_eps, int il, bool one_trip)
 {
     const int64_t n_embd = x->ne[0];
     const int64_t hc     = x->ne[1];
@@ -37,6 +52,19 @@ HcMix build_hc_mix(ggml_context* ctx, ggml_tensor* x, const HcWeights& w,
     require_shape("norm", w.norm, n_embd, hc, il);
     require_shape("up", w.up, w.up ? w.up->ne[0] : 0, hc_dim, il);
     const int64_t lr = w.up->ne[0];
+
+    if (one_trip) {
+        require_shape("down_inject", w.down_inject, hc_dim, lr + hc, il);
+        ggml_tensor* out = ggml_hc_mix(ctx, x, w.norm, w.down_inject, w.up, 1.0f / static_cast<float>(hc), rms_eps);
+        ggml_tensor* mixed  = ggml_view_2d(ctx, out, n_embd, nt, ggml_row_size(out->type, n_embd), 0);
+        ggml_tensor* inject = ggml_view_2d(ctx, out, hc, nt, ggml_row_size(out->type, hc), ggml_row_size(out->type, n_embd * nt));
+        name_hc(mixed, "hc_mixed", il);
+        name_hc(inject, "hc_inject", il);
+        return HcMix{mixed, inject};
+    }
+    if (x->type != GGML_TYPE_F32)
+        throw std::runtime_error(std::string("build_hc_mix: slot \"x\" expected f32 without one_trip, actual ") +
+                                 ggml_type_name(x->type) + " (layer " + std::to_string(il) + ")");
 
     // Grouped RMSNorm: one reduction per stream, then the [n_embd, hc] gamma.
     ggml_tensor* xn = ggml_mul(ctx, ggml_rms_norm(ctx, x, rms_eps), w.norm);

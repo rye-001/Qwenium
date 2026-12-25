@@ -75,7 +75,8 @@ int effective_n_rot(const Qwen35LayerCommon& c) {
 }
 
 DeltaNetShape deltanet_shape(const Qwen35LayerCommon& c, const TransformerBlock& blk) {
-    return DeltaNetShape{blk.attn_qkv_gate_merged, blk.ssm_beta_alpha_merged, c.dn_fused_gates};
+    return DeltaNetShape{blk.attn_qkv_gate_merged, blk.ssm_beta_alpha_merged, c.dn_fused_gates,
+                         c.rotated && c.rotated->attn ? &c.rotated->attn : nullptr};
 }
 
 DeltaNetLayer::Hparams deltanet_hparams(const Qwen35LayerCommon& c) {
@@ -150,7 +151,9 @@ ggml_tensor* build_qwen35_ffn(const Qwen35LayerCommon& c,
                  blk.moe_shexp_gate,
                  *c.moe_hp,
                  c.routing,
-                 c.banks);
+                 c.banks,
+                 c.rotated && c.rotated->shexp_gate_up ? &c.rotated->shexp_gate_up : nullptr,
+                 c.rotated && c.rotated->shexp_down ? &c.rotated->shexp_down : nullptr);
     return moe.build(c.ctx, c.gf, cur, phase, static_cast<int>(il));
 }
 
@@ -171,6 +174,12 @@ ggml_tensor* build_qwen35_mixer_prefill(
     if (cfg.is_ssm_layer(il)) {
         DeltaNetStage stage;
         if (c.dn_staged) stage = c.dn_state->stage(dn_idx, c.dn_stage_group, c.dn_stage_row0);
+        DeltaNetReplay replay;
+        if (c.dn_replay_n) {
+            replay = c.dn_state->replay(dn_idx);
+            replay.n_rep = c.dn_replay_n;
+            replay.cols  = c.dn_replay_cols;
+        }
         cur = build_deltanet_layer(
             c.ctx, c.gf, cur, c.dn_state, dn_idx, slot_idx, n_tokens,
             blk.attn_qkv_weight, blk.attn_gate_weight,
@@ -190,7 +199,8 @@ ggml_tensor* build_qwen35_mixer_prefill(
             static_cast<int>(il),
             c.dn_out_gate,
             deltanet_shape(c, blk),
-            c.dn_staged ? &stage : nullptr);
+            c.dn_staged ? &stage : nullptr,
+            c.dn_replay_n ? &replay : nullptr);
     } else {
         // Without it build_gated_attention would make a per-layer mask that no
         // recipe of this family registers an input for: never filled.

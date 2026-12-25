@@ -46,6 +46,7 @@ struct ServerOptions {
     bool prefill_interleave = true;
     size_t prefill_decode_steps = 0;     // 0 = by time share
     size_t slot_checkpoints = 8;
+    long long slot_room = 16384;   // --tune slot-room: tokens a slot's K/V grows by; 0 = all from the start
     bool slot_checkpoints_set = false;
     std::string token_log_path;
     std::string request_trace_path;
@@ -56,10 +57,12 @@ struct ServerOptions {
     bool no_persistent_graph = false;    // --no-persistent-graph given
     double expert_cache_gb = 0.0;
     bool expert_cache_set = false;
+    bool mmap_weights = false;           // --mmap-weights: the GPU reads the weights from the model file's own pages
 
     bool speculative = false;
     std::string speculative_mode = "pld";  // pld | mtp | suffix | dflash
     std::string draft_model_path;
+    std::string short_list_path;           // --short-list; empty = every word is scored
     int pld_ngram_size = 3;
     int pld_max_draft = 5;
     // -1 = the architecture's default (qwen4exp 2, else 1). Depth 1 because on

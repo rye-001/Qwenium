@@ -612,13 +612,13 @@ struct DeferRig {
     }
 
     // One pass over tokens [0, n); staged or writing. Returns the output.
-    std::vector<float> pass(int n, bool staged, uint32_t group = 0, uint32_t row0 = 0) {
+    std::vector<float> pass(int n, bool staged, uint32_t group = 0, uint32_t row0 = 0, int first = 0) {
         ggml_init_params gp{4096 * ggml_tensor_overhead() + 32 * 1024 * 1024, nullptr, false};
         ggml_context* ctx = ggml_init(gp);
         ggml_cgraph* gf = ggml_new_graph_custom(ctx, 8192, false);
         ggml_tensor* inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N_EMBD, n);
         for (int t = 0; t < n; ++t) {
-            const std::vector<float> x = token(t);
+            const std::vector<float> x = token(first + t);
             std::memcpy(static_cast<float*>(inp->data) + t * N_EMBD, x.data(), N_EMBD * sizeof(float));
         }
         const DeltaNetStage st = state.stage(0, group, row0);
@@ -640,6 +640,42 @@ struct DeferRig {
         ggml_context* ctx = ggml_init(gp);
         ggml_cgraph* gf = ggml_new_graph_custom(ctx, 8192, false);
         build_deltanet_commit(ctx, gf, &state, 0, 0, n_staged, keep, group, row0);
+        compute(gf);
+        ggml_free(ctx);
+    }
+
+    // One replaying pass over tokens [first, first + n), after `keep` pending ones.
+    std::vector<float> replay_pass(int first, int n, int keep) {
+        ggml_init_params gp{4096 * ggml_tensor_overhead() + 32 * 1024 * 1024, nullptr, false};
+        ggml_context* ctx = ggml_init(gp);
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 8192, false);
+        ggml_tensor* inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N_EMBD, n);
+        for (int t = 0; t < n; ++t) {
+            const std::vector<float> x = token(first + t);
+            std::memcpy(static_cast<float*>(inp->data) + t * N_EMBD, x.data(), N_EMBD * sizeof(float));
+        }
+        DeltaNetReplay r = state.replay(0);
+        r.n_rep = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        r.cols  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, CONV_KERNEL - 1);
+        static_cast<int32_t*>(r.n_rep->data)[0] = keep;
+        for (int i = 0; i < CONV_KERNEL - 1; ++i) static_cast<int32_t*>(r.cols->data)[i] = keep + i;
+        ggml_tensor* out = build_deltanet_layer(ctx, gf, inp, &state, 0, 0, n,
+            w.qkv, w.gate, w.beta, w.a, w.dt_bias, w.a_log, w.conv, w.norm, w.out,
+            N_EMBD, D_INNER, HEAD_K_DIM, NUM_K_HEADS, NUM_V_HEADS, HEAD_V_DIM,
+            CONV_CHANNELS, CONV_KERNEL, 1e-6f, 0, DeltaNetOutGate::Silu, DeltaNetShape{}, nullptr, &r);
+        ggml_build_forward_expand(gf, out);
+        compute(gf);
+        std::vector<float> o(ggml_nelements(out));
+        std::memcpy(o.data(), out->data, o.size() * sizeof(float));
+        ggml_free(ctx);
+        return o;
+    }
+
+    void replay_commit(int keep) {
+        ggml_init_params gp{4096 * ggml_tensor_overhead() + 32 * 1024 * 1024, nullptr, false};
+        ggml_context* ctx = ggml_init(gp);
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 8192, false);
+        build_deltanet_replay_commit(ctx, gf, &state, 0, 0, keep);
         compute(gf);
         ggml_free(ctx);
     }
@@ -696,6 +732,40 @@ TEST_F(DeltaNetLayerTest, CommitAtARowOffsetEqualsAPassOverTheKeptTokens) {
             }
         }
     }
+}
+
+// Rounds in a row, each running the words the round before kept: the outputs of every round and the
+// final state are those of a staged pass and a commit per round.
+TEST_F(DeltaNetLayerTest, ReplayInTheNextPassEqualsACommitPerPass) {
+    const std::vector<std::pair<int, int>> rounds{{5, 2}, {3, 3}, {8, 1}, {1, 1}, {8, 8}, {4, 3}};   // {words, kept}
+    DeferRig two(backend_), one(backend_);
+    one.state.enable_replay(8);
+    one.state.seed_replay(0);
+    int at = 0, pending = 0;
+    for (const auto& [n, keep] : rounds) {
+        SCOPED_TRACE("n=" + std::to_string(n) + " keep=" + std::to_string(keep) + " pending=" + std::to_string(pending));
+        const auto before = two.read();
+        const std::vector<float> want = two.pass(n, true, 0, 0, at);
+        const std::vector<float> got  = one.replay_pass(at, n, pending);
+        EXPECT_EQ(got, want);
+        EXPECT_EQ(one.read().first, before.first) << "the state is not the one this pass started from";
+        two.commit(n, keep);
+        pending = keep;
+        at += keep;
+    }
+    one.replay_commit(pending);
+    EXPECT_EQ(one.read(), two.read());
+}
+
+TEST_F(DeltaNetLayerTest, ReplayFailsLoud) {
+    DeferRig rig(backend_);
+    EXPECT_THROW(rig.state.replay(0), std::runtime_error);        // not enabled
+    rig.state.enable_replay(8);
+    rig.state.enable_replay(8);
+    EXPECT_THROW(rig.state.enable_replay(4), std::runtime_error);
+    EXPECT_THROW(rig.replay_pass(0, 9, 0), std::runtime_error);   // wider than the buffers
+    EXPECT_THROW(rig.replay_commit(0), std::runtime_error);
+    EXPECT_THROW(rig.replay_commit(9), std::runtime_error);
 }
 
 TEST_F(DeltaNetLayerTest, DeferredWriteFailsLoud) {

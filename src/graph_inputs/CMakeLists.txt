@@ -19,6 +19,7 @@ add_library(qinf-graph-inputs STATIC
     ngram_row_prefetch.cpp
     qsa_plan_input.cpp
     feature_tap_rows_input.cpp
+    replay_rows_input.cpp
 )
 
 target_include_directories(qinf-graph-inputs PUBLIC

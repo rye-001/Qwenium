@@ -22,7 +22,7 @@
 // QSA sparse attention (layers/qsa, E1–E5 2026-12-05): each full-attention
 //   layer keeps a query's top 2048 tokens (512 blocks of 4, chosen by a
 //   lightning indexer) plus its own partial block, read with
-//   flash_attn_ext_rows from an F16 KV cache. Context up to 128 K per slot.
+//   flash_attn_ext_rows from an F16 KV cache. Context up to 192 K per slot.
 //
 // Not yet supported, fail-loud: images, the NextN/MTP head (held out of the
 //   stack), slot snapshots and the checkpoint-style speculative rollback
@@ -38,8 +38,8 @@
 //
 // State owned:
 //   simple_kv_cache  — 10 attention layers (F16)
-//   simple_kv_cache  — the QSA indexer cache: raw indexer key per row (K),
-//                      pooled block key at each block's last row (V)
+//   simple_kv_cache  — the QSA indexer cache (F16, K-only): raw indexer key
+//                      per row, a block's pooled key in its last row
 //   DeltaNetState    — 30 DeltaNet layers (recurrent + conv)
 //   DeltaNetState    — 1 conv-only row: the n-gram conv history, [hc·n_embd × 9]
 //                      per slot (D4's "second conv row"; its recurrent part is a
@@ -55,6 +55,7 @@
 #include "forward_pass_base.h"
 #include "i_feature_taps.h"
 #include "i_mtp_head.h"
+#include "i_short_list.h"
 #include "graph_arena.h"
 #include "kept_graphs.h"
 #include "qwen35.h"                 // Qwen35Config
@@ -70,6 +71,7 @@
 #include "../graph_inputs/qsa_plan_input.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -93,7 +95,7 @@ struct Qwen4Config {
     static Qwen4Config from_metadata(const ModelMetadata& meta);
 };
 
-class Qwen4ForwardPass : public ForwardPassBase, public IFeatureTaps, public IMtpHead {
+class Qwen4ForwardPass : public ForwardPassBase, public IFeatureTaps, public IMtpHead, public IShortList {
 public:
     Qwen4ForwardPass(const Model&         model,
                      const ModelMetadata* metadata,
@@ -125,6 +127,10 @@ public:
     void verify_decode_graph_shape(ggml_cgraph* gf, const DecodeShapeKey& key) override;
     // Text-only, so no image span can straddle a chunk (E2).
     bool supports_chunked_prefill() const override { return true; }
+    // Its n-gram table rows are paged in while the chunk before it is on the GPU.
+    void announce_next_chunk(const std::vector<int32_t>& tokens, uint32_t slot, int pos) override {
+        next_chunk_ = {tokens, slot, pos};
+    }
 
     bool supports_copy_speculation() const override { return true; }
     uint32_t max_verify_tokens() const override { return kMaxVerify; }
@@ -133,10 +139,18 @@ public:
     void reserve_verify_staging() override;
     KeptVerifyStats kept_verify_stats() const override;
     // Test hook: off builds every verify graph anew at exact sizes, as a prefill does. Same bits either way.
-    void set_keep_verify_graphs(bool on) { keep_checks_ = on; if (!on) kept_.reset(); }
+    void set_keep_verify_graphs(bool on) { settle(); keep_checks_ = on; if (!on) kept_.reset(); }
+    // Test hook, before the first verify: off commits every verify in a pass of its own.
+    void set_replay_commits(bool on) { settle(); replay_commits_ = on; kept_.reset(); }
     std::vector<float> verify_tokens(const std::vector<int32_t>& tokens, uint32_t slot,
                                      ggml_backend_sched_t scheduler) override;
     void commit_verified(uint32_t keep, uint32_t slot, ggml_backend_sched_t scheduler) override;
+
+    // ── IShortList: kept check graphs only ─────────────────────────────────
+    void set_short_list(const ShortListHead& head) override;
+    bool can_verify_listed(uint32_t slot, uint32_t n) const override { return short_list_ && can_keep_check(slot, n); }
+    Listed verify_tokens_listed(const std::vector<int32_t>& tokens, uint32_t slot, ggml_backend_sched_t scheduler) override;
+    std::vector<float> whole_scores(ggml_backend_sched_t scheduler) override;
 
     uint32_t max_verify_slots() const override { return kMaxVerifySlots; }
     std::vector<float> verify_batch(const std::vector<VerifyRequest>& requests,
@@ -161,7 +175,7 @@ public:
     MtpRow mtp_first(uint32_t slot, int32_t pending, bool want_hidden) override;
     MtpRow mtp_next(uint32_t slot, int32_t token, const std::vector<float>& hidden, uint32_t row) override;
     // Test hook: head cache rows [0, rows) of `slot` as floats: K/V keys, V values,
-    // indexer keys, pooled block keys. F16 or F32 caches only.
+    // indexer keys (raw, and pooled in each block's last row). F16 or F32 caches only.
     std::vector<std::vector<float>> mtp_dump(uint32_t slot, uint32_t rows) const;
     // Test hook: forget every head row of `slot` (the next catch-up recomputes them from the ring).
     void mtp_discard(uint32_t slot) { mtp_forget(slot, 0); }
@@ -191,6 +205,8 @@ public:
             all_cleared = all_cleared && s.cleared;
         }
         if (all_cleared) staged_.clear();
+        if (unsettled_.keep > 0 && unsettled_.slot == slot_idx) unsettled_ = {};
+        if (row_step_ > 0) fresh_.at(slot_idx) = true;   // the next conversation may need less room
         kv_cache_->clear_slot(slot_idx);
         idx_cache_->clear_slot(slot_idx);
         dn_state_->clear_slot(slot_idx);
@@ -208,7 +224,19 @@ public:
     uint32_t get_cache_pos(uint32_t slot_idx) const override {
         return kv_cache_->get_pos(slot_idx);
     }
+    // Room per slot (qwen4_rows.cpp).
+    bool grow_slots_by(uint32_t step) override;
+    void make_room(uint32_t slot, uint32_t rows) override;
+    const SlotRows& slot_rows() const { return slot_rows_; }
+    // "" = the slot may grow; else why not: what growing takes and 1 GiB to spare must be available.
+    static std::string slot_room_refusal(uint32_t slot, uint32_t have, uint32_t want, uint64_t need_bytes, uint64_t available_bytes);
+    // Available memory without the model's own pages: under --mmap-weights a server that slept has let go of them, macOS
+    // counts them as available, and the pass that follows takes them all back. Asleep = the Mac holds less wired than they are.
+    static uint64_t available_beside_weights(uint64_t available_bytes, uint64_t wired_bytes, uint64_t mapped_weight_bytes);
+
     void clone_slot(uint32_t src_slot, uint32_t dst_slot, uint32_t n_tokens) override {
+        if (row_step_ > 0 && src_slot != dst_slot) fresh_.at(dst_slot) = true;
+        make_room(dst_slot, n_tokens);
         kv_cache_->clone_slot(src_slot, dst_slot, n_tokens);
         idx_cache_->clone_slot(src_slot, dst_slot, n_tokens);
         dn_state_->clone_slot(src_slot, dst_slot);
@@ -222,7 +250,9 @@ public:
     // Every row store a restore from disk must write: the KV and the indexer cache,
     // and with the MTP head on, the head's two. The list is part of the compat
     // header, so a node written with the head is never read without it, nor the
-    // other way round.
+    // other way round. Their element types go into the same header through
+    // path_tag(), so rows written while the indexer was F32, or while it kept
+    // raw and pooled keys in two tables, are never read as today's rows.
     std::vector<simple_kv_cache*> snapshot_kv_caches() override {
         if (mtp_ring_) return {kv_cache_.get(), idx_cache_.get(), mtp_kv_.get(), mtp_idx_.get()};
         return {kv_cache_.get(), idx_cache_.get()};
@@ -271,6 +301,27 @@ private:
                               const std::vector<int32_t>& positions,
                               const QsaPlanTensors& qsa);
     QsaAttnParams qsa_params() const;
+    // Prompt chunks of kSharedReadingTokens and more read their K/V rows together (layers/qsa,
+    // ggml_qsa_attn), when the backend can. Shorter passes fill too few tiles to gain; the verify
+    // passes (at most kMaxVerify tokens) stay on the one-list-per-token kernel with the decode steps.
+    static constexpr uint32_t kSharedReadingTokens = 32;
+    bool shared_reading_ = false;
+    // Prompt chunks of kOneVisitTokens and more visit an expert once for all its tokens
+    // (layers/moe, ggml_moe_swiglu), when the backend can and the weights are resident.
+    static constexpr uint32_t kOneVisitTokens = 256;
+    bool one_visit_ = false;
+    // Prompt chunks of kOneTripTokens and more mix the streams in one op and carry them as F16
+    // from the n-gram layer on (layers/hyper_connection, ggml_hc_mix), when the backend can.
+    static constexpr uint32_t kOneTripTokens = 32;
+    bool one_trip_ = false;
+    // Prompt chunks of kRotatedTokens and more multiply the input projections of a layer and its
+    // shared expert in whole numbers (layers/rotated_matrix, ggml_mul_mat_rot), when the backend can
+    // and the experts are resident. Second copies of those weights, 1.07 GB. The output projections
+    // (ssm_out, attn_output) stay: their results are too small a sum of large parts.
+    static constexpr uint32_t kRotatedTokens = 128;
+    std::unique_ptr<RotatedMatrices> rotated_;
+    std::vector<RotatedLayer> rotated_layers_;
+    void rotate_matrices(ggml_backend_t backend);
     QsaPlanParams qsa_plan_params() const;
     // One KV row per decode token: the cache position of its slot. The step's
     // `positions` must equal it (text only: rope position == KV row).
@@ -320,7 +371,7 @@ private:
     HcWeights    hc_head_;
     NgramWeights ngram_w_;
 
-    static constexpr uint32_t kMaxContext = 131072;   // E1: 128 K per slot
+    static constexpr uint32_t kMaxContext = 196608;   // 192 K per slot (E1 2026-12-05: 128 K)
     // The pending token plus up to 15 drafted. Above 16 rows ggml-metal runs
     // the dense weights through mul_mm, whose results differ from the narrower
     // kernels' by whole logit units on some positions (measured, K = 17).
@@ -345,7 +396,17 @@ private:
     struct KeptScope;
     bool can_keep_check(uint32_t slot, uint32_t n) const;
     void reserve_kept_checks();
-    std::vector<float> run_kept_check(const std::vector<int32_t>& tokens, uint32_t slot);
+    // Runs it; the caller reads the outputs. `listed`: with the short-list head instead of the whole one.
+    ggml_cgraph* run_kept_check(const std::vector<int32_t>& tokens, uint32_t slot, bool listed);
+
+    // What every one-slot verify does around its pass (checks, staging, the note for the commit).
+    void verify_around(const std::vector<int32_t>& tokens, uint32_t slot, ggml_backend_sched_t scheduler,
+                       const std::function<void()>& pass);
+
+    // set_short_list: a kept check then has two forms, each under its own key.
+    ShortListHead      short_list_;
+    bool               listing_ = false;        // set with keeping_ while a check with the short-list head is built
+    std::vector<float> listed_states_;          // the normed states of the last listed verify, for whole_scores
 
     // The requests of the verify pass awaiting its commit, in request order;
     // empty when none. row0: the request's first row in the pass. A one-token
@@ -356,11 +417,34 @@ private:
     // The multi-slot pass under construction (verify_batch); null otherwise.
     const std::vector<Staged>* batch_ = nullptr;
     void commit_staged(const std::vector<uint32_t>& keep, ggml_backend_sched_t scheduler);
+
+    // Commits that ride along (replay_commits_, kept check graphs only): commit_verified only
+    // notes how many words were kept, and the slot's next check runs them ahead of its own
+    // (DeltaNetReplay). It saves a GPU pass and a CPU-GPU round trip per round. Until then the
+    // recurrent states are `keep` words behind the KV position; settle(), the commit as a pass
+    // of its own, comes before every other pass and, through DeltaNetState::set_before_access,
+    // before anyone reads or writes them from outside.
+    struct Unsettled { uint32_t slot = 0, keep = 0; };   // keep 0: the states are current
+    Unsettled unsettled_;
+    bool      replay_commits_ = true;
+    bool      replayed_ = false;          // the verify awaiting its commit left its words in the replay buffers
+    uint32_t  replay_keep_ = 0;           // what the check about to run replays (ReplayRowsInput)
+    ggml_backend_sched_t settle_sched_ = nullptr;   // the caller's, from the last verify
+    void settle();
     // Fail-loud: no pass may touch a slot whose verify is uncommitted.
     void require_committed(const std::vector<uint32_t>& slots, const char* what) const;
 
     std::unique_ptr<simple_kv_cache> kv_cache_;
-    std::unique_ptr<simple_kv_cache> idx_cache_;      // QSA indexer cache (E3)
+    std::unique_ptr<simple_kv_cache> idx_cache_;      // QSA indexer cache (E3), F16
+    // Room per slot (qwen4_rows.cpp): the layout all row tables share. QsaPlanInput
+    // holds a pointer to slot_rows_.
+    std::vector<simple_kv_cache*> row_tables() const;
+    void set_slot_rows(const SlotRows& next, bool keep);
+    SlotRows          slot_rows_;
+    uint32_t          row_step_ = 0;         // 0: every slot has all its room from the start
+    std::vector<bool> fresh_;                // the slot was emptied since its room was last asked for
+    bool              reserving_ = false;    // graphs are built to be measured, not run
+    bool              rows_broken_ = false;
     std::unique_ptr<DeltaNetState>   dn_state_;
     std::unique_ptr<DeltaNetState>   ngram_state_;
     NgramHistory                     ngram_history_;
@@ -369,6 +453,14 @@ private:
     // Starts that page-in for tokens whose rows are known before the graph is built.
     void prefetch_ngram_rows(const std::vector<int32_t>& tokens, const std::vector<uint32_t>& slots,
                              const std::vector<int64_t>& kv_rows);
+    // The same for a prompt chunk, then, once its own rows are in, for the announced chunk behind it.
+    void prefetch_chunk_rows(const std::vector<int32_t>& tokens, uint32_t slot, int pos);
+    struct NextChunk {
+        std::vector<int32_t> tokens;   // empty: nothing announced
+        uint32_t             slot = 0;
+        int                  pos  = 0;
+    };
+    NextChunk next_chunk_;             // announce_next_chunk's hint; the next prefill graph takes it
 
     std::unique_ptr<FeatureRing> taps_;          // null = off: no node, no memory
     std::vector<int32_t>         tap_of_layer_;  // [n_layers]: ring tensor, or -1

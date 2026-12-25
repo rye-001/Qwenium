@@ -1,0 +1,901 @@
+From: qwen-inference downstream
+Subject: [PATCH] ggml: attention of a prompt chunk whose tokens read their rows together (CPU, Metal)
+
+ggml_qsa_attn is Qwen4's sparse attention for reading: every token attends the member rows of
+its picked blocks and its own tail, as with ggml_flash_attn_ext_rows and one list per token.
+On Metal the 8 query heads of a K/V head and 4 neighbouring tokens make one tile of 32 queries
+for the matrix units (GGML_METAL_HAS_TENSOR), so a row that several of them attend is read once,
+straight from the cache. Written for heads of 256, 8 query heads per K/V head, blocks of 4 rows
+and F16 cells; supports_op refuses anything else. The CPU half is the exact reference.
+
+---
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 84191f780..f1517ba63 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -420,6 +420,7 @@ extern "C" {
+         GGML_OP_DELTANET_POST_STATE, // qinf downstream patch — see qwen-inference/patches/
+         GGML_OP_DELTANET_PRE_STATE,  // qinf downstream patch — see qwen-inference/patches/
+         GGML_OP_DELTANET_GATES,      // qinf downstream patch — see qwen-inference/patches/
++        GGML_OP_QSA_ATTN,            // qinf downstream patch — see qwen-inference/patches/
+ 
+         GGML_OP_UNARY,
+ 
+@@ -2651,6 +2652,30 @@ extern "C" {
+             struct ggml_tensor  * dt_bias,
+             struct ggml_tensor  * a_log);
+ 
++    // qinf downstream patch — see qwen-inference/patches/
++    // Sparse attention of a prompt chunk (Qwen4's QSA): every token attends the member rows of its picked blocks and its
++    // own tail rows, all heads the same rows. Neighbouring tokens may share the reading of a row; the result is that of
++    // ggml_flash_attn_ext_rows with one list per token, up to rounding.
++    // q:         F32 [d, n_head, n_tokens]
++    // k, v:      F16 [d, n_head_kv, n_rows]
++    // top_k:     I32 [n_top, n_tokens]    picked blocks, no block twice per token
++    // score:     F32 [n_blocks, n_tokens] a pick counts when its score is not negative (-inf: block not visible)
++    // members:   I32 [kpool, n_blocks]    rows of a block, consecutive and ascending
++    // tail_rows: I32 [n_tail, n_tokens]   the token's own row r, then r-1, ... down to its unfinished block's first row
++    // tail_mask: F32 [n_tail, n_tokens]   0: attended, -inf: padding (always behind the attended ones, fewer than kpool)
++    // result:    F32 [d, n_head, n_tokens]
++    GGML_API struct ggml_tensor * ggml_qsa_attn(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * q,
++            struct ggml_tensor  * k,
++            struct ggml_tensor  * v,
++            struct ggml_tensor  * top_k,
++            struct ggml_tensor  * score,
++            struct ggml_tensor  * members,
++            struct ggml_tensor  * tail_rows,
++            struct ggml_tensor  * tail_mask,
++            float                 scale);
++
+     // custom operators
+ 
+     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 815e64574..ed720547d 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2724,6 +2724,7 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
+ 
+ bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
+     switch (op) {
++        case GGML_OP_QSA_ATTN: // qinf downstream patch
+         case GGML_OP_FLASH_ATTN_EXT:
+         case GGML_OP_MUL_MAT:
+         case GGML_OP_MUL_MAT_ID:
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index e4e6f81dc..ab6a6c978 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2251,6 +2251,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 ggml_compute_forward_deltanet_gates(params, tensor);
+             } break;
++        case GGML_OP_QSA_ATTN: // qinf downstream patch
++            {
++                ggml_compute_forward_qsa_attn(params, tensor);
++            } break;
+         case GGML_OP_DELTANET_PRE_STATE: // qinf downstream patch
+             {
+                 ggml_compute_forward_deltanet_pre_state(params, tensor);
+@@ -2456,6 +2460,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+         case GGML_OP_GATED_DELTA_NET:
+         case GGML_OP_DELTANET_POST_STATE: // qinf downstream patch
+         case GGML_OP_DELTANET_GATES:      // qinf downstream patch
++        case GGML_OP_QSA_ATTN:            // qinf downstream patch
+         case GGML_OP_DELTANET_PRE_STATE:  // qinf downstream patch
+         case GGML_OP_DSV4_HC_COMB:
+         case GGML_OP_DSV4_HC_PRE:
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 36099fb2c..225d068ff 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -12335,6 +12335,83 @@ void ggml_compute_forward_deltanet_gates(
+     }
+ }
+ 
++// qinf downstream patch — CPU reference of ggml_qsa_attn: one token at a time, its own rows
++void ggml_compute_forward_qsa_attn(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * q         = dst->src[0];
++    const ggml_tensor * k         = dst->src[1];
++    const ggml_tensor * v         = dst->src[2];
++    const ggml_tensor * top_k     = dst->src[3];
++    const ggml_tensor * score     = dst->src[4];
++    const ggml_tensor * members   = dst->src[5];
++    const ggml_tensor * tail_rows = dst->src[6];
++    const ggml_tensor * tail_mask = dst->src[7];
++
++    const int64_t d         = q->ne[0];
++    const int64_t n_head    = q->ne[1];
++    const int64_t n_tokens  = q->ne[2];
++    const int64_t n_head_kv = k->ne[1];
++    const int64_t n_share   = n_head/n_head_kv;
++    const int64_t kpool     = members->ne[0];
++
++    float scale;
++    memcpy(&scale, dst->op_params, sizeof(scale));
++
++    std::vector<int32_t> rows;
++    std::vector<float>   s;
++
++    for (int64_t t = params->ith; t < n_tokens; t += params->nth) {
++        rows.clear();
++        for (int64_t i = 0; i < top_k->ne[0]; ++i) {
++            const int32_t b = ((const int32_t *) top_k->data)[t*top_k->ne[0] + i];
++            GGML_ASSERT(b >= 0 && b < members->ne[1]);
++            if (((const float *) score->data)[t*score->ne[0] + b] >= 0.0f) {
++                for (int64_t r = 0; r < kpool; ++r) {
++                    rows.push_back(((const int32_t *) members->data)[b*kpool + r]);
++                }
++            }
++        }
++        for (int64_t i = 0; i < tail_rows->ne[0]; ++i) {
++            if (((const float *) tail_mask->data)[t*tail_mask->ne[0] + i] >= 0.0f) {
++                rows.push_back(((const int32_t *) tail_rows->data)[t*tail_rows->ne[0] + i]);
++            }
++        }
++        s.resize(rows.size());
++
++        for (int64_t h = 0; h < n_head; ++h) {
++            const float * qh = (const float *) q->data + (t*n_head + h)*d;
++            float       * oh = (float *) dst->data     + (t*n_head + h)*d;
++
++            float m = -INFINITY;
++            for (size_t i = 0; i < rows.size(); ++i) {
++                const ggml_fp16_t * kr = (const ggml_fp16_t *) k->data + ((int64_t) rows[i]*n_head_kv + h/n_share)*d;
++                double x = 0.0;
++                for (int64_t j = 0; j < d; ++j) {
++                    x += (double) qh[j]*GGML_CPU_FP16_TO_FP32(kr[j]);
++                }
++                s[i] = (float) x*scale;
++                m = std::max(m, s[i]);
++            }
++
++            double sum = 0.0;
++            for (float & x : s) {
++                x = expf(x - m);
++                sum += x;
++            }
++
++            std::fill(oh, oh + d, 0.0f);
++            for (size_t i = 0; i < rows.size(); ++i) {
++                const ggml_fp16_t * vr = (const ggml_fp16_t *) v->data + ((int64_t) rows[i]*n_head_kv + h/n_share)*d;
++                const float p = (float) (s[i]/sum);
++                for (int64_t j = 0; j < d; ++j) {
++                    oh[j] += p*GGML_CPU_FP16_TO_FP32(vr[j]);
++                }
++            }
++        }
++    }
++}
++
+ void ggml_compute_forward_deltanet_pre_state(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
+index 947e44992..8306c5014 100644
+--- a/ggml/src/ggml-cpu/ops.h
++++ b/ggml/src/ggml-cpu/ops.h
+@@ -106,6 +106,7 @@ void ggml_compute_forward_gla(const struct ggml_compute_params * params, struct
+ void ggml_compute_forward_gated_delta_net(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_deltanet_post_state(const struct ggml_compute_params * params, struct ggml_tensor * dst); // qinf downstream patch
+ void ggml_compute_forward_deltanet_gates(const struct ggml_compute_params * params, struct ggml_tensor * dst); // qinf downstream patch
++void ggml_compute_forward_qsa_attn(const struct ggml_compute_params * params, struct ggml_tensor * dst); // qinf downstream patch
+ void ggml_compute_forward_deltanet_pre_state (const struct ggml_compute_params * params, struct ggml_tensor * dst); // qinf downstream patch
+ void ggml_compute_forward_lightning_indexer(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_dsv4_hc_comb(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index d86b77cbd..195b5e883 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -1,5 +1,6 @@
+ #include "ggml-metal-common.h"
+ #include "ggml-metal-fusion.h"
++#include "ggml-metal-impl.h"
+ 
+ #include "ggml.h"
+ #include "ggml-impl.h"
+@@ -33,6 +34,13 @@ bool ggml_metal_op_mul_mat_use_fwht(const struct ggml_tensor * op, size_t max_tg
+            ggml_metal_fwht_supported_size(op->src[1]->ne[0], max_tg_mem);
+ }
+ 
++// qinf downstream patch: a count per SIMD group, then one bit per block and token of a group
++size_t ggml_metal_op_qsa_attn_smem_lists(const ggml_tensor * op) {
++    const size_t per_word = 32/OP_QSA_ATTN_G;
++
++    return GGML_PAD((op->src[4]->ne[0] + per_word - 1)/per_word*sizeof(uint32_t), 16) + 32*sizeof(uint32_t);
++}
++
+ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
+     const int64_t ne00 = op->src[0]->ne[0];
+     const int64_t ne11 = op->src[1]->ne[1];
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.h b/ggml/src/ggml-metal/ggml-metal-common.h
+index 9bfe7dba3..d9c6ebb3b 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.h
++++ b/ggml/src/ggml-metal/ggml-metal-common.h
+@@ -58,6 +58,9 @@ void ggml_graph_optimize(struct ggml_cgraph * gf, ggml_metal_order_cache_t cache
+ 
+ // mat-mat vs mat-vec dispatch; used by both supports_op and ggml_metal_op_mul_mat*
+ bool ggml_metal_op_mul_mat_use_fwht (const struct ggml_tensor * op, size_t max_tg_mem);
++
++// qinf downstream patch: threadgroup memory of the row lists of ggml_qsa_attn
++size_t ggml_metal_op_qsa_attn_smem_lists(const struct ggml_tensor * op);
+ bool ggml_metal_op_mul_mat_use_mm   (const struct ggml_tensor * op, bool has_simdgroup_mm);
+ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index e04786a3e..f46b25c2f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -798,6 +798,20 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
+     return res;
+ }
+ 
++// qinf downstream patch — pipeline lookup for ggml_qsa_attn: the lists, then the attention over them
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qsa_attn(ggml_metal_library_t lib, const ggml_tensor * op, bool lists) {
++    GGML_ASSERT(op->op == GGML_OP_QSA_ATTN);
++
++    const char * name = lists ? "kernel_qsa_attn_lists" : "kernel_qsa_attn_f16";
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++    }
++
++    return res;
++}
++
+ // qinf downstream patch — pipeline lookup for ggml_deltanet_gates
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_deltanet_gates(ggml_metal_library_t lib, const ggml_tensor * op) {
+     GGML_ASSERT(op->op == GGML_OP_DELTANET_GATES);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 0e7f8e0cd..3b60e18de 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -140,6 +140,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rwkv
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net   (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_deltanet_post_state(ggml_metal_library_t lib, const struct ggml_tensor * op); // qinf downstream patch
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_deltanet_gates   (ggml_metal_library_t lib, const struct ggml_tensor * op); // qinf downstream patch
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qsa_attn         (ggml_metal_library_t lib, const struct ggml_tensor * op, bool lists); // qinf downstream patch
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_deltanet_pre_state (ggml_metal_library_t lib, const struct ggml_tensor * op); // qinf downstream patch
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri         (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext        (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, int nxpsg, int r1ptg);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 3caee1416..ed9b18a7c 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -2047,6 +2047,15 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+                 && ggml_is_contiguous(op->src[1])
+                 && ggml_is_contiguous(op->src[2])
+                 && op->src[0]->ne[0] % 32 == 0;
++        case GGML_OP_QSA_ATTN: // qinf downstream patch
++            // the kernel needs the matrix units and is written for Qwen4's shapes
++            return dev->props.has_tensor
++                && op->src[1]->type  == GGML_TYPE_F16
++                && op->src[2]->type  == GGML_TYPE_F16
++                && op->src[0]->ne[0] == OP_QSA_ATTN_D
++                && op->src[0]->ne[1] == OP_QSA_ATTN_F*op->src[1]->ne[1]
++                && op->src[5]->ne[0] == OP_QSA_ATTN_KPOOL
++                && ggml_metal_op_qsa_attn_smem_lists(op) <= dev->props.max_theadgroup_memory_size;
+         case GGML_OP_DELTANET_GATES: // qinf downstream patch
+             return op->type         == GGML_TYPE_F32
+                 && op->src[0]->type == GGML_TYPE_F32
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 4f0b1d60a..e470b5b31 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -1068,6 +1068,26 @@ typedef struct {
+     uint64_t nb83;
+ } ggml_metal_kargs_gated_delta_net;
+ 
++// qinf downstream patch — ggml_qsa_attn. The kernel exists for the shapes of Qwen4: heads of 256, 8 query heads per K/V
++// head, blocks of 4 rows. OP_QSA_ATTN_G neighbouring tokens share one list of rows.
++#define OP_QSA_ATTN_D     256
++#define OP_QSA_ATTN_F     8
++#define OP_QSA_ATTN_KPOOL 4
++#define OP_QSA_ATTN_G     4
++#define OP_QSA_ATTN_C     16 // rows per step
++#define OP_QSA_ATTN_NSG   8  // SIMD groups per threadgroup
++
++typedef struct {
++    int32_t  n_tokens;
++    int32_t  n_head;
++    int32_t  n_head_kv;
++    int32_t  n_top;
++    int32_t  n_blocks;
++    int32_t  n_tail;
++    int32_t  max_ent;    // list entries per group
++    float    scale;
++} ggml_metal_kargs_qsa_attn;
++
+ // qinf downstream patch — ggml_deltanet_gates
+ typedef struct {
+     int32_t  ne00;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index db0f36be7..041015c04 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -385,6 +385,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+             {
+                 n_fuse = ggml_metal_op_deltanet_post_state(ctx, idx);
+             } break;
++        case GGML_OP_QSA_ATTN: // qinf downstream patch
++            {
++                n_fuse = ggml_metal_op_qsa_attn(ctx, idx);
++            } break;
+         case GGML_OP_DELTANET_GATES: // qinf downstream patch
+             {
+                 n_fuse = ggml_metal_op_deltanet_gates(ctx, idx);
+@@ -2358,6 +2362,111 @@ int ggml_metal_op_deltanet_pre_state(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+ 
++// qinf downstream patch — ggml_qsa_attn: what lies behind the result, in this order
++struct ggml_metal_qsa_attn_scratch {
++    int64_t n_groups;
++    int64_t max_ent;  // a group picks at most G*n_top blocks and has at most G unfinished blocks
++    size_t  ents;     // [max_ent, n_groups] first row | who reads it
++    size_t  counts;   // [n_groups]
++    size_t  queries;  // F16 [d, G*n_head, n_groups]
++};
++
++static ggml_metal_qsa_attn_scratch ggml_metal_op_qsa_attn_scratch(const ggml_tensor * op) {
++    ggml_metal_qsa_attn_scratch s;
++
++    s.n_groups = (op->src[0]->ne[2] + OP_QSA_ATTN_G - 1)/OP_QSA_ATTN_G;
++    s.max_ent  = OP_QSA_ATTN_G*(op->src[3]->ne[0] + 1);
++    s.ents     = GGML_PAD(s.n_groups*s.max_ent*2*sizeof(uint32_t), 32);
++    s.counts   = GGML_PAD(s.n_groups*sizeof(int32_t), 32);
++    s.queries  = s.n_groups*OP_QSA_ATTN_G*op->src[0]->ne[1]*op->src[0]->ne[0]*sizeof(ggml_fp16_t);
++
++    return s;
++}
++
++size_t ggml_metal_op_qsa_attn_extra(const ggml_tensor * op) {
++    const ggml_metal_qsa_attn_scratch s = ggml_metal_op_qsa_attn_scratch(op);
++
++    return s.ents + s.counts + s.queries;
++}
++
++int ggml_metal_op_qsa_attn(ggml_metal_op_t ctx, int idx) {
++    ggml_tensor * op = ctx->node(idx);
++
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_metal_qsa_attn_scratch s = ggml_metal_op_qsa_attn_scratch(op);
++
++    ggml_metal_kargs_qsa_attn args = {
++        /*.n_tokens  =*/ (int32_t) op->src[0]->ne[2],
++        /*.n_head    =*/ (int32_t) op->src[0]->ne[1],
++        /*.n_head_kv =*/ (int32_t) op->src[1]->ne[1],
++        /*.n_top     =*/ (int32_t) op->src[3]->ne[0],
++        /*.n_blocks  =*/ (int32_t) op->src[4]->ne[0],
++        /*.n_tail    =*/ (int32_t) op->src[6]->ne[0],
++        /*.max_ent   =*/ (int32_t) s.max_ent,
++        /*.scale     =*/ 1.0f,
++    };
++    memcpy(&args.scale, op->op_params, sizeof(args.scale));
++
++    ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(op);
++    ggml_metal_buffer_id bid_ents = bid_dst;
++    bid_ents.offs += ggml_nbytes(op);
++    ggml_metal_buffer_id bid_counts = bid_ents;
++    bid_counts.offs += s.ents;
++    ggml_metal_buffer_id bid_queries = bid_counts;
++    bid_queries.offs += s.counts;
++
++    {
++        auto pipeline = ggml_metal_library_get_pipeline_qsa_attn(lib, op, true);
++
++        const int nth = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++
++        ggml_metal_encoder_set_pipeline(enc, pipeline);
++        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3]), 1);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[4]), 2);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[5]), 3);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[6]), 4);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[7]), 5);
++        ggml_metal_encoder_set_buffer  (enc, bid_ents,   6);
++        ggml_metal_encoder_set_buffer  (enc, bid_counts, 7);
++
++        ggml_metal_encoder_set_threadgroup_memory_size(enc, ggml_metal_op_qsa_attn_smem_lists(op), 0);
++
++        ggml_metal_encoder_dispatch_threadgroups(enc, s.n_groups, 1, 1, nth, 1, 1);
++    }
++
++    ggml_metal_op_concurrency_reset(ctx);
++
++    {
++        auto pipeline = ggml_metal_library_get_pipeline_qsa_attn(lib, op, false);
++
++        GGML_ASSERT(32*OP_QSA_ATTN_NSG <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++
++        // the step's rows, scores, probabilities, row scales, who reads a block, the last step that rescaled
++        const int Q = OP_QSA_ATTN_F*OP_QSA_ATTN_G;
++        const size_t smem = GGML_PAD(OP_QSA_ATTN_C*OP_QSA_ATTN_D*sizeof(ggml_fp16_t) + Q*OP_QSA_ATTN_C*(sizeof(float) + sizeof(ggml_fp16_t)) +
++                Q*sizeof(float) + OP_QSA_ATTN_C/OP_QSA_ATTN_KPOOL*sizeof(uint32_t) + sizeof(int32_t), 16);
++
++        ggml_metal_encoder_set_pipeline(enc, pipeline);
++        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), 3);
++        ggml_metal_encoder_set_buffer  (enc, bid_ents,    4);
++        ggml_metal_encoder_set_buffer  (enc, bid_counts,  5);
++        ggml_metal_encoder_set_buffer  (enc, bid_queries, 6);
++        ggml_metal_encoder_set_buffer  (enc, bid_dst,     7);
++
++        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
++
++        ggml_metal_encoder_dispatch_threadgroups(enc, s.n_groups, args.n_head_kv, 1, 32, OP_QSA_ATTN_NSG, 1);
++    }
++
++    return 1;
++}
++
+ // qinf downstream patch — Metal dispatch for ggml_deltanet_gates: one threadgroup per token
+ int ggml_metal_op_deltanet_gates(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index 84198e08b..ff7c46434 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -44,6 +44,7 @@ size_t ggml_metal_op_mul_mat_id_extra_list(const struct ggml_tensor * op);
+ bool ggml_metal_op_flash_attn_ext_use_vec(const struct ggml_tensor * op);
+ 
+ size_t ggml_metal_op_flash_attn_ext_extra_pad(const struct ggml_tensor * op);
++size_t ggml_metal_op_qsa_attn_extra     (const struct ggml_tensor * op); // qinf downstream patch: scratch behind the result
+ size_t ggml_metal_op_flash_attn_ext_extra_blk(const struct ggml_tensor * op);
+ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const struct ggml_tensor * op);
+ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const struct ggml_tensor * op);
+@@ -80,6 +81,7 @@ int ggml_metal_op_rwkv              (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_gated_delta_net   (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_deltanet_post_state(ggml_metal_op_t ctx, int idx); // qinf downstream patch
+ int ggml_metal_op_deltanet_gates    (ggml_metal_op_t ctx, int idx); // qinf downstream patch
++int ggml_metal_op_qsa_attn          (ggml_metal_op_t ctx, int idx); // qinf downstream patch
+ int ggml_metal_op_deltanet_pre_state (ggml_metal_op_t ctx, int idx); // qinf downstream patch
+ int ggml_metal_op_solve_tri         (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_set               (ggml_metal_op_t ctx, int idx);
+diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
+index fe296ff80..bf2ef30c8 100644
+--- a/ggml/src/ggml-metal/ggml-metal.cpp
++++ b/ggml/src/ggml-metal/ggml-metal.cpp
+@@ -293,6 +293,10 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
+                 res += std::max(ggml_metal_op_mul_mat_id_extra_tpe(tensor) + ggml_metal_op_mul_mat_id_extra_ids(tensor),
+                                 ggml_metal_op_mul_mat_id_extra_list(tensor)); // qinf downstream patch (0011)
+             } break;
++        case GGML_OP_QSA_ATTN: // qinf downstream patch
++            {
++                res += ggml_metal_op_qsa_attn_extra(tensor);
++            } break;
+         case GGML_OP_FLASH_ATTN_EXT:
+             {
+                 res += ggml_metal_op_flash_attn_ext_extra_pad(tensor);
+diff --git a/ggml/src/ggml-metal/kernels/fa_tensor.metal b/ggml/src/ggml-metal/kernels/fa_tensor.metal
+index 8fba8f63b..5569fd925 100644
+--- a/ggml/src/ggml-metal/kernels/fa_tensor.metal
++++ b/ggml/src/ggml-metal/kernels/fa_tensor.metal
+@@ -296,4 +296,329 @@ template [[host_name("kernel_flash_attn_ext_tensor_bf16_dk256_dv256")]] kernel f
+ template [[host_name("kernel_flash_attn_ext_tensor_bf16_dk512_dv512")]] kernel flash_attn_ext_tensor_t kernel_flash_attn_ext_tensor<bfloat, 512, 512, OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE>;
+ template [[host_name("kernel_flash_attn_ext_tensor_bf16_dk576_dv512")]] kernel flash_attn_ext_tensor_t kernel_flash_attn_ext_tensor<bfloat, 576, 512, OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE>;
+ 
++// qinf downstream patch — ggml_qsa_attn. The query heads that share a K/V head share the token's rows too. With the heads of
++// G neighbouring tokens they fill one tile of the matrix units, and every row of the joint list is read once.
++
++constant constexpr short QSA_D = OP_QSA_ATTN_D;
++constant constexpr short QSA_F = OP_QSA_ATTN_F;
++constant constexpr short QSA_P = OP_QSA_ATTN_KPOOL;
++constant constexpr short QSA_G = OP_QSA_ATTN_G;
++constant constexpr short QSA_C = OP_QSA_ATTN_C;
++constant constexpr short QSA_Q = QSA_F*QSA_G; // queries per tile
++
++// Per group of G tokens: the blocks any of them picked, in row order, then the tokens' own unfinished blocks.
++// An entry is the block's first row and a word whose bit row*G + token says that this token reads this row.
++kernel void kernel_qsa_attn_lists(
++        constant ggml_metal_kargs_qsa_attn & args,
++        device const int   * top_k,
++        device const float * score,
++        device const int   * members,
++        device const int   * tail_rows,
++        device const float * tail_mask,
++        device       uint2 * ents,
++        device       int   * counts,
++        threadgroup  uint  * shmem [[threadgroup(0)]],
++        uint3   tgpig [[threadgroup_position_in_grid]],
++        ushort  tiitg [[thread_index_in_threadgroup]],
++        ushort3 ntg   [[threads_per_threadgroup]],
++        ushort  sgitg [[simdgroup_index_in_threadgroup]],
++        ushort  nsg   [[simdgroups_per_threadgroup]]) {
++    static_assert(QSA_G == 4 && QSA_P == 4, "a block's bits: 4 tokens in 8 blocks per word, 4 rows in an entry");
++
++    constexpr int  PW   = 32/QSA_G;
++    constexpr uint LOW  = (1u << QSA_G) - 1;
++    constexpr uint ROWS = 0x1111u; // a token's bit, once per row of the block
++
++    const int g   = tgpig[0];
++    const int nth = ntg.x;
++    const int nw  = (args.n_blocks + PW - 1)/PW;
++
++    threadgroup uint        * cnt  = shmem;
++    threadgroup atomic_uint * bits = (threadgroup atomic_uint *) (shmem + 32);
++
++    for (int i = tiitg; i < nw; i += nth) {
++        atomic_store_explicit(&bits[i], 0u, memory_order_relaxed);
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (int i = tiitg; i < QSA_G*args.n_top; i += nth) {
++        const int w = i/args.n_top;
++        const int t = g*QSA_G + w;
++        if (t >= args.n_tokens) {
++            break;
++        }
++        const int b = top_k[(int64_t) t*args.n_top + i%args.n_top];
++        if (score[(int64_t) t*args.n_blocks + b] >= 0.0f) {
++            atomic_fetch_or_explicit(&bits[b/PW], 1u << ((b%PW)*QSA_G + w), memory_order_relaxed);
++        }
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    // every thread lists one run of words
++    const int seg = (nw + nth - 1)/nth;
++    const int i0  = min(tiitg*seg, nw);
++    const int i1  = min(i0 + seg, nw);
++
++    uint n = 0;
++    for (int i = i0; i < i1; ++i) {
++        for (uint x = atomic_load_explicit(&bits[i], memory_order_relaxed); x != 0; x >>= QSA_G) {
++            n += (x & LOW) != 0;
++        }
++    }
++
++    uint offs = simd_prefix_exclusive_sum(n);
++    const uint sum = simd_sum(n);
++    if (simd_is_first()) {
++        cnt[sgitg] = sum;
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (ushort s = 0; s < sgitg; ++s) {
++        offs += cnt[s];
++    }
++
++    device uint2 * e = ents + (int64_t) g*args.max_ent;
++
++    for (int i = i0; i < i1; ++i) {
++        int b = i*PW;
++        for (uint x = atomic_load_explicit(&bits[i], memory_order_relaxed); x != 0; x >>= QSA_G, ++b) {
++            if (x & LOW) {
++                e[offs++] = uint2(members[(int64_t) b*QSA_P], (x & LOW)*ROWS);
++            }
++        }
++    }
++
++    if (tiitg == 0) {
++        int m = 0;
++        for (ushort s = 0; s < nsg; ++s) {
++            m += cnt[s];
++        }
++
++        int last = -1; // first row of the unfinished block listed last
++        for (int w = 0; w < QSA_G && g*QSA_G + w < args.n_tokens; ++w) {
++            const int64_t t = g*QSA_G + w;
++
++            int own = 0;
++            while (own < QSA_P - 1 && tail_mask[t*args.n_tail + own] >= 0.0f) {
++                ++own;
++            }
++            if (own == 0) {
++                continue;
++            }
++
++            const int  r0 = tail_rows[t*args.n_tail + own - 1];
++            uint mask = 0;
++            for (int r = 0; r < own; ++r) {
++                mask |= 1u << (r*QSA_G + w);
++            }
++
++            if (r0 == last) {
++                e[m - 1].y |= mask;
++            } else {
++                e[m++] = uint2(r0, mask);
++                last = r0;
++            }
++        }
++
++        counts[g] = m;
++    }
++}
++
++// the next C listed rows of one K/V head side by side, 64 bytes per thread and step
++static inline void qsa_attn_gather(threadgroup half * to, device const half * from, device const uint2 * e, int n, int head, int n_head_kv, short tiitg) {
++    for (short x = tiitg; x < QSA_C*QSA_D/32; x += 32*OP_QSA_ATTN_NSG) {
++        const short row = x/(QSA_D/32);
++        const short run = x%(QSA_D/32);
++
++        threadgroup half4 * dst4 = (threadgroup half4 *) (to + row*QSA_D + run*32);
++
++        if (row/QSA_P < n) {
++            device const half4 * src4 = (device const half4 *) (from + ((int64_t) (e[row/QSA_P].x + row%QSA_P)*n_head_kv + head)*QSA_D + run*32);
++            FOR_UNROLL (short j = 0; j < 8; ++j) {
++                dst4[j] = src4[j];
++            }
++        } else {
++            FOR_UNROLL (short j = 0; j < 8; ++j) {
++                dst4[j] = half4(0.0h);
++            }
++        }
++    }
++}
++
++// one threadgroup per group of tokens and K/V head; the running softmax is that of kernel_flash_attn_ext_tensor
++kernel void kernel_qsa_attn_f16(
++        constant ggml_metal_kargs_qsa_attn & args,
++        device const float * q,
++        device const half  * k,
++        device const half  * v,
++        device const uint2 * ents,
++        device const int   * counts,
++        device       half  * queries,
++        device       float * dst,
++        threadgroup  half  * shmem [[threadgroup(0)]],
++        uint3  tgpig [[threadgroup_position_in_grid]],
++        ushort tiisg [[thread_index_in_simdgroup]],
++        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
++    constexpr short NSG = OP_QSA_ATTN_NSG;
++    constexpr short NQ  = QSA_Q/NSG; // queries per SIMD group
++
++    static_assert(QSA_Q % NSG == 0, "the queries must divide over the SIMD groups");
++    static_assert(QSA_C <= N_SIMDWIDTH, "one thread per row of a step");
++
++    const int   g     = tgpig[0];
++    const int   head  = tgpig[1];
++    const short tiitg = sgitg*N_SIMDWIDTH + tiisg;
++
++    threadgroup half  * sk = shmem;                                          // [C, D] rows of this step, first K then V
++    threadgroup float * ss = (threadgroup float *) (sk + QSA_C*QSA_D);       // [Q, C] scores
++    threadgroup half  * sp = (threadgroup half  *) (ss + QSA_Q*QSA_C);       // [Q, C] probabilities
++    threadgroup float * sr = (threadgroup float *) (sp + QSA_Q*QSA_C);       // [Q]    scale of the sum so far
++    threadgroup uint  * se = (threadgroup uint  *) (sr + QSA_Q);             // [C/4]  who reads the block
++    threadgroup int   * sf = (threadgroup int   *) (se + QSA_C/QSA_P);       // [1]    last step (+ 1) that rescaled
++
++    // the tile's queries side by side: token, then head
++    device half * dq = queries + (int64_t) (g*args.n_head_kv + head)*QSA_Q*QSA_D;
++
++    for (int i = tiitg; i < QSA_Q*QSA_D/4; i += N_SIMDWIDTH*NSG) {
++        const int r = i/(QSA_D/4);
++        const int t = g*QSA_G + r/QSA_F;
++
++        float4 q4 = 0.0f;
++        if (t < args.n_tokens) {
++            q4 = ((device const float4 *) (q + ((int64_t) t*args.n_head + head*QSA_F + r%QSA_F)*QSA_D))[i%(QSA_D/4)];
++        }
++
++        ((device half4 *) dq)[i] = (half4) (q4*args.scale);
++    }
++
++    if (tiitg == 0) {
++        sf[0] = 0;
++    }
++
++    float M[NQ];
++    float S[NQ];
++
++    FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
++        M[jj] = -FLT_MAX/2;
++        S[jj] = 0.0f;
++    }
++
++    auto tq = tensor(dq, dextents<int32_t, 2>(QSA_D, QSA_Q));
++    auto tk = tensor(sk, dextents<int32_t, 2>(QSA_D, QSA_C));
++    auto ts = tensor(ss, dextents<int32_t, 2>(QSA_C, QSA_Q));
++    auto tp = tensor(sp, dextents<int32_t, 2>(QSA_C, QSA_Q));
++
++    mpp::tensor_ops::matmul2d<
++        mpp::tensor_ops::matmul2d_descriptor(QSA_Q, QSA_C, QSA_D, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
++        execution_simdgroups<NSG>> mm_qk;
++
++    mpp::tensor_ops::matmul2d<
++        mpp::tensor_ops::matmul2d_descriptor(QSA_Q, QSA_D, QSA_C, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
++        execution_simdgroups<NSG>> mm_pv;
++
++    auto co = mm_pv.template get_destination_cooperative_tensor<decltype(tp), decltype(tk), float>();
++
++    FOR_UNROLL (short i = 0; i < co.get_capacity(); ++i) {
++        if (co.is_valid_element(i)) {
++            co[i] = 0.0f;
++        }
++    }
++
++    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
++
++    device const uint2 * list = ents + (int64_t) g*args.max_ent;
++    const int n = counts[g];
++
++    for (int i0 = 0, step = 0; i0 < n; i0 += QSA_C/QSA_P, ++step) {
++        device const uint2 * e = list + i0;
++
++        qsa_attn_gather(sk, k, e, n - i0, head, args.n_head_kv, tiitg);
++
++        if (tiitg < QSA_C/QSA_P) {
++            se[tiitg] = tiitg < n - i0 ? e[tiitg].y : 0u;
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        // Q*K^T
++        mm_qk.run(tq, tk, ts);
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        // online softmax, one row of K per thread; a row that the token does not read counts nothing
++        FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
++            const short j = jj*NSG + sgitg;
++            const short c = min(tiisg, (ushort) (QSA_C - 1));
++
++            const bool  on = tiisg < QSA_C && ((se[c/QSA_P] >> ((c%QSA_P)*QSA_G + j/QSA_F)) & 1u) != 0;
++            const float s  = on ? ss[j*QSA_C + c] : -FLT_MAX/2;
++            const float m  = simd_max(max(M[jj], s));
++
++            // lazy rescaling: move the running max only when it grows by more than 8 (e^8 fits in half)
++            float ms = 1.0f;
++
++            if (m > M[jj] + 8.0f) {
++                ms    = exp(M[jj] - m);
++                M[jj] = m;
++
++                if (tiisg == 0) {
++                    sf[0] = step + 1;
++                }
++            }
++
++            const half p = on ? (half) exp(s - M[jj]) : 0.0h;
++            if (tiisg < QSA_C) {
++                sp[j*QSA_C + c] = p;
++            }
++
++            S[jj] = S[jj]*ms + simd_sum((float) p);
++
++            if (tiisg == 0) {
++                sr[j] = ms;
++            }
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        // O = diag(ms)*O + P*V
++        if (sf[0] == step + 1) {
++            FOR_UNROLL (short i = 0; i < co.get_capacity(); ++i) {
++                if (co.is_valid_element(i)) {
++                    co[i] *= sr[co.get_multidimensional_index(i)[1]];
++                }
++            }
++        }
++
++        qsa_attn_gather(sk, v, e, n - i0, head, args.n_head_kv, tiitg);
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        mm_pv.run(tp, tk, co);
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    if (tiisg == 0) {
++        FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
++            sr[jj*NSG + sgitg] = S[jj] == 0.0f ? 0.0f : 1.0f/S[jj];
++        }
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    FOR_UNROLL (short i = 0; i < co.get_capacity(); ++i) {
++        if (co.is_valid_element(i)) {
++            const auto ix = co.get_multidimensional_index(i); // [0] place in the head, [1] query
++            const int  t  = g*QSA_G + ix[1]/QSA_F;
++
++            if (t < args.n_tokens) {
++                dst[((int64_t) t*args.n_head + head*QSA_F + ix[1]%QSA_F)*QSA_D + ix[0]] = co[i]*sr[ix[1]];
++            }
++        }
++    }
++}
++
+ #endif // GGML_METAL_HAS_TENSOR
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index cf96fd7e2..14c0bc1cc 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1102,6 +1102,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "DELTANET_POST_STATE",
+     "DELTANET_PRE_STATE",
+     "DELTANET_GATES",
++    "QSA_ATTN",
+ 
+     "UNARY",
+ 
+@@ -1123,7 +1124,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "SIGMOID_BACK",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
++static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1222,6 +1223,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "deltanet_post_state(x, z, w_norm)",
+     "deltanet_pre_state(q, k)",
+     "deltanet_gates(beta, alpha, dt_bias, a_log)",
++    "qsa_attn(q, k, v, top_k)",
+ 
+     "unary(x)",
+ 
+@@ -1243,7 +1245,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "sigmoid_back(x)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
++static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -7012,6 +7014,50 @@ struct ggml_tensor * ggml_deltanet_gates(
+     return result;
+ }
+ 
++// qinf downstream patch — see qwen-inference/patches/
++struct ggml_tensor * ggml_qsa_attn(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * q,
++        struct ggml_tensor  * k,
++        struct ggml_tensor  * v,
++        struct ggml_tensor  * top_k,
++        struct ggml_tensor  * score,
++        struct ggml_tensor  * members,
++        struct ggml_tensor  * tail_rows,
++        struct ggml_tensor  * tail_mask,
++        float                 scale) {
++    const int64_t n_tokens = q->ne[2];
++
++    GGML_ASSERT(q->type == GGML_TYPE_F32 && ggml_is_contiguous(q) && q->ne[3] == 1);
++    GGML_ASSERT(k->type == GGML_TYPE_F16 && ggml_is_contiguous(k) && k->ne[3] == 1);
++    GGML_ASSERT(v->type == GGML_TYPE_F16 && ggml_is_contiguous(v) && ggml_are_same_shape(k, v));
++    GGML_ASSERT(q->ne[0] == k->ne[0] && q->ne[1] % k->ne[1] == 0);
++
++    GGML_ASSERT(top_k->type     == GGML_TYPE_I32 && ggml_is_contiguous(top_k)     && ggml_is_matrix(top_k));
++    GGML_ASSERT(score->type     == GGML_TYPE_F32 && ggml_is_contiguous(score)     && ggml_is_matrix(score));
++    GGML_ASSERT(members->type   == GGML_TYPE_I32 && ggml_is_contiguous(members)   && ggml_is_matrix(members));
++    GGML_ASSERT(tail_rows->type == GGML_TYPE_I32 && ggml_is_contiguous(tail_rows) && ggml_is_matrix(tail_rows));
++    GGML_ASSERT(tail_mask->type == GGML_TYPE_F32 && ggml_is_contiguous(tail_mask) && ggml_are_same_shape(tail_rows, tail_mask));
++    GGML_ASSERT(top_k->ne[1] == n_tokens && score->ne[1] == n_tokens && tail_rows->ne[1] == n_tokens);
++    GGML_ASSERT(members->ne[1] == score->ne[0] && members->ne[0] >= 2 && tail_rows->ne[0] >= members->ne[0] - 1);
++
++    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, q->ne[0], q->ne[1], n_tokens);
++
++    ggml_set_op_params(result, &scale, sizeof(scale));
++
++    result->op     = GGML_OP_QSA_ATTN;
++    result->src[0] = q;
++    result->src[1] = k;
++    result->src[2] = v;
++    result->src[3] = top_k;
++    result->src[4] = score;
++    result->src[5] = members;
++    result->src[6] = tail_rows;
++    result->src[7] = tail_mask;
++
++    return result;
++}
++
+ ////////////////////////////////////////////////////////////////////////////////
+ 
+ struct ggml_hash_set ggml_hash_set_new(size_t size) {

@@ -3,7 +3,6 @@
 #include <chrono>
 #include <functional>
 #include <iostream>
-#include <fstream>
 
 #include "chat.h"
 #include "chat_input.h"
@@ -258,22 +257,9 @@ for (size_t i = 0; i < raw_vocab.size(); ++i) {
                       << vencoder->mm_tokens_for(image_bitmap) << " soft tokens)\n";
         }
 
-        // System Prompt Prefill
-        std::string system_content;
-        std::string sys_prompt_file = args.system_prompt;
-        if (!sys_prompt_file.empty()) {
-            // std::ifstream file("system_prompt.txt");
-            // std::ifstream file("tests/system_prompt_order_mngmt.txt");
-            // std::ifstream file("tests/system_prompt_account_mngmt.txt");
-            std::ifstream file(sys_prompt_file);
-            if (file) {
-                std::stringstream buffer;
-                buffer << file.rdbuf();
-                system_content = buffer.str();
-            } else {
-                 std::cerr << "Warning: Could not open system_prompt.txt. Using empty system prompt." << std::endl;
-            }
-        }
+        // System Prompt Prefill — the flag's value IS the prompt text, byte
+        // for byte; nothing is opened.
+        std::string system_content = args.system_prompt;
         chat_history.push_back({"system", system_content});
         std::cout << "System Prompt: " << system_content << std::endl;
 
@@ -287,6 +273,10 @@ for (size_t i = 0; i < raw_vocab.size(); ++i) {
         // would still inject a spurious empty turn and push slot 1 off pos 0 —
         // which also robs the first user turn of its BOS. Guard on the content.
         if (!system_content.empty() && !system_tokens.empty()) {
+            // Refused before the prefill, and outside the per-turn try below on
+            // purpose: there is no conversation to reset, so a session that
+            // cannot hold its own system prompt ends here, exit 1.
+            require_prompt_fits(system_tokens.size(), args.context_length);
             log_tokens(system_tokens);
             all_tokens.insert(all_tokens.end(), system_tokens.begin(), system_tokens.end());
 
@@ -584,7 +574,11 @@ for (size_t i = 0; i < raw_vocab.size(); ++i) {
             // (grammar-determined, no forward pass). Drained below in the
             // same order, with the same stop/print/history handling the
             // returned token gets. Grammar state is already advanced inside.
+            // Elision rides feed_tokens, so the sink is offered only to a
+            // recipe that has it; every other recipe decodes normally.
             std::vector<int32_t> forced_run;
+            std::vector<int32_t>* forced_sink =
+                forward_pass->feed_tokens_supported() ? &forced_run : nullptr;
 
             for (int i = 0; i < args.max_tokens; ++i) {
                 std::string decoded_token = tokenizer->decode(next_token_id);
@@ -605,7 +599,7 @@ for (size_t i = 0; i < raw_vocab.size(); ++i) {
                     forward_pass.get(), scheduler, sampler.get(),
                     next_token_id, session_slot,
                     all_tokens, decoded_vocab, vocab_size,
-                    /*force_dense=*/false, &forced_run,
+                    /*force_dense=*/false, forced_sink,
                     graph_cache.get());
 
                 // Drain forced-elided tokens (chronologically before the

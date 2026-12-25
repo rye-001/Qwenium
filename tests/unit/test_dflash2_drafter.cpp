@@ -1,10 +1,18 @@
-// DFlash2 drafter without a model: the selector walk and the file refusals.
+// DFlash2 drafter without a model: the selector walk, the words a guess scores and the file refusals.
 #include <gtest/gtest.h>
 
 #include "models/dflash2_drafter.h"
 
+#include "ggml-cpu.h"
+#ifdef GGML_USE_METAL
+#include "ggml-metal.h"
+#endif
+
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <functional>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -111,6 +119,113 @@ TEST(ShortHead, ASmallVocabularyIsScoredWhole) {
         EXPECT_EQ(h.token_at(vocab - 1), static_cast<int32_t>(vocab - 1));
     }
     EXPECT_FALSE(ShortHead::of(ShortHead::kFirst + ShortHead::kLast + 1).whole());
+}
+
+// ── The words a guess scores ─────────────────────────────────────────────────
+
+// An output head of 3,000 made-up words with its short head (rows [0, 2000) and the last 100), 3 blanks, and a small
+// copy that keeps every number: whatever the list changes then comes from the list.
+struct GuessCase {
+    static constexpr int64_t n = 256, V = 3000, P = 3;
+    static constexpr uint32_t K = 16;
+    std::vector<float> w, x, rough;
+    int32_t n_list = 64;
+
+    GuessCase() : w(n * V), x(n * P) {
+        std::mt19937 rng(11);
+        std::normal_distribution<float> normal;
+        for (float& v : w) v = normal(rng);
+        for (float& v : x) v = normal(rng);
+        rough = w;
+    }
+    struct Best { std::vector<int32_t> ids; std::vector<float> scores; };
+    // ids and scores ordered by score, blank after blank
+    Best best(ggml_backend_t backend, ggml_type type, bool whole_head, bool listed) const {
+        const ShortHead head{V, 2000, 100};
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
+            ggml_init({64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true}), ggml_free);
+        ggml_tensor* output = ggml_new_tensor_2d(ctx.get(), type, n, V);
+        ggml_tensor* guess = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n, P);
+        ggml_tensor* ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, head.rows());
+        ShortListHead list;
+        if (listed) list = {ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n, n), ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n, V), nullptr, n_list};
+        const GuessWords out = build_guess_words(ctx.get(), output, guess, head, ids, whole_head, K, list);
+        ggml_cgraph* gf = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(gf, out.ids);
+        ggml_build_forward_expand(gf, out.scores);
+        std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buf(
+            ggml_backend_alloc_ctx_tensors(ctx.get(), backend), ggml_backend_buffer_free);
+        std::vector<uint8_t> raw(ggml_nbytes(output));
+        if (type == GGML_TYPE_F32) std::memcpy(raw.data(), w.data(), raw.size());
+        else ggml_quantize_chunk(type, w.data(), raw.data(), 0, V, n, nullptr);
+        ggml_backend_tensor_set(output, raw.data(), 0, raw.size());
+        ggml_backend_tensor_set(guess, x.data(), 0, ggml_nbytes(guess));
+        std::vector<int32_t> table(head.rows());
+        for (uint32_t r = 0; r < head.rows(); ++r) table[r] = head.token_at(r);
+        ggml_backend_tensor_set(ids, table.data(), 0, ggml_nbytes(ids));
+        if (listed) {
+            std::vector<float> down(n * n);
+            for (int64_t k = 0; k < n; ++k) down[k * n + k] = 1.0f;
+            ggml_backend_tensor_set(list.down, down.data(), 0, ggml_nbytes(list.down));
+            ggml_backend_tensor_set(list.rough, rough.data(), 0, ggml_nbytes(list.rough));
+        }
+        EXPECT_EQ(ggml_backend_graph_compute(backend, gf), GGML_STATUS_SUCCESS);
+        Best b{std::vector<int32_t>(K * P), std::vector<float>(K * P)};
+        ggml_backend_tensor_get(out.ids, b.ids.data(), 0, ggml_nbytes(out.ids));
+        ggml_backend_tensor_get(out.scores, b.scores.data(), 0, ggml_nbytes(out.scores));
+        for (int64_t p = 0; p < P; ++p) {
+            std::vector<std::pair<float, int32_t>> o;
+            for (uint32_t k = 0; k < K; ++k) o.push_back({b.scores[p * K + k], b.ids[p * K + k]});
+            std::sort(o.rbegin(), o.rend());
+            for (uint32_t k = 0; k < K; ++k) { b.scores[p * K + k] = o[k].first; b.ids[p * K + k] = o[k].second; }
+        }
+        return b;
+    }
+};
+
+using TestBackend = std::unique_ptr<ggml_backend, void (*)(ggml_backend_t)>;
+static TestBackend metal() {
+#ifdef GGML_USE_METAL
+    return TestBackend(ggml_backend_metal_init(), ggml_backend_free);
+#else
+    return TestBackend(nullptr, ggml_backend_free);
+#endif
+}
+
+// The matrix is Q6_K where listed rows have a kernel; F32 on the CPU, whose product rounds the states to 8 bits for a packed one.
+static void check_guess_words(ggml_backend_t backend, ggml_type type) {
+    GuessCase c;
+    for (const bool whole : {false, true}) {
+        const GuessCase::Best plain = c.best(backend, type, whole, false), listed = c.best(backend, type, whole, true);
+        EXPECT_EQ(listed.ids, plain.ids) << (whole ? "whole head" : "short head");
+        for (size_t i = 0; i < plain.scores.size(); ++i) EXPECT_NEAR(listed.scores[i], plain.scores[i], 2e-4);
+        for (const int32_t id : plain.ids) EXPECT_TRUE(whole || id < 2000 || id >= 2900) << "outside the short head: " << id;
+    }
+    // Words the small copy cannot see: one of the first rows is lost and the next best word moves up; the last rows need no list.
+    const GuessCase::Best before = c.best(backend, type, false, true);
+    int32_t lost = -1, special = -1;
+    for (uint32_t k = 0; k < GuessCase::K; ++k) (before.ids[k] < 2000 ? lost : special) = before.ids[k];
+    ASSERT_GE(lost, 0);
+    if (special < 0) {   // make one of the last rows the first blank's best word
+        special = 2950;
+        for (int64_t k = 0; k < GuessCase::n; ++k) c.w[special * GuessCase::n + k] = 0.5f * c.x[k];
+    }
+    for (const int32_t id : {lost, special}) std::fill_n(c.rough.begin() + id * GuessCase::n, GuessCase::n, 0.0f);
+    c.n_list = 32;
+    const GuessCase::Best after = c.best(backend, type, false, true);
+    const auto first_blank = [&](int32_t id) { return std::count(after.ids.begin(), after.ids.begin() + GuessCase::K, id); };
+    EXPECT_EQ(first_blank(lost), 0);
+    EXPECT_EQ(first_blank(special), 1);
+}
+
+TEST(GuessWords, AListFindsTheWordsOfTheHeadOnTheCpu) {
+    const TestBackend be(ggml_backend_cpu_init(), ggml_backend_free);
+    check_guess_words(be.get(), GGML_TYPE_F32);
+}
+TEST(GuessWords, AListFindsTheWordsOfTheHeadOnMetal) {
+    const TestBackend be = metal();
+    if (!be) GTEST_SKIP() << "no Metal";
+    check_guess_words(be.get(), GGML_TYPE_Q6_K);
 }
 
 TEST(WalkSelector, WrongSizesAreRefused) {

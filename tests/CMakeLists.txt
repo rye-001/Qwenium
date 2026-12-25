@@ -217,6 +217,21 @@ target_link_libraries(tf-logits-dump PRIVATE
     ggml
 )
 
+# The small copy of an output matrix for qwenium-server --short-list, made once per model file from example texts.
+if(APPLE)
+    add_executable(make-short-list
+        ${PROJECT_SOURCE_DIR}/scripts/make_short_list.cpp
+    )
+    target_link_libraries(make-short-list PRIVATE
+        qinf-orchestration
+        qinf-models
+        qinf-loader
+        qinf-engine
+        ggml
+        "-framework Accelerate"
+    )
+endif()
+
 # Define the standalone order management test (Non-GTest)
 add_executable(order-mngmt-test
     integration/test_order_management_generation.cpp
@@ -681,6 +696,23 @@ target_link_libraries(deltanet-tests PRIVATE
 target_compile_features(deltanet-tests PRIVATE cxx_std_17)
 gtest_discover_tests(deltanet-tests)
 
+# GATED_DELTA_NET in blocks of tokens on Metal (patches/0017) against the
+# recurrence in double precision. No model file needed.
+add_executable(gated-delta-net-blocks-tests
+    unit/test_gated_delta_net_blocks.cpp
+)
+
+target_link_libraries(gated-delta-net-blocks-tests PRIVATE
+    GTest::gtest_main
+    ggml
+)
+if(GGML_USE_METAL)
+    target_link_libraries(gated-delta-net-blocks-tests PRIVATE ggml-metal)
+endif()
+
+target_compile_features(gated-delta-net-blocks-tests PRIVATE cxx_std_17)
+gtest_discover_tests(gated-delta-net-blocks-tests)
+
 # PR 4.2.A — equivalence test for ggml_deltanet_post_state (qinf-patched ggml op).
 # Exercises the fused op against the chained 4-op reference (rms_norm + mul +
 # silu + mul). Parameterized over CPU and Metal backends; the Metal case
@@ -774,9 +806,10 @@ endif()
 target_compile_features(deltanet-pre-state-tests PRIVATE cxx_std_17)
 gtest_discover_tests(deltanet-pre-state-tests)
 
-# MoELayer tests (PR 3.M.1-3) — no model file needed.
+# MoELayer tests (PR 3.M.1-3) and its one-visit op ggml_moe_swiglu — no model file needed.
 add_executable(moe-tests
     unit/test_moe.cpp
+    unit/test_moe_swiglu.cpp
 )
 
 target_link_libraries(moe-tests PRIVATE
@@ -784,6 +817,9 @@ target_link_libraries(moe-tests PRIVATE
     qinf-layers
     ggml
 )
+if(GGML_USE_METAL)
+    target_link_libraries(moe-tests PRIVATE ggml-metal)
+endif()
 
 target_compile_features(moe-tests PRIVATE cxx_std_17)
 gtest_discover_tests(moe-tests)
@@ -1070,6 +1106,19 @@ target_compile_definitions(qwen4-short-prefill-tests PRIVATE
 target_compile_features(qwen4-short-prefill-tests PRIVATE cxx_std_17)
 gtest_discover_tests(qwen4-short-prefill-tests)
 
+# Qwen4 slots that take memory as they fill: the same bits as slots with all their
+# room. Real model; self-skips when absent.
+add_executable(qwen4-slot-room-tests
+    unit/test_qwen4_slot_room.cpp
+)
+target_link_libraries(qwen4-slot-room-tests PRIVATE
+    GTest::gtest_main qinf-models qinf-engine qinf-loader qinf-snapshot ggml)
+target_compile_definitions(qwen4-slot-room-tests PRIVATE
+    QINF_MODELS_DIR="${PROJECT_SOURCE_DIR}/models"
+    QINF_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_compile_features(qwen4-slot-room-tests PRIVATE cxx_std_17)
+gtest_discover_tests(qwen4-slot-room-tests)
+
 # Prefill output-ID slice (last-token LM-head elision). No-model fail-loud
 # unit tests run unconditionally; the qwen35 + gemma1 bit-identical /
 # composition differentials self-skip when their model is absent.
@@ -1146,6 +1195,17 @@ target_link_libraries(mtp-inventory-tests PRIVATE
 )
 target_compile_features(mtp-inventory-tests PRIVATE cxx_std_17)
 gtest_discover_tests(mtp-inventory-tests)
+
+# --mmap-weights: which stretches of the mapped files become GPU buffers — arithmetic, no model file.
+add_executable(mapped-weights-tests
+    unit/test_mapped_weights.cpp
+)
+target_link_libraries(mapped-weights-tests PRIVATE
+    GTest::gtest_main
+    qinf-engine
+)
+target_compile_features(mapped-weights-tests PRIVATE cxx_std_17)
+gtest_discover_tests(mapped-weights-tests)
 
 # qwen35 NextN / MTP head recognition (Qwen3.8 ships one, Qwen3.5 does not)
 # — synthetic metadata, no GGUF needed.
@@ -1629,6 +1689,22 @@ target_link_libraries(rope-divergence-tests PRIVATE
 target_compile_features(rope-divergence-tests PRIVATE cxx_std_17)
 gtest_discover_tests(rope-divergence-tests)
 
+# The chunk loops' hint about the next chunk (ForwardPassBase::announce_next_chunk;
+# a stub recipe on the CPU backend, no model file).
+add_executable(prefill-chunk-hint-tests
+    unit/test_prefill_chunk_hint.cpp
+)
+target_link_libraries(prefill-chunk-hint-tests PRIVATE
+    GTest::gtest_main
+    qinf-models
+    qinf-graph-inputs
+    qinf-engine
+    sampling
+    ggml
+)
+target_compile_features(prefill-chunk-hint-tests PRIVATE cxx_std_17)
+gtest_discover_tests(prefill-chunk-hint-tests)
+
 # Preprocessing recipes (pure data — no ggml, no IO, no model file).
 add_executable(image-preprocess-tests
     unit/test_image_preprocess.cpp
@@ -1796,16 +1872,22 @@ gtest_discover_tests(ple-tests)
 # hash + per-slot history (graph_inputs). Scalar references; no model file.
 add_executable(qwen4-module-tests
     unit/test_hyper_connection.cpp
+    unit/test_hc_mix.cpp
+    unit/test_rotated_matrix.cpp
+    unit/test_short_list_head.cpp
     unit/test_ngram_embedding.cpp
     unit/test_ngram_rows_input.cpp
     unit/test_ngram_row_prefetch.cpp
+    unit/test_slot_rows.cpp
     unit/test_qsa_plan_input.cpp
     unit/test_qsa.cpp
+    unit/test_qsa_attn.cpp
 )
 target_link_libraries(qwen4-module-tests PRIVATE
     GTest::gtest_main
     qinf-layers
     qinf-graph-inputs
+    qinf-state
     ggml
 )
 if(GGML_USE_METAL)
@@ -2241,7 +2323,7 @@ set_tests_properties(server-refuses-removed-conversational PROPERTIES
     PASS_REGULAR_EXPRESSION "--conversational: removed")
 add_test(NAME server-tune-lists-names COMMAND qwenium-server --tune bogus=1)
 set_tests_properties(server-tune-lists-names PROPERTIES
-    PASS_REGULAR_EXPRESSION "--tune: expected one of pld-ngram, .*slot-checkpoints, actual 'bogus'")
+    PASS_REGULAR_EXPRESSION "--tune: expected one of pld-ngram, .*slot-checkpoints, slot-room, actual 'bogus'")
 add_test(NAME server-rejects-flag-without-value COMMAND qwenium-server --ctx)
 set_tests_properties(server-rejects-flag-without-value PROPERTIES
     PASS_REGULAR_EXPRESSION "--ctx: expected a value")
@@ -2339,6 +2421,11 @@ target_link_libraries(feature-tap-rows-input-tests PRIVATE GTest::gtest_main qin
 target_compile_features(feature-tap-rows-input-tests PRIVATE cxx_std_17)
 gtest_discover_tests(feature-tap-rows-input-tests)
 
+add_executable(replay-rows-input-tests unit/test_replay_rows_input.cpp)
+target_link_libraries(replay-rows-input-tests PRIVATE GTest::gtest_main qinf-graph-inputs ggml)
+target_compile_features(replay-rows-input-tests PRIVATE cxx_std_17)
+gtest_discover_tests(replay-rows-input-tests)
+
 add_executable(qwen4-mtp-head-tests unit/test_qwen4_mtp_head.cpp)
 target_link_libraries(qwen4-mtp-head-tests PRIVATE
     GTest::gtest_main qinf-models qinf-engine qinf-loader qinf-snapshot ggml)
@@ -2376,6 +2463,19 @@ add_executable(token-dist-tests unit/test_token_dist.cpp)
 target_link_libraries(token-dist-tests PRIVATE GTest::gtest_main sampling)
 target_compile_features(token-dist-tests PRIVATE cxx_std_17)
 gtest_discover_tests(token-dist-tests)
+
+# score_rows.h (--short-list): a list of scored words gives the draws of the whole row, or says it may not.
+add_executable(score-rows-tests unit/test_score_rows.cpp)
+target_link_libraries(score-rows-tests PRIVATE GTest::gtest_main sampling)
+target_include_directories(score-rows-tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_features(score-rows-tests PRIVATE cxx_std_17)
+gtest_discover_tests(score-rows-tests)
+
+# short_list_file (--short-list): the file fits the output matrix it was made for, and no other. No model.
+add_executable(short-list-file-tests unit/test_short_list_file.cpp)
+target_link_libraries(short-list-file-tests PRIVATE GTest::gtest_main qinf-models ggml)
+target_compile_features(short-list-file-tests PRIVATE cxx_std_17)
+gtest_discover_tests(short-list-file-tests)
 
 # HybridDraft (--speculative dflash): copy first, drafter when copy is poor.
 add_executable(hybrid-draft-tests unit/test_hybrid_draft.cpp)

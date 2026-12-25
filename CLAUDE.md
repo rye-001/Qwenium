@@ -20,6 +20,8 @@ bootstrap for every session.
   the doc lists the triggers). An unapproved architecture drift or a stale doc
   is a review-rejectable defect, same as a failing gate.
 
+**Speed or memory research:** read [`docs/how-we-research.md`](docs/how-we-research.md) first; it is how we work, from idea to commit.
+
 ## Architecture Direction
 
 The engine is being refactored from a monolithic, model-specific design toward
@@ -51,8 +53,8 @@ quantized models on Apple Silicon unified memory.
 
 **Per-model context ceiling (2026-12-06, E1).** The 10 K figure stands for
 the dense-attention recipes (O(n²) attention, 2–4× more KV per token). Qwen4
-(QSA sparse attention, KV on 10 of 40 layers, ~25 KB/token incl. its indexer
-cache) runs up to **128 K per slot**, the slot count bounded by memory rather
+(QSA sparse attention, KV on 10 of 40 layers, ~26 KB/token incl. its indexer
+cache) runs up to **192 K per slot**, the slot count bounded by memory rather
 than a fixed 10 — measured: 124 K prefill in 147 s and a 27 GB peak on the
 M5 Pro 48 GB. At that length prefill time, not memory, is the constraint; agent
 clients depend on prefix reuse.
@@ -86,7 +88,7 @@ Qwen family:
 - Qwen 3.6-35B-A3B (hybrid — DeltaNet + attention + MoE, arch: `qwen35moe` in GGUF)
 - Qwen4-35B-A3B (arch: `qwen4exp` in GGUF) — the Qwen 3.6 layout under
   hyper-connections (4 residual streams), an n-gram hash embedding, and QSA
-  sparse attention; context up to 128 K per slot (QSA, 2026-12-06).
+  sparse attention; context up to 192 K per slot (QSA, 2026-12-06).
   See `docs/architecture.md` §1.
 
 Gemma family (text-only) — the designated **cross-family forcing function**;

@@ -189,6 +189,14 @@ const std::vector<Row>& table() {
          "buffers (all slots share it). Same logits as resident, bit for bit; slower the less "
          "is cached. The whole process is held to 65% of RAM (checked before the load and "
          "after the reservations). Metal, MoE models only; refused with --mmproj, --embed\n"},
+        {"--mmap-weights", nullptr, Kind::Switch, 0, 0, nullptr,
+         nullptr, nullptr, "--expert-cache-gb", "the mapped weights would hold the experts the cache keeps out of memory", false,
+         [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.mmap_weights = true; },
+         "  --mmap-weights            The GPU reads the weights from the model file's own pages instead of a "
+         "copy: same output and speed, a much faster start, and after 3 idle minutes macOS can "
+         "take the memory for other programs without swapping (the next request reads it back "
+         "from the file, about 2 s for 19 GB). Do not change or delete the file while the "
+         "server runs. Metal only; refused with --embed\n"},
         {"--speculative", nullptr, Kind::Speculative, 0, 0, "pld|mtp|suffix|dflash",
          nullptr, nullptr, nullptr, nullptr, false,
          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.speculative = true; if (!v.empty()) o.speculative_mode = v; },
@@ -207,6 +215,14 @@ const std::vector<Row>& table() {
          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.draft_model_path = v; },
          "  --draft-model PATH        DFlash2 drafter GGUF (must carry dflash.target_feature_tap). "
          "Alone it means --speculative dflash; with any other --speculative mode it is refused\n"},
+        {"--short-list", nullptr, Kind::Text, 0, 0, nullptr,
+         nullptr, nullptr, nullptr, nullptr, false,
+         [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.short_list_path = v; },
+         "  --short-list PATH         A small copy of the output matrix (GGUF, made for this model file by "
+         "make-short-list; qwen4exp). A check of guesses then scores only the few thousand words it picks, "
+         "when the request's sampling needs no others (top_k 1..128, no grammar, no penalty) and the list "
+         "holds by its own measure; otherwise every word, as without it. The --draft-model drafter picks "
+         "its words by it too\n"},
         {"--draft-sampling", nullptr, Kind::Choice, 0, 0, "match|sampled",
          nullptr, nullptr, nullptr, nullptr, false,
          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.draft_sampling = v; },
@@ -324,6 +340,14 @@ const std::vector<Knob>& tune_table() {
           "boundaries. 1 or 2 = the previous behaviour (the last "
           "prompt end and the reuse boundary). Each costs one "
           "recurrent state of host RAM (~63 MB on Qwen4)\n"}, "N"},
+        {{"slot-room", nullptr, Kind::Integer, 0, 1048576, nullptr,
+          nullptr, nullptr, nullptr, nullptr, false,
+          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.slot_room = n; },
+          "    slot-room=N             On Qwen4: a slot's K/V memory "
+          "starts at N tokens and grows by N as its conversation "
+          "does (~22.5 KB per token; a multiple of 4). Default "
+          "16384; 0 = room for the whole context (-c) in every "
+          "slot from the start. Not with --expert-cache-gb\n"}, "N"},
     };
     return knobs;
 }
@@ -481,6 +505,10 @@ std::string check_combinations(const ServerOptions& o, const std::vector<bool>& 
         return "--speculative dflash: expected --draft-model, actual: not given";
     if (!o.draft_model_path.empty() && !dflash)
         return "--draft-model: expected no --speculative or --speculative dflash, actual: " + mode;
+    if (!o.short_list_path.empty() && !(o.speculative && o.speculative_mode != "pld"))
+        return "--short-list: expected --speculative suffix, dflash or mtp (it shortens the check of guesses), actual: " + mode;
+    if (!o.short_list_path.empty() && o.expert_cache_set)
+        return "--short-list: expected no --expert-cache-gb (its checks are not kept, so they score every word), actual: given";
     if (dflash && o.suffix_length == "tau")
         return "--tune suffix-length: expected 'value' with --speculative dflash (it chooses between copy "
                "and the drafter by value), actual 'tau'";

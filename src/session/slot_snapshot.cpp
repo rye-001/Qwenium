@@ -191,6 +191,7 @@ void load_span(ForwardPassBase& fp, uint32_t slot, int32_t bos_id, size_t begin,
     if (rows.size() != bytes)
         throw qinf::session::ConvStoreError("conv store: slot " + std::to_string(slot) +
             ": row bytes expected " + std::to_string(bytes) + ", actual " + std::to_string(rows.size()));
+    fp.make_room(slot, r1);
     const uint8_t* at = rows.data();
     for (simple_kv_cache* c : caches) {
         c->write_rows(slot, r0, r1, at);

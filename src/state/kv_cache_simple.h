@@ -1,6 +1,7 @@
 #pragma once
 
 #include "layer_state.h"
+#include "slot_rows.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "session/section_ids.h"
@@ -80,6 +81,10 @@ inline std::string kv_type_requires_flash_refusal(ggml_type t) {
 
 class simple_kv_cache : public LayerState {
 public:
+    // n_embd_v = 0: a K-only cache, one row store per layer (Qwen4's indexer
+    // keys). It has no V tensor (get_v_cache_tensor is null; the V calls below
+    // must not be used); copies, row ranges and snapshots cover K alone, and
+    // path_tag() differs from a cache with both.
     simple_kv_cache(
         uint32_t n_layers,
         uint32_t n_ctx_max,
@@ -221,6 +226,20 @@ public:
     ggml_tensor* gather_v_single(ggml_context* ctx, int32_t il, uint32_t slot, uint32_t n_kv);
 
     uint32_t get_n_ctx_max() const { return n_ctx_max; }
+
+    // --- Room per slot ---
+    // A cache starts with n_ctx_max rows for every slot. move_rows gives the slots
+    // the room of `next` instead: every layer gets tables of the new size, one layer
+    // after the other (so at most one layer exists twice), each slot's rows move
+    // along as far as both rooms reach, the rest is zero. keep = false: no slot holds
+    // anything, the old tables go first. Afterwards the tables are flat ([n_embd,
+    // rows of all slots, 1]), a slot begins at rows().first[slot], and only the calls
+    // that take row numbers may be used: get/cpy/gather/set_rows_* assume the first
+    // layout and refuse. Every graph built before is void.
+    // Not for a cache with shared layers. Throws when a table cannot be allocated;
+    // the cache is then unusable (some layers moved, some not).
+    void move_rows(const SlotRows& next, bool keep);
+    const SlotRows& rows() const { return rows_; }
     uint32_t get_n_layers() const { return n_layers; }
 
     ggml_tensor* get_k_cache_tensor(int layer) { return k_cache[layer]; }
@@ -289,6 +308,18 @@ private:
     // other (the standard path).  init_cache() honors this vector when
     // populated.
     std::vector<KvSharingSpec> sharing_;
+
+    SlotRows rows_;
+    // move_rows: a table pair of its own per layer. Empty = all layers in `buf`.
+    struct LayerStore {
+        std::unique_ptr<ggml_context, void(*)(ggml_context*)> ctx{nullptr, ggml_free};
+        std::unique_ptr<ggml_backend_buffer, void(*)(ggml_backend_buffer*)> buf{nullptr, ggml_backend_buffer_free};
+    };
+    std::vector<LayerStore> layer_stores_;
+    size_t slot_offset(uint32_t slot, const ggml_tensor* t) const {
+        return static_cast<size_t>(rows_.first.at(slot)) * t->nb[1];
+    }
+    void require_first_layout(const char* what) const;   // slot * n_ctx_max + row
 
     void init_cache();
 };

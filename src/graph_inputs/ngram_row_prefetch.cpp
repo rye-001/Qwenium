@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
+#include <utility>
 
 namespace {
 // FNV-1a over the row ids: tells a repeated offer from a new one without keeping a second copy.
@@ -41,36 +42,64 @@ NgramRowPrefetch::~NgramRowPrefetch()
     for (std::thread& t : threads_) t.join();
 }
 
+void NgramRowPrefetch::require_rows(const char* who, const int32_t* rows, size_t n) const
+{
+    for (size_t i = 0; i < n; ++i)
+        if (rows[i] < 0 || rows[i] >= n_rows_)
+            throw std::runtime_error(std::string("NgramRowPrefetch::") + who + ": row " + std::to_string(i) +
+                                     " expected in [0, " + std::to_string(n_rows_) + "), actual " +
+                                     std::to_string(rows[i]));
+}
+
+void NgramRowPrefetch::launch(std::vector<int32_t> rows, bool ahead)
+{
+    rows_ = std::move(rows);
+    running_ahead_ = ahead;
+    pending_ = n_workers_;
+    job_ns_ = 0;
+    generation_++;
+    (ahead ? stats_.ahead : stats_.starts)++;
+    cv_work_.notify_all();
+}
+
 void NgramRowPrefetch::start(const int32_t* rows, size_t n)
 {
     if (n == 0) return;
-    for (size_t i = 0; i < n; ++i)
-        if (rows[i] < 0 || rows[i] >= n_rows_)
-            throw std::runtime_error("NgramRowPrefetch::start: row " + std::to_string(i) + " expected in [0, " +
-                                     std::to_string(n_rows_) + "), actual " + std::to_string(rows[i]));
+    require_rows("start", rows, n);
     const uint64_t h = fingerprint(rows, n);
     std::unique_lock<std::mutex> lock(mu_);
     // A repeat of the last offer is skipped even while its first run is still going: the caller
-    // is the only writer of the offer, and the workers only read rows_.
-    if (n == offered_n_ && h == offered_hash_) {
+    // is the only writer of the offer, and the workers only read rows_. So is the chunk read ahead.
+    const bool repeat = (n == offered_n_ && h == offered_hash_) || (n == ahead_n_ && h == ahead_hash_);
+    offered_n_ = n;
+    offered_hash_ = h;
+    if (repeat) {
         stats_.skipped++;
         return;
     }
-    offered_n_ = n;
-    offered_hash_ = h;
-    if (skip_left_ > 0) {   // a warm table: no touches until the next probe
+    if (skip_left_ > 0 && n <= kSmallJobRows) {   // a warm table: no touches until the next probe
         skip_left_--;
         stats_.skipped_warm++;
         return;
     }
+    if (pending_ > 0 && (running_ahead_ || !queued_.empty())) {   // never wait for another step's rows
+        stats_.skipped_busy++;
+        return;
+    }
     cv_done_.wait(lock, [this] { return pending_ == 0; });
-    rows_.assign(rows, rows + n);
-    pending_ = n_workers_;
-    job_ns_ = 0;
-    generation_++;
-    stats_.starts++;
-    lock.unlock();
-    cv_work_.notify_all();
+    launch(std::vector<int32_t>(rows, rows + n), /*ahead=*/false);
+}
+
+void NgramRowPrefetch::start_ahead(const int32_t* rows, size_t n)
+{
+    if (n == 0) return;
+    require_rows("start_ahead", rows, n);
+    const uint64_t h = fingerprint(rows, n);
+    std::lock_guard<std::mutex> lock(mu_);
+    ahead_n_ = n;
+    ahead_hash_ = h;
+    if (pending_ > 0) queued_.assign(rows, rows + n);   // the last worker of the running job launches it
+    else launch(std::vector<int32_t>(rows, rows + n), /*ahead=*/true);
 }
 
 void NgramRowPrefetch::wait()
@@ -122,7 +151,13 @@ void NgramRowPrefetch::worker(int index)
                 const bool warm = static_cast<double>(job_ns_) < warm_ns_per_row_ * static_cast<double>(job->size());
                 warm_streak_ = warm ? warm_streak_ + 1 : 0;
                 skip_left_ = warm_streak_ >= kWarmStreak ? kWarmSkip : 0;
-                cv_done_.notify_all();
+                if (queued_.empty()) {
+                    cv_done_.notify_all();
+                } else {
+                    std::vector<int32_t> next;
+                    next.swap(queued_);
+                    launch(std::move(next), /*ahead=*/true);
+                }
             }
         }
     }

@@ -1,0 +1,916 @@
+From: qwen-inference downstream
+Subject: [PATCH] ggml: the routed experts of a prompt chunk in one visit per expert (CPU, Metal)
+
+ggml_moe_swiglu is the weighted sum of a token's SwiGLU experts, as with three ggml_mul_mat_id, the
+activation and the sum. On Metal the (token, expert) pairs are sorted by expert once and cut into
+tiles of up to 128 tokens; gate and up are multiplied together, the way back follows in the same
+order, and the results are added up at the end. ggml_mul_mat_id opens an expert once per 32 tokens
+and per matrix, and carries every token's numbers there and back each time. Needs the matrix units
+(GGML_METAL_HAS_TENSOR), IQ4_XS gate and up, Q4_K down; supports_op refuses anything else. The CPU
+half is the exact reference.
+
+---
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index f1517ba63..1f8c08569 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -421,6 +421,7 @@ extern "C" {
+         GGML_OP_DELTANET_PRE_STATE,  // qinf downstream patch — see qwen-inference/patches/
+         GGML_OP_DELTANET_GATES,      // qinf downstream patch — see qwen-inference/patches/
+         GGML_OP_QSA_ATTN,            // qinf downstream patch — see qwen-inference/patches/
++        GGML_OP_MOE_SWIGLU,          // qinf downstream patch — see qwen-inference/patches/
+ 
+         GGML_OP_UNARY,
+ 
+@@ -2676,6 +2677,25 @@ extern "C" {
+             struct ggml_tensor  * tail_mask,
+             float                 scale);
+ 
++    // qinf downstream patch — see qwen-inference/patches/
++    // The routed experts of a mixture-of-experts layer in one op, the weighted sum of SwiGLU networks:
++    //   result[t] = sum over u of weights[u, t] * down[e]*(silu(gate[e]*x[t]) * (up[e]*x[t])), e = ids[u, t]
++    // The same as three ggml_mul_mat_id, the activation and the sum over u, up to rounding.
++    // gate, up: [n_embd, n_ff, n_expert]   any type ggml can unpack
++    // down:     [n_ff, n_embd, n_expert]
++    // x:        F32 [n_embd, n_tokens]
++    // ids:      I32 [n_used, n_tokens]     may be a view with a longer row stride; no expert twice per token
++    // weights:  F32 [n_used, n_tokens]
++    // result:   F32 [n_embd, n_tokens]
++    GGML_API struct ggml_tensor * ggml_moe_swiglu(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * gate,
++            struct ggml_tensor  * up,
++            struct ggml_tensor  * down,
++            struct ggml_tensor  * x,
++            struct ggml_tensor  * ids,
++            struct ggml_tensor  * weights);
++
+     // custom operators
+ 
+     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index ed720547d..55a843581 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2725,6 +2725,7 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
+ bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
+     switch (op) {
+         case GGML_OP_QSA_ATTN: // qinf downstream patch
++        case GGML_OP_MOE_SWIGLU: // qinf downstream patch
+         case GGML_OP_FLASH_ATTN_EXT:
+         case GGML_OP_MUL_MAT:
+         case GGML_OP_MUL_MAT_ID:
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index ab6a6c978..7b9054cc6 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2255,6 +2255,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 ggml_compute_forward_qsa_attn(params, tensor);
+             } break;
++        case GGML_OP_MOE_SWIGLU: // qinf downstream patch
++            {
++                ggml_compute_forward_moe_swiglu(params, tensor);
++            } break;
+         case GGML_OP_DELTANET_PRE_STATE: // qinf downstream patch
+             {
+                 ggml_compute_forward_deltanet_pre_state(params, tensor);
+@@ -2461,6 +2465,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+         case GGML_OP_DELTANET_POST_STATE: // qinf downstream patch
+         case GGML_OP_DELTANET_GATES:      // qinf downstream patch
+         case GGML_OP_QSA_ATTN:            // qinf downstream patch
++        case GGML_OP_MOE_SWIGLU:          // qinf downstream patch
+         case GGML_OP_DELTANET_PRE_STATE:  // qinf downstream patch
+         case GGML_OP_DSV4_HC_COMB:
+         case GGML_OP_DSV4_HC_PRE:
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 225d068ff..89aa64ce8 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -12412,6 +12412,66 @@ void ggml_compute_forward_qsa_attn(
+     }
+ }
+ 
++// qinf downstream patch — CPU reference of ggml_moe_swiglu: one token and one expert at a time
++void ggml_compute_forward_moe_swiglu(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * gate    = dst->src[0];
++    const ggml_tensor * up      = dst->src[1];
++    const ggml_tensor * down    = dst->src[2];
++    const ggml_tensor * x       = dst->src[3];
++    const ggml_tensor * ids     = dst->src[4];
++    const ggml_tensor * weights = dst->src[5];
++
++    const int64_t n_embd = x->ne[0];
++    const int64_t n_ff   = gate->ne[1];
++
++    std::vector<float>  row(n_embd > n_ff ? n_embd : n_ff);
++    std::vector<float>  h(n_ff);
++    std::vector<double> sum(n_embd);
++
++    // one row of an expert times v
++    const auto dot = [&](const ggml_tensor * w, int32_t e, int64_t r, const float * v) {
++        const char  * src = (const char *) w->data + e*w->nb[2] + r*w->nb[1];
++        const float * wr  = row.data();
++        if (w->type == GGML_TYPE_F32) {
++            wr = (const float *) src;
++        } else {
++            ggml_get_type_traits(w->type)->to_float(src, row.data(), w->ne[0]);
++        }
++        double s = 0.0;
++        for (int64_t i = 0; i < w->ne[0]; ++i) {
++            s += (double) wr[i]*v[i];
++        }
++        return s;
++    };
++
++    for (int64_t t = params->ith; t < x->ne[1]; t += params->nth) {
++        const float * xt = (const float *) x->data + t*n_embd;
++
++        std::fill(sum.begin(), sum.end(), 0.0);
++
++        for (int64_t u = 0; u < ids->ne[0]; ++u) {
++            const int32_t e = ((const int32_t *) ((const char *) ids->data + t*ids->nb[1]))[u];
++            const float   p = ((const float *) weights->data)[t*ids->ne[0] + u];
++            GGML_ASSERT(e >= 0 && e < gate->ne[2]);
++
++            for (int64_t r = 0; r < n_ff; ++r) {
++                const double g = dot(gate, e, r, xt);
++                h[r] = (float) (g/(1.0 + exp(-g))*dot(up, e, r, xt));
++            }
++            for (int64_t r = 0; r < n_embd; ++r) {
++                sum[r] += p*dot(down, e, r, h.data());
++            }
++        }
++
++        float * out = (float *) dst->data + t*n_embd;
++        for (int64_t r = 0; r < n_embd; ++r) {
++            out[r] = (float) sum[r];
++        }
++    }
++}
++
+ void ggml_compute_forward_deltanet_pre_state(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
+index 8306c5014..685840229 100644
+--- a/ggml/src/ggml-cpu/ops.h
++++ b/ggml/src/ggml-cpu/ops.h
+@@ -107,6 +107,7 @@ void ggml_compute_forward_gated_delta_net(const struct ggml_compute_params * par
+ void ggml_compute_forward_deltanet_post_state(const struct ggml_compute_params * params, struct ggml_tensor * dst); // qinf downstream patch
+ void ggml_compute_forward_deltanet_gates(const struct ggml_compute_params * params, struct ggml_tensor * dst); // qinf downstream patch
+ void ggml_compute_forward_qsa_attn(const struct ggml_compute_params * params, struct ggml_tensor * dst); // qinf downstream patch
++void ggml_compute_forward_moe_swiglu(const struct ggml_compute_params * params, struct ggml_tensor * dst); // qinf downstream patch
+ void ggml_compute_forward_deltanet_pre_state (const struct ggml_compute_params * params, struct ggml_tensor * dst); // qinf downstream patch
+ void ggml_compute_forward_lightning_indexer(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_dsv4_hc_comb(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index 195b5e883..cd1fc471d 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -41,6 +41,15 @@ size_t ggml_metal_op_qsa_attn_smem_lists(const ggml_tensor * op) {
+     return GGML_PAD((op->src[4]->ne[0] + per_word - 1)/per_word*sizeof(uint32_t), 16) + 32*sizeof(uint32_t);
+ }
+ 
++// qinf downstream patch
++size_t ggml_metal_op_moe_swiglu_smem_runs(const ggml_tensor * op) {
++    return GGML_PAD(OP_MOE_SWIGLU_RUNS*op->src[0]->ne[2]*sizeof(uint16_t), 16);
++}
++
++size_t ggml_metal_op_moe_swiglu_smem_base(const ggml_tensor * op) {
++    return GGML_PAD(op->src[0]->ne[2]*sizeof(uint32_t), 16);
++}
++
+ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
+     const int64_t ne00 = op->src[0]->ne[0];
+     const int64_t ne11 = op->src[1]->ne[1];
+@@ -467,6 +476,7 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
+         switch (op) {
+             case GGML_OP_MUL_MAT:
+             case GGML_OP_MUL_MAT_ID:
++            case GGML_OP_MOE_SWIGLU: // qinf downstream patch
+             case GGML_OP_ROPE:
+             case GGML_OP_NORM:
+             case GGML_OP_RMS_NORM:
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.h b/ggml/src/ggml-metal/ggml-metal-common.h
+index d9c6ebb3b..2da788d6d 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.h
++++ b/ggml/src/ggml-metal/ggml-metal-common.h
+@@ -61,6 +61,10 @@ bool ggml_metal_op_mul_mat_use_fwht (const struct ggml_tensor * op, size_t max_t
+ 
+ // qinf downstream patch: threadgroup memory of the row lists of ggml_qsa_attn
+ size_t ggml_metal_op_qsa_attn_smem_lists(const struct ggml_tensor * op);
++
++// qinf downstream patch: threadgroup memory of the counts of ggml_moe_swiglu, per run and expert, then per expert
++size_t ggml_metal_op_moe_swiglu_smem_runs(const struct ggml_tensor * op);
++size_t ggml_metal_op_moe_swiglu_smem_base(const struct ggml_tensor * op);
+ bool ggml_metal_op_mul_mat_use_mm   (const struct ggml_tensor * op, bool has_simdgroup_mm);
+ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index f46b25c2f..01190ae62 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -812,6 +812,25 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qsa_attn(ggml_me
+     return res;
+ }
+ 
++// qinf downstream patch — pipeline lookup for ggml_moe_swiglu: one of its steps, room: tokens per tile or 0
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_swiglu(ggml_metal_library_t lib, const ggml_tensor * op, const char * step, int room) {
++    GGML_ASSERT(op->op == GGML_OP_MOE_SWIGLU);
++
++    char name[256];
++    if (room > 0) {
++        snprintf(name, sizeof(name), "kernel_moe_swiglu_%s_%d", step, room);
++    } else {
++        snprintf(name, sizeof(name), "kernel_moe_swiglu_%s", step);
++    }
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++    }
++
++    return res;
++}
++
+ // qinf downstream patch — pipeline lookup for ggml_deltanet_gates
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_deltanet_gates(ggml_metal_library_t lib, const ggml_tensor * op) {
+     GGML_ASSERT(op->op == GGML_OP_DELTANET_GATES);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 3b60e18de..0589b40c7 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -141,6 +141,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_del
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_deltanet_post_state(ggml_metal_library_t lib, const struct ggml_tensor * op); // qinf downstream patch
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_deltanet_gates   (ggml_metal_library_t lib, const struct ggml_tensor * op); // qinf downstream patch
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qsa_attn         (ggml_metal_library_t lib, const struct ggml_tensor * op, bool lists); // qinf downstream patch
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_swiglu       (ggml_metal_library_t lib, const struct ggml_tensor * op, const char * step, int room); // qinf downstream patch
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_deltanet_pre_state (ggml_metal_library_t lib, const struct ggml_tensor * op); // qinf downstream patch
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri         (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext        (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, int nxpsg, int r1ptg);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index ed9b18a7c..474a3730a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -2056,6 +2056,14 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+                 && op->src[0]->ne[1] == OP_QSA_ATTN_F*op->src[1]->ne[1]
+                 && op->src[5]->ne[0] == OP_QSA_ATTN_KPOOL
+                 && ggml_metal_op_qsa_attn_smem_lists(op) <= dev->props.max_theadgroup_memory_size;
++        case GGML_OP_MOE_SWIGLU: // qinf downstream patch
++            // the kernels need the matrix units and unpack IQ4_XS and Q4_K; the counts of a run are 16 bits wide
++            return dev->props.has_tensor
++                && op->src[0]->type == GGML_TYPE_IQ4_XS
++                && op->src[1]->type == GGML_TYPE_IQ4_XS
++                && op->src[2]->type == GGML_TYPE_Q4_K
++                && op->src[4]->ne[1] <= UINT16_MAX
++                && ggml_metal_op_moe_swiglu_smem_runs(op) + ggml_metal_op_moe_swiglu_smem_base(op) <= dev->props.max_theadgroup_memory_size;
+         case GGML_OP_DELTANET_GATES: // qinf downstream patch
+             return op->type         == GGML_TYPE_F32
+                 && op->src[0]->type == GGML_TYPE_F32
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index e470b5b31..dfb9ae922 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -1088,6 +1088,28 @@ typedef struct {
+     float    scale;
+ } ggml_metal_kargs_qsa_attn;
+ 
++// qinf downstream patch — ggml_moe_swiglu. The (token, expert) pairs are sorted by expert and cut into tiles of one expert.
++#define OP_MOE_SWIGLU_CLASSES 4   // a tile has room for 16, 32, 64 or 128 tokens
++#define OP_MOE_SWIGLU_MAX     128
++#define OP_MOE_SWIGLU_RUNS    32  // threads that walk the pairs when they are sorted
++#define OP_MOE_SWIGLU_NTH     128 // threads per tile
++
++typedef struct {
++    int32_t  expert;
++    int32_t  first;   // first pair of the tile, in sorted order
++    int32_t  n;
++} ggml_metal_moe_swiglu_tile;
++
++typedef struct {
++    int32_t  n_tokens;
++    int32_t  n_used;
++    int32_t  n_expert;
++    int32_t  n_embd;
++    int32_t  n_ff;
++    int32_t  max_tiles; // per class
++    uint64_t nb_ids;
++} ggml_metal_kargs_moe_swiglu;
++
+ // qinf downstream patch — ggml_deltanet_gates
+ typedef struct {
+     int32_t  ne00;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 041015c04..f7d63ee30 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -389,6 +389,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+             {
+                 n_fuse = ggml_metal_op_qsa_attn(ctx, idx);
+             } break;
++        case GGML_OP_MOE_SWIGLU: // qinf downstream patch
++            {
++                n_fuse = ggml_metal_op_moe_swiglu(ctx, idx);
++            } break;
+         case GGML_OP_DELTANET_GATES: // qinf downstream patch
+             {
+                 n_fuse = ggml_metal_op_deltanet_gates(ctx, idx);
+@@ -2467,6 +2471,148 @@ int ggml_metal_op_qsa_attn(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+ 
++// qinf downstream patch — ggml_moe_swiglu: what lies behind the result, in this order
++struct ggml_metal_moe_swiglu_scratch {
++    int64_t n_pairs;
++    int64_t max_tiles; // per class: an expert has at most one tile of each smaller class, the largest one starts at 97 tokens
++    size_t  pairs;     // I32 [n_pairs] the pair at a sorted place
++    size_t  places;    // I32 [n_pairs] the sorted place of a pair
++    size_t  tiles;     // [max_tiles, OP_MOE_SWIGLU_CLASSES]
++    size_t  groups;    // threadgroups per class, for gate/up and then for down
++    size_t  wide;      // F16 [n_embd, n_pairs] the inputs, later the experts' weighted outputs
++    size_t  hidden;    // F16 [n_ff, n_pairs]
++};
++
++static ggml_metal_moe_swiglu_scratch ggml_metal_op_moe_swiglu_scratch(const ggml_tensor * op) {
++    ggml_metal_moe_swiglu_scratch s;
++
++    const ggml_tensor * gate = op->src[0];
++
++    s.n_pairs   = ggml_nelements(op->src[4]);
++    s.max_tiles = std::max(gate->ne[2], s.n_pairs/97 + 1);
++
++    // a tile is read as a whole, also when it is not full
++    const int64_t n_rows = s.n_pairs + OP_MOE_SWIGLU_MAX;
++
++    s.pairs  = GGML_PAD(s.n_pairs*sizeof(int32_t), 32);
++    s.places = GGML_PAD(s.n_pairs*sizeof(int32_t), 32);
++    s.tiles  = GGML_PAD(OP_MOE_SWIGLU_CLASSES*s.max_tiles*sizeof(ggml_metal_moe_swiglu_tile), 32);
++    s.groups = GGML_PAD(2*OP_MOE_SWIGLU_CLASSES*3*sizeof(uint32_t), 32);
++    s.wide   = GGML_PAD(n_rows*gate->ne[0]*sizeof(ggml_fp16_t), 32);
++    s.hidden = GGML_PAD(n_rows*gate->ne[1]*sizeof(ggml_fp16_t), 32);
++
++    return s;
++}
++
++size_t ggml_metal_op_moe_swiglu_extra(const ggml_tensor * op) {
++    const ggml_metal_moe_swiglu_scratch s = ggml_metal_op_moe_swiglu_scratch(op);
++
++    return s.pairs + s.places + s.tiles + s.groups + s.wide + s.hidden;
++}
++
++int ggml_metal_op_moe_swiglu(ggml_metal_op_t ctx, int idx) {
++    ggml_tensor * op = ctx->node(idx);
++
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_metal_moe_swiglu_scratch s = ggml_metal_op_moe_swiglu_scratch(op);
++
++    ggml_metal_kargs_moe_swiglu args = {
++        /*.n_tokens  =*/ (int32_t) op->src[4]->ne[1],
++        /*.n_used    =*/ (int32_t) op->src[4]->ne[0],
++        /*.n_expert  =*/ (int32_t) op->src[0]->ne[2],
++        /*.n_embd    =*/ (int32_t) op->src[0]->ne[0],
++        /*.n_ff      =*/ (int32_t) op->src[0]->ne[1],
++        /*.max_tiles =*/ (int32_t) s.max_tiles,
++        /*.nb_ids    =*/ op->src[4]->nb[1],
++    };
++
++    const auto behind = [](ggml_metal_buffer_id bid, size_t size) {
++        bid.offs += size;
++        return bid;
++    };
++
++    const ggml_metal_buffer_id bid_dst    = ggml_metal_get_buffer_id(op);
++    const ggml_metal_buffer_id bid_pairs  = behind(bid_dst,    ggml_nbytes(op));
++    const ggml_metal_buffer_id bid_places = behind(bid_pairs,  s.pairs);
++    const ggml_metal_buffer_id bid_tiles  = behind(bid_places, s.places);
++    const ggml_metal_buffer_id bid_groups = behind(bid_tiles,  s.tiles);
++    const ggml_metal_buffer_id bid_wide   = behind(bid_groups, s.groups);
++    const ggml_metal_buffer_id bid_hidden = behind(bid_wide,   s.wide);
++
++    const auto begin = [&](const char * step, int room, std::initializer_list<ggml_metal_buffer_id> buffers) {
++        auto pipeline = ggml_metal_library_get_pipeline_moe_swiglu(lib, op, step, room);
++
++        ggml_metal_encoder_set_pipeline(enc, pipeline);
++        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++
++        int i = 1;
++        for (const auto & bid : buffers) {
++            ggml_metal_encoder_set_buffer(enc, bid, i++);
++        }
++
++        return ggml_metal_pipeline_max_theads_per_threadgroup(pipeline);
++    };
++
++    // every step waits for the one before it
++    {
++        const int nth = std::min(256, begin("sort", 0, { ggml_metal_get_buffer_id(op->src[4]), bid_pairs, bid_places, bid_tiles, bid_groups }));
++
++        GGML_ASSERT(nth >= OP_MOE_SWIGLU_RUNS);
++
++        ggml_metal_encoder_set_threadgroup_memory_size(enc, ggml_metal_op_moe_swiglu_smem_runs(op), 0);
++        ggml_metal_encoder_set_threadgroup_memory_size(enc, ggml_metal_op_moe_swiglu_smem_base(op), 1);
++
++        ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, nth, 1, 1);
++    }
++
++    ggml_metal_op_concurrency_reset(ctx);
++
++    {
++        begin("copy", 0, { ggml_metal_get_buffer_id(op->src[3]), bid_pairs, bid_wide });
++
++        ggml_metal_encoder_dispatch_threadgroups(enc, (s.n_pairs + 3)/4, 1, 1, args.n_embd/16, 4, 1);
++    }
++
++    ggml_metal_op_concurrency_reset(ctx);
++
++    for (int c = 0; c < OP_MOE_SWIGLU_CLASSES; ++c) {
++        const int nth = begin("gate_up", 16 << c, { ggml_metal_get_buffer_id(op->src[0]), ggml_metal_get_buffer_id(op->src[1]),
++                behind(bid_tiles, c*s.max_tiles*sizeof(ggml_metal_moe_swiglu_tile)), bid_wide, bid_hidden });
++
++        GGML_ASSERT(nth >= OP_MOE_SWIGLU_NTH);
++
++        ggml_metal_encoder_set_threadgroup_memory_size(enc, 2*32*32*sizeof(ggml_fp16_t), 0);
++
++        ggml_metal_encoder_dispatch_threadgroups_indirect(enc, behind(bid_groups, c*3*sizeof(uint32_t)), OP_MOE_SWIGLU_NTH, 1, 1);
++    }
++
++    ggml_metal_op_concurrency_reset(ctx);
++
++    for (int c = 0; c < OP_MOE_SWIGLU_CLASSES; ++c) {
++        const int nth = begin("down", 16 << c, { ggml_metal_get_buffer_id(op->src[2]), ggml_metal_get_buffer_id(op->src[5]),
++                behind(bid_tiles, c*s.max_tiles*sizeof(ggml_metal_moe_swiglu_tile)), bid_pairs, bid_hidden, bid_wide });
++
++        GGML_ASSERT(nth >= OP_MOE_SWIGLU_NTH);
++
++        ggml_metal_encoder_set_threadgroup_memory_size(enc, 64*32*sizeof(ggml_fp16_t),       0);
++        ggml_metal_encoder_set_threadgroup_memory_size(enc, OP_MOE_SWIGLU_MAX*sizeof(float), 1);
++
++        ggml_metal_encoder_dispatch_threadgroups_indirect(enc, behind(bid_groups, (OP_MOE_SWIGLU_CLASSES + c)*3*sizeof(uint32_t)), OP_MOE_SWIGLU_NTH, 1, 1);
++    }
++
++    ggml_metal_op_concurrency_reset(ctx);
++
++    {
++        begin("sum", 0, { bid_places, bid_wide, bid_dst });
++
++        ggml_metal_encoder_dispatch_threadgroups(enc, (args.n_tokens + 3)/4, 1, 1, args.n_embd/16, 4, 1);
++    }
++
++    return 1;
++}
++
+ // qinf downstream patch — Metal dispatch for ggml_deltanet_gates: one threadgroup per token
+ int ggml_metal_op_deltanet_gates(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index ff7c46434..d54491526 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -45,6 +45,7 @@ bool ggml_metal_op_flash_attn_ext_use_vec(const struct ggml_tensor * op);
+ 
+ size_t ggml_metal_op_flash_attn_ext_extra_pad(const struct ggml_tensor * op);
+ size_t ggml_metal_op_qsa_attn_extra     (const struct ggml_tensor * op); // qinf downstream patch: scratch behind the result
++size_t ggml_metal_op_moe_swiglu_extra   (const struct ggml_tensor * op); // qinf downstream patch: scratch behind the result
+ size_t ggml_metal_op_flash_attn_ext_extra_blk(const struct ggml_tensor * op);
+ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const struct ggml_tensor * op);
+ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const struct ggml_tensor * op);
+@@ -82,6 +83,7 @@ int ggml_metal_op_gated_delta_net   (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_deltanet_post_state(ggml_metal_op_t ctx, int idx); // qinf downstream patch
+ int ggml_metal_op_deltanet_gates    (ggml_metal_op_t ctx, int idx); // qinf downstream patch
+ int ggml_metal_op_qsa_attn          (ggml_metal_op_t ctx, int idx); // qinf downstream patch
++int ggml_metal_op_moe_swiglu        (ggml_metal_op_t ctx, int idx); // qinf downstream patch
+ int ggml_metal_op_deltanet_pre_state (ggml_metal_op_t ctx, int idx); // qinf downstream patch
+ int ggml_metal_op_solve_tri         (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_set               (ggml_metal_op_t ctx, int idx);
+diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
+index bf2ef30c8..ce7db51b0 100644
+--- a/ggml/src/ggml-metal/ggml-metal.cpp
++++ b/ggml/src/ggml-metal/ggml-metal.cpp
+@@ -297,6 +297,10 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
+             {
+                 res += ggml_metal_op_qsa_attn_extra(tensor);
+             } break;
++        case GGML_OP_MOE_SWIGLU: // qinf downstream patch
++            {
++                res += ggml_metal_op_moe_swiglu_extra(tensor);
++            } break;
+         case GGML_OP_FLASH_ATTN_EXT:
+             {
+                 res += ggml_metal_op_flash_attn_ext_extra_pad(tensor);
+diff --git a/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal b/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
+index ff4b0e54f..40bcabe2e 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
+@@ -673,4 +673,330 @@ template [[host_name("kernel_mul_mm_id_tensor_tq2_0_f16")]]   kernel mul_mm_id_t
+ template [[host_name("kernel_mul_mm_id_tensor_f8_e4m3_bf16")]] kernel mul_mm_id_tensor_t kernel_mul_mm_id_tensor<bfloat, bfloat, block_f8_e4m3, 2, dequantize_f8_e4m3, float, bfloat>;
+ #endif
+ 
++// qinf downstream patch — ggml_moe_swiglu: the routed experts of a prompt chunk. An expert is opened once per tile of up to
++// 128 of its tokens, for gate and up together, and the tokens stay in that order until the results are added up:
++//   sort -> copy -> gate_up -> down -> sum
++// Between the steps the numbers are F16, as ggml's own matrix kernels take them.
++
++// One threadgroup. The pairs (token, u) sorted by expert, in their own order within an expert, and cut into tiles.
++kernel void kernel_moe_swiglu_sort(
++        constant ggml_metal_kargs_moe_swiglu & args,
++        device const char   * ids,
++        device       int    * pairs,
++        device       int    * places,
++        device       ggml_metal_moe_swiglu_tile * tiles,
++        device       uint   * groups,
++        threadgroup  ushort * runs [[threadgroup(0)]],
++        threadgroup  uint   * base [[threadgroup(1)]],
++        ushort  tiitg [[thread_index_in_threadgroup]],
++        ushort3 ntg   [[threads_per_threadgroup]]) {
++    constexpr int NR = OP_MOE_SWIGLU_RUNS;
++    constexpr int NC = OP_MOE_SWIGLU_CLASSES;
++
++    const int nth = ntg.x;
++    const int ne  = args.n_expert;
++    const int n   = args.n_tokens*args.n_used;
++    const int len = (n + NR - 1)/NR;
++
++    // the first NR threads walk one run of the pairs each
++    const int i0 = min(tiitg*len, n);
++    const int i1 = tiitg < NR ? min(i0 + len, n) : i0;
++
++    threadgroup ushort * run = runs + tiitg*ne;
++
++    for (int i = tiitg; i < NR*ne; i += nth) {
++        runs[i] = 0;
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (int i = i0; i < i1; ++i) {
++        run[((device const int *) (ids + (i/args.n_used)*args.nb_ids))[i%args.n_used]]++;
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    // a run's count -> its first place within the expert
++    for (int e = tiitg; e < ne; e += nth) {
++        uint sum = 0;
++        for (int r = 0; r < NR; ++r) {
++            const uint c = runs[r*ne + e];
++            runs[r*ne + e] = sum;
++            sum += c;
++        }
++        base[e] = sum;
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (tiitg == 0) {
++        uint nt[NC] = { 0 };
++        uint first = 0;
++
++        for (int e = 0; e < ne; ++e) {
++            uint left = base[e];
++            base[e] = first;
++
++            while (left > 0) {
++                const int  c = left > 96 ? 3 : left > 48 ? 2 : left > 16 ? 1 : 0;
++                const uint m = min(left, 16u << c);
++
++                tiles[c*args.max_tiles + nt[c]++] = { e, (int) first, (int) m };
++
++                first += m;
++                left  -= m;
++            }
++        }
++
++        for (int c = 0; c < NC; ++c) {
++            groups[3*c + 0] = nt[c];
++            groups[3*c + 1] = args.n_ff/32;
++            groups[3*c + 2] = 1;
++
++            groups[3*(NC + c) + 0] = nt[c];
++            groups[3*(NC + c) + 1] = args.n_embd/64;
++            groups[3*(NC + c) + 2] = 1;
++        }
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (int i = i0; i < i1; ++i) {
++        const int e = ((device const int *) (ids + (i/args.n_used)*args.nb_ids))[i%args.n_used];
++        const int p = base[e] + run[e]++;
++
++        pairs[p]  = i;
++        places[i] = p;
++    }
++}
++
++// The tokens' inputs in sorted order.
++kernel void kernel_moe_swiglu_copy(
++        constant ggml_metal_kargs_moe_swiglu & args,
++        device const float4 * x,
++        device const int    * pairs,
++        device       half4  * wide,
++        uint3   tgpig [[threadgroup_position_in_grid]],
++        ushort3 tpitg [[thread_position_in_threadgroup]]) {
++    const int p = tgpig.x*4 + tpitg.y;
++    if (p >= args.n_tokens*args.n_used) {
++        return;
++    }
++
++    device const float4 * src = x    + (int64_t) (pairs[p]/args.n_used)*(args.n_embd/4) + tpitg.x*4;
++    device       half4  * dst = wide + (int64_t) p*(args.n_embd/4) + tpitg.x*4;
++
++    FOR_UNROLL (short i = 0; i < 4; ++i) {
++        dst[i] = (half4) src[i];
++    }
++}
++
++// Puts the result of a tile, [R, tokens], into the rows of the tile's tokens.
++template<typename C>
++static inline void moe_swiglu_store(thread C & c, device half * dst, int stride, int n) {
++    FOR_UNROLL (short i = 0; i < c.get_capacity(); ++i) {
++        if (c.is_valid_element(i)) {
++            const auto pos = c.get_multidimensional_index(i);
++            if ((int) pos[1] < n) {
++                dst[(int64_t) pos[1]*stride + pos[0]] = (half) c[i];
++            }
++        }
++    }
++}
++
++template<short W>
++kernel void kernel_moe_swiglu_gate_up(
++        constant ggml_metal_kargs_moe_swiglu & args,
++        device const block_iq4_xs * gate,
++        device const block_iq4_xs * up,
++        device const ggml_metal_moe_swiglu_tile * tiles,
++        device       half * wide,
++        device       half * hidden,
++        threadgroup  half * shmem [[threadgroup(0)]],
++        uint3   tgpig [[threadgroup_position_in_grid]],
++        ushort  tiitg [[thread_index_in_threadgroup]]) {
++    constexpr int R = 32; // rows of gate and of up
++    constexpr int K = 32; // numbers of a row per step
++    static_assert(OP_MOE_SWIGLU_NTH == 2*R*K/16, "a thread unpacks 16 numbers per step");
++
++    const ggml_metal_moe_swiglu_tile tile = tiles[tgpig.x];
++
++    const int r0 = tgpig.y*R;
++    const int nb = args.n_embd/QK_K;
++
++    const short row  = tiitg/4;
++    const short part = tiitg%2;
++    const bool  isup = tiitg%4 >= 2;
++
++    device const block_iq4_xs * src = (isup ? up : gate) + ((int64_t) tile.expert*args.n_ff + r0 + row)*nb;
++    threadgroup half * sg = shmem;
++    threadgroup half * su = shmem + R*K;
++    threadgroup half * to = (isup ? su : sg) + row*K + part*16;
++
++    device half * x = wide + (int64_t) tile.first*args.n_embd;
++
++    auto tg = tensor(sg, dextents<int32_t, 2>(K, R));
++    auto tu = tensor(su, dextents<int32_t, 2>(K, R));
++
++    typedef decltype(tensor(x, dextents<int32_t, 2>(K, W), array<int, 2>({1, 1}))) TX;
++
++    mpp::tensor_ops::matmul2d<
++        mpp::tensor_ops::matmul2d_descriptor(W, R, K, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
++        execution_simdgroups<4>> mm;
++
++    auto cg = mm.template get_destination_cooperative_tensor<TX, decltype(tg), float>();
++    auto cu = mm.template get_destination_cooperative_tensor<TX, decltype(tu), float>();
++
++    FOR_UNROLL (short i = 0; i < cg.get_capacity(); ++i) {
++        if (cg.is_valid_element(i)) {
++            cg[i] = 0.0f;
++            cu[i] = 0.0f;
++        }
++    }
++
++    for (int k = 0; k < args.n_embd; k += K) {
++        half4x4 w;
++        dequantize_iq4_xs(src + k/QK_K, (k%QK_K)/16 + part, w);
++
++        FOR_UNROLL (short i = 0; i < 16; ++i) {
++            to[i] = w[i/4][i%4];
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        auto tx = tensor(x + k, dextents<int32_t, 2>(K, W), array<int, 2>({1, args.n_embd}));
++
++        mm.run(tx, tg, cg);
++        mm.run(tx, tu, cu);
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    FOR_UNROLL (short i = 0; i < cg.get_capacity(); ++i) {
++        if (cg.is_valid_element(i)) {
++            const float g = cg[i];
++            cg[i] = g/(1.0f + exp(-g))*cu[i];
++        }
++    }
++
++    moe_swiglu_store(cg, hidden + (int64_t) tile.first*args.n_ff + r0, args.n_ff, tile.n);
++}
++
++template<short W>
++kernel void kernel_moe_swiglu_down(
++        constant ggml_metal_kargs_moe_swiglu & args,
++        device const block_q4_K * down,
++        device const float      * weights,
++        device const ggml_metal_moe_swiglu_tile * tiles,
++        device const int  * pairs,
++        device       half * hidden,
++        device       half * wide,
++        threadgroup  half  * shmem [[threadgroup(0)]],
++        threadgroup  float * scale [[threadgroup(1)]],
++        uint3   tgpig [[threadgroup_position_in_grid]],
++        ushort  tiitg [[thread_index_in_threadgroup]]) {
++    constexpr int R = 64; // rows of down
++    constexpr int K = 32; // numbers of a row per step
++    static_assert(OP_MOE_SWIGLU_NTH == R*K/16, "a thread unpacks 16 numbers per step");
++    static_assert(OP_MOE_SWIGLU_NTH >= OP_MOE_SWIGLU_MAX, "a thread fetches one weight");
++
++    const ggml_metal_moe_swiglu_tile tile = tiles[tgpig.x];
++
++    const int r0 = tgpig.y*R;
++    const int nb = args.n_ff/QK_K;
++
++    const short row  = tiitg/2;
++    const short part = tiitg%2;
++
++    device const block_q4_K * src = down + ((int64_t) tile.expert*args.n_embd + r0 + row)*nb;
++    threadgroup half * to = shmem + row*K + part*16;
++
++    device half * x = hidden + (int64_t) tile.first*args.n_ff;
++
++    auto td = tensor(shmem, dextents<int32_t, 2>(K, R));
++
++    typedef decltype(tensor(x, dextents<int32_t, 2>(K, W), array<int, 2>({1, 1}))) TX;
++
++    mpp::tensor_ops::matmul2d<
++        mpp::tensor_ops::matmul2d_descriptor(W, R, K, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
++        execution_simdgroups<4>> mm;
++
++    auto cd = mm.template get_destination_cooperative_tensor<TX, decltype(td), float>();
++
++    FOR_UNROLL (short i = 0; i < cd.get_capacity(); ++i) {
++        if (cd.is_valid_element(i)) {
++            cd[i] = 0.0f;
++        }
++    }
++
++    if (tiitg < W) {
++        scale[tiitg] = tiitg < tile.n ? weights[pairs[tile.first + tiitg]] : 0.0f;
++    }
++
++    for (int k = 0; k < args.n_ff; k += K) {
++        half4x4 w;
++        dequantize_q4_K(src + k/QK_K, (k%QK_K)/16 + part, w);
++
++        FOR_UNROLL (short i = 0; i < 16; ++i) {
++            to[i] = w[i/4][i%4];
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        auto tx = tensor(x + k, dextents<int32_t, 2>(K, W), array<int, 2>({1, args.n_ff}));
++
++        mm.run(tx, td, cd);
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    FOR_UNROLL (short i = 0; i < cd.get_capacity(); ++i) {
++        if (cd.is_valid_element(i)) {
++            cd[i] *= scale[cd.get_multidimensional_index(i)[1]];
++        }
++    }
++
++    moe_swiglu_store(cd, wide + (int64_t) tile.first*args.n_embd + r0, args.n_embd, tile.n);
++}
++
++// Every token's results, added up in the order of its experts.
++kernel void kernel_moe_swiglu_sum(
++        constant ggml_metal_kargs_moe_swiglu & args,
++        device const int    * places,
++        device const half4  * wide,
++        device       float4 * dst,
++        uint3   tgpig [[threadgroup_position_in_grid]],
++        ushort3 tpitg [[thread_position_in_threadgroup]]) {
++    const int t = tgpig.x*4 + tpitg.y;
++    if (t >= args.n_tokens) {
++        return;
++    }
++
++    float4 sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
++
++    for (int u = 0; u < args.n_used; ++u) {
++        device const half4 * src = wide + (int64_t) places[t*args.n_used + u]*(args.n_embd/4) + tpitg.x*4;
++
++        FOR_UNROLL (short i = 0; i < 4; ++i) {
++            sum[i] += (float4) src[i];
++        }
++    }
++
++    FOR_UNROLL (short i = 0; i < 4; ++i) {
++        dst[(int64_t) t*(args.n_embd/4) + tpitg.x*4 + i] = sum[i];
++    }
++}
++
++typedef decltype(kernel_moe_swiglu_gate_up<16>) moe_swiglu_gate_up_t;
++typedef decltype(kernel_moe_swiglu_down<16>)    moe_swiglu_down_t;
++
++template [[host_name("kernel_moe_swiglu_gate_up_16" )]] kernel moe_swiglu_gate_up_t kernel_moe_swiglu_gate_up<16>;
++template [[host_name("kernel_moe_swiglu_gate_up_32" )]] kernel moe_swiglu_gate_up_t kernel_moe_swiglu_gate_up<32>;
++template [[host_name("kernel_moe_swiglu_gate_up_64" )]] kernel moe_swiglu_gate_up_t kernel_moe_swiglu_gate_up<64>;
++template [[host_name("kernel_moe_swiglu_gate_up_128")]] kernel moe_swiglu_gate_up_t kernel_moe_swiglu_gate_up<128>;
++template [[host_name("kernel_moe_swiglu_down_16"    )]] kernel moe_swiglu_down_t    kernel_moe_swiglu_down<16>;
++template [[host_name("kernel_moe_swiglu_down_32"    )]] kernel moe_swiglu_down_t    kernel_moe_swiglu_down<32>;
++template [[host_name("kernel_moe_swiglu_down_64"    )]] kernel moe_swiglu_down_t    kernel_moe_swiglu_down<64>;
++template [[host_name("kernel_moe_swiglu_down_128"   )]] kernel moe_swiglu_down_t    kernel_moe_swiglu_down<128>;
++
+ #endif // GGML_METAL_HAS_TENSOR
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 14c0bc1cc..1457f6bd8 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1103,6 +1103,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "DELTANET_PRE_STATE",
+     "DELTANET_GATES",
+     "QSA_ATTN",
++    "MOE_SWIGLU",
+ 
+     "UNARY",
+ 
+@@ -1124,7 +1125,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "SIGMOID_BACK",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
++static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1224,6 +1225,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "deltanet_pre_state(q, k)",
+     "deltanet_gates(beta, alpha, dt_bias, a_log)",
+     "qsa_attn(q, k, v, top_k)",
++    "moe_swiglu(gate, up, down, x, ids)",
+ 
+     "unary(x)",
+ 
+@@ -1245,7 +1247,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "sigmoid_back(x)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
++static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -7058,6 +7060,38 @@ struct ggml_tensor * ggml_qsa_attn(
+     return result;
+ }
+ 
++// qinf downstream patch — ggml_moe_swiglu
++struct ggml_tensor * ggml_moe_swiglu(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * gate,
++        struct ggml_tensor  * up,
++        struct ggml_tensor  * down,
++        struct ggml_tensor  * x,
++        struct ggml_tensor  * ids,
++        struct ggml_tensor  * weights) {
++    GGML_ASSERT(ggml_is_contiguous(gate) && gate->ne[3] == 1);
++    GGML_ASSERT(ggml_is_contiguous(up)   && ggml_are_same_shape(gate, up));
++    GGML_ASSERT(ggml_is_contiguous(down) && down->ne[3] == 1);
++    GGML_ASSERT(down->ne[0] == gate->ne[1] && down->ne[1] == gate->ne[0] && down->ne[2] == gate->ne[2]);
++
++    GGML_ASSERT(x->type       == GGML_TYPE_F32 && ggml_is_contiguous(x)       && ggml_is_matrix(x));
++    GGML_ASSERT(weights->type == GGML_TYPE_F32 && ggml_is_contiguous(weights) && ggml_is_matrix(weights));
++    GGML_ASSERT(ids->type     == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) && ggml_is_matrix(ids));
++    GGML_ASSERT(x->ne[0] == gate->ne[0] && x->ne[1] == ids->ne[1] && ggml_are_same_shape(ids, weights));
++
++    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, x->ne[0], x->ne[1]);
++
++    result->op     = GGML_OP_MOE_SWIGLU;
++    result->src[0] = gate;
++    result->src[1] = up;
++    result->src[2] = down;
++    result->src[3] = x;
++    result->src[4] = ids;
++    result->src[5] = weights;
++
++    return result;
++}
++
+ ////////////////////////////////////////////////////////////////////////////////
+ 
+ struct ggml_hash_set ggml_hash_set_new(size_t size) {

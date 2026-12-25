@@ -25,7 +25,8 @@ public:
     using LoadFunc = std::function<void(int slot_id, size_t begin,
                                         const std::vector<int32_t>& tokens,
                                         const std::vector<uint8_t>& rows,
-                                        const std::vector<uint8_t>* state)>;
+                                        const std::vector<uint8_t>* state,
+                                        size_t prompt_tokens)>;   // of the request the restore is for: the slot will hold them all
     // InferenceServer::Config's conv_store_* values (documented there).
     struct Options {
         size_t min_gain, min_new, hold_tokens;

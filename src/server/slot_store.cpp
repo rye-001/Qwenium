@@ -124,7 +124,7 @@ void SlotStore::load_node(int slot_id, const std::vector<session::ConvStore::Nod
                     prompt.begin() + static_cast<long>(node.begin)))
         throw session::ConvStoreError("conv store: node [" + std::to_string(node.begin) + ", " +
             std::to_string(node.key.end) + "): token ids expected to be the prompt's, actual differ");
-    load_(slot_id, node.begin, data.tokens, data.rows, last ? &data.state : nullptr);
+    load_(slot_id, node.begin, data.tokens, data.rows, last ? &data.state : nullptr, prompt.size());
     failed_node_ = {};
 }
 

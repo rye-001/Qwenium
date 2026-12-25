@@ -26,6 +26,7 @@
 // Unit test: tests/unit/test_deltanet.cpp
 
 #include "layer.h"
+#include "rotated_matrix.h"
 #include "../state/deltanet_state.h"
 #include "ggml.h"
 
@@ -62,6 +63,9 @@ struct DeltaNetShape {
     // ops. A recipe leaves it off when the pass reads intermediate values, and
     // only Qwen4 sets it.
     bool         fused_gates = false;
+    // qkv and z in whole numbers (layers/rotated_matrix), parts [qkv, z]: one product instead of two, for a
+    // prompt chunk. Other rounding than w_qkv and w_gate. Null = off; only Qwen4 sets it.
+    const RotatedMatrix* qkvz_rotated = nullptr;
 };
 
 // ── Free function (internal / legacy call sites) ──────────────────────────────
@@ -102,7 +106,12 @@ ggml_tensor* build_deltanet_layer(
     // Non-null: deferred write. The pass computes its outputs as usual but
     // writes NEITHER state; the recurrence inputs and the conv history with the
     // new columns go to `stage` (n_tokens <= stage->max_tokens).
-    const DeltaNetStage* stage = nullptr);
+    const DeltaNetStage* stage = nullptr,
+    // Non-null: replay (not with `stage`). The pass first runs the replay->n_rep
+    // pending words of the check before it (state and conv window), writes the state
+    // after THEM, computes the outputs of its own words from there, and leaves its own
+    // words in the replay buffers for the next pass.
+    const DeltaNetReplay* replay = nullptr);
 
 // Commits a deferred write: the state becomes what a pass over the first
 // `keep` of the `n_staged` staged tokens would have left. Runs the recurrence
@@ -111,6 +120,12 @@ void build_deltanet_commit(
     ggml_context* ctx, ggml_cgraph* gf, DeltaNetState* dn_state,
     uint32_t dn_idx, uint32_t slot_idx, uint32_t n_staged, uint32_t keep,
     uint32_t group = 0, uint32_t row0 = 0);   // the pass's slot number and first row
+
+// The same for the words in the replay buffers, for a reader of the state that comes
+// before the next replaying pass.
+void build_deltanet_replay_commit(
+    ggml_context* ctx, ggml_cgraph* gf, DeltaNetState* dn_state,
+    uint32_t dn_idx, uint32_t slot_idx, uint32_t keep);
 
 // ── DeltaNetLayer class (canonical Phase 3 interface) ────────────────────────
 

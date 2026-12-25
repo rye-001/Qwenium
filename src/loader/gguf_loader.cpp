@@ -159,6 +159,25 @@ struct GGUFCursor {
     }
 };
 
+// Metadata keys of a weight rotation applied at export time: a Hadamard matrix
+// is folded into the weights, so a run must apply the SAME rotation to the
+// activations, or every dot product it computes is the wrong one.
+constexpr std::string_view HADAMARD_KEY_PREFIX = "prism.hadamard.";
+
+// Fail-loud gate on a metadata key that declares such a rotation. Runs on the
+// keys of every GGUF this loader parses, text model or mmproj, shard 1 or a
+// sibling: the rotation is a property of the file, not of the recipe.
+void validate_weight_rotation(const std::string& key, const std::string& where) {
+    if (key.compare(0, HADAMARD_KEY_PREFIX.size(), HADAMARD_KEY_PREFIX) != 0) return;
+    throw GGUFLoadError(
+        "validate_weight_rotation: '" + where + "' metadata key '" + key +
+        "' expected absent, actual present. The file stores its weights "
+        "Hadamard-rotated, so running it needs the matching activation "
+        "transform — the same rotation applied to activations at run time — "
+        "which this engine does not have. Loading it anyway would emit "
+        "gibberish; convert the weights back to unrotated form first.");
+}
+
 // split.count / split.no of one GGUF (1 / 0 when the file is not split), and
 // where its tensor table starts.
 struct SplitKeys { uint64_t count = 1; uint64_t no = 0; uint64_t tensor_count = 0; };
@@ -174,6 +193,7 @@ SplitKeys read_split_keys(GGUFCursor& c) {
     const uint64_t n_kv = c.read<uint64_t>();
     for (uint64_t i = 0; i < n_kv; ++i) {
         const std::string key = c.read_string();
+        validate_weight_rotation(key, c.what);
         const GGUFValueType t = c.read<GGUFValueType>();
         if (key == "split.count")   k.count = c.read_int(t, key);
         else if (key == "split.no") k.no    = c.read_int(t, key);
@@ -426,6 +446,12 @@ void GGUFLoader::parse_and_validate_metadata(size_t& offset)
     {
         const std::string key = read_string_from_mem(offset);
         const GGUFValueType type = read_value_from_mem<GGUFValueType>(offset);
+
+        // Before the key chain, and independent of `validate_as_text_model_`:
+        // a rotation declared by any key is fatal for a non-text-model GGUF
+        // (mmproj, drafter) exactly as for a text model, and a value type the
+        // bag cannot hold must not turn into "key absent".
+        validate_weight_rotation(key, model_path_);
 
         if (key == KEY_GENERAL_NAME) {
             if (type != GGUFValueType::STRING) throw GGUFLoadError("general.name has unexpected type.");
@@ -1134,37 +1160,19 @@ void GGUFLoader::load_tensor_metadata(ggml_context *ctx, std::unordered_map<std:
               << std::endl;
 }
 
+const void* GGUFLoader::mapped_base(uint32_t split_idx) const
+{
+    if (split_idx >= split_count_)
+        throw GGUFLoadError("mapped_base: parameter 'split_idx' expected in [0, " + std::to_string(split_count_) +
+                            "), actual " + std::to_string(split_idx));
+    const FileMapper* map = split_idx == 0 ? file_mapper_.get() : extra_shards_.at(split_idx - 1).map.get();
+    if (!map)
+        throw GGUFLoadError("mapped_base: file mapping of shard " + std::to_string(split_idx + 1) +
+                            " expected to be live, got released (release_file_mapping() already ran)");
+    return map->data();
+}
+
 // Get raw pointer to tensor data in mmap'd file
-const void* GGUFLoader::mapped_base() const
-{
-    if (!file_mapper_) {
-        throw GGUFLoadError(
-            "mapped_base: file mapping expected to be live, got released "
-            "(release_file_mapping() already ran)");
-    }
-    if (split_count_ > 1) {
-        throw GGUFLoadError(
-            "mapped_base: a single-file GGUF expected (the mapping covers one file), actual a split GGUF of " +
-            std::to_string(split_count_) + " shards");
-    }
-    return static_cast<const void*>(file_mapper_->data());
-}
-
-size_t GGUFLoader::mapped_size() const
-{
-    if (!file_mapper_) {
-        throw GGUFLoadError(
-            "mapped_size: file mapping expected to be live, got released "
-            "(release_file_mapping() already ran)");
-    }
-    if (split_count_ > 1) {
-        throw GGUFLoadError(
-            "mapped_size: a single-file GGUF expected (the mapping covers one file), actual a split GGUF of " +
-            std::to_string(split_count_) + " shards");
-    }
-    return file_mapper_->size();
-}
-
 const void* GGUFLoader::get_tensor_data(const std::string& name) const
 {
     if (!is_loaded_) {

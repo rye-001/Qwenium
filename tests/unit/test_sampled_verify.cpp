@@ -120,3 +120,15 @@ TEST(SampledVerifyOpener, TemperatureAndTheAcceptHookAreTheSamplers) {
     TemperatureSampler t(0.7f, 1.0f, 64, 0, 1.0f, 0.0f);
     EXPECT_FLOAT_EQ(make_sampled_verify(t, nullptr, vocab).temperature, 0.7f);
 }
+
+TEST(SampledVerifyOpener, AListedRowGivesTheForcedTokenToo) {
+    TemperatureSampler sampler(1.0f, 1.0f, 64, 3, 1.0f, 0.0f);
+    auto opener = make_opener();
+    const std::vector<std::string> vocab;
+    const auto sv = make_sampled_verify(sampler, opener.get(), vocab);
+    std::vector<float> scores = {1.0f, 3.0f, 2.0f};
+    EXPECT_EQ(sv.dist_listed(scores, {7, 2, 4}).ids, (std::vector<int32_t>{2, 4, 7})) << "before the tag: the sampler's odds";
+    sv.accept(1);   // </analysis>
+    scores = {1.0f, 3.0f, 2.0f};
+    EXPECT_EQ(sv.dist_listed(scores, {7, 2, 4}).ids, (std::vector<int32_t>{5})) << "then the token the opener forces, listed or not";
+}

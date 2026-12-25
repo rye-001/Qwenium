@@ -1,0 +1,594 @@
+From: qwen-inference downstream
+Subject: [PATCH] metal: GATED_DELTA_NET in blocks of tokens on the matrix units
+
+The kernel walks the tokens of a pass one by one. Inside a block of 32 tokens the dependence of a
+token on the ones before it is a triangular system that does not contain the state, so its inverse
+can be made for all blocks at once; the state then goes from block to block with matrix products.
+Same recurrence, F32 throughout and without relaxed precision: closer to exact arithmetic than the
+walk (4e-7 against 1e-5 on Qwen4's own numbers). For passes of 96 tokens and more, one sequence,
+one decay per head, 128 numbers per head, final state only, no replay, on GPUs with matrix units
+(GGML_METAL_HAS_TENSOR). The tokens behind the last whole block take the old kernel, and so does
+everything else. Scratch behind the result: 8 KB per token at 32 heads.
+
+---
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 5c443bb8e..34b732044 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2727,6 +2727,7 @@ bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
+         case GGML_OP_QSA_ATTN: // qinf downstream patch
+         case GGML_OP_MOE_SWIGLU: // qinf downstream patch
+         case GGML_OP_HC_MIX: // qinf downstream patch
++        case GGML_OP_GATED_DELTA_NET: // qinf downstream patch (0017)
+         case GGML_OP_FLASH_ATTN_EXT:
+         case GGML_OP_MUL_MAT:
+         case GGML_OP_MUL_MAT_ID:
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index bbd4c834c..dd80dae0c 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -41,6 +41,23 @@ size_t ggml_metal_op_qsa_attn_smem_lists(const ggml_tensor * op) {
+     return GGML_PAD((op->src[4]->ne[0] + per_word - 1)/per_word*sizeof(uint32_t), 16) + 32*sizeof(uint32_t);
+ }
+ 
++// qinf downstream patch (0017)
++bool ggml_metal_op_gated_delta_net_use_blocks(const ggml_tensor * op, bool has_tensor) {
++    const ggml_tensor * q = op->src[0];
++    const ggml_tensor * k = op->src[1];
++    const ggml_tensor * v = op->src[2];
++    const ggml_tensor * g = op->src[3];
++
++    return has_tensor
++        && op->src[6] == nullptr              // no replay of pending tokens
++        && ggml_get_op_params_i32(op, 0) == 1 // the final state only
++        && g->ne[0] == 1                      // one decay per head
++        && v->ne[0] == OP_GDN_BLOCKS_D
++        && q->ne[0] == OP_GDN_BLOCKS_D && k->ne[0] == OP_GDN_BLOCKS_D && q->ne[1] == k->ne[1]
++        && v->ne[3] == 1
++        && v->ne[2] >= OP_GDN_BLOCKS_MIN;
++}
++
+ // qinf downstream patch
+ size_t ggml_metal_op_moe_swiglu_smem_runs(const ggml_tensor * op) {
+     return GGML_PAD(OP_MOE_SWIGLU_RUNS*op->src[0]->ne[2]*sizeof(uint16_t), 16);
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.h b/ggml/src/ggml-metal/ggml-metal-common.h
+index 2da788d6d..1b878858a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.h
++++ b/ggml/src/ggml-metal/ggml-metal-common.h
+@@ -59,6 +59,9 @@ void ggml_graph_optimize(struct ggml_cgraph * gf, ggml_metal_order_cache_t cache
+ // mat-mat vs mat-vec dispatch; used by both supports_op and ggml_metal_op_mul_mat*
+ bool ggml_metal_op_mul_mat_use_fwht (const struct ggml_tensor * op, size_t max_tg_mem);
+ 
++// qinf downstream patch (0017): can this GATED_DELTA_NET run in blocks of tokens? For GPUs with matrix units.
++bool ggml_metal_op_gated_delta_net_use_blocks(const struct ggml_tensor * op, bool has_tensor);
++
+ // qinf downstream patch: threadgroup memory of the row lists of ggml_qsa_attn
+ size_t ggml_metal_op_qsa_attn_smem_lists(const struct ggml_tensor * op);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 357d65d59..555aab652 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -834,6 +834,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_swiglu(ggml_
+     return res;
+ }
+ 
++// qinf downstream patch (0017) — pipeline lookup for the two steps of GATED_DELTA_NET in blocks
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_blocks(ggml_metal_library_t lib, const char * step) {
++    char name[256];
++    snprintf(name, sizeof(name), "kernel_gated_delta_net_blocks_%s", step);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++    }
++
++    return res;
++}
++
+ // qinf downstream patch — pipeline lookup for ggml_hc_mix: one of its steps, for F32 or F16 streams
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_mix(ggml_metal_library_t lib, const ggml_tensor * op, const char * step) {
+     GGML_ASSERT(op->op == GGML_OP_HC_MIX);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 46ff2cc1b..56c45bd1f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -138,6 +138,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan_ssd_mma  (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rwkv              (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net   (ggml_metal_library_t lib, const struct ggml_tensor * op);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_blocks(ggml_metal_library_t lib, const char * step); // qinf downstream patch (0017)
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_deltanet_post_state(ggml_metal_library_t lib, const struct ggml_tensor * op); // qinf downstream patch
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_deltanet_gates   (ggml_metal_library_t lib, const struct ggml_tensor * op); // qinf downstream patch
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qsa_attn         (ggml_metal_library_t lib, const struct ggml_tensor * op, bool lists); // qinf downstream patch
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 0d5992047..584686d59 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -1068,6 +1068,25 @@ typedef struct {
+     uint64_t nb83;
+ } ggml_metal_kargs_gated_delta_net;
+ 
++// qinf downstream patch (0017) — GATED_DELTA_NET in blocks of tokens
++#define OP_GDN_BLOCKS_D   128 // numbers per head
++#define OP_GDN_BLOCKS_B   32  // tokens per block
++#define OP_GDN_BLOCKS_R   32  // rows of a head's state per threadgroup
++#define OP_GDN_BLOCKS_NTH 128 // threads per threadgroup
++#define OP_GDN_BLOCKS_MIN 96  // tokens of a pass from which blocks are faster (M5 Pro: 64 lose 1 %, 128 gain 1 %)
++
++typedef struct {
++    int32_t  n_blocks;
++    int32_t  n_head;
++    int32_t  n_head_k; // heads of q and k, repeated over n_head
++    int32_t  nq1;      // strides of q, k and v in numbers: per head, per token
++    int32_t  nq2;
++    int32_t  nk1;
++    int32_t  nk2;
++    int32_t  nv1;
++    int32_t  nv2;
++} ggml_metal_kargs_gated_delta_net_blocks;
++
+ // qinf downstream patch — ggml_qsa_attn. The kernel exists for the shapes of Qwen4: heads of 256, 8 query heads per K/V
+ // head, blocks of 4 rows. OP_QSA_ATTN_G neighbouring tokens share one list of rows.
+ #define OP_QSA_ATTN_D     256
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index e1d4a2b0f..904585ffa 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -2111,6 +2111,87 @@ int ggml_metal_op_rwkv(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+ 
++// qinf downstream patch (0017) — GATED_DELTA_NET in blocks: the two tables of every block and head, F32 [B, B] each
++static size_t ggml_metal_op_gated_delta_net_table(const ggml_tensor * op) {
++    const int64_t n_blocks = op->src[2]->ne[2]/OP_GDN_BLOCKS_B;
++
++    return n_blocks*op->src[2]->ne[1]*OP_GDN_BLOCKS_B*OP_GDN_BLOCKS_B*sizeof(float);
++}
++
++size_t ggml_metal_op_gated_delta_net_extra(const ggml_tensor * op, bool has_tensor) {
++    if (!ggml_metal_op_gated_delta_net_use_blocks(op, has_tensor)) {
++        return 0;
++    }
++
++    return GGML_PAD(ggml_nbytes(op), 32) - ggml_nbytes(op) + 2*ggml_metal_op_gated_delta_net_table(op);
++}
++
++// Runs the whole blocks of a pass, leaves the state after them in bid_state and returns the number of tokens done.
++static int ggml_metal_op_gated_delta_net_blocks(ggml_metal_op_t ctx, const ggml_tensor * op, ggml_metal_buffer_id bid_state) {
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_tensor * q = op->src[0];
++    const ggml_tensor * k = op->src[1];
++    const ggml_tensor * v = op->src[2];
++
++    ggml_metal_kargs_gated_delta_net_blocks args = {
++        /*.n_blocks =*/ (int32_t) (v->ne[2]/OP_GDN_BLOCKS_B),
++        /*.n_head   =*/ (int32_t) v->ne[1],
++        /*.n_head_k =*/ (int32_t) k->ne[1],
++        /*.nq1      =*/ (int32_t) (q->nb[1]/sizeof(float)),
++        /*.nq2      =*/ (int32_t) (q->nb[2]/sizeof(float)),
++        /*.nk1      =*/ (int32_t) (k->nb[1]/sizeof(float)),
++        /*.nk2      =*/ (int32_t) (k->nb[2]/sizeof(float)),
++        /*.nv1      =*/ (int32_t) (v->nb[1]/sizeof(float)),
++        /*.nv2      =*/ (int32_t) (v->nb[2]/sizeof(float)),
++    };
++
++    ggml_metal_buffer_id bid_solve = ggml_metal_get_buffer_id(op);
++    bid_solve.offs += GGML_PAD(ggml_nbytes(op), 32);
++    ggml_metal_buffer_id bid_reply = bid_solve;
++    bid_reply.offs += ggml_metal_op_gated_delta_net_table(op);
++
++    const auto begin = [&](const char * step, std::initializer_list<ggml_metal_buffer_id> buffers) {
++        auto pipeline = ggml_metal_library_get_pipeline_gated_delta_net_blocks(lib, step);
++
++        GGML_ASSERT(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= OP_GDN_BLOCKS_NTH);
++
++        ggml_metal_encoder_set_pipeline(enc, pipeline);
++        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++
++        int i = 1;
++        for (const auto & bid : buffers) {
++            ggml_metal_encoder_set_buffer(enc, bid, i++);
++        }
++    };
++
++    const size_t table = OP_GDN_BLOCKS_B*OP_GDN_BLOCKS_B*sizeof(float);
++
++    {
++        begin("tables", { ggml_metal_get_buffer_id(q), ggml_metal_get_buffer_id(k), ggml_metal_get_buffer_id(op->src[3]), ggml_metal_get_buffer_id(op->src[4]), bid_solve, bid_reply });
++
++        ggml_metal_encoder_set_threadgroup_memory_size(enc, 2*table, 0);
++        ggml_metal_encoder_set_threadgroup_memory_size(enc,   table, 1);
++
++        ggml_metal_encoder_dispatch_threadgroups(enc, args.n_blocks, args.n_head_k, 1, OP_GDN_BLOCKS_NTH, 1, 1);
++    }
++
++    ggml_metal_op_concurrency_reset(ctx);
++
++    {
++        begin("state", { ggml_metal_get_buffer_id(q), ggml_metal_get_buffer_id(k), ggml_metal_get_buffer_id(v), ggml_metal_get_buffer_id(op->src[3]), bid_solve, bid_reply,
++                ggml_metal_get_buffer_id(op->src[5]), bid_state, ggml_metal_get_buffer_id(op) });
++
++        ggml_metal_encoder_set_threadgroup_memory_size(enc, OP_GDN_BLOCKS_B*OP_GDN_BLOCKS_R*sizeof(float), 0);
++        ggml_metal_encoder_set_threadgroup_memory_size(enc, OP_GDN_BLOCKS_B*OP_GDN_BLOCKS_R*sizeof(float), 1);
++
++        ggml_metal_encoder_dispatch_threadgroups(enc, OP_GDN_BLOCKS_D/OP_GDN_BLOCKS_R, args.n_head, 1, OP_GDN_BLOCKS_NTH, 1, 1);
++    }
++
++    return args.n_blocks*OP_GDN_BLOCKS_B;
++}
++
+ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
+@@ -2156,6 +2237,35 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
+         }
+     }
+ 
++    // qinf downstream patch (0017): the whole blocks of a long pass at once; the tokens behind them, if any, one by one
++    int n_done = 0;
++
++    if (ggml_metal_op_gated_delta_net_use_blocks(op, ggml_metal_device_get_props(ctx->dev)->has_tensor)) {
++        ggml_metal_buffer_id bid_state = bid_out;
++        if (n_fuse == 1) {
++            bid_state.offs += (size_t) ne20*ne21*ne22*sizeof(float);
++        }
++
++        n_done = ggml_metal_op_gated_delta_net_blocks(ctx, op, bid_state);
++
++        if (n_done == ne22) {
++            return n_fuse;
++        }
++
++        ggml_metal_op_concurrency_reset(ctx);
++
++        // the rest starts from the state the blocks have left, and leaves its own there
++        bid_out = bid_state;
++        nb_out  = ne20*ne20*ne21;
++    }
++
++    // the sources from the first token on that is not done
++    const auto bid_rest = [&](const ggml_tensor * t, size_t size) {
++        ggml_metal_buffer_id bid = ggml_metal_get_buffer_id(t);
++        bid.offs += n_done*size;
++        return bid;
++    };
++
+     // replay of pending tokens, see ggml_gated_delta_net_ext
+     const ggml_tensor * pk  = op->src[6];
+     const ggml_tensor * pv  = op->src[7];
+@@ -2183,7 +2293,7 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
+         /*.nb13 =*/ nb13,
+         /*.ne20 =*/ ne20,
+         /*.ne21 =*/ ne21,
+-        /*.ne22 =*/ ne22,
++        /*.ne22 =*/ ne22 - n_done,
+         /*.ne23 =*/ ne23,
+         /*.nb20 =*/ nb20,
+         /*.nb21 =*/ nb21,
+@@ -2216,13 +2326,13 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
+ 
+     ggml_metal_encoder_set_pipeline(enc, pipeline);
+     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args),                  ida++); // args
+-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), ida++); // q
+-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), ida++); // k
+-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), ida++); // v
+-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3]), ida++); // gate
+-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[4]), ida++); // beta
+-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[5]), ida++); // state
+-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         ida++); // dst (attn)
++    ggml_metal_encoder_set_buffer  (enc, bid_rest(op->src[0], nb02),           ida++); // q
++    ggml_metal_encoder_set_buffer  (enc, bid_rest(op->src[1], nb12),           ida++); // k
++    ggml_metal_encoder_set_buffer  (enc, bid_rest(op->src[2], nb22),           ida++); // v
++    ggml_metal_encoder_set_buffer  (enc, bid_rest(op->src[3], op->src[3]->nb[2]), ida++); // gate
++    ggml_metal_encoder_set_buffer  (enc, bid_rest(op->src[4], op->src[4]->nb[2]), ida++); // beta
++    ggml_metal_encoder_set_buffer  (enc, n_done ? bid_out : ggml_metal_get_buffer_id(op->src[5]), ida++); // state
++    ggml_metal_encoder_set_buffer  (enc, bid_rest(op, (size_t) ne20*ne21*sizeof(float)), ida++); // dst (attn)
+     ggml_metal_encoder_set_buffer  (enc, bid_out,                              ida++); // state_out
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pk  ? pk  : op->src[0]), ida++); // pend_k
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pv  ? pv  : op->src[0]), ida++); // pend_v
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index 97bfe2052..d7a07540d 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -47,6 +47,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_pad(const struct ggml_tensor * op);
+ size_t ggml_metal_op_qsa_attn_extra     (const struct ggml_tensor * op); // qinf downstream patch: scratch behind the result
+ size_t ggml_metal_op_moe_swiglu_extra   (const struct ggml_tensor * op); // qinf downstream patch: scratch behind the result
+ size_t ggml_metal_op_hc_mix_extra       (const struct ggml_tensor * op); // qinf downstream patch: scratch behind the result
++size_t ggml_metal_op_gated_delta_net_extra(const struct ggml_tensor * op, bool has_tensor); // qinf downstream patch (0017): scratch behind the result
+ size_t ggml_metal_op_flash_attn_ext_extra_blk(const struct ggml_tensor * op);
+ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const struct ggml_tensor * op);
+ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const struct ggml_tensor * op);
+diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
+index 076bc9e97..583c752a4 100644
+--- a/ggml/src/ggml-metal/ggml-metal.cpp
++++ b/ggml/src/ggml-metal/ggml-metal.cpp
+@@ -305,6 +305,11 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
+             {
+                 res += ggml_metal_op_hc_mix_extra(tensor);
+             } break;
++        case GGML_OP_GATED_DELTA_NET: // qinf downstream patch (0017)
++            {
++                res += ggml_metal_op_gated_delta_net_extra(tensor,
++                        ggml_metal_device_get_props((ggml_metal_device_t) buft->device->context)->has_tensor);
++            } break;
+         case GGML_OP_FLASH_ATTN_EXT:
+             {
+                 res += ggml_metal_op_flash_attn_ext_extra_pad(tensor);
+diff --git a/ggml/src/ggml-metal/kernels/gated_delta_net.metal b/ggml/src/ggml-metal/kernels/gated_delta_net.metal
+index 439be3bed..2fa35a720 100644
+--- a/ggml/src/ggml-metal/kernels/gated_delta_net.metal
++++ b/ggml/src/ggml-metal/kernels/gated_delta_net.metal
+@@ -325,6 +325,270 @@ template [[host_name("kernel_gated_delta_net_f32_2")]] kernel kernel_gated_delta
+ template [[host_name("kernel_gated_delta_net_f32_4")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<float4, 4>;
+ #endif
+ 
++// qinf downstream patch (0017) - the recurrence above in blocks of B tokens, for long passes on GPUs with matrix units.
++//
++// For one head, with the decay g_t = exp(gate_t), the state M (rows of v, columns of k) follows
++//   M_t = g_t*M_(t-1) + d_t*k_t',   d_t = beta_t*(v_t - g_t*M_(t-1)*k_t),   y_t = M_t*q_t
++// Inside a block that starts from M_0, with G_t = g_1*..*g_t and r(t, i) = G_t/G_i:
++//   d_t = beta_t*(v_t - G_t*M_0*k_t - sum over i < t of r(t, i)*(k_i'k_t)*d_i)
++//   y_t = G_t*M_0*q_t + sum over i <= t of r(t, i)*(k_i'q_t)*d_i
++// The first is a triangular system. Its inverse ("solve") and the factors of the second ("reply") do not depend on the
++// state, so step one makes them for all blocks at once. Step two takes the state from block to block:
++//   P = K*M_0', R = Q*M_0',  D = solve*(V - G*P),  Y = G*R + reply*D,  M_B = G_B*M_0 + (r(B, t)*D)'*K
++// matmul2d without relaxed precision: with it the matrix units shorten the F32 numbers, and the state drifts by 1e-3.
++#ifdef GGML_METAL_HAS_TENSOR
++
++// One block of one head of k, for every head of v that uses it.
++kernel void kernel_gated_delta_net_blocks_tables(
++        constant ggml_metal_kargs_gated_delta_net_blocks & args,
++        device       float * q,
++        device       float * k,
++        device const float * gate,
++        device const float * beta,
++        device       float * solve,
++        device       float * reply,
++        threadgroup  float * dots [[threadgroup(0)]], // k'k, then q'k: [i, t]
++        threadgroup  float * low  [[threadgroup(1)]], // the system below its diagonal
++        uint3  tgpig [[threadgroup_position_in_grid]],
++        ushort tiitg [[thread_index_in_threadgroup]]) {
++    constexpr int D   = OP_GDN_BLOCKS_D;
++    constexpr int B   = OP_GDN_BLOCKS_B;
++    constexpr int NTH = OP_GDN_BLOCKS_NTH;
++
++    const int block = tgpig.x;
++    const int hk    = tgpig.y;
++
++    device float * qb = q + (int64_t) block*B*args.nq2 + hk*args.nq1;
++    device float * kb = k + (int64_t) block*B*args.nk2 + hk*args.nk1;
++
++    auto tq = tensor(qb, dextents<int32_t, 2>(D, B), array<int, 2>({1, args.nq2}));
++    auto tk = tensor(kb, dextents<int32_t, 2>(D, B), array<int, 2>({1, args.nk2}));
++
++    {
++        mpp::tensor_ops::matmul2d<
++            mpp::tensor_ops::matmul2d_descriptor(B, B, D, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
++            execution_simdgroups<NTH/32>> mm;
++
++        auto c = mm.get_destination_cooperative_tensor<decltype(tk), decltype(tk), float>();
++
++        mm.run(tk, tk, c);
++        c.store(tensor(dots,       dextents<int32_t, 2>(B, B)));
++
++        mm.run(tq, tk, c);
++        c.store(tensor(dots + B*B, dextents<int32_t, 2>(B, B)));
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (int h = hk; h < args.n_head; h += args.n_head_k) {
++        device const float * gb = gate + (int64_t) block*B*args.n_head + h;
++        device const float * bb = beta + (int64_t) block*B*args.n_head + h;
++
++        const int64_t offs = ((int64_t) block*args.n_head + h)*B*B;
++
++        // the decays summed up: exp(sum[t] - sum[i]) is r(t, i)
++        float sum[B];
++        {
++            float s = 0.0f;
++            FOR_UNROLL (short t = 0; t < B; ++t) {
++                s += gb[t*args.n_head];
++                sum[t] = s;
++            }
++        }
++
++        for (int n = tiitg; n < B*B/4; n += NTH) {
++            const int  t = n/(B/4);
++            const int4 i = (n%(B/4))*4 + int4(0, 1, 2, 3);
++
++            const float4 past = float4(sum[i.x], sum[i.y], sum[i.z], sum[i.w]);
++            const float4 r    = select(float4(0.0f), exp(min(sum[t] - past, 0.0f)), i <= t);
++
++            ((threadgroup float4 *) low)[n]       = bb[t*args.n_head]*r*((threadgroup const float4 *) dots)[n];
++            ((device float4 *) (reply + offs))[n] = r*((threadgroup const float4 *) dots)[B*B/4 + n];
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        // a thread per column of the inverse
++        if (tiitg < B) {
++            const int c = tiitg;
++
++            device float * dst = solve + offs + c;
++
++            float x[B];
++            for (int t = 0; t < B; ++t) {
++                if (t < c) {
++                    x[t] = 0.0f;
++                } else if (t == c) {
++                    x[t] = bb[t*args.n_head];
++                } else {
++                    float s = 0.0f;
++                    for (int i = c; i < t; ++i) {
++                        s += low[t*B + i]*x[i];
++                    }
++                    x[t] = -s;
++                }
++                dst[t*B] = x[t];
++            }
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++}
++
++// R rows of one head's state, through all blocks.
++kernel void kernel_gated_delta_net_blocks_state(
++        constant ggml_metal_kargs_gated_delta_net_blocks & args,
++        device       float * q,
++        device       float * k,
++        device const float * v,
++        device const float * gate,
++        device       float * solve,
++        device       float * reply,
++        device const float * state_in,
++        device       float * state,
++        device       float * dst,
++        threadgroup  float * d [[threadgroup(0)]], // [R, B] P, then V - G*P, then D
++        threadgroup  float * y [[threadgroup(1)]], // [R, B] R, then G*R
++        uint3  tgpig [[threadgroup_position_in_grid]],
++        ushort tiitg [[thread_index_in_threadgroup]]) {
++    constexpr int D   = OP_GDN_BLOCKS_D;
++    constexpr int B   = OP_GDN_BLOCKS_B;
++    constexpr int R   = OP_GDN_BLOCKS_R;
++    constexpr int NTH = OP_GDN_BLOCKS_NTH;
++
++    typedef mpp::tensor_ops::matmul2d_descriptor desc;
++    typedef execution_simdgroups<NTH/32> scope;
++
++    const int r0 = tgpig.x*R;
++    const int h  = tgpig.y;
++    const int hk = h%args.n_head_k;
++
++    const float scale = 1.0f/sqrt((float) D);
++
++    // may be the same memory
++    device const float4 * src = (device const float4 *) (state_in + (h*D + r0)*D);
++    device       float  * m   = state + (h*D + r0)*D;
++
++    for (int n = tiitg; n < R*D/4; n += NTH) {
++        ((device float4 *) m)[n] = src[n];
++    }
++
++    threadgroup_barrier(mem_flags::mem_device);
++
++    auto tm = tensor(m, dextents<int32_t, 2>(D, R));
++    auto td = tensor(d, dextents<int32_t, 2>(R, B));
++    auto ty = tensor(y, dextents<int32_t, 2>(R, B));
++
++    mpp::tensor_ops::matmul2d<desc(B, R, D, false, true,  false, desc::mode::multiply),            scope> mm_read;  // K*M'
++    mpp::tensor_ops::matmul2d<desc(B, R, B, false, false, false, desc::mode::multiply),            scope> mm_solve; // solve*(..)
++    mpp::tensor_ops::matmul2d<desc(B, R, B, false, false, false, desc::mode::multiply_accumulate), scope> mm_reply; // + reply*D
++    mpp::tensor_ops::matmul2d<desc(R, D, B, true,  false, false, desc::mode::multiply_accumulate), scope> mm_write; // + D'*K
++
++    for (int block = 0; block < args.n_blocks; ++block) {
++        device       float * qb = q    + (int64_t) block*B*args.nq2 + hk*args.nq1;
++        device       float * kb = k    + (int64_t) block*B*args.nk2 + hk*args.nk1;
++        device const float * vb = v    + (int64_t) block*B*args.nv2 + h*args.nv1 + r0;
++        device const float * gb = gate + (int64_t) block*B*args.n_head + h;
++
++        const int64_t offs = ((int64_t) block*args.n_head + h)*B*B;
++
++        auto tq = tensor(qb, dextents<int32_t, 2>(D, B), array<int, 2>({1, args.nq2}));
++        auto tk = tensor(kb, dextents<int32_t, 2>(D, B), array<int, 2>({1, args.nk2}));
++        auto ts = tensor(solve + offs, dextents<int32_t, 2>(B, B));
++        auto tr = tensor(reply + offs, dextents<int32_t, 2>(B, B));
++
++        {
++            auto c = mm_read.get_destination_cooperative_tensor<decltype(tk), decltype(tm), float>();
++
++            mm_read.run(tk, tm, c);
++            c.store(td);
++
++            mm_read.run(tq, tm, c);
++            c.store(ty);
++        }
++
++        float sum[B];
++        {
++            float s = 0.0f;
++            FOR_UNROLL (short t = 0; t < B; ++t) {
++                s += gb[t*args.n_head];
++                sum[t] = s;
++            }
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        for (int n = tiitg; n < B*R/4; n += NTH) {
++            const int t = n/(R/4);
++            const int i = n%(R/4);
++
++            const float g = exp(sum[t]);
++
++            ((threadgroup float4 *) d)[n]  = ((device const packed_float4 *) (vb + t*args.nv2))[i] - g*((threadgroup float4 *) d)[n];
++            ((threadgroup float4 *) y)[n] *= g;
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        {
++            auto c = mm_solve.get_destination_cooperative_tensor<decltype(ts), decltype(td), float>();
++
++            mm_solve.run(ts, td, c);
++
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++
++            c.store(td);
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        {
++            auto c = mm_reply.get_destination_cooperative_tensor<decltype(tr), decltype(td), float>();
++
++            c.load(ty);
++            mm_reply.run(tr, td, c);
++
++            FOR_UNROLL (short i = 0; i < c.get_capacity(); ++i) {
++                if (c.is_valid_element(i)) {
++                    c[i] *= scale;
++                }
++            }
++
++            c.store(tensor(dst + ((int64_t) block*B*args.n_head + h)*D + r0, dextents<int32_t, 2>(R, B), array<int, 2>({1, args.n_head*D})));
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        for (int n = tiitg; n < B*R/4; n += NTH) {
++            ((threadgroup float4 *) d)[n] *= exp(sum[B - 1] - sum[n/(R/4)]);
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        {
++            auto c = mm_write.get_destination_cooperative_tensor<decltype(td), decltype(tk), float>();
++
++            const float g = exp(sum[B - 1]);
++
++            c.load(tm);
++
++            FOR_UNROLL (short i = 0; i < c.get_capacity(); ++i) {
++                if (c.is_valid_element(i)) {
++                    c[i] *= g;
++                }
++            }
++
++            mm_write.run(td, tk, c);
++            c.store(tm);
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
++    }
++}
++
++#endif // GGML_METAL_HAS_TENSOR
++
+ // qinf downstream patch — fused DeltaNet pre-state.
+ // For each output row (i01 ∈ [0, 2 * num_v_heads), i02, i03):
+ //   v_head_idx   = i01 < num_v_heads ? i01 : (i01 - num_v_heads);

@@ -85,6 +85,15 @@ struct Qwen35LayerCommon {
     // Expert banks (--expert-cache-gb): where a MoE layer's expert weights
     // come from when they are not all resident. Null = today's graph.
     const qinf::layers::IExpertBanks* banks = nullptr;
+    // Prefill only, instead of dn_staged: a check pass that first replays the words
+    // the check before it kept (DeltaNetReplay). The two graph inputs of its replay,
+    // shared by all layers; null = off. Qwen4 sets them.
+    ggml_tensor*             dn_replay_n    = nullptr;
+    ggml_tensor*             dn_replay_cols = nullptr;
+    // Prefill only: this layer's projections in whole numbers (layers/rotated_matrix),
+    // used where a member is set. Per layer, unlike the rest of this struct. Null = off;
+    // Qwen4 sets it for prompt chunks.
+    const RotatedLayer*      rotated = nullptr;
 };
 
 // ── Typed graph inputs ──────────────────────────────────────────────────────

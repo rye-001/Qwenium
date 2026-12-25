@@ -52,17 +52,20 @@ inline Region region_of(const std::vector<int32_t>& prompt,
     return r;
 }
 
-// Cost of one step that verifies K tokens, in plain decode steps: verify plus
-// commit, Qwen4-35B-A3B, M5 Pro (qwen4-copy-spec.md, "Real a": 0.32 at K = 2,
-// 0.19 at 4, 0.15 at 8, 0.16 at 16; straight lines between).
+// Cost of one step that verifies K tokens, in plain decode steps (16.3 ms):
+// verify, commit and the search for the best words, Qwen4-35B-A3B with
+// --short-list, M5 Pro, 2026-12-25 (~/qwenium-traces/early-judge/cost.txt).
+// The jump from 8 to 9 is real: up to 8 tokens a check runs as a kept graph
+// with the short list and the commit inside, and ggml multiplies more than 8
+// rows with another kernel. Re-measure when one of these changes.
 constexpr int kMaxVerifyTokens = 16;
 inline double verify_cost(int k) {
     static constexpr double kCost[kMaxVerifyTokens + 1] = {
-        1.00, 1.00, 1.32, 1.45, 1.57, 1.69, 1.81, 1.93, 2.05,
-        2.22, 2.39, 2.55, 2.72, 2.89, 3.06, 3.23, 3.40};
+        1.00, 1.00, 1.32, 1.45, 1.57, 1.71, 1.81, 1.89, 1.96,
+        2.74, 2.87, 2.99, 3.12, 3.23, 3.41, 3.50, 3.60};
     if (k < 1) return 1.0;
     if (k <= kMaxVerifyTokens) return kCost[k];
-    return kCost[kMaxVerifyTokens] + 0.17 * (k - kMaxVerifyTokens);
+    return kCost[kMaxVerifyTokens] + 0.12 * (k - kMaxVerifyTokens);
 }
 
 // ── Acceptance table ────────────────────────────────────────────────────────

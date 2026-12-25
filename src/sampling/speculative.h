@@ -10,6 +10,7 @@
 #include <string>
 
 #include "prompt_lookup.h"
+#include "score_rows.h"
 #include "draft_source.h"
 #include "draft_value.h"
 #include "token_dist.h"
@@ -316,10 +317,13 @@ public:
     // random stream plain decode consumes. commit(keep) then settles the
     // recipe's state on the tokens fed up to the last emitted one.
     // ========================================================================
-    using VerifyAllFunc = std::function<std::vector<float>(const std::vector<int32_t>& tokens)>;
+    // The scores of every fed position: whole rows, or listed ones (score_rows.h).
+    using VerifyAllFunc = std::function<ScoreRows(const std::vector<int32_t>& tokens)>;
     using CommitFunc    = std::function<void(uint32_t keep)>;
     // The sampler may modify the row (it is a scratch copy).
     using SampleFunc    = std::function<int32_t(std::vector<float>& row)>;
+    // The same for a listed row: scores[i] belongs to word ids[i].
+    using SampleListedFunc = std::function<int32_t(std::vector<float>& scores, const std::vector<int32_t>& ids)>;
     // Takes one emitted token; false = it ends the generation (it is not fed,
     // and nothing after it is emitted).
     using EmitFunc      = std::function<bool(int32_t token)>;
@@ -336,6 +340,8 @@ public:
         // p for one logit row (a scratch copy). Called once per emitted token,
         // after the token before it was emitted.
         std::function<TokenDist(std::vector<float>& row)> dist;
+        // The same for a listed row; needed only if verify returns such rows.
+        std::function<TokenDist(std::vector<float>& scores, const std::vector<int32_t>& ids)> dist_listed;
         // Uniform [0, 1) draws from the request's own generator.
         std::function<double()> uniform;
         // Optional: each token chosen here, before it is emitted (where the
@@ -347,12 +353,13 @@ public:
     // caller runs its ordinary decode step. max_draft caps the draft to what
     // the recipe's verify and the KV cache can take. `sampled` (optional) turns
     // on drawn guesses for temperature > 0; null = today's behaviour exactly.
+    // `sample_listed` is needed only if verify returns listed rows.
     bool copy_step(const std::vector<int32_t>& prompt_tokens,
                    const std::vector<int32_t>& generated_tokens,
                    uint32_t max_draft,
                    const VerifyAllFunc& verify, const CommitFunc& commit,
                    const SampleFunc& sample, const EmitFunc& emit, uint32_t slot = 0,
-                   const SampledVerify* sampled = nullptr)
+                   const SampledVerify* sampled = nullptr, const SampleListedFunc& sample_listed = {})
     {
         assert(vocab_size_ > 0 && "Must set vocab_size before calling");
         if (generated_tokens.empty())
@@ -395,17 +402,24 @@ public:
         fed.reserve(draft.size() + 1);
         fed.push_back(generated_tokens.back());
         fed.insert(fed.end(), draft.begin(), draft.end());
-        const std::vector<float> logits = verify(fed);
-        if (logits.size() != fed.size() * static_cast<std::size_t>(vocab_size_))
+        const ScoreRows rows = verify(fed);
+        if (rows.listed()) {
+            if (rows.ids.size() != rows.values.size() || rows.ids.size() % fed.size() != 0)
+                throw std::runtime_error("copy_step: listed rows expected one score per word and " + std::to_string(fed.size()) +
+                                         " rows of one length, actual " + std::to_string(rows.values.size()) + " scores, " +
+                                         std::to_string(rows.ids.size()) + " words");
+        } else if (rows.values.size() != fed.size() * static_cast<std::size_t>(vocab_size_)) {
             throw std::runtime_error(
                 "copy_step: verify logits size expected " + std::to_string(fed.size() * vocab_size_) +
                 " (" + std::to_string(fed.size()) + " rows * vocab " + std::to_string(vocab_size_) +
-                "), actual " + std::to_string(logits.size()));
+                "), actual " + std::to_string(rows.values.size()));
+        }
+        const std::size_t width = rows.values.size() / fed.size();
 
         // Rows 0..i were fed up to the last emitted token, which was not.
         const int64_t accepted_before = stats_.tokens_accepted;
-        const uint32_t keep = spread.empty() ? walk(logits, 0, draft, sample, emit)
-                                             : walk_drawn(logits, 0, draft, spread, *sampled, emit);
+        const uint32_t keep = spread.empty() ? walk(rows, width, 0, draft, sample, sample_listed, emit)
+                                             : walk_drawn(rows, width, draft, spread, *sampled, emit);
         note_draft(slot, draft.size(), stats_.tokens_accepted - accepted_before);
         commit(keep);
         return true;
@@ -475,18 +489,18 @@ public:
             if (d.empty()) stats_.normal_decodes++;
             else { stats_.drafts_found++; stats_.tokens_drafted += static_cast<int64_t>(d.size()); }
         }
-        const std::vector<float> logits = verify(fed);
-        if (logits.size() != n_rows * static_cast<std::size_t>(vocab_size_))
+        const ScoreRows rows = verify(fed);
+        if (rows.listed() || rows.values.size() != n_rows * static_cast<std::size_t>(vocab_size_))
             throw std::runtime_error(
                 "copy_step_batch: verify logits size expected " + std::to_string(n_rows * vocab_size_) +
                 " (" + std::to_string(n_rows) + " rows * vocab " + std::to_string(vocab_size_) +
-                "), actual " + std::to_string(logits.size()));
+                "), actual " + std::to_string(rows.values.size()) + (rows.listed() ? " listed" : ""));
 
         std::vector<uint32_t> keep(slots.size());
         std::size_t row0 = 0;
         for (std::size_t s = 0; s < slots.size(); ++s) {
             const int64_t accepted_before = stats_.tokens_accepted;
-            keep[s] = walk(logits, row0, drafts[s].tokens, slots[s].sample, slots[s].emit);
+            keep[s] = walk(rows, static_cast<std::size_t>(vocab_size_), row0, drafts[s].tokens, slots[s].sample, {}, slots[s].emit);
             note_draft(slots[s].slot, drafts[s].tokens.size(), stats_.tokens_accepted - accepted_before);
             row0 += fed[s].second.size();
         }
@@ -508,16 +522,29 @@ public:
     void reset_stats() { stats_.reset(); }
 
 private:
+    // A scratch copy of row i, given to the function for its kind.
+    template <class Whole, class Listed>
+    static auto read_row(const ScoreRows& rows, std::size_t width, std::size_t i, std::vector<float>& row,
+                         std::vector<int32_t>& ids, const Whole& whole, const Listed& listed) -> decltype(whole(row)) {
+        const auto at = static_cast<std::ptrdiff_t>(i * width);
+        row.assign(rows.values.begin() + at, rows.values.begin() + at + static_cast<std::ptrdiff_t>(width));
+        if (!rows.listed()) return whole(row);
+        if (!listed)
+            throw std::runtime_error("speculative: listed rows expected a function that reads them, actual none");
+        ids.assign(rows.ids.begin() + at, rows.ids.begin() + at + static_cast<std::ptrdiff_t>(width));
+        return listed(row, ids);
+    }
+
     // One slot's verified rows, from row0: sample row i, emit, go on while the
     // sample is the draft's next token. Returns the rows to keep (those fed up
     // to the last emitted token, which was not).
-    uint32_t walk(const std::vector<float>& logits, std::size_t row0, const std::vector<int32_t>& draft,
-                  const SampleFunc& sample, const EmitFunc& emit) {
-        std::vector<float> row(static_cast<std::size_t>(vocab_size_));
+    uint32_t walk(const ScoreRows& rows, std::size_t width, std::size_t row0, const std::vector<int32_t>& draft,
+                  const SampleFunc& sample, const SampleListedFunc& sample_listed, const EmitFunc& emit) {
+        std::vector<float>   row;
+        std::vector<int32_t> ids;
         std::size_t i = 0;
         for (;; ++i) {
-            std::copy_n(logits.begin() + static_cast<std::ptrdiff_t>((row0 + i) * vocab_size_), vocab_size_, row.begin());
-            const int32_t t = sample(row);
+            const int32_t t = read_row(rows, width, row0 + i, row, ids, sample, sample_listed);
             const bool hit = i < draft.size() && t == draft[i];
             const bool more = emit(t);
             if (hit) stats_.tokens_accepted++;
@@ -528,13 +555,13 @@ private:
     }
 
     // walk() for a drawn draft: each row is checked against p, not sampled.
-    uint32_t walk_drawn(const std::vector<float>& logits, std::size_t row0, const std::vector<int32_t>& draft,
+    uint32_t walk_drawn(const ScoreRows& rows, std::size_t width, const std::vector<int32_t>& draft,
                         const std::vector<TokenDist>& spread, const SampledVerify& sv, const EmitFunc& emit) {
-        std::vector<float> row(static_cast<std::size_t>(vocab_size_));
+        std::vector<float>   row;
+        std::vector<int32_t> ids;
         std::size_t i = 0;
         for (;; ++i) {
-            std::copy_n(logits.begin() + static_cast<std::ptrdiff_t>((row0 + i) * vocab_size_), vocab_size_, row.begin());
-            const TokenDist p = sv.dist(row);
+            const TokenDist p = read_row(rows, width, i, row, ids, sv.dist, sv.dist_listed);
             int32_t t;
             bool hit = false;
             if (i < draft.size()) {

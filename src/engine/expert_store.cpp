@@ -240,6 +240,7 @@ ExpertMemoryLimits query_expert_memory_limits() {
     const uint64_t page = static_cast<uint64_t>(vm_page_size);
     lim.available_bytes = expert_available_from_pages(vm.free_count, vm.purgeable_count, vm.external_page_count,
                                                       page, mem);
+    lim.wired_bytes = static_cast<uint64_t>(vm.wire_count) * page;
 #else
     const long pages = sysconf(_SC_PHYS_PAGES), psz = sysconf(_SC_PAGE_SIZE), avail = sysconf(_SC_AVPHYS_PAGES);
     lim.ram_bytes = static_cast<uint64_t>(pages) * static_cast<uint64_t>(psz);

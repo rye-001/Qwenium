@@ -18,6 +18,7 @@
 
 #include "i_feature_taps.h"
 #include "../engine/model.h"
+#include "../layers/short_list_head.h"
 #include "draft_guess.h"
 
 #include "ggml.h"
@@ -91,6 +92,19 @@ struct ShortHead {
     int32_t token_at(uint32_t row) const { return static_cast<int32_t>(row < first ? row : vocab - rows() + row); }
 };
 
+// The best `top_k` words of every blank and their scores from the target's output head.
+struct GuessWords {
+    ggml_tensor* ids    = nullptr;   // I32 [top_k, n_pos], token ids
+    ggml_tensor* scores = nullptr;   // F32 [top_k, n_pos]
+};
+
+// `output`: the target's output head [n_embd, vocab]; `guess`: the blanks' states [n_embd, n_pos]. Scores the rows of
+// `head` (every row with `whole_head`); `head_ids` maps them to token ids (I32 [1, head.rows()], unused when whole).
+// With `list` (rough not null) the small copy of the output head picks list.n_list of the rows [0, head.first) (of
+// every row with `whole_head`), and only those and the last head.last rows meet the head itself.
+GuessWords build_guess_words(ggml_context* ctx, ggml_tensor* output, ggml_tensor* guess, const ShortHead& head,
+                             ggml_tensor* head_ids, bool whole_head, uint32_t top_k, const ShortListHead& list);
+
 class Dflash2Drafter {
 public:
     // `target` must be loaded; its token embedding and output head are used and
@@ -108,6 +122,12 @@ public:
     // the rows of `features` below pos. Projects the rows not yet projected.
     DraftGuess draft(uint32_t slot, int32_t pending, uint32_t pos, FeatureRing& features,
                      const SelectorDraw* draw = nullptr);
+
+    // Pick the words of a guess by the target's short list (--short-list, layers/short_list_head) instead of scoring
+    // the whole short head. A word the list misses costs a guess. The tensors must outlive this. Before reserve().
+    void set_short_list(const ShortListHead& head);
+    // Words a blank. 1,024 lose about one right guess in 600; a shorter list is hardly faster.
+    static constexpr int32_t kListWords = 1024;
 
     // Allocate the compute buffer for the largest passes now, so startup either
     // has the memory or fails, and compute_bytes() is final. Call before the
@@ -172,6 +192,7 @@ private:
     ShortHead head_;
     ggml_tensor* head_ids_ = nullptr;         // I32 [1, head_.rows()] with the weights: the token id of each short-head row; null when whole
     std::vector<uint32_t> whole_left_;        // per slot: guesses left that score the whole head
+    ShortListHead short_list_;                // set_short_list; without margins, kListWords a blank
 
     // Lowest position whose K/V this drafter holds, per slot. A rewind can move
     // the window back over rows the first projection skipped.

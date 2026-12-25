@@ -35,6 +35,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -61,6 +62,21 @@ struct DeltaNetStage {
     uint32_t     max_tokens = 0;   // rows available from row0
     uint32_t     row0 = 0;
     size_t       conv0 = 0;
+};
+
+// The words of one check pass, kept so that the NEXT pass can run the accepted ones
+// first (replay) instead of a commit of its own between the two. Fixed sizes: the
+// place of a word does not depend on how many the pass had. Time is the last
+// dimension of every tensor, conv included (the state's conv row has it first).
+// `n_rep` and `cols` are inputs of the graph under construction, not owned here.
+struct DeltaNetReplay {
+    ggml_tensor* k    = nullptr;  // [head_k_dim, num_v_heads, max_tokens]
+    ggml_tensor* v    = nullptr;  // [head_v_dim, num_v_heads, max_tokens]
+    ggml_tensor* gb   = nullptr;  // [1, num_v_heads, 2·max_tokens]: decay gates, then betas
+    ggml_tensor* conv = nullptr;  // [conv_channels, conv_kernel-1 + max_tokens]: history, then new columns
+    uint32_t     max_tokens = 0;
+    ggml_tensor* n_rep = nullptr; // I32 [1]: words to replay
+    ggml_tensor* cols  = nullptr; // I32 [conv_kernel-1]: the columns of `conv` that are the history after them
 };
 
 class DeltaNetState : public LayerState {
@@ -114,6 +130,12 @@ public:
     // Shape: [(conv_kernel-1)*conv_channels, n_slots], type F32.
     ggml_tensor* conv_tensor(uint32_t dn_idx);
 
+    // Called at the start of every CPU read or write of the state below, so of every
+    // checkpoint, restore, clone, clear and snapshot too. An owner that lets passes run
+    // ahead of the state (Qwen4ForwardPass::settle) brings it up to date here, and no
+    // reader has to know. The hook must be a no-op once the state is current.
+    void set_before_access(std::function<void()> hook) { before_access_ = std::move(hook); }
+
     // Direct CPU↔backend read/write (for clear_slot, clone_slot, checkpoint/restore).
     void get_recurrent(uint32_t dn_idx, uint32_t slot, float* dst) const;
     void set_recurrent(uint32_t dn_idx, uint32_t slot, const float* src);
@@ -136,6 +158,15 @@ public:
     // start at row `row0`. Throws unless enable_staging ran.
     DeltaNetStage stage(uint32_t dn_idx, uint32_t group = 0, uint32_t row0 = 0) const;
     uint32_t staging_max_tokens() const { return staging_max_; }
+
+    // Allocate the replay buffers for passes of up to max_tokens rows of one slot at a
+    // time (once; another size throws). Not part of the state, like the staging.
+    void enable_replay(uint32_t max_tokens);
+    DeltaNetReplay replay(uint32_t dn_idx) const;
+    size_t replay_bytes() const { return replay_buf_ ? ggml_backend_buffer_get_size(replay_buf_.get()) : 0; }
+    // Start a chain of replaying passes from the state as it is: the slot's conv
+    // window becomes columns [0, conv_kernel-1) of the replay buffers.
+    void seed_replay(uint32_t slot);
 
     // Zero all state across all layers for the given slot.
     void clear_slot(uint32_t slot);
@@ -164,6 +195,11 @@ private:
     std::unique_ptr<ggml_context,        void(*)(ggml_context*)>        stage_ctx_{nullptr, ggml_free};
     std::unique_ptr<ggml_backend_buffer, void(*)(ggml_backend_buffer*)> stage_buf_{nullptr, ggml_backend_buffer_free};
     std::vector<DeltaNetStage> stages_;       // [n_dn_layers] once enabled
+
+    std::unique_ptr<ggml_context,        void(*)(ggml_context*)>        replay_ctx_{nullptr, ggml_free};
+    std::unique_ptr<ggml_backend_buffer, void(*)(ggml_backend_buffer*)> replay_buf_{nullptr, ggml_backend_buffer_free};
+    std::vector<DeltaNetReplay> replays_;     // [n_dn_layers] once enabled
+    std::function<void()> before_access_;
 
     std::vector<ggml_tensor*> rec_tensors_;   // [n_dn_layers]: [rec_slot_floats, n_slots]
     std::vector<ggml_tensor*> conv_tensors_;  // [n_dn_layers]: [conv_slot_floats, n_slots]

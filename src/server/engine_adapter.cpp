@@ -65,7 +65,9 @@ QweniumServerIntegration::QweniumServerIntegration(const std::string& model_path
                       bool gguf_sampling,
                       const std::string& draft_model_path,
                       bool want_mtp_head,
-                      qinf::engine::ExpertStreamingRequest* expert_streaming)
+                      qinf::engine::ExpertStreamingRequest* expert_streaming,
+                      const std::string& short_list_path,
+                      bool mmap_weights)
 : max_ctx_per_slot_(max_ctx_per_slot),
       max_slots_(max_slots < 1 ? 1 : (max_slots > MAX_SLOTS ? MAX_SLOTS : max_slots)),
       kv_type_(kv_type) {
@@ -101,6 +103,8 @@ QweniumServerIntegration::QweniumServerIntegration(const std::string& model_path
     if (!draft_model_path.empty())
         draft_config = probe_dflash2(draft_model_path, model_.get_metadata());
 
+    model_.set_load_mtp_head(want_mtp_head);   // before the estimate below, which counts the weights
+
     // --expert-cache-gb: every refusal, with the numbers, before any weights load.
     if (expert_streaming) {
         expert_streaming->ctx_per_slot = static_cast<uint32_t>(max_ctx_per_slot_);
@@ -121,14 +125,16 @@ QweniumServerIntegration::QweniumServerIntegration(const std::string& model_path
             const uint64_t idx_dim = kv.get_uint32("qwen4exp.attention.indexer.key_length");
             const uint64_t hc = kv.get_uint32("qwen4exp.hyper_connection.count");
             const uint64_t elem = ggml_type_size(kv_type_) / ggml_blck_size(kv_type_);   // blck 1 for F32/F16
+            // The head's indexer cache is one F16 key a row; the residual ring is F32.
             expert_streaming->drafter_bytes += static_cast<uint64_t>(max_slots_) *
-                (n_ctx * 2 * kvd * elem + n_ctx * 2 * idx_dim * 4 + uint64_t(kMtpRingRows) * hc * md.embedding_length * 4);
+                (n_ctx * 2 * kvd * elem + n_ctx * idx_dim * 2 + uint64_t(kMtpRingRows) * hc * md.embedding_length * 4);
         }
         if (const std::string refusal = qinf::engine::expert_streaming_prepare(model_, *expert_streaming);
             !refusal.empty())
             throw std::runtime_error(refusal);
     }
 
+    model_.set_mmap_weights(mmap_weights);
     model_.load_tensors();
 
     // F6: build the tokenizer with the architecture's registered
@@ -211,6 +217,9 @@ QweniumServerIntegration::QweniumServerIntegration(const std::string& model_path
     slot_checkpoint_resid_.assign(max_slots_, {});
     
     scheduler_ = model_.get_scheduler();
+
+    // Before anything reserves the kept check graphs or the drafter's passes: both have the list's head.
+    if (!short_list_path.empty()) load_short_list(short_list_path);
 
     // The drafter's taps add graph nodes, so they go on before any reserve.
     if (draft_config) load_drafter(draft_model_path, *draft_config);
@@ -643,8 +652,8 @@ void QweniumServerIntegration::configure_server(qinf::InferenceServer& server) {
             conv_store_,
             [this](int slot_id, size_t begin, size_t end) { return conv_capture(slot_id, begin, end); },
             [this](int slot_id, size_t begin, const std::vector<int32_t>& tokens,
-                   const std::vector<uint8_t>& rows, const std::vector<uint8_t>* state) {
-                conv_load(slot_id, begin, tokens, rows, state);
+                   const std::vector<uint8_t>& rows, const std::vector<uint8_t>* state, size_t prompt_tokens) {
+                conv_load(slot_id, begin, tokens, rows, state, prompt_tokens);
             });
 
     server.set_get_cache_pos([this](int slot_id) {
@@ -758,8 +767,11 @@ void QweniumServerIntegration::prepare_slot(int slot_id, const qinf::InferenceRe
 }
 
 int32_t QweniumServerIntegration::pick_token(int slot_id, std::vector<float>& logits, const std::vector<int32_t>& context) {
-    auto& sampler = *slot_samplers_[slot_id];
-    int32_t tok = sampler.sample(logits, context, vocab_);
+    return settle_pick(slot_id, slot_samplers_[slot_id]->sample(logits, context, vocab_));
+}
+
+// What follows every sampled token, whichever way it was sampled.
+int32_t QweniumServerIntegration::settle_pick(int slot_id, int32_t tok) {
     if (auto& opener = slot_openers_[slot_id]) {
         tok = opener->next(tok);
         if (opener->opened()) {
@@ -770,8 +782,26 @@ int32_t QweniumServerIntegration::pick_token(int slot_id, std::vector<float>& lo
             opener.reset();
         }
     }
-    sampler.accept_token(tok);
+    slot_samplers_[slot_id]->accept_token(tok);
     return tok;
+}
+
+qinf::ScoreRows QweniumServerIntegration::verify_rows(int slot_id, const std::vector<int32_t>& tokens) {
+    const uint32_t slot = static_cast<uint32_t>(slot_id), n = static_cast<uint32_t>(tokens.size());
+    const qinf::Sampler& sampler = *slot_samplers_[slot_id];
+    if (!lister_ || !sampler.takes_lists() || !lister_->can_verify_listed(slot, n))
+        return forward_pass_->verify_tokens(tokens, slot, scheduler_);
+    IShortList::Listed l = lister_->verify_tokens_listed(tokens, slot, scheduler_);
+    listed_checks_++;
+    const size_t width = l.scores.size() / n;
+    for (size_t at = 0; at < l.scores.size(); at += width) {
+        const std::vector<float> row(l.scores.begin() + static_cast<std::ptrdiff_t>(at),
+                                     l.scores.begin() + static_cast<std::ptrdiff_t>(at + width));
+        if (qinf::short_list_holds(row.data(), l.rough.data() + at, width, sampler.lowest_drawable(row))) continue;
+        listed_fallbacks_++;
+        return lister_->whole_scores(scheduler_);
+    }
+    return {std::move(l.scores), std::move(l.ids)};
 }
 
 void QweniumServerIntegration::check_fresh_slot(int slot_id, int start_pos) {
@@ -843,6 +873,10 @@ public:
         run_saves();
         const pp::Action a = plan_[next_++];
         ForwardPassBase& fp = *owner_->forward_pass_;
+        if (const pp::Action* n = pp::next_read(plan_, next_ - 1))   // read ahead while this chunk is on the GPU
+            fp.announce_next_chunk(std::vector<int32_t>(seq_.begin() + static_cast<long>(n->begin),
+                                                        seq_.begin() + static_cast<long>(n->end)),
+                                   static_cast<uint32_t>(slot_), start_pos_ + static_cast<int>(n->begin));
         if (a.kind == pp::Kind::Feed) {
             fp.feed_tokens(std::vector<int32_t>(seq_.begin() + static_cast<long>(a.begin),
                                                 seq_.begin() + static_cast<long>(a.end)),
@@ -911,6 +945,7 @@ std::unique_ptr<qinf::PrefillJob> QweniumServerIntegration::begin_prefill_job(
                 "), actual " + std::to_string(pos));
         prev = pos;
     }
+    make_room_for_prompt(slot_id, forward_pass_->get_cache_pos(slot_id) + seq.size());
     qinf::prefill_plan::Inputs in;
     in.n = seq.size();
     in.base = base;
@@ -949,6 +984,7 @@ int QweniumServerIntegration::run_prefill(int slot_id, const std::vector<int32_t
         with_bos.insert(with_bos.end(), tokens.begin(), tokens.end());
     }
     const std::vector<int32_t>& seq = prepend_bos ? with_bos : tokens;
+    make_room_for_prompt(slot_id, forward_pass_->get_cache_pos(slot_id) + seq.size());
 
     // The engine's run_prefill, like the prefix-cache path below: the same
     // build → alloc → inputs → compute → advance sequence this function used
@@ -1180,12 +1216,13 @@ bool QweniumServerIntegration::run_copy_step(int slot_id, const std::vector<int3
             });
     const bool stepped = spec_->copy_step(
         prompt_tokens, generated_tokens, std::min(forward_pass_->max_verify_tokens(), ctx - rows) - 1,
-        [&](const std::vector<int32_t>& tokens) {
-            return forward_pass_->verify_tokens(tokens, slot, scheduler_);
-        },
+        [&](const std::vector<int32_t>& tokens) { return verify_rows(slot_id, tokens); },
         [&](uint32_t keep) { forward_pass_->commit_verified(keep, slot, scheduler_); },
         [&](std::vector<float>& row) { return pick_token(slot_id, row, {}); },   // as run_batched_decode
-        emit, slot, sv ? &*sv : nullptr);
+        emit, slot, sv ? &*sv : nullptr,
+        [&](std::vector<float>& scores, const std::vector<int32_t>& ids) {
+            return settle_pick(slot_id, slot_samplers_[slot_id]->sample_sparse(scores, ids, {}));
+        });
     if (slot_openers_[slot_id] && slot_openers_[slot_id]->opened()) slot_openers_[slot_id].reset();
     if (stepped && hybrid_ && hybrid_->last_source(slot) == qinf::HybridDraft::Source::Drafter) {
         const auto d = spec_->last_draft(slot);
@@ -1267,6 +1304,7 @@ void QweniumServerIntegration::log_speculative_stats() {
                   << " drafter_ms_per_call=" << (drafter_calls_ ? 1e3 * drafter_seconds_ / static_cast<double>(drafter_calls_) : 0.0);
     if (const auto kept = forward_pass_->kept_verify_stats(); kept.kept > 0)
         std::cout << " kept_check_hits=" << kept.hits << " kept_check_misses=" << kept.misses;
+    if (lister_) std::cout << " listed_checks=" << listed_checks_ << " listed_fallbacks=" << listed_fallbacks_;
     std::cout << std::endl;
 }
 
@@ -1383,9 +1421,16 @@ qinf::InferenceServer::ConvPieces QweniumServerIntegration::conv_capture(int slo
     return {std::move(span.rows), std::move(span.state)};
 }
 
+void QweniumServerIntegration::make_room_for_prompt(int slot_id, size_t rows) {
+    constexpr size_t kReplyRoom = 4096;   // a longer reply makes room for itself
+    forward_pass_->make_room(static_cast<uint32_t>(slot_id),
+                             static_cast<uint32_t>(std::min(rows + kReplyRoom, static_cast<size_t>(max_ctx_per_slot_))));
+}
+
 void QweniumServerIntegration::conv_load(int slot_id, size_t begin, const std::vector<int32_t>& tokens,
-               const std::vector<uint8_t>& rows, const std::vector<uint8_t>* state) {
+               const std::vector<uint8_t>& rows, const std::vector<uint8_t>* state, size_t prompt_tokens) {
     std::lock_guard<std::mutex> lock(model_mutex_);
+    if (begin == 0) make_room_for_prompt(slot_id, (conv_bos_id() >= 0 ? 1 : 0) + prompt_tokens);
     if (!head_ || !state) {
         qinf::snapshot::load_span(*forward_pass_, static_cast<uint32_t>(slot_id), conv_bos_id(),
                                   begin, tokens, rows, state);
@@ -1463,7 +1508,7 @@ qinf::InferenceServer::Config make_server_config(const qinf::server::ServerOptio
     config.max_slots = integration.max_slots();
     config.max_queue_depth = 100;
     config.max_context = integration.max_ctx_per_slot();  // fail-loud guard on prompt size
-    config.request_timeout = std::chrono::seconds(300);
+    config.request_timeout = std::chrono::seconds(600);   // a full reply of 32,768 tokens takes ~380 s
     config.chat_prefix_cache = opt.chat_prefix_cache;  // on unless --no-chat-prefix-cache
     config.slot_fork = opt.slot_fork;                  // on unless --tune no-slot-fork
     config.slot_checkpoints = opt.slot_checkpoints;    // --tune slot-checkpoints (default 8)
@@ -1525,6 +1570,12 @@ qinf::InferenceServer::Config make_server_config(const qinf::server::ServerOptio
     return config;
 }
 
+void QweniumServerIntegration::enable_slot_room(uint32_t step) {
+    if (forward_pass_->grow_slots_by(step))
+        std::cout << "Slot room: every slot starts with " << step << " tokens of K/V and grows by as many (--tune slot-room=" << step
+                  << "; 0 = all " << max_ctx_per_slot_ << " from the start)" << std::endl;
+}
+
 std::unique_ptr<QweniumServerIntegration> load_integration(const qinf::server::ServerOptions& opt) {
     const bool dflash = opt.speculative && opt.speculative_mode == "dflash";
 
@@ -1538,7 +1589,7 @@ std::unique_ptr<QweniumServerIntegration> load_integration(const qinf::server::S
         expert_request.flags.draft_model = !opt.draft_model_path.empty();
         expert_request.flags.images = !opt.mmproj_path.empty();
         expert_request.flags.drafters_supported = true;   // DFlash2 and the qwen4exp MTP head (stage 5b)
-        // The server has no --mmap-weights flag: the mapped buffer is never asked for.
+        expert_request.flags.mmap_weights = opt.mmap_weights;
     }
 
     // Initialize model integration
@@ -1547,7 +1598,8 @@ std::unique_ptr<QweniumServerIntegration> load_integration(const qinf::server::S
                                       opt.prefix_cache_dir, opt.kv_type, opt.gguf_sampling,
                                       opt.draft_model_path,
                                       opt.speculative && opt.speculative_mode == "mtp",
-                                      opt.expert_cache_set ? &expert_request : nullptr);
+                                      opt.expert_cache_set ? &expert_request : nullptr,
+                                      opt.short_list_path, opt.mmap_weights);
     QweniumServerIntegration& integration = *loaded;
     if (opt.flash_attn && !integration.enable_flash_attn()) return nullptr;
     if (opt.use_persistent_graph(integration.architecture()) && !integration.enable_persistent_graph(opt.persistent_graph))
@@ -1572,5 +1624,8 @@ std::unique_ptr<QweniumServerIntegration> load_integration(const qinf::server::S
         return nullptr;
     // Everything the server allocates at start exists now: the real total against the cap.
     if (!integration.check_expert_streaming()) return nullptr;
+    // Every graph is reserved for full slots; from here on they hold only what they need. Not with
+    // streamed experts: their memory was checked against the total above.
+    if (opt.slot_room > 0 && !opt.expert_cache_set) integration.enable_slot_room(static_cast<uint32_t>(opt.slot_room));
     return loaded;
 }

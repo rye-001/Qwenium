@@ -80,6 +80,17 @@ QsaStepPlan make_qsa_plan(const std::vector<uint32_t>& slot_of,
                           uint32_t top_blocks, uint32_t n_pos,
                           uint32_t spare_step)
 {
+    const uint32_t n_slots = slot_of.empty() ? 1 : *std::max_element(slot_of.begin(), slot_of.end()) + 1;
+    return make_qsa_plan(slot_of, row_of, SlotRows::equal(n_slots, n_ctx_max, n_ctx_max), kpool, top_blocks, n_pos, spare_step);
+}
+
+QsaStepPlan make_qsa_plan(const std::vector<uint32_t>& slot_of,
+                          const std::vector<uint32_t>& row_of,
+                          const SlotRows& rows, uint32_t kpool,
+                          uint32_t top_blocks, uint32_t n_pos,
+                          uint32_t spare_step)
+{
+    const uint32_t n_ctx_max = rows.n_ctx_max;
     if (slot_of.size() != row_of.size() || slot_of.empty())
         throw std::runtime_error("make_qsa_plan: slot_of/row_of expected equal, non-zero sizes, actual " +
                                  std::to_string(slot_of.size()) + "/" + std::to_string(row_of.size()));
@@ -90,7 +101,11 @@ QsaStepPlan make_qsa_plan(const std::vector<uint32_t>& slot_of,
     p.n_tokens = static_cast<uint32_t>(slot_of.size());
     p.n_pos    = n_pos;
     const uint32_t T = p.n_tokens;
-    auto abs_row = [&](uint32_t s, uint32_t r) { return static_cast<int64_t>(s) * n_ctx_max + r; };
+    p.rows_version = rows.version;
+    for (uint32_t s : slot_of)
+        if (s >= rows.n_slots())
+            throw std::runtime_error("make_qsa_plan: slot expected < " + std::to_string(rows.n_slots()) + ", actual " + std::to_string(s));
+    auto abs_row = [&](uint32_t s, uint32_t r) { return rows.first[s] + r; };
 
     // Per slot: this step's first and last row (slots in first-seen order).
     std::vector<uint32_t> slots;
@@ -109,9 +124,13 @@ QsaStepPlan make_qsa_plan(const std::vector<uint32_t>& slot_of,
         it->second.second = r;
     }
 
+    for (uint32_t s : slots)
+        if (p.misfit < 0 && span[s].second >= rows.room[s]) p.misfit = static_cast<int32_t>(s);
+
     p.step_rows.resize(T);
     for (uint32_t t = 0; t < T; ++t) p.step_rows[t] = abs_row(slot_of[t], row_of[t]);
 
+    std::vector<int32_t> new_first;   // each new block's first row inside its slot
     // New blocks (completed by a row of this step) and the scored blocks
     // (every complete block of these slots once the step has run).
     std::map<uint32_t, uint32_t> pool_base;   // slot → index of its first scored block
@@ -122,6 +141,7 @@ QsaStepPlan make_qsa_plan(const std::vector<uint32_t>& slot_of,
             if ((b + 1) * kpool - 1 < first) continue;   // completed before this step
             for (uint32_t k = 0; k < kpool; ++k) p.new_members.push_back(static_cast<int32_t>(abs_row(s, b * kpool + k)));
             p.new_rep.push_back(abs_row(s, b * kpool + kpool - 1));
+            new_first.push_back(static_cast<int32_t>(b * kpool));
             ++p.n_new;
         }
         pool_base[s] = p.n_pool;
@@ -133,9 +153,22 @@ QsaStepPlan make_qsa_plan(const std::vector<uint32_t>& slot_of,
     }
     // Room to grow: surplus new blocks and masked spare blocks, all naming the first scored block.
     const RoomySizes roomy = roomy_sizes(p.n_new, p.n_pool, kpool, top_blocks, spare_step, span);
-    for (; p.n_new < roomy.n_new; ++p.n_new) {
-        for (uint32_t k = 0; k < kpool; ++k) p.new_members.push_back(p.pool_members[k]);
-        p.new_rep.push_back(p.pool_members[0]);
+    if (p.n_new < roomy.n_new) {
+        // A slot is one short of its most blocks exactly when the step ends inside a block. The surplus
+        // key goes to that open block's last row. A context that ends inside the block cuts the row off;
+        // the block then never completes, so its last existing row will do.
+        for (uint32_t s : slots) {
+            const auto [first, last] = span[s];
+            const uint32_t most = (last - first + kpool) / kpool, done = (last + 1) / kpool - first / kpool;
+            if (done >= most) continue;
+            for (uint32_t k = 0; k < kpool; ++k) p.new_members.push_back(p.pool_members[k]);
+            p.new_rep.push_back(abs_row(s, std::min((last + 1) / kpool * kpool + kpool - 1, n_ctx_max - 1)));
+            new_first.push_back(0);
+            ++p.n_new;
+        }
+        if (p.n_new != roomy.n_new)
+            throw std::runtime_error("make_qsa_plan: new blocks with room expected " + std::to_string(roomy.n_new) +
+                                     ", actual " + std::to_string(p.n_new));
     }
     for (; p.n_pool < roomy.n_pool; ++p.n_pool) {
         p.pool_rep.push_back(p.pool_rep[0]);
@@ -144,9 +177,7 @@ QsaStepPlan make_qsa_plan(const std::vector<uint32_t>& slot_of,
     // First-member positions, component-major (text: every component = row).
     p.new_pos.assign(static_cast<size_t>(n_pos) * p.n_new, 0);
     for (uint32_t i = 0; i < p.n_new; ++i) {
-        const int64_t first = p.new_members[static_cast<size_t>(i) * kpool];
-        const int32_t pos = static_cast<int32_t>(first % n_ctx_max);
-        for (uint32_t c = 0; c < n_pos; ++c) p.new_pos[static_cast<size_t>(c) * p.n_new + i] = pos;
+        for (uint32_t c = 0; c < n_pos; ++c) p.new_pos[static_cast<size_t>(c) * p.n_new + i] = new_first[i];
     }
     p.n_top = std::min(p.n_pool, top_blocks);
     {
@@ -182,9 +213,16 @@ void QsaPlanInput::set_input(const StepContext& step)
                                      "actual " + std::string(step.slots ? "no tokens" : "no slots"));
         std::vector<uint32_t> row_of(step.slots->size());
         for (size_t r = 0; r < row_of.size(); ++r) row_of[r] = static_cast<uint32_t>(step.row_kv(r));
-        plan_ = make_qsa_plan(*step.slots, row_of, params_.n_ctx_max, params_.kpool, params_.top_blocks, params_.n_pos,
-                              params_.spare_step);
+        plan_ = params_.rows
+            ? make_qsa_plan(*step.slots, row_of, *params_.rows, params_.kpool, params_.top_blocks, params_.n_pos, params_.spare_step)
+            : make_qsa_plan(*step.slots, row_of, params_.n_ctx_max, params_.kpool, params_.top_blocks, params_.n_pos, params_.spare_step);
     }
+    if (params_.rows && params_.rows->version != built_version_)
+        throw std::runtime_error("QsaPlanInput: slot 'qsa_step_rows' expected a graph built for layout " +
+                                 std::to_string(params_.rows->version) + " of the slots' rows, actual " + std::to_string(built_version_));
+    if (plan_.misfit >= 0)
+        throw std::runtime_error("QsaPlanInput: slot 'qsa_step_rows' expected rows inside their slot's room, actual: slot " +
+                                 std::to_string(plan_.misfit) + " writes past its end");
     auto put = [&](const char* slot, int type, const void* data, size_t bytes) {
         if (bytes == 0) return;
         ggml_tensor* t = require_tensor(step, slot, type);

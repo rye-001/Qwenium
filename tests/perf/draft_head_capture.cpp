@@ -147,7 +147,7 @@ int main() {
     // position's logits come back.
     fp->set_slice_prefill_head(false);
 
-    std::string out_path = "/private/tmp/claude-987549057/-Users-sfadaei-dev-jprojs-fas-github-qwen-inference/d592d7bb-53fc-4dfb-809b-b234be37593f/scratchpad/draft_head_capture.bin";
+    const std::string out_path = "draft_head_capture.bin";   // in the folder it is started from
     std::ofstream out(out_path, std::ios::binary);
     if (!out) { std::cerr << "failed to open output file\n"; return 1; }
 

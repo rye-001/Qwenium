@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <functional>
 #include <string>
 #include <vector>
@@ -110,6 +112,7 @@ public:
             size_t off = 0;
             for (; tokens.size() - off > kPrefillChunk; off += kPrefillChunk) {
                 const std::vector<int32_t> chunk(tokens.begin() + off, tokens.begin() + off + kPrefillChunk);
+                announce_next_chunk(chunk_after(tokens, off), slot_idx, pos + static_cast<int>(off + kPrefillChunk));
                 feed_tokens(chunk, slot_idx, scheduler, pos + static_cast<int>(off));
             }
             const std::vector<int32_t> last(tokens.begin() + off, tokens.end());
@@ -258,6 +261,8 @@ public:
             for (size_t off = 0; off < tokens.size(); off += kPrefillChunk) {
                 const size_t end = std::min(tokens.size(), off + kPrefillChunk);
                 const std::vector<int32_t> chunk(tokens.begin() + off, tokens.begin() + end);
+                if (end < tokens.size())
+                    announce_next_chunk(chunk_after(tokens, off), slot, pos + static_cast<int>(end));
                 feed_tokens(chunk, slot, scheduler, pos + static_cast<int>(off));
             }
             return;
@@ -278,6 +283,12 @@ public:
 
     // Chunked prefill opt-in (see run_prefill). Requires feed_tokens.
     static constexpr size_t kPrefillChunk = 2048;
+    // The chunk after the one that starts at `off` (the last one may be shorter).
+    static std::vector<int32_t> chunk_after(const std::vector<int32_t>& tokens, size_t off) {
+        const size_t begin = std::min(tokens.size(), off + kPrefillChunk);
+        const size_t end   = std::min(tokens.size(), begin + kPrefillChunk);
+        return {tokens.begin() + static_cast<std::ptrdiff_t>(begin), tokens.begin() + static_cast<std::ptrdiff_t>(end)};
+    }
     virtual bool supports_chunked_prefill() const { return false; }
 
     // The chunk width feed_tokens / run_prefill would use for a long span right
@@ -292,6 +303,27 @@ public:
         return feed_chunk_size() > 0 && policy_.slice_prefill_head && policy_.attention_taps.empty()
             ? kPrefillChunk : 0;
     }
+
+    // ── Room per slot ───────────────────────────────────────────────────────
+    // A recipe may hold less memory for a slot than its context ceiling and give it
+    // more as it fills. grow_slots_by(step) switches that on, in steps of `step`
+    // rows: after everything is reserved, before the first token. False = this recipe
+    // (or a context of one step) keeps all rows from the start; only Qwen4 grows.
+    // make_room(slot, rows): `slot` is about to hold `rows` rows in all. A recipe's own
+    // passes ask for what they write; a caller that knows the whole prompt asks for it
+    // at once, so that its rows move only once. Throws, with nothing changed, when the
+    // machine has not got the memory.
+    virtual bool grow_slots_by(uint32_t /*step*/) { return false; }
+    virtual void make_room(uint32_t /*slot*/, uint32_t /*rows*/) {}
+
+    // A hint, given right before the feed_tokens / run_prefill call that reads the
+    // tokens in front of them: `tokens`, starting at position `pos`, are what `slot`
+    // reads after that call. A recipe may use the time that call spends on the GPU
+    // to get ready for them (Qwen4 pages in their n-gram table rows). It must never
+    // change a result, and nothing may rely on it: a prompt can be cancelled, and
+    // other slots may step in between. Given by the chunk loops above and by the
+    // server's chunk-by-chunk prefill. Default: nothing to prepare.
+    virtual void announce_next_chunk(const std::vector<int32_t>& /*tokens*/, uint32_t /*slot*/, int /*pos*/) {}
 
     // True only for recipes whose build_prefill_graph honors want_logits=false
     // with exactly one head-guard site. Phased per docs/plan-feed-tokens.md

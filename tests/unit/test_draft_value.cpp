@@ -50,7 +50,8 @@ TEST(RegionTracker, TheLatestMarkerInTheHistoryDecides) {
 TEST(VerifyCost, IsOneForAPlainStepAndRisesWithTheDraft) {
     EXPECT_DOUBLE_EQ(verify_cost(1), 1.0);
     EXPECT_DOUBLE_EQ(verify_cost(2), 1.32);
-    EXPECT_DOUBLE_EQ(verify_cost(16), 3.40);
+    EXPECT_DOUBLE_EQ(verify_cost(16), 3.60);
+    EXPECT_GT(verify_cost(9) - verify_cost(8), 5 * (verify_cost(8) - verify_cost(7))) << "the jump behind the kept graphs";
     for (int k = 2; k <= 40; ++k) EXPECT_GT(verify_cost(k), verify_cost(k - 1)) << k;
 }
 

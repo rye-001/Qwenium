@@ -1,0 +1,601 @@
+From: qwen-inference downstream
+Subject: [PATCH] ggml: a matrix product in 8-bit whole numbers with both sides rotated (CPU, Metal)
+
+ggml_mul_mat_rot gives w*x as (w*H)*(H*x), H the Hadamard matrix over sqrt(n), H*H = 1. The rotation
+spreads the few large numbers of a row and of a token, so both can be rounded to 8 bits with one scale
+each. The rows of w*H come ready as I8, one byte per weight; the kernel rotates and rounds the tokens (a
+SIMD group each), multiplies on the matrix units without unpacking anything and applies the two scales at
+the end. Rows of several matrices may be stacked, each with its own place in the result. Off by about
+5e-3 where ggml_mul_mat is off by 4e-4. Needs the matrix units (GGML_METAL_HAS_TENSOR), tokens of 512 or
+2,048 numbers and parts of whole 64 rows; supports_op refuses anything else. The CPU half is the reference.
+
+---
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 628bc081a..420b54afe 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -423,6 +423,7 @@ extern "C" {
+         GGML_OP_QSA_ATTN,            // qinf downstream patch — see qwen-inference/patches/
+         GGML_OP_MOE_SWIGLU,          // qinf downstream patch — see qwen-inference/patches/
+         GGML_OP_HC_MIX,              // qinf downstream patch — see qwen-inference/patches/
++        GGML_OP_MUL_MAT_ROT,         // qinf downstream patch — see qwen-inference/patches/
+ 
+         GGML_OP_UNARY,
+ 
+@@ -2719,6 +2720,23 @@ extern "C" {
+             float                 scale,
+             float                 eps);
+ 
++    // qinf downstream patch — see qwen-inference/patches/
++    // ggml_mul_mat(w, x) in whole numbers. H is the n x n Hadamard matrix over sqrt(n), H*H = 1, so w*x = (w*H)*(H*x):
++    // both sides are rotated, which spreads their few large numbers, and rounded to 8 bits.
++    //   a:      I8  [n, m]   the rows of w*H, each over its own scale; n a power of two
++    //   scales: F32 [m]      those scales
++    //   x:      F32 [n, n_tokens]; every token is rounded with one scale, its largest number / 127
++    // a may hold several matrices, their rows stacked: part_rows[p] rows each, n_parts <= GGML_MUL_MAT_ROT_MAX_PARTS.
++    // result:   F32 [m*n_tokens]: the result of the first matrix [part_rows[0], n_tokens], then that of the next.
++    #define GGML_MUL_MAT_ROT_MAX_PARTS 4
++    GGML_API struct ggml_tensor * ggml_mul_mat_rot(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * a,
++            struct ggml_tensor  * scales,
++            struct ggml_tensor  * x,
++            const int32_t       * part_rows,
++            int                   n_parts);
++
+     // custom operators
+ 
+     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 34b732044..80c66d5ca 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2727,6 +2727,7 @@ bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
+         case GGML_OP_QSA_ATTN: // qinf downstream patch
+         case GGML_OP_MOE_SWIGLU: // qinf downstream patch
+         case GGML_OP_HC_MIX: // qinf downstream patch
++        case GGML_OP_MUL_MAT_ROT: // qinf downstream patch
+         case GGML_OP_GATED_DELTA_NET: // qinf downstream patch (0017)
+         case GGML_OP_FLASH_ATTN_EXT:
+         case GGML_OP_MUL_MAT:
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 91e857eae..5244039c5 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2263,6 +2263,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 ggml_compute_forward_hc_mix(params, tensor);
+             } break;
++        case GGML_OP_MUL_MAT_ROT: // qinf downstream patch
++            {
++                ggml_compute_forward_mul_mat_rot(params, tensor);
++            } break;
+         case GGML_OP_DELTANET_PRE_STATE: // qinf downstream patch
+             {
+                 ggml_compute_forward_deltanet_pre_state(params, tensor);
+@@ -2471,6 +2475,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+         case GGML_OP_QSA_ATTN:            // qinf downstream patch
+         case GGML_OP_MOE_SWIGLU:          // qinf downstream patch
+         case GGML_OP_HC_MIX:              // qinf downstream patch
++        case GGML_OP_MUL_MAT_ROT:         // qinf downstream patch
+         case GGML_OP_DELTANET_PRE_STATE:  // qinf downstream patch
+         case GGML_OP_DSV4_HC_COMB:
+         case GGML_OP_DSV4_HC_PRE:
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 35c36481a..9bf371bb8 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -12579,6 +12579,61 @@ void ggml_compute_forward_hc_mix(
+     }
+ }
+ 
++// qinf downstream patch — CPU reference of ggml_mul_mat_rot: one token at a time
++void ggml_compute_forward_mul_mat_rot(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * a      = dst->src[0];
++    const ggml_tensor * scales = dst->src[1];
++    const ggml_tensor * x      = dst->src[2];
++
++    const int64_t n = a->ne[0];
++    const int64_t m = a->ne[1];
++
++    const int32_t * begin = (const int32_t *) dst->op_params; // the parts' first rows
++
++    std::vector<float>  v(n);
++    std::vector<int8_t> q(n);
++
++    for (int64_t t = params->ith; t < x->ne[1]; t += params->nth) {
++        memcpy(v.data(), (const char *) x->data + t*x->nb[1], n*sizeof(float));
++
++        for (int64_t h = 1; h < n; h *= 2) {
++            for (int64_t i = 0; i < n; i += 2*h) {
++                for (int64_t j = i; j < i + h; ++j) {
++                    const float l = v[j];
++                    const float r = v[j + h];
++                    v[j]     = l + r;
++                    v[j + h] = l - r;
++                }
++            }
++        }
++
++        float largest = 0.0f;
++        for (int64_t i = 0; i < n; ++i) {
++            largest = std::max(largest, fabsf(v[i]));
++        }
++        const float to_int = largest > 0.0f ? 127.0f/largest : 0.0f;
++        for (int64_t i = 0; i < n; ++i) {
++            q[i] = (int8_t) lrintf(v[i]*to_int);
++        }
++        const float scale = largest/127.0f/sqrtf((float) n);
++
++        int p = 0;
++        for (int64_t r = 0; r < m; ++r) {
++            while (r >= begin[p + 1]) {
++                ++p;
++            }
++            const int8_t * w = (const int8_t *) a->data + r*n;
++            int32_t sum = 0;
++            for (int64_t i = 0; i < n; ++i) {
++                sum += (int32_t) w[i]*q[i];
++            }
++            ((float *) dst->data)[begin[p]*x->ne[1] + t*(begin[p + 1] - begin[p]) + r - begin[p]] = (float) sum*(((const float *) scales->data)[r]*scale);
++        }
++    }
++}
++
+ void ggml_compute_forward_deltanet_pre_state(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
+index aa8a57d40..dc77569c6 100644
+--- a/ggml/src/ggml-cpu/ops.h
++++ b/ggml/src/ggml-cpu/ops.h
+@@ -109,6 +109,7 @@ void ggml_compute_forward_deltanet_gates(const struct ggml_compute_params * para
+ void ggml_compute_forward_qsa_attn(const struct ggml_compute_params * params, struct ggml_tensor * dst); // qinf downstream patch
+ void ggml_compute_forward_moe_swiglu(const struct ggml_compute_params * params, struct ggml_tensor * dst); // qinf downstream patch
+ void ggml_compute_forward_hc_mix(const struct ggml_compute_params * params, struct ggml_tensor * dst); // qinf downstream patch
++void ggml_compute_forward_mul_mat_rot(const struct ggml_compute_params * params, struct ggml_tensor * dst); // qinf downstream patch
+ void ggml_compute_forward_deltanet_pre_state (const struct ggml_compute_params * params, struct ggml_tensor * dst); // qinf downstream patch
+ void ggml_compute_forward_lightning_indexer(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_dsv4_hc_comb(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index dd80dae0c..60217cec5 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -495,6 +495,7 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
+             case GGML_OP_MUL_MAT_ID:
+             case GGML_OP_MOE_SWIGLU: // qinf downstream patch
+             case GGML_OP_HC_MIX: // qinf downstream patch
++            case GGML_OP_MUL_MAT_ROT: // qinf downstream patch
+             case GGML_OP_ROPE:
+             case GGML_OP_NORM:
+             case GGML_OP_RMS_NORM:
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 555aab652..ca2724812 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -866,6 +866,21 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_mix(ggml_meta
+     return res;
+ }
+ 
++// qinf downstream patch — pipeline lookup for ggml_mul_mat_rot: one of its two steps, for tokens of n numbers
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mat_rot(ggml_metal_library_t lib, const ggml_tensor * op, const char * step) {
++    GGML_ASSERT(op->op == GGML_OP_MUL_MAT_ROT);
++
++    char name[256];
++    snprintf(name, sizeof(name), "kernel_mul_mat_rot_%s_%d", step, (int) op->src[0]->ne[0]);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++    }
++
++    return res;
++}
++
+ // qinf downstream patch — pipeline lookup for ggml_deltanet_gates
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_deltanet_gates(ggml_metal_library_t lib, const ggml_tensor * op) {
+     GGML_ASSERT(op->op == GGML_OP_DELTANET_GATES);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 56c45bd1f..f4babd794 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -144,6 +144,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_deltanet_
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qsa_attn         (ggml_metal_library_t lib, const struct ggml_tensor * op, bool lists); // qinf downstream patch
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_swiglu       (ggml_metal_library_t lib, const struct ggml_tensor * op, const char * step, int room); // qinf downstream patch
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_mix           (ggml_metal_library_t lib, const struct ggml_tensor * op, const char * step); // qinf downstream patch
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mat_rot      (ggml_metal_library_t lib, const struct ggml_tensor * op, const char * step); // qinf downstream patch
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_deltanet_pre_state (ggml_metal_library_t lib, const struct ggml_tensor * op); // qinf downstream patch
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri         (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext        (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, int nxpsg, int r1ptg);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 5d36accad..5894f97b8 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -2079,6 +2079,15 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+                 && op->src[0]->ne[1] == OP_HC_MIX_HC
+                 && op->src[0]->ne[0] % 64 == 0
+                 && op->src[3]->ne[0] % 256 == 0;
++        case GGML_OP_MUL_MAT_ROT: // qinf downstream patch
++            // the kernels need the matrix units; one is compiled per length of a token
++            for (int p = 0; p <= OP_MUL_MAT_ROT_P; ++p) {
++                if (ggml_get_op_params_i32(op, p) % OP_MUL_MAT_ROT_R != 0) { // a tile of rows lies in one part
++                    return false;
++                }
++            }
++            return dev->props.has_tensor
++                && (op->src[0]->ne[0] == 512 || op->src[0]->ne[0] == 2048);
+         case GGML_OP_DELTANET_GATES: // qinf downstream patch
+             return op->type         == GGML_TYPE_F32
+                 && op->src[0]->type == GGML_TYPE_F32
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 584686d59..633b3504e 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -1142,6 +1142,17 @@ typedef struct {
+     float    eps;
+ } ggml_metal_kargs_hc_mix;
+ 
++// qinf downstream patch — ggml_mul_mat_rot. Tiles of 128 tokens and 64 rows.
++#define OP_MUL_MAT_ROT_W   128 // tokens per tile
++#define OP_MUL_MAT_ROT_R   64  // rows per tile
++#define OP_MUL_MAT_ROT_NTH 128 // threads per tile; a SIMD group of 32 per token when rotating
++#define OP_MUL_MAT_ROT_P   4   // GGML_MUL_MAT_ROT_MAX_PARTS
++
++typedef struct {
++    int32_t  n_tokens;
++    int32_t  begin[OP_MUL_MAT_ROT_P + 1]; // the first row of every part
++} ggml_metal_kargs_mul_mat_rot;
++
+ // qinf downstream patch — ggml_deltanet_gates
+ typedef struct {
+     int32_t  ne00;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 904585ffa..c3b6cb057 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -397,6 +397,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+             {
+                 n_fuse = ggml_metal_op_hc_mix(ctx, idx);
+             } break;
++        case GGML_OP_MUL_MAT_ROT: // qinf downstream patch
++            {
++                n_fuse = ggml_metal_op_mul_mat_rot(ctx, idx);
++            } break;
+         case GGML_OP_DELTANET_GATES: // qinf downstream patch
+             {
+                 n_fuse = ggml_metal_op_deltanet_gates(ctx, idx);
+@@ -2837,6 +2841,74 @@ int ggml_metal_op_hc_mix(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+ 
++// qinf downstream patch — ggml_mul_mat_rot: behind the result lie the rotated tokens, I8 for whole tiles, and their scales
++static size_t ggml_metal_op_mul_mat_rot_tokens(const ggml_tensor * op) {
++    return GGML_PAD(op->src[2]->ne[1], OP_MUL_MAT_ROT_W)*op->src[0]->ne[0];
++}
++
++size_t ggml_metal_op_mul_mat_rot_extra(const ggml_tensor * op) {
++    return GGML_PAD(ggml_nbytes(op), 32) - ggml_nbytes(op) + ggml_metal_op_mul_mat_rot_tokens(op) + op->src[2]->ne[1]*sizeof(float);
++}
++
++int ggml_metal_op_mul_mat_rot(ggml_metal_op_t ctx, int idx) {
++    ggml_tensor * op = ctx->node(idx);
++
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    ggml_metal_kargs_mul_mat_rot args = {
++        /*.n_tokens =*/ (int32_t) op->src[2]->ne[1],
++        /*.begin    =*/ {},
++    };
++    static_assert(OP_MUL_MAT_ROT_P == GGML_MUL_MAT_ROT_MAX_PARTS, "the kernel knows as many parts as the op");
++    memcpy(args.begin, op->op_params, sizeof(args.begin));
++
++    const ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
++
++    ggml_metal_buffer_id bid_q = bid_dst;
++    bid_q.offs += GGML_PAD(ggml_nbytes(op), 32);
++
++    ggml_metal_buffer_id bid_qs = bid_q;
++    bid_qs.offs += ggml_metal_op_mul_mat_rot_tokens(op);
++
++    {
++        auto pipeline = ggml_metal_library_get_pipeline_mul_mat_rot(lib, op, "tokens");
++
++        GGML_ASSERT(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= OP_MUL_MAT_ROT_NTH);
++
++        ggml_metal_encoder_set_pipeline(enc, pipeline);
++        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), 1);
++        ggml_metal_encoder_set_buffer  (enc, bid_q,  2);
++        ggml_metal_encoder_set_buffer  (enc, bid_qs, 3);
++
++        const int n_per_tg = OP_MUL_MAT_ROT_NTH/32;
++
++        ggml_metal_encoder_dispatch_threadgroups(enc, (args.n_tokens + n_per_tg - 1)/n_per_tg, 1, 1, OP_MUL_MAT_ROT_NTH, 1, 1);
++    }
++
++    // the product waits for the tokens
++    ggml_metal_op_concurrency_reset(ctx);
++
++    {
++        auto pipeline = ggml_metal_library_get_pipeline_mul_mat_rot(lib, op, "product");
++
++        GGML_ASSERT(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= OP_MUL_MAT_ROT_NTH);
++
++        ggml_metal_encoder_set_pipeline(enc, pipeline);
++        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
++        ggml_metal_encoder_set_buffer  (enc, bid_q,   3);
++        ggml_metal_encoder_set_buffer  (enc, bid_qs,  4);
++        ggml_metal_encoder_set_buffer  (enc, bid_dst, 5);
++
++        ggml_metal_encoder_dispatch_threadgroups(enc, (args.n_tokens + OP_MUL_MAT_ROT_W - 1)/OP_MUL_MAT_ROT_W, (int) (op->src[0]->ne[1]/OP_MUL_MAT_ROT_R), 1, OP_MUL_MAT_ROT_NTH, 1, 1);
++    }
++
++    return 1;
++}
++
+ // qinf downstream patch — Metal dispatch for ggml_deltanet_gates: one threadgroup per token
+ int ggml_metal_op_deltanet_gates(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index d7a07540d..b5f9457d9 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -47,6 +47,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_pad(const struct ggml_tensor * op);
+ size_t ggml_metal_op_qsa_attn_extra     (const struct ggml_tensor * op); // qinf downstream patch: scratch behind the result
+ size_t ggml_metal_op_moe_swiglu_extra   (const struct ggml_tensor * op); // qinf downstream patch: scratch behind the result
+ size_t ggml_metal_op_hc_mix_extra       (const struct ggml_tensor * op); // qinf downstream patch: scratch behind the result
++size_t ggml_metal_op_mul_mat_rot_extra  (const struct ggml_tensor * op); // qinf downstream patch: scratch behind the result
+ size_t ggml_metal_op_gated_delta_net_extra(const struct ggml_tensor * op, bool has_tensor); // qinf downstream patch (0017): scratch behind the result
+ size_t ggml_metal_op_flash_attn_ext_extra_blk(const struct ggml_tensor * op);
+ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const struct ggml_tensor * op);
+@@ -87,6 +88,7 @@ int ggml_metal_op_deltanet_gates    (ggml_metal_op_t ctx, int idx); // qinf down
+ int ggml_metal_op_qsa_attn          (ggml_metal_op_t ctx, int idx); // qinf downstream patch
+ int ggml_metal_op_moe_swiglu        (ggml_metal_op_t ctx, int idx); // qinf downstream patch
+ int ggml_metal_op_hc_mix            (ggml_metal_op_t ctx, int idx); // qinf downstream patch
++int ggml_metal_op_mul_mat_rot       (ggml_metal_op_t ctx, int idx); // qinf downstream patch
+ int ggml_metal_op_deltanet_pre_state (ggml_metal_op_t ctx, int idx); // qinf downstream patch
+ int ggml_metal_op_solve_tri         (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_set               (ggml_metal_op_t ctx, int idx);
+diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
+index 583c752a4..6f1ae2ed2 100644
+--- a/ggml/src/ggml-metal/ggml-metal.cpp
++++ b/ggml/src/ggml-metal/ggml-metal.cpp
+@@ -305,6 +305,10 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
+             {
+                 res += ggml_metal_op_hc_mix_extra(tensor);
+             } break;
++        case GGML_OP_MUL_MAT_ROT: // qinf downstream patch
++            {
++                res += ggml_metal_op_mul_mat_rot_extra(tensor);
++            } break;
+         case GGML_OP_GATED_DELTA_NET: // qinf downstream patch (0017)
+             {
+                 res += ggml_metal_op_gated_delta_net_extra(tensor,
+diff --git a/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal b/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
+index 179dfedd7..ca347e047 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
+@@ -1243,4 +1243,138 @@ kernel void kernel_hc_mix_up(
+ template [[host_name("kernel_hc_mix_up_f32")]] kernel void kernel_hc_mix_up<float4>(constant ggml_metal_kargs_hc_mix &, device const block_q6_K *, device const float4 *, device const float4 *, device const float4 *, device half *, device float4 *, threadgroup half *, threadgroup half4 *, uint3, ushort);
+ template [[host_name("kernel_hc_mix_up_f16")]] kernel void kernel_hc_mix_up<half4> (constant ggml_metal_kargs_hc_mix &, device const block_q6_K *, device const float4 *, device const half4  *, device const float4 *, device half *, device float4 *, threadgroup half *, threadgroup half4 *, uint3, ushort);
+ 
++// qinf downstream patch - ggml_mul_mat_rot: a matrix product in whole numbers, both sides rotated by the Hadamard matrix.
++//   tokens -> product
++
++// Every token times H, rounded to 8 bits with one scale. A SIMD group takes a token: a thread holds N/32 of its numbers,
++// number 32*j + lane, so the steps over j stay in its registers and the last five go across the SIMD group.
++template<int N>
++kernel void kernel_mul_mat_rot_tokens(
++        constant ggml_metal_kargs_mul_mat_rot & args,
++        device const float  * x,
++        device       int8_t * q,
++        device       float  * scales,
++        uint   tgpig [[threadgroup_position_in_grid]],
++        ushort sgitg [[simdgroup_index_in_threadgroup]],
++        ushort lane  [[thread_index_in_simdgroup]]) {
++    constexpr short J = N/128; // vectors of 4 per thread
++
++    const int t = tgpig*(OP_MUL_MAT_ROT_NTH/32) + sgitg;
++    if (t >= args.n_tokens) {
++        return;
++    }
++
++    device const float * src = x + (int64_t) t*N + lane;
++
++    float4 v[J];
++    FOR_UNROLL (short i = 0; i < J; ++i) {
++        const float4 u = float4(src[128*i], src[128*i + 32], src[128*i + 64], src[128*i + 96]);
++        const float4 w = float4(u.xy + u.zw, u.xy - u.zw);
++        v[i] = float4(w.x + w.y, w.x - w.y, w.z + w.w, w.z - w.w);
++    }
++
++    FOR_UNROLL (short h = 1; h < J; h *= 2) {
++        FOR_UNROLL (short i = 0; i < J; ++i) {
++            if (!(i & h)) {
++                const float4 l = v[i];
++                const float4 r = v[i + h];
++                v[i]     = l + r;
++                v[i + h] = l - r;
++            }
++        }
++    }
++
++    FOR_UNROLL (ushort h = 1; h < 32; h *= 2) {
++        const float s = lane & h ? -1.0f : 1.0f;
++        FOR_UNROLL (short i = 0; i < J; ++i) {
++            v[i] = simd_shuffle_xor(v[i], h) + s*v[i];
++        }
++    }
++
++    float4 m4 = 0.0f;
++    FOR_UNROLL (short i = 0; i < J; ++i) {
++        m4 = max(m4, fabs(v[i]));
++    }
++    const float largest = simd_max(max(max(m4.x, m4.y), max(m4.z, m4.w)));
++    const float to_int  = largest > 0.0f ? 127.0f/largest : 0.0f;
++
++    device int8_t * dst = q + (int64_t) t*N + lane;
++
++    FOR_UNROLL (short i = 0; i < J; ++i) {
++        const char4 c = char4(rint(v[i]*to_int));
++        dst[128*i]      = c.x;
++        dst[128*i + 32] = c.y;
++        dst[128*i + 64] = c.z;
++        dst[128*i + 96] = c.w;
++    }
++
++    if (lane == 0) {
++        scales[t] = largest/127.0f/sqrt((float) N);
++    }
++}
++
++// A tile of tokens times 64 rows. The weights are read where they lie, nothing is unpacked; sums are exact in 32 bits, the
++// two scales come at the end.
++template<int N>
++kernel void kernel_mul_mat_rot_product(
++        constant ggml_metal_kargs_mul_mat_rot & args,
++        device       int8_t * a,
++        device const float  * scales,
++        device       int8_t * q,
++        device const float  * q_scales,
++        device       float  * dst,
++        uint3 tgpig [[threadgroup_position_in_grid]]) {
++    constexpr int W = OP_MUL_MAT_ROT_W;
++    constexpr int R = OP_MUL_MAT_ROT_R;
++    static_assert(OP_MUL_MAT_ROT_NTH == 4*32, "four SIMD groups share a tile");
++
++    const int t0 = tgpig.x*W;
++    const int r0 = tgpig.y*R;
++
++    auto tq = tensor(q + (int64_t) t0*N, dextents<int32_t, 2>(N, W), array<int, 2>({1, N}));
++    auto ta = tensor(a + (int64_t) r0*N, dextents<int32_t, 2>(N, R), array<int, 2>({1, N}));
++
++    mpp::tensor_ops::matmul2d<
++        mpp::tensor_ops::matmul2d_descriptor(W, R, N, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
++        execution_simdgroups<4>> mm;
++
++    auto c = mm.template get_destination_cooperative_tensor<decltype(tq), decltype(ta), int>();
++
++    FOR_UNROLL (short i = 0; i < c.get_capacity(); ++i) {
++        if (c.is_valid_element(i)) {
++            c[i] = 0;
++        }
++    }
++
++    mm.run(tq, ta, c);
++
++    // every part has its own place in the result
++    int p = 0;
++    while (r0 >= args.begin[p + 1]) {
++        ++p;
++    }
++    const int width = args.begin[p + 1] - args.begin[p];
++
++    device float * to = dst + (int64_t) args.begin[p]*args.n_tokens - args.begin[p];
++
++    FOR_UNROLL (short i = 0; i < c.get_capacity(); ++i) {
++        if (c.is_valid_element(i)) {
++            const auto at = c.get_multidimensional_index(i);
++            const int  t  = t0 + at[1];
++            const int  r  = r0 + at[0];
++            if (t < args.n_tokens) {
++                to[(int64_t) t*width + r] = (float) c[i]*(scales[r]*q_scales[t]);
++            }
++        }
++    }
++}
++
++typedef decltype(kernel_mul_mat_rot_tokens<512>)  mul_mat_rot_tokens_t;
++typedef decltype(kernel_mul_mat_rot_product<512>) mul_mat_rot_product_t;
++
++template [[host_name("kernel_mul_mat_rot_tokens_512"  )]] kernel mul_mat_rot_tokens_t  kernel_mul_mat_rot_tokens<512>;
++template [[host_name("kernel_mul_mat_rot_tokens_2048" )]] kernel mul_mat_rot_tokens_t  kernel_mul_mat_rot_tokens<2048>;
++template [[host_name("kernel_mul_mat_rot_product_512" )]] kernel mul_mat_rot_product_t kernel_mul_mat_rot_product<512>;
++template [[host_name("kernel_mul_mat_rot_product_2048")]] kernel mul_mat_rot_product_t kernel_mul_mat_rot_product<2048>;
++
+ #endif // GGML_METAL_HAS_TENSOR
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 387c2d5bf..95c9346ff 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1105,6 +1105,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "QSA_ATTN",
+     "MOE_SWIGLU",
+     "HC_MIX",
++    "MUL_MAT_ROT",
+ 
+     "UNARY",
+ 
+@@ -1126,7 +1127,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "SIGMOID_BACK",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
++static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1228,6 +1229,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "qsa_attn(q, k, v, top_k)",
+     "moe_swiglu(gate, up, down, x, ids)",
+     "hc_mix(x, norm, down_inject, up)",
++    "mul_mat_rot(a, x)",
+ 
+     "unary(x)",
+ 
+@@ -1249,7 +1251,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "sigmoid_back(x)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
++static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -7132,6 +7134,41 @@ struct ggml_tensor * ggml_hc_mix(
+     return result;
+ }
+ 
++// qinf downstream patch — ggml_mul_mat_rot
++struct ggml_tensor * ggml_mul_mat_rot(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * a,
++        struct ggml_tensor  * scales,
++        struct ggml_tensor  * x,
++        const int32_t       * part_rows,
++        int                   n_parts) {
++    GGML_ASSERT(a->type      == GGML_TYPE_I8  && ggml_is_contiguous(a)      && ggml_is_matrix(a));
++    GGML_ASSERT(scales->type == GGML_TYPE_F32 && ggml_is_contiguous(scales) && ggml_is_vector(scales));
++    GGML_ASSERT(x->type      == GGML_TYPE_F32 && ggml_is_contiguous(x)      && ggml_is_matrix(x));
++    GGML_ASSERT(a->ne[0] == x->ne[0] && a->ne[1] == scales->ne[0]);
++    GGML_ASSERT((a->ne[0] & (a->ne[0] - 1)) == 0);
++
++    GGML_ASSERT(n_parts >= 1 && n_parts <= GGML_MUL_MAT_ROT_MAX_PARTS);
++
++    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, a->ne[1]*x->ne[1]);
++
++    // the first row of every part; unused parts begin behind the last row
++    int32_t begin[GGML_MUL_MAT_ROT_MAX_PARTS + 1] = { 0 };
++    for (int p = 0; p < GGML_MUL_MAT_ROT_MAX_PARTS; ++p) {
++        GGML_ASSERT(p >= n_parts || part_rows[p] > 0);
++        begin[p + 1] = begin[p] + (p < n_parts ? part_rows[p] : 0);
++    }
++    GGML_ASSERT(begin[n_parts] == a->ne[1]);
++    ggml_set_op_params(result, begin, sizeof(begin));
++
++    result->op     = GGML_OP_MUL_MAT_ROT;
++    result->src[0] = a;
++    result->src[1] = scales;
++    result->src[2] = x;
++
++    return result;
++}
++
+ ////////////////////////////////////////////////////////////////////////////////
+ 
+ struct ggml_hash_set ggml_hash_set_new(size_t size) {
