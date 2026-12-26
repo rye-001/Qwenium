@@ -172,6 +172,41 @@ TEST(QsaPlanInputRecompute, UsesTheStepNotTheBuild) {
     }
 }
 
+// One slot's pooled keys lie at even distances, so the graph can read them where they are; several slots'
+// do not, and neither do spare blocks that would reach past the table's end.
+TEST(QsaPlan, PooledKeysOfOneSlotAreReadInPlace) {
+    const auto plan = [](std::vector<uint32_t> s, std::vector<uint32_t> r, const SlotRows& rows, uint32_t spare) { return make_qsa_plan(s, r, rows, kPool, 512, 1, spare); };
+    const SlotRows two = SlotRows::equal(2, 4096, 16384);
+    for (uint32_t slot : {0u, 1u}) {
+        const QsaStepPlan p = plan({slot, slot}, {2402, 2403}, two, 0);
+        ASSERT_EQ(p.pool_first, slot * 4096 + 3);
+        for (uint32_t b = 0; b < p.n_pool; ++b) ASSERT_EQ(p.pool_rep[b], p.pool_first + b * kPool);
+    }
+    EXPECT_EQ(plan({0, 1}, {2403, 2403}, two, 0).pool_first, -1);   // two slots
+    EXPECT_EQ(plan({0}, {2}, two, 0).pool_first, -1);               // no complete block
+    const SlotRows tight = SlotRows::equal(2, 2500, 16384);         // 601 blocks and spare ones up to 768 = 3072 rows
+    EXPECT_EQ(plan({0}, {2403}, tight, 256).pool_first, 3);         // the spare ones lie in the next slot, masked
+    EXPECT_EQ(plan({1}, {2403}, tight, 256).pool_first, -1);        // past the end of the table
+    EXPECT_EQ(plan({1}, {2403}, tight, 0).pool_first, 2503);
+}
+
+// A graph that is run again must not read another slot's keys: the plan says where they are, the graph where it looks.
+TEST(QsaPlanInputRecompute, RefusesKeysTheGraphDoesNotRead) {
+    const auto refusal = [](uint32_t slot, int64_t built) -> std::string {
+        QsaPlanParams pp; pp.n_ctx_max = kCtx; pp.kpool = kPool; pp.top_blocks = 512; pp.n_pos = 1; pp.pool_first = built;
+        QsaPlanInput in(pp);
+        const std::vector<uint32_t> slots{slot}; const std::vector<int32_t> tokens{5}, positions{7};
+        StepContext step; step.tokens = &tokens; step.positions = &positions; step.slots = &slots;
+        try { in.set_input(step); } catch (const std::exception& e) { return e.what(); }
+        return "";
+    };
+    const std::string other = refusal(1, 3), listed = refusal(1, -1), right = refusal(1, kCtx + 3);
+    EXPECT_NE(other.find("expected pooled keys from table row 3 on"), std::string::npos) << other;
+    EXPECT_NE(other.find("actual " + std::to_string(kCtx + 3)), std::string::npos) << other;
+    EXPECT_NE(listed.find("table row -1"), std::string::npos) << listed;
+    EXPECT_EQ(right.find("pooled keys"), std::string::npos) << right;   // goes on to the upload, which has no graph here
+}
+
 // ── Room to grow (spare_step) ────────────────────────────────────────────────
 
 namespace {

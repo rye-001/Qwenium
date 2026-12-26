@@ -45,7 +45,7 @@ struct QsaStepPlan {
     std::vector<int32_t>  new_members;    // [kpool · n_new]  member rows of new blocks
     std::vector<int64_t>  new_rep;        // [n_new]          last member row (pooled key slot)
     std::vector<int32_t>  new_pos;        // [n_pos · n_new]  first member position, component-major
-    std::vector<int32_t>  pool_rep;       // [n_pool]
+    std::vector<int32_t>  pool_rep;       // [n_pool]         last member row of each scored block (pooled key slot)
     std::vector<int32_t>  pool_members;   // [kpool · n_pool]
     std::vector<uint16_t> pool_mask;      // F16 [n_pool · T]  0 visible / −inf
     std::vector<int32_t>  tail_rows;      // [tail_len · T]   padding = the token's own row
@@ -55,6 +55,12 @@ struct QsaStepPlan {
     // sizes a graph (a reservation at the end of the context) may not fit.
     int32_t  misfit = -1;
     uint64_t rows_version = 0;   // SlotRows::version the row numbers were made with
+
+    // The scored blocks' pooled keys are every kpool-th table row from this one on: one slot, and
+    // the last of them (spare ones included) inside the table. The graph then reads the table in
+    // place and has no pool_rep. A spare block is then whatever lies behind the slot's blocks; it
+    // is masked either way. -1 = not so, pool_rep names the rows.
+    int64_t  pool_first = -1;
 
     uint32_t n_sel() const { return n_top * kpool + tail_len; }
 };
@@ -106,6 +112,7 @@ struct QsaPlanParams {
     uint32_t top_blocks  = 0;
     uint32_t n_pos       = 1;
     uint32_t spare_step  = 0;   // room to grow (make_qsa_plan); 0 = exact sizes
+    int64_t  pool_first  = -1;  // where the graph reads its pooled keys (QsaStepPlan::pool_first of the plan it was built from)
 };
 
 // Uploads a plan into the "qsa_*" slots the graph declared. Two modes:
@@ -118,6 +125,7 @@ struct QsaPlanParams {
 //    mismatch throws naming the slot, expected and actual bytes.
 // Both modes refuse a plan with a row outside its slot's room, and, given the live
 // layout, a graph built before that layout last changed (it names tables that are gone).
+// Recompute refuses a step whose pooled keys lie elsewhere than the graph reads them.
 class QsaPlanInput : public GraphInput {
 public:
     explicit QsaPlanInput(QsaStepPlan plan, const SlotRows* live = nullptr)

@@ -332,6 +332,79 @@ TEST(Qsa, RoomToGrowDoesNotChangeABit) {
 #endif
 }
 
+// One slot's pooled keys scored where they lie in the F16 table, against a copy of them widened to F32: the
+// same attention to the last bit, in either slot, with and without spare blocks.
+TEST(Qsa, KeysReadInPlaceDoNotChangeABit) {
+#ifndef GGML_USE_METAL
+    GTEST_SKIP() << "Metal is not compiled in";
+#else
+    ggml_backend_t be = ggml_backend_metal_init();
+    ASSERT_NE(be, nullptr);
+    constexpr int E = 64, D = 32, H = 4, Hkv = 2, Di = 128, Hi = 4, Ctx = 4096, Pool = 4, Top = 64;
+    std::mt19937 rng(11);
+    std::normal_distribution<float> normal;
+    const auto random = [&](int64_t n, float s) { std::vector<float> v(static_cast<size_t>(n)); for (float& x : v) x = s * normal(rng); return v; };
+    const auto wq = random(E * 2 * H * D, .2f), wk = random(E * Hkv * D, .2f), wv = random(E * Hkv * D, .2f), wo = random(H * D * E, .1f),
+               iq = random(E * Hi * Di, .2f), ik = random(E * Di, .2f), x0 = random(E * 40, 1.f), kv0 = random(Hkv * D * Ctx * 2, 1.f),
+               ix0 = random(Di * Ctx * 2, 1.f), ones = std::vector<float>(Di, 1.f);
+    std::vector<ggml_fp16_t> kv16(kv0.size());
+    ggml_fp32_to_fp16_row(kv0.data(), kv16.data(), static_cast<int64_t>(kv0.size()));
+    std::vector<ggml_fp16_t> ix16(ix0.size());
+    ggml_fp32_to_fp16_row(ix0.data(), ix16.data(), static_cast<int64_t>(ix0.size()));
+
+    const auto run = [&](uint32_t s, uint32_t row0, int T, uint32_t spare, bool in_place) {
+        std::vector<uint32_t> slot(T, s), row(T);
+        for (int t = 0; t < T; ++t) row[t] = row0 + t;
+        QsaStepPlan plan = make_qsa_plan(slot, row, SlotRows::equal(2, Ctx, Ctx), Pool, Top, 1, spare);
+        EXPECT_EQ(plan.pool_first, static_cast<int64_t>(s) * Ctx + Pool - 1);
+        if (!in_place) plan.pool_first = -1;   // by row list, through a copy
+        ggml_init_params p{ 2048 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context* ctx = ggml_init(p);
+        const auto t2 = [&](int a, int b) { return ggml_new_tensor_2d(ctx, GGML_TYPE_F32, a, b); };
+        const auto t1 = [&](int a) { return ggml_new_tensor_1d(ctx, GGML_TYPE_F32, a); };
+        ggml_tensor* x = t2(E, T);
+        QsaAttnWeights qw{t2(E, 2 * H * D), t1(D), t2(E, Hkv * D), t1(D), t2(E, Hkv * D), t2(H * D, E),
+                          t2(E, Hi * Di), t2(E, Di), t1(Di), t1(Di)};
+        ggml_tensor* kv_k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Hkv * D, Ctx, 2);
+        ggml_tensor* kv_v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Hkv * D, Ctx, 2);
+        ggml_tensor* ix   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Di, Ctx, 2);
+        ggml_tensor* pos  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
+        ggml_cgraph* gf = ggml_new_graph(ctx);
+        const QsaPlanTensors pt = build_qsa_plan_tensors(ctx, gf, plan);
+        const QsaAttnParams hp{D, H, Hkv, D, Hi, Di, 10000.0f, Ctx, kEps, MRopeSections{}};
+        ggml_tensor* out = build_qsa_attention(ctx, gf, x, qw, hp, kv_k, kv_v, ix, pt, pos, 0);
+        ggml_build_forward_expand(gf, out);
+        EXPECT_EQ(ggml_graph_get_tensor(gf, "qsa_pool_rep") == nullptr, in_place);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+        const auto set = [](ggml_tensor* t, const std::vector<float>& v) { ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t)); };
+        set(x, x0); set(qw.q, wq); set(qw.k, wk); set(qw.v, wv); set(qw.out, wo); set(qw.idx_q, iq); set(qw.idx_k, ik);
+        set(qw.q_norm, ones); set(qw.k_norm, ones); set(qw.idx_q_norm, ones); set(qw.idx_k_norm, ones);
+        ggml_backend_tensor_set(kv_k, kv16.data(), 0, ggml_nbytes(kv_k)); ggml_backend_tensor_set(kv_v, kv16.data(), 0, ggml_nbytes(kv_v));
+        ggml_backend_tensor_set(ix, ix16.data(), 0, ggml_nbytes(ix));
+        const std::vector<int32_t> positions(row.begin(), row.end());
+        ggml_backend_tensor_set(pos, positions.data(), 0, ggml_nbytes(pos));
+        StepContext step; step.gf = gf;
+        QsaPlanInput(plan).set_input(step);
+        EXPECT_EQ(ggml_backend_graph_compute(be, gf), GGML_STATUS_SUCCESS);
+        std::vector<float> got(static_cast<size_t>(E * T));
+        ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return got;
+    };
+    for (int T : {1, 4, 8, 40})
+        for (uint32_t s : {0u, 1u})
+            for (uint32_t row0 : {2400u, 2402u, 2403u, 3070u})
+                for (uint32_t spare : {0u, 256u}) {
+                    const std::vector<float> a = run(s, row0, T, spare, false), b = run(s, row0, T, spare, true);
+                    ASSERT_EQ(a.size(), b.size());
+                    EXPECT_EQ(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)), 0) << T << " tokens from row " << row0 << " of slot " << s;
+                    for (float v : a) ASSERT_TRUE(std::isfinite(v));
+                }
+    ggml_backend_free(be);
+#endif
+}
+
 // Reading a chunk with shared_reading gives every token the attention of its own row list, wherever the
 // chunk starts in a block. CPU backend; ggml_qsa_attn itself is tested on Metal in test_qsa_attn.cpp.
 TEST(Qsa, SharedReadingIsTheSameAttention) {

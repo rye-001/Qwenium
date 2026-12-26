@@ -89,12 +89,13 @@ struct QsaPlanTensors {
     ggml_tensor* new_members  = nullptr;  // I32 [kpool·n_new]      (null when n_new == 0)
     ggml_tensor* new_rep      = nullptr;  // I64 [n_new]
     ggml_tensor* new_pos      = nullptr;  // I32 [n_pos·n_new]
-    ggml_tensor* pool_rep     = nullptr;  // I32 [n_pool]           (null when n_pool == 0)
+    ggml_tensor* pool_rep     = nullptr;  // I32 [n_pool]           (null when n_pool == 0 or pool_first >= 0)
     ggml_tensor* pool_members = nullptr;  // I32 [kpool, n_pool]
     ggml_tensor* pool_mask    = nullptr;  // F16 [n_pool, T]
     ggml_tensor* tail_rows    = nullptr;  // I32 [tail_len, T]  own-block rows + masked padding
     ggml_tensor* tail_mask    = nullptr;  // F32 [tail_len, T]
     uint32_t kpool = 0, n_new = 0, n_pool = 0, n_top = 0, n_tokens = 0;
+    int64_t  pool_first = -1;             // >= 0: the pooled keys are read in place (QsaStepPlan::pool_first)
 };
 
 // Declares the qsa_* input tensors for a plan of these sizes (names match

@@ -707,6 +707,7 @@ ggml_cgraph* Qwen4ForwardPass::build_prefill_graph(const std::vector<int32_t>& t
     if (keeping_) {   // run again for later steps: the plan is recomputed from each one
         QsaPlanParams pp = qsa_plan_params();
         pp.spare_step = kSpareBlocks;
+        pp.pool_first = plan.pool_first;
         graph_inputs_.add(std::make_unique<QsaPlanInput>(pp));
     } else {
         graph_inputs_.add(std::make_unique<QsaPlanInput>(std::move(plan), &slot_rows_));
@@ -781,12 +782,13 @@ ggml_cgraph* Qwen4ForwardPass::build_decoding_graph(const std::vector<int32_t>& 
     ggml_build_forward_expand(gf, inp_pos);
 
     register_qwen35_common_inputs(graph_inputs_, cfg_.base);
-    const QsaPlanParams plan_params = qsa_plan_params();
+    QsaPlanParams plan_params = qsa_plan_params();
     const QsaStepPlan plan = make_qsa_plan(slots, decode_kv_rows(slots, positions), slot_rows_,
                                            plan_params.kpool, plan_params.top_blocks, plan_params.n_pos);
     const QsaPlanTensors qsa = build_qsa_plan_tensors(ctx, gf, plan);
     // The plan is RECOMPUTED from each step's slots and rows (not carried from
     // this build), so a retained graph is refilled with the current step's rows.
+    plan_params.pool_first = plan.pool_first;
     graph_inputs_.add(std::make_unique<QsaPlanInput>(plan_params));
     add_routing_replay_input();
     graph_inputs_.add(std::make_unique<NgramRowsInput>(cfg_.hash, ngram_history_, /*prefill_slot=*/0u, ngram_prefetch_.get()));
@@ -1111,10 +1113,11 @@ std::vector<float> Qwen4ForwardPass::verify_batch(const std::vector<VerifyReques
     set_tensor_name(gf, inp_pos, "inp_pos");
     ggml_build_forward_expand(gf, inp_pos);
     register_qwen35_common_inputs(graph_inputs_, cfg_.base);
-    const QsaPlanParams pp = qsa_plan_params();
+    QsaPlanParams pp = qsa_plan_params();
     const QsaStepPlan plan = make_qsa_plan(slots, std::vector<uint32_t>(positions.begin(), positions.end()),
                                            slot_rows_, pp.kpool, pp.top_blocks, pp.n_pos);
     const QsaPlanTensors qsa = build_qsa_plan_tensors(ctx, gf, plan);
+    pp.pool_first = plan.pool_first;
     graph_inputs_.add(std::make_unique<QsaPlanInput>(pp));
     add_routing_replay_input();
     graph_inputs_.add(std::make_unique<NgramRowsInput>(cfg_.hash, ngram_history_, /*prefill_slot=*/0u, ngram_prefetch_.get()));
@@ -1273,7 +1276,8 @@ std::vector<uint32_t> Qwen4ForwardPass::decode_kv_rows(const std::vector<uint32_
 //   n_tokens  tokens / positions / n-gram rows / logits widths
 //   n_new     blocks completed this step: the pooling subgraph exists iff > 0,
 //             and new_members / new_rep / new_pos are sized by it
-//   n_pool    pool_rep / pool_members / pool_mask and the indexer's score width
+//   n_pool    pool_rep (or how many pooled keys are read in place) / pool_members / pool_mask and the
+//             indexer's score width
 //   n_top     top_k width (min(n_pool, 512)), hence the gathered row list
 //   tail_len  the padded tail of the row list
 //   n_sel     n_top·kpool + tail_len: the flash_attn_ext_rows row-list width
@@ -1315,7 +1319,7 @@ void Qwen4ForwardPass::verify_decode_graph_shape(ggml_cgraph* gf, const DecodeSh
     need("qsa_tail_rows", 0, tail_len);
     need("qsa_tail_rows", 1, n_tokens);
     if (n_pool > 0) {
-        need("qsa_pool_rep", 0, n_pool);
+        if (ggml_graph_get_tensor(gf, "qsa_pool_rep")) need("qsa_pool_rep", 0, n_pool);   // absent: read in place
         need("qsa_pool_members", 1, n_pool);
         need("qsa_pool_mask", 0, n_pool);
         need("qsa_pool_mask", 1, n_tokens);

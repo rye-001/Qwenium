@@ -174,6 +174,8 @@ QsaStepPlan make_qsa_plan(const std::vector<uint32_t>& slot_of,
         p.pool_rep.push_back(p.pool_rep[0]);
         for (uint32_t k = 0; k < kpool; ++k) p.pool_members.push_back(p.pool_members[k]);
     }
+    if (slots.size() == 1 && p.n_pool > 0 && rows.first[slots[0]] + static_cast<int64_t>(p.n_pool) * kpool <= rows.total())
+        p.pool_first = rows.first[slots[0]] + kpool - 1;
     // First-member positions, component-major (text: every component = row).
     p.new_pos.assign(static_cast<size_t>(n_pos) * p.n_new, 0);
     for (uint32_t i = 0; i < p.n_new; ++i) {
@@ -223,6 +225,10 @@ void QsaPlanInput::set_input(const StepContext& step)
     if (plan_.misfit >= 0)
         throw std::runtime_error("QsaPlanInput: slot 'qsa_step_rows' expected rows inside their slot's room, actual: slot " +
                                  std::to_string(plan_.misfit) + " writes past its end");
+    if (recompute_ && plan_.pool_first != params_.pool_first)
+        throw std::runtime_error("QsaPlanInput: slot 'qsa_pool_rep' expected pooled keys from table row " +
+                                 std::to_string(params_.pool_first) + " on, as the graph reads them (-1 = by row list), actual " +
+                                 std::to_string(plan_.pool_first));
     auto put = [&](const char* slot, int type, const void* data, size_t bytes) {
         if (bytes == 0) return;
         ggml_tensor* t = require_tensor(step, slot, type);
@@ -241,7 +247,7 @@ void QsaPlanInput::set_input(const StepContext& step)
         put("qsa_new_pos",     GGML_TYPE_I32, p.new_pos.data(),     p.new_pos.size() * 4);
     }
     if (p.n_pool > 0) {
-        put("qsa_pool_rep",     GGML_TYPE_I32, p.pool_rep.data(),     p.pool_rep.size() * 4);
+        if (p.pool_first < 0) put("qsa_pool_rep", GGML_TYPE_I32, p.pool_rep.data(), p.pool_rep.size() * 4);
         put("qsa_pool_members", GGML_TYPE_I32, p.pool_members.data(), p.pool_members.size() * 4);
         put("qsa_pool_mask",    GGML_TYPE_F16, p.pool_mask.data(),    p.pool_mask.size() * 2);
     }
