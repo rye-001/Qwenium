@@ -157,9 +157,14 @@ front of a cut keep their raw keys, so a rewind, a fork or a restore into a comp
 needs nothing more (`test_qsa`, `ARewindIntoACompleteBlockLeavesNoTrace`). Until then the
 two kinds had a table each, 640 instead of 320 MB per 128 K slot, three quarters of the
 second never written. Per-step block tables come from
-`graph_inputs/qsa_plan_input`. `ggml_get_rows` returns F32 whatever the source
-type, so the pooling and the lightning indexer still see F32, and only blocks
-with nearly equal scores can change places; rows written while the cache was F32 are
+`graph_inputs/qsa_plan_input`. **One slot's pooled keys are scored where they lie**
+(2026-12-26): they are every fourth row of the table, so the indexer gets a view of it
+(`QsaStepPlan::pool_first`) instead of a copy of all of them (§10). A step of several slots,
+and spare blocks that would reach past the table's end, still name their rows
+(`qsa_pool_rep`) and gather them. A graph that is run again refuses a step whose keys lie
+elsewhere than it reads them. `ggml_get_rows` returns F32 whatever the source
+type, and the indexer's kernel turns its keys into half precision either way, so the pooling
+sees F32 as before and only blocks with nearly equal scores can change places; rows written while the cache was F32 are
 never read as F16, because the caches' `path_tag()` — indexer included — is part
 of `CompatHeader::build_path_tag`, which names the conversation store's
 namespace (§6); a K-only cache has a tag of its own, so the rows of the two tables
@@ -3317,6 +3322,17 @@ doctrine, each rule earned by a measurement:
   bits for a token in every chunk length and every run (`RotatedMatrix.*`). Lossless packing of
   the Q8_0 matrices was looked at and dropped: they hold 7.4 of 8 bits. Data:
   `~/qwenium-traces/reading-map/whole-numbers/rotated` (local).
+- **Qwen4: the index searched in place (2026-12-26).** A check gets dearer with the length of
+  the conversation, by the same amount whatever its width: +2.4 ms at 100 K against 10 K, +4.0 at
+  180 K (so the cost table for guess lengths needs no length). Parts switched off one at a time in
+  the real check, 9 K → 100 K, GPU ms: copying the pooled keys of all blocks out of the table and
+  widening them to F32 0.10 → 1.23, scoring 0.11 → 0.65, top-k 0.09 → 0.36, reading the chosen
+  rows 1.68 → 1.79; the CPU's lists and masks 0.17 → 0.30. The copy is gone for a pass of one slot:
+  `ggml_lightning_indexer` takes F16 keys at any distance, no patch needed. The same conversation in
+  two slots of one program, copy and view in turns, M5 Pro 48 GB, AC, UD-IQ4_XS, checks of 3 to 5
+  tokens: 27.1 → 26.2 ms at 77 K (−0.86), about −2 at 120 K (scattered), nothing at 9 K.
+  **Bit-identical** (1,776 checks of 1 to 11 tokens, every score; `Qsa.KeysReadInPlaceDoNotChangeABit`).
+  Data: `~/qwenium-traces/price-depth` (local).
 - **Qwen4 cold prefill, where the time goes (2026-12-11, nothing kept).** An
   8 K-token prompt (4 chunks, UD-Q2_K_XL, M5 Pro, 1 slot) takes 6.8 s of graph
   compute; each group was removed in turn (timing only, numbers ignored, an

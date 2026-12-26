@@ -105,7 +105,8 @@ QsaPlanTensors build_qsa_plan_tensors(ggml_context* ctx, ggml_cgraph* gf, const 
         t.new_pos     = input(ctx, gf, GGML_TYPE_I32, static_cast<int64_t>(p.n_pos) * p.n_new, 0, "qsa_new_pos");
     }
     if (p.n_pool > 0) {
-        t.pool_rep     = input(ctx, gf, GGML_TYPE_I32, p.n_pool, 0, "qsa_pool_rep");
+        t.pool_first = p.pool_first;
+        if (p.pool_first < 0) t.pool_rep = input(ctx, gf, GGML_TYPE_I32, p.n_pool, 0, "qsa_pool_rep");
         t.pool_members = input(ctx, gf, GGML_TYPE_I32, p.kpool, p.n_pool, "qsa_pool_members");
         t.pool_mask    = input(ctx, gf, GGML_TYPE_F16, p.n_pool, T, "qsa_pool_mask");
     }
@@ -208,7 +209,12 @@ ggml_tensor* build_qsa_attention(ggml_context* ctx, ggml_cgraph* gf, ggml_tensor
     ggml_tensor* top   = nullptr;                                                     // I32 [n_top, T]
     ggml_tensor* score = nullptr;                                                     // F32 [n_pool, T]
     if (plan.n_pool > 0) {
-        ggml_tensor* pk = ggml_reshape_3d(ctx, ggml_get_rows(ctx, idx_all, plan.pool_rep), di, 1, plan.n_pool);
+        // One slot's pooled keys are every kpool-th row of the table: scored where they lie. A copy of
+        // all of them, widened to F32, was 1.2 ms of a check at 100 K (docs/architecture.md, section 10).
+        const size_t step = kp * idx_all->nb[1];
+        ggml_tensor* pk = plan.pool_first >= 0
+            ? ggml_view_3d(ctx, idx_all, di, 1, plan.n_pool, step, step, plan.pool_first * idx_all->nb[1])
+            : ggml_reshape_3d(ctx, ggml_get_rows(ctx, idx_all, plan.pool_rep), di, 1, plan.n_pool);
         ggml_tensor* qi = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w.idx_q, x), di, Hi, T);
         qi = ggml_mul(ctx, ggml_rms_norm(ctx, qi, hp.rms_eps), w.idx_q_norm);
         qi = build_rope_gated(ctx, qi, inp_pos, hp.n_rot, hp.context_length, hp.freq_base, hp.mrope);

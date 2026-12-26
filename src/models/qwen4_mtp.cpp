@@ -316,12 +316,13 @@ void Qwen4ForwardPass::mtp_run(const MtpPass& ps, std::vector<float>* logits, st
     set_tensor_name(gf, inp_pos, "inp_pos");
     ggml_build_forward_expand(gf, inp_pos);
     register_qwen35_common_inputs(graph_inputs_, cfg_.base);
-    const QsaPlanParams pp = qsa_plan_params();
+    QsaPlanParams pp = qsa_plan_params();
     std::vector<uint32_t> slots(n, ps.slot), rows(n);
     std::vector<int32_t> positions(n);
     for (uint32_t i = 0; i < n; ++i) { rows[i] = ps.row0 + i; positions[i] = static_cast<int32_t>(ps.row0 + i); }
     const QsaStepPlan plan = make_qsa_plan(slots, rows, slot_rows_, pp.kpool, pp.top_blocks, pp.n_pos);
     const QsaPlanTensors qsa = build_qsa_plan_tensors(ctx, gf, plan);
+    pp.pool_first = plan.pool_first;
     graph_inputs_.add(std::make_unique<QsaPlanInput>(pp));
     add_routing_replay_input();
 
