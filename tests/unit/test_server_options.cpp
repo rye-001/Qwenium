@@ -121,7 +121,7 @@ TEST(ServerOptions, TuneChecksNamesRangesAndValues) {
     const std::string listed = parse({"--tune", "x"}).error;
     for (const std::string& name : qinf::server::server_tune_names())
         EXPECT_NE(listed.find(name), std::string::npos) << name;
-    EXPECT_EQ(qinf::server::server_tune_names().size(), 14u);
+    EXPECT_EQ(qinf::server::server_tune_names().size(), 15u);
 }
 
 // Every flag that was removed or moved is refused with its replacement, never ignored.
@@ -242,6 +242,11 @@ TEST(ServerOptions, NeedsAndExcludes) {
     expect_error({"--draft-model", "d", "--tune", "suffix-length=tau"},
                  "--tune suffix-length: expected 'value' with --speculative dflash");
     expect_error({"--tune", "no-multi-speculation"}, "--tune no-multi-speculation: expected --speculative suffix");
+    expect_error({"--tune", "guess-profile=p"}, "--tune guess-profile: expected --speculative suffix");
+    expect_error({"--speculative", "pld", "--tune", "guess-profile=p"}, "--tune guess-profile: expected --speculative suffix");
+    expect_error({"--speculative", "suffix", "--tune", "guess-profile=p", "--tune", "suffix-length=tau"},
+                 "--tune guess-profile: expected --tune suffix-length 'value'");
+    EXPECT_EQ(parse({"--speculative", "suffix", "--tune", "guess-profile=p.json"}).options.guess_profile_path, "p.json");
     EXPECT_TRUE(parse({"--speculative", "suffix", "--tune", "no-multi-speculation"}).error.empty());
 }
 

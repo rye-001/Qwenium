@@ -29,6 +29,7 @@ SuffixPathDraft::SuffixPathDraft(SuffixPathConfig config) : config_(std::move(co
         "SuffixPathDraft: max_occurrences expected >= 1, got " + std::to_string(config_.max_occurrences));
     QINF_ASSERT(!config_.by_value || config_.table != nullptr,
         "SuffixPathDraft: by_value expected an acceptance table, got none");
+    QINF_ASSERT(config_.prices != nullptr, "SuffixPathDraft: prices expected a list, got none");
 }
 
 void SuffixPathDraft::Corpus::push(int32_t t) {
@@ -165,7 +166,7 @@ std::vector<int32_t> SuffixPathDraft::propose(const DraftContext& ctx) {
     const draft_value::Region region =
         draft_value::region_of(ctx.prompt_tokens, ctx.generated_tokens, config_.markers);
     const auto choose = [&](const Draft& d) {
-        return draft_value::best_length(*config_.table, region, d.match, d.steps, 1.0);
+        return draft_value::best_length(*config_.table, region, d.match, d.steps, 1.0, *config_.prices);
     };
     const draft_value::Choice a = choose(local), b = choose(global);
     Draft& pick = b.value > a.value ? global : local;   // a tie keeps this stream's
@@ -182,7 +183,7 @@ IDraftSource::ValuedDraft SuffixPathDraft::propose_valued(const DraftContext& ct
     const draft_value::Region region =
         draft_value::region_of(ctx.prompt_tokens, ctx.generated_tokens, config_.markers);
     const auto value = [&](const Draft& d) {
-        return draft_value::best_length(*config_.table, region, d.match, d.steps, 1.0).value;
+        return draft_value::best_length(*config_.table, region, d.match, d.steps, 1.0, *config_.prices).value;
     };
     const double a = value(local), b = value(global);
     // A tie keeps this stream's, unless it has no path at all.

@@ -148,7 +148,8 @@ Treat them as private.
   that nobody needs daily: `pld-ngram`, `pld-max-draft`, `suffix-max-match`,
   `suffix-min-match`, `suffix-max-draft`, `suffix-max-indexed`, `suffix-length`,
   `mtp-max-draft`, `no-multi-speculation`, `prefill-decode-steps`,
-  `no-prefill-interleave`, `no-slot-fork`, `slot-room` and `slot-checkpoints`. Before December
+  `no-prefill-interleave`, `no-slot-fork`, `slot-room`, `slot-checkpoints` and `guess-profile`
+  (what checking guesses costs on your setup, measured by `make-guess-profile`). Before December
   22, 2026 each was a flag of its own; the old flag is refused and names its
   replacement.
 - `--conversational`, the `conversation_id` field and `/v1/conversations` were

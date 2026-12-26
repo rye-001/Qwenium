@@ -111,6 +111,7 @@ struct HybridDraftConfig {
     double theta = 1.6;           // a copy draft worth this much is used as it is (sets A and B)
     double drafter_cost = 0.3;    // one drafter pass, in plain decode steps
     const DrafterAcceptTable* table = nullptr;   // required
+    const draft_value::PriceList* prices = &draft_value::kQwen4Prices;   // of this setup; both outlive the source
 
     // The MTP head as the drafter. A pass is 2.3 ms of about 17.6 ms (0.13 plain
     // steps); depth 2 costs a second pass when it runs, so 0.2 is counted. Copy is
@@ -152,6 +153,8 @@ public:
             throw std::runtime_error("HybridDraft: parameter 'drafter' expected callable, actual empty");
         if (!config_.table)
             throw std::runtime_error("HybridDraft: parameter 'table' expected an acceptance table, actual null");
+        if (!config_.prices)
+            throw std::runtime_error("HybridDraft: parameter 'prices' expected a price list, actual null");
         if (!(config_.drafter_cost >= 0.0))
             throw std::runtime_error("HybridDraft: parameter 'drafter_cost' expected >= 0, actual " +
                                      std::to_string(config_.drafter_cost));
@@ -244,12 +247,12 @@ private:
     };
     // The most valuable prefix: tokens per plain step, `spent` already paid.
     // Length 0 (a plain step) is worth 1 / (spent + 1).
-    static Choice best(const std::vector<double>& accept, double spent) {
+    Choice best(const std::vector<double>& accept, double spent) const {
         Choice out{0, 1.0 / (spent + 1.0)};
         double expected = 0.0;
         for (std::size_t j = 0; j < accept.size(); ++j) {
             expected += accept[j];
-            const double v = (1.0 + expected) / (spent + draft_value::verify_cost(static_cast<int>(j) + 2));
+            const double v = (1.0 + expected) / (spent + config_.prices->check_cost(static_cast<int>(j) + 2));
             if (v > out.value) out = {static_cast<int>(j) + 1, v};
         }
         return out;

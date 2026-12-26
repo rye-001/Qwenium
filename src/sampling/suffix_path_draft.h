@@ -54,6 +54,7 @@ struct SuffixPathConfig {
     draft_value::Markers markers;
     double value_path_tau = 0.05;
     const draft_value::AcceptTable* table = nullptr;   // required with by_value
+    const draft_value::PriceList* prices = &draft_value::kQwen4Prices;   // of this setup; outlives the source
 };
 
 class SuffixPathDraft : public IDraftSource {

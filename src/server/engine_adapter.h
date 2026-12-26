@@ -56,6 +56,7 @@
 #include "models/dflash2_drafter.h"  // --draft-model
 #include "models/short_list_file.h"  // --short-list
 #include "models/i_short_list.h"
+#include "guess_profile.h"           // --tune guess-profile
 #include "models/i_mtp_head.h"      // --speculative mtp on qwen4exp
 #include "models/mtp_head_drafter.h"
 #include "sampled_verify.h"         // --draft-sampling sampled
@@ -99,6 +100,12 @@ public:
 
     // --short-list: the small copy of the output matrix, given to the recipe (IShortList) and to the drafter.
     void load_short_list(const std::string& path);
+
+    // What the prices of guesses depend on, and --tune guess-profile (empty path = the built-in
+    // numbers, with a line in the log when they were measured for another setup). Before
+    // enable_speculative. Throws when the profile was made for another setup.
+    void load_guess_profile(const std::string& path, const std::string& model_path, const std::string& draft_model_path,
+                            const std::string& mode, double expert_cache_gb, bool short_list);
 
     // --draft-model: the DFlash2 drafter and the target's feature taps.
     void load_drafter(const std::string& path, const Dflash2Config& config);
@@ -371,6 +378,9 @@ private:
     uint64_t listed_checks_ = 0, listed_fallbacks_ = 0;   // the second: a list did not hold, every word was scored
     // The pass of one copy step: listed scores when the slot's sampler and the pass allow it and every row holds.
     qinf::ScoreRows verify_rows(int slot_id, const std::vector<int32_t>& tokens);
+    // --tune guess-profile: null = built in. The draft sources point at the two.
+    std::unique_ptr<qinf::server::GuessProfile> guess_profile_;
+    qinf::draft_value::PriceList guess_prices_ = qinf::draft_value::kQwen4Prices;
     // --draft-model: null when not given. features_ is the forward pass's ring;
     // hybrid_ points into spec_'s draft source (--speculative dflash).
     std::unique_ptr<Dflash2Drafter> drafter_;

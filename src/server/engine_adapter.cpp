@@ -1618,6 +1618,9 @@ std::unique_ptr<QweniumServerIntegration> load_integration(const qinf::server::S
                   << std::endl;
         return nullptr;
     }
+    if (opt.speculative && opt.speculative_mode != "pld")
+        integration.load_guess_profile(opt.guess_profile_path, opt.model_path, opt.draft_model_path, opt.speculative_mode,
+                                       opt.expert_cache_set ? opt.expert_cache_gb : 0.0, !opt.short_list_path.empty());
     if (opt.speculative && !integration.enable_speculative(
             opt.speculative_mode, opt.pld_ngram_size, opt.pld_max_draft,
             opt.suffix_max_match_len, opt.suffix_min_match_len, opt.suffix_max_draft,
