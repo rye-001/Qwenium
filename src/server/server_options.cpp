@@ -303,6 +303,12 @@ const std::vector<Knob>& tune_table() {
           "    suffix-length=value|tau qwen4exp copy drafting: draft length "
           "by expected value per region (default) or the earlier probability "
           "cut\n"}, "value|tau"},
+        {{"guess-profile", nullptr, Kind::Text, 0, 0, nullptr,
+          nullptr, nullptr, nullptr, nullptr, false,
+          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.guess_profile_path = v; },
+          "    guess-profile=FILE      qwen4exp: what checking guesses costs on this setup "
+          "(JSON, from make-guess-profile), instead of the built-in list for UD-IQ4_XS with --short-list "
+          "on an M5 Pro. Refused when it was made for another model file, drafter, chip or expert cache\n"}, "FILE"},
         {{"no-multi-speculation", nullptr, Kind::Switch, 0, 0, nullptr,
           nullptr, nullptr, nullptr, nullptr, false,
           [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.multi_speculation = false; },
@@ -512,6 +518,10 @@ std::string check_combinations(const ServerOptions& o, const std::vector<bool>& 
     if (dflash && o.suffix_length == "tau")
         return "--tune suffix-length: expected 'value' with --speculative dflash (it chooses between copy "
                "and the drafter by value), actual 'tau'";
+    if (!o.guess_profile_path.empty() && !(o.speculative && o.speculative_mode != "pld"))
+        return "--tune guess-profile: expected --speculative suffix, dflash or mtp (qwen4exp), actual " + mode;
+    if (!o.guess_profile_path.empty() && o.suffix_length == "tau")
+        return "--tune guess-profile: expected --tune suffix-length 'value' (the other rule has no prices), actual 'tau'";
     // mtp also needs the model's head: the adapter checks that after the load.
     if (!o.multi_speculation && !(o.speculative && o.speculative_mode != "pld"))
         return "--tune no-multi-speculation: expected --speculative suffix, dflash or mtp (qwen4exp), actual " + mode;

@@ -73,6 +73,7 @@ add_library(qinf-server STATIC
     image_data_uri.cpp
     tool_request.cpp
     tool_stream.cpp
+    guess_profile.cpp
 )
 
 target_include_directories(qinf-server PUBLIC

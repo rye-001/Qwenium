@@ -51,6 +51,46 @@ void QweniumServerIntegration::load_short_list(const std::string& path) {
               << " directions, " << (short_list_file_->bytes() >> 20) << " MiB" << std::endl;
 }
 
+void QweniumServerIntegration::load_guess_profile(const std::string& path, const std::string& model_path,
+                                                  const std::string& draft_model_path, const std::string& mode,
+                                                  double expert_cache_gb, bool short_list) {
+    using namespace qinf::server;
+    if (!forward_pass_->supports_copy_speculation()) {
+        if (!path.empty())
+            throw std::runtime_error("--tune guess-profile: architecture '" + model_.get_metadata().architecture +
+                                     "' expected to speculate by copy drafting, actual: it does not");
+        return;
+    }
+    GuessSetup here;
+    here.chip = chip_name();
+    here.expert_cache_gb = expert_cache_gb;
+    here.short_list = short_list;
+    if (path.empty()) {
+        // The model file and the drafter cannot be told from here; the rest can.
+        GuessSetup built_in = here;
+        built_in.chip = "Apple M5 Pro";
+        built_in.expert_cache_gb = 0.0;
+        built_in.short_list = true;
+        const std::string misfit = guess_profile_misfit(built_in, here);
+        std::cout << "Guess prices: built in (Qwen4 UD-IQ4_XS)";
+        if (!misfit.empty())
+            std::cout << ", measured for another setup: " << misfit << ". Guesses may be too long or too short; make-guess-profile "
+                         "measures this one (--tune guess-profile=FILE)";
+        std::cout << std::endl;
+        return;
+    }
+    here.model = gguf_file_fingerprint(model_path);
+    here.drafter = mode == "dflash" ? gguf_file_fingerprint(draft_model_path) : mode == "mtp" ? "mtp-head" : "none";
+    auto profile = std::make_unique<GuessProfile>(read_guess_profile(path));
+    if (const std::string misfit = guess_profile_misfit(profile->made_for, here); !misfit.empty())
+        throw std::runtime_error("--tune guess-profile: '" + path + "' was made for another setup: " + misfit);
+    guess_prices_ = profile->prices();
+    std::cout << "Guess prices: " << path << ", a check of 4 / 8 / 16 tokens costs " << guess_prices_.check_cost(4) << " / "
+              << guess_prices_.check_cost(8) << " / " << guess_prices_.check_cost(16) << " plain steps of " << profile->check_ms[0]
+              << " ms" << (profile->drafter_accept ? ", with its own table of right guesses" : "") << std::endl;
+    guess_profile_ = std::move(profile);
+}
+
 void QweniumServerIntegration::load_drafter(const std::string& path, const Dflash2Config& config) {
     auto* taps = dynamic_cast<IFeatureTaps*>(forward_pass_.get());
     if (!taps || !taps->supports_feature_tap(config.tap))
@@ -106,6 +146,7 @@ bool QweniumServerIntegration::enable_speculative(const std::string& mode, int p
                 suffix_max_match, suffix_min_match, suffix_max_draft, suffix_max_indexed,
                 forward_pass_->max_verify_tokens() - 1, meta.stop_token_ids);
             qinf::set_suffix_length(cfg, suffix_length, meta.id_to_token);
+            cfg.prices = &guess_prices_;
             const bool dflash = mode == "dflash", mtp = mode == "mtp";
             if ((dflash || mtp) && !cfg.by_value)
                 throw std::runtime_error("--tune suffix-length: expected 'value' with --speculative " + mode +
@@ -138,6 +179,16 @@ bool QweniumServerIntegration::enable_speculative(const std::string& mode, int p
                     mtp_drafter_ = std::make_unique<MtpHeadDrafter>(*head_, MtpDrafterConfig{
                         static_cast<uint32_t>(depth), 0.85f, 20});
                     if (depth == 1) hc.drafter_cost = 0.127;   // one pass of 2.3 ms in 17.6
+                }
+                hc.prices = &guess_prices_;
+                if (guess_profile_) {
+                    hc.drafter_cost = guess_profile_->drafter_cost();
+                    if (guess_profile_->drafter_accept) {
+                        if (sampled)
+                            throw std::runtime_error("--tune guess-profile: field 'drafter_accept' expected --draft-sampling match "
+                                                     "(it was measured under that rule), actual sampled");
+                        hc.table = &*guess_profile_->drafter_accept;
+                    }
                 }
                 auto hybrid = std::make_unique<qinf::HybridDraft>(
                     std::move(source),

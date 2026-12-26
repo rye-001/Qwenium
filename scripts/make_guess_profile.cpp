@@ -1,0 +1,249 @@
+// make_guess_profile.cpp — measures what checking guesses costs on this setup and writes the file that
+// qwenium-server takes as --tune guess-profile=FILE (format: server/guess_profile.h).
+//
+//   make-guess-profile --model M.gguf --draft-model D.gguf --out PROFILE.json [--expert-cache-gb N]
+//                      [--short-list L.gguf] [--rounds N] [--note TEXT] TEXT.txt...
+//
+// Give it the flags the server will run with: they are part of what the profile is made for.
+// The model goes through the texts round by round, as the server writes: the drafter guesses, a check of the guesses,
+// the kept ones committed. How many guesses a round gets is DRAWN, never chosen: the engine guesses much where text is
+// easy, so times taken from its own choices mix the price of a guess with the kind of text (streamed experts: 21 ms a
+// guess by such a fit, 9.5 measured this way, 2026-12-26). Two rounds in three check 0 to 7 of the drafter's guesses,
+// wrong ones included: with streamed experts it is their experts that are read for nothing. The third checks 8 to 15 of
+// the text's own next tokens, as a copied draft would. A price is the MEAN over its rounds, rare slow ones included.
+// Nothing of the texts goes into the file. Texts like the ones the model will write, 10,000 tokens or more each.
+// Qwen4 with a DFlash2 drafter only. One model in memory; run it alone and on mains power.
+#include "engine/decode_graph_cache.h"
+#include "engine/expert_streaming.h"
+#include "engine/model.h"
+#include "engine/worst_case_reserve.h"
+#include "loader/tokenizer.h"
+#include "models/dflash2_drafter.h"
+#include "models/model_registry.h"
+#include "models/qwen4.h"
+#include "models/short_list_file.h"
+#include "sampling/sampling.h"
+#include "server/guess_profile.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <memory>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using Tokens = std::vector<int32_t>;
+constexpr int kWidest = qinf::draft_value::kMaxVerifyTokens;
+constexpr int kStart  = 4096;      // tokens read before the first round: the row lists of the attention are full
+constexpr int kWarm   = 20;        // rounds not counted
+constexpr int kLeast  = 5;         // rounds a width needs
+constexpr int kChunk  = 2048;
+
+struct Args {
+    std::string model, drafter, out, short_list, note;
+    double      expert_gb = 0.0;
+    int         rounds = 700;
+    std::vector<std::string> texts;
+};
+
+Args parse(int argc, char** argv) {
+    Args a;
+    for (int i = 1; i < argc; ++i) {
+        const std::string name = argv[i];
+        if (name.rfind("--", 0) != 0) { a.texts.push_back(name); continue; }
+        if (i + 1 >= argc) throw std::runtime_error(name + ": expected a value, actual: end of arguments");
+        const std::string value = argv[++i];
+        if (name == "--model") a.model = value;
+        else if (name == "--draft-model") a.drafter = value;
+        else if (name == "--out") a.out = value;
+        else if (name == "--short-list") a.short_list = value;
+        else if (name == "--note") a.note = value;
+        else if (name == "--expert-cache-gb") a.expert_gb = std::atof(value.c_str());
+        else if (name == "--rounds") a.rounds = std::atoi(value.c_str());
+        else throw std::runtime_error("argument expected one of --model, --draft-model, --out, --expert-cache-gb, --short-list, --rounds, --note, actual '" + name + "'");
+    }
+    if (a.model.empty() || a.drafter.empty() || a.out.empty() || a.texts.empty())
+        throw std::runtime_error("arguments expected --model, --draft-model, --out and a text, actual: one is missing");
+    if (!a.short_list.empty() && a.expert_gb > 0.0)
+        throw std::runtime_error("--short-list: expected no --expert-cache-gb (the server refuses the two together), actual: given");
+    if (a.rounds < 200) throw std::runtime_error("--rounds: expected 200 or more, actual " + std::to_string(a.rounds));
+    return a;
+}
+
+double ms_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+struct Mean {
+    double sum = 0.0;
+    int    n = 0;
+    void   add(double x) { sum += x; ++n; }
+    double value() const { return n ? sum / n : 0.0; }
+};
+
+// The means of the checks (2 tokens and more) made to rise with the width: neighbours that do not are
+// pooled by their number of rounds, which takes the scatter out and leaves a real jump standing.
+std::array<double, kWidest> rising(const std::vector<Mean>& of_width) {
+    struct Pool { double sum; int n, widths; };
+    std::vector<Pool> pools;
+    for (int k = 2; k <= kWidest; ++k) {
+        pools.push_back({of_width[static_cast<size_t>(k)].sum, of_width[static_cast<size_t>(k)].n, 1});
+        while (pools.size() > 1) {
+            const Pool b = pools.back(), a = pools[pools.size() - 2];
+            if (a.sum / a.n < b.sum / b.n) break;
+            pools.pop_back();
+            pools.back() = {a.sum + b.sum, a.n + b.n, a.widths + b.widths};
+        }
+    }
+    std::array<double, kWidest> out{};
+    out[0] = of_width[1].value();
+    size_t at = 1;
+    for (const Pool& p : pools)
+        for (int i = 0; i < p.widths; ++i, ++at) out[at] = std::max(p.sum / p.n, out[at - 1] + 0.01);
+    return out;
+}
+
+int run(int argc, char** argv) {
+    const Args args = parse(argc, argv);
+    const uint32_t ctx = static_cast<uint32_t>(kStart + args.rounds * 8 + 64);
+
+    register_builtin_models();
+    Model model;
+    model.load_metadata(args.model);
+    const ModelMetadata& meta = model.get_metadata();
+    if (args.expert_gb > 0.0) {
+        qinf::engine::ExpertStreamingRequest q;
+        q.gb = args.expert_gb;
+        q.ctx_per_slot = ctx;
+        q.kv_type = stored_kv_type(meta.architecture, GGML_TYPE_F32);
+        q.flags.speculative = q.flags.draft_model = q.flags.drafters_supported = true;
+        q.flags.speculative_mode = "dflash";
+        if (const std::string refusal = qinf::engine::expert_streaming_prepare(model, q); !refusal.empty()) throw std::runtime_error(refusal);
+    }
+    model.load_tensors();
+    ggml_backend_sched_t sched = model.get_scheduler();
+
+    auto base = create_forward_pass(model, &meta, ctx, 1);
+    auto* fp = dynamic_cast<Qwen4ForwardPass*>(base.get());
+    if (!fp) throw std::runtime_error("--model: architecture expected qwen4exp, actual '" + meta.architecture + "'");
+    std::unique_ptr<ShortListFile> list;
+    if (!args.short_list.empty()) {
+        list = std::make_unique<ShortListFile>(args.short_list, model.get_backend_metal(), model.get_output_weight());
+        fp->set_short_list(list->head());
+    }
+    Dflash2Drafter drafter(args.drafter, model, 1);
+    if (list) drafter.set_short_list(list->head());
+    fp->enable_feature_taps(drafter.config().tap, drafter.config().target_layers, drafter.ring_rows());
+    qinf::engine::reserve_worst_case(*fp, sched, 1, ctx);
+    drafter.reserve(*fp->feature_ring());
+    enable_persistent_decode(fp);
+    DecodeGraphCache cache(model, fp);
+    qinf::engine::reserve_decode_headroom(*fp, cache.scheduler(), 1, ctx);
+    fp->reserve_verify_staging();
+
+    const Tokenizer tokenizer(&meta);
+    const size_t vocab = meta.vocab_size;
+    qinf::TemperatureSampler sampler(1.0f, 1.0f, 64, 20, 0.95f, 0.05f);
+    sampler.seed(1);
+    const std::vector<std::string> no_words;
+    std::mt19937 rng(5);
+    std::vector<Mean> of_width(static_cast<size_t>(kWidest) + 1);
+    Mean drafting;
+
+    const int per_text = (args.rounds + static_cast<int>(args.texts.size()) - 1) / static_cast<int>(args.texts.size());
+    for (const std::string& path : args.texts) {
+        std::ifstream in(path);
+        if (!in) throw std::runtime_error("text '" + path + "' expected readable, actual not");
+        std::stringstream all;
+        all << in.rdbuf();
+        const Tokens text = tokenizer.encode(all.str());
+        if (static_cast<int>(text.size()) < kStart + 1024)
+            throw std::runtime_error("text '" + path + "' expected " + std::to_string(kStart + 1024) + " tokens or more, actual " + std::to_string(text.size()));
+        fp->clear_slot(0);
+        for (int at = 0; at < kStart; at += kChunk) fp->feed_tokens({text.begin() + at, text.begin() + at + kChunk}, 0, sched, at);
+        cache.invalidate();
+        int at = kStart, done = 0;
+        const int end = std::min(static_cast<int>(text.size()), static_cast<int>(ctx)) - kWidest - 1;
+        for (; done < per_text && at < end; ++done) {
+            const bool counted = done >= kWarm;
+            Tokens fed{text[static_cast<size_t>(at)]};
+            if (rng() % 3 == 0) {
+                const int n = std::uniform_int_distribution<int>(8, kWidest - 1)(rng);
+                fed.insert(fed.end(), text.begin() + at + 1, text.begin() + at + 1 + n);
+            } else {
+                const auto t0 = std::chrono::steady_clock::now();
+                const DraftGuess g = drafter.draft(0, fed[0], static_cast<uint32_t>(at), *fp->feature_ring());
+                if (counted) drafting.add(ms_since(t0));
+                const int n = std::uniform_int_distribution<int>(0, static_cast<int>(g.tokens.size()))(rng);
+                fed.insert(fed.end(), g.tokens.begin(), g.tokens.begin() + n);
+            }
+            uint32_t keep = 1;
+            while (keep < fed.size() && fed[keep] == text[static_cast<size_t>(at) + keep]) ++keep;
+
+            const auto t0 = std::chrono::steady_clock::now();
+            if (fed.size() == 1) {
+                ggml_cgraph* gf = cache.step({fed[0]}, {0u}, {at});
+                std::vector<float> scores = fp->get_output_logits_for_slot(gf, 0);
+                fp->advance_cache(1, 0);
+                sampler.sample(scores, {}, no_words);
+            } else if (list && fp->can_verify_listed(0, static_cast<uint32_t>(fed.size()))) {
+                const auto l = fp->verify_tokens_listed(fed, 0, sched);
+                const std::ptrdiff_t w = static_cast<std::ptrdiff_t>(l.scores.size() / fed.size());
+                for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(keep); ++i) {
+                    std::vector<float> row(l.scores.begin() + i * w, l.scores.begin() + (i + 1) * w);
+                    sampler.sample_sparse(row, {l.ids.begin() + i * w, l.ids.begin() + (i + 1) * w}, {});
+                }
+                fp->commit_verified(keep, 0, sched);
+            } else {
+                const std::vector<float> l = fp->verify_tokens(fed, 0, sched);
+                for (size_t i = 0; i < keep; ++i) {
+                    std::vector<float> row(l.begin() + static_cast<std::ptrdiff_t>(i * vocab), l.begin() + static_cast<std::ptrdiff_t>((i + 1) * vocab));
+                    sampler.sample(row, {}, no_words);
+                }
+                fp->commit_verified(keep, 0, sched);
+            }
+            if (counted) of_width[fed.size()].add(ms_since(t0));
+            at += static_cast<int>(keep);
+        }
+        std::printf("%s: %d rounds, tokens %d to %d\n", path.c_str(), done, kStart, at);
+    }
+    for (int k = 1; k <= kWidest; ++k)
+        if (of_width[static_cast<size_t>(k)].n < kLeast)
+            throw std::runtime_error("checks of " + std::to_string(k) + " tokens expected " + std::to_string(kLeast) + " rounds or more, actual " +
+                                     std::to_string(of_width[static_cast<size_t>(k)].n) + ": longer texts or more --rounds");
+
+    qinf::server::GuessProfile p;
+    p.made_for = {qinf::server::gguf_file_fingerprint(args.model), qinf::server::gguf_file_fingerprint(args.drafter), qinf::server::chip_name(),
+                  args.expert_gb, !args.short_list.empty()};
+    p.note = args.note;
+    p.check_ms = rising(of_width);
+    p.drafter_ms = drafting.value();
+    qinf::server::write_guess_profile(args.out, p);
+    qinf::server::read_guess_profile(args.out);   // what the server will do with it
+    const auto prices = p.prices();
+    std::printf("tokens   rounds   mean ms   in the profile   plain steps   built in\n");
+    for (int k = 1; k <= kWidest; ++k)
+        std::printf("%6d %8d %9.1f %16.1f %13.2f %10.2f\n", k, of_width[static_cast<size_t>(k)].n, of_width[static_cast<size_t>(k)].value(),
+                    p.check_ms[static_cast<size_t>(k - 1)], prices.check_cost(k), qinf::draft_value::verify_cost(k));
+    std::printf("a drafter pass: %.1f ms = %.2f plain steps\nwritten: %s\n", p.drafter_ms, p.drafter_cost(), args.out.c_str());
+    std::fflush(stdout);
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "make-guess-profile: %s\n", e.what());
+        return 1;
+    }
+}

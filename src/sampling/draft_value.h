@@ -52,21 +52,29 @@ inline Region region_of(const std::vector<int32_t>& prompt,
     return r;
 }
 
-// Cost of one step that verifies K tokens, in plain decode steps (16.3 ms):
-// verify, commit and the search for the best words, Qwen4-35B-A3B with
-// --short-list, M5 Pro, 2026-12-25 (~/qwenium-traces/early-judge/cost.txt).
-// The jump from 8 to 9 is real: up to 8 tokens a check runs as a kept graph
-// with the short list and the commit inside, and ggml multiplies more than 8
-// rows with another kernel. Re-measure when one of these changes.
+// Cost of one step that verifies K tokens, in plain decode steps: verify, commit
+// and the search for the best words. It depends on the machine, the model file and
+// how its weights are held, so it is a value that is handed in: the built-in list
+// below, or a setup's own (server/guess_profile.h).
 constexpr int kMaxVerifyTokens = 16;
-inline double verify_cost(int k) {
-    static constexpr double kCost[kMaxVerifyTokens + 1] = {
-        1.00, 1.00, 1.32, 1.45, 1.57, 1.71, 1.81, 1.89, 1.96,
-        2.74, 2.87, 2.99, 3.12, 3.23, 3.41, 3.50, 3.60};
-    if (k < 1) return 1.0;
-    if (k <= kMaxVerifyTokens) return kCost[k];
-    return kCost[kMaxVerifyTokens] + 0.12 * (k - kMaxVerifyTokens);
-}
+struct PriceList {
+    double check[kMaxVerifyTokens + 1];   // [k] = k tokens; [0] = [1] = 1
+
+    double check_cost(int k) const {
+        if (k < 1) return 1.0;
+        if (k <= kMaxVerifyTokens) return check[k];
+        return check[kMaxVerifyTokens] + 0.12 * (k - kMaxVerifyTokens);
+    }
+};
+// Qwen4-35B-A3B UD-IQ4_XS with --short-list, all experts in memory, M5 Pro, 2026-12-25
+// (~/qwenium-traces/early-judge/cost.txt; a plain step is 16.3 ms). The jump from 8 to 9
+// is real: up to 8 tokens a check runs as a kept graph with the short list and the commit
+// inside, and ggml multiplies more than 8 rows with another kernel. Re-measure when one of
+// these changes.
+inline constexpr PriceList kQwen4Prices = {{
+    1.00, 1.00, 1.32, 1.45, 1.57, 1.71, 1.81, 1.89, 1.96,
+    2.74, 2.87, 2.99, 3.12, 3.23, 3.41, 3.50, 3.60}};
+inline double verify_cost(int k) { return kQwen4Prices.check_cost(k); }   // the built-in list's
 
 // ── Acceptance table ────────────────────────────────────────────────────────
 // P(the next draft token is accepted | all before it were), by region, by how
@@ -149,13 +157,14 @@ struct Choice {
 // The most valuable prefix of the path. `floor` is the value a draft must
 // exceed (1.0 = break even).
 inline Choice best_length(const AcceptTable& table, Region region, int match,
-                          const std::vector<PathStep>& path, double floor) {
+                          const std::vector<PathStep>& path, double floor,
+                          const PriceList& prices = kQwen4Prices) {
     Choice best;
     double expected = 0.0, best_value = floor;
     const std::vector<double> accept = cumulative_accept(table, region, match, path);
     for (std::size_t j = 0; j < path.size(); ++j) {
         expected += accept[j];
-        const double value = (1.0 + expected) / verify_cost(static_cast<int>(j) + 2);
+        const double value = (1.0 + expected) / prices.check_cost(static_cast<int>(j) + 2);
         if (value > best_value) {
             best_value = value;
             best.length = static_cast<int>(j) + 1;

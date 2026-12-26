@@ -232,6 +232,21 @@ if(APPLE)
     )
 endif()
 
+# What checking guesses costs on a setup, for qwenium-server --tune guess-profile.
+add_executable(make-guess-profile
+    ${PROJECT_SOURCE_DIR}/scripts/make_guess_profile.cpp
+)
+target_link_libraries(make-guess-profile PRIVATE
+    qinf-server
+    qinf-orchestration
+    qinf-models
+    qinf-loader
+    qinf-engine
+    qinf-state
+    sampling
+    ggml
+)
+
 # Define the standalone order management test (Non-GTest)
 add_executable(order-mngmt-test
     integration/test_order_management_generation.cpp
@@ -371,6 +386,14 @@ target_compile_features(tool-stream-tests PRIVATE cxx_std_17)
 gtest_discover_tests(tool-stream-tests)
 
 # qwenium-server's flag table (server/server_options.h). No model.
+# The file of --tune guess-profile (server/guess_profile).
+add_executable(guess-profile-tests
+    unit/test_guess_profile.cpp
+)
+target_link_libraries(guess-profile-tests PRIVATE qinf-server sampling GTest::gtest_main)
+target_compile_features(guess-profile-tests PRIVATE cxx_std_17)
+gtest_discover_tests(guess-profile-tests)
+
 add_executable(server-options-tests
     unit/test_server_options.cpp
 )

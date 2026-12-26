@@ -76,6 +76,7 @@ struct ServerOptions {
     int suffix_max_draft = -1;
     size_t suffix_max_indexed_tokens = SIZE_MAX;
     std::string suffix_length;             // empty = not given (copy speculation: "value")
+    std::string guess_profile_path;        // --tune guess-profile; empty = the built-in prices and table
     bool multi_speculation = true;
 
     bool embed = false;                    // serve /v1/embeddings only
