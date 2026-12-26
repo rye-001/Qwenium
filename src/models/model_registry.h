@@ -89,6 +89,13 @@ void register_host_mapped_tensors(const std::string& architecture,
                                   std::vector<std::string> tensor_names);
 std::vector<std::string> lookup_host_mapped_tensors(const std::string& architecture);
 
+// The K/V type a recipe stores when `requested` is asked for. Most store what they are asked for;
+// a recipe that does not (Qwen4: F32 becomes F16) registers its rule here and applies the same one
+// itself. For whoever counts K/V memory before the recipe exists: the expert cache's checks.
+using StoredKvTypeRule = ggml_type (*)(ggml_type requested);
+void register_stored_kv_type(const std::string& architecture, StoredKvTypeRule rule);
+ggml_type stored_kv_type(const std::string& architecture, ggml_type requested);
+
 // Register all built-in model recipes (qwen2/3, qwen35, qwen35moe, gemma).
 // Idempotent — safe to call multiple times. Call once from CLI startup.
 void register_builtin_models();

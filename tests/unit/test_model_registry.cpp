@@ -154,3 +154,14 @@ TEST(ModelRegistry, ValidateInventoryUnknownArchFailsLoud) {
         EXPECT_NE(msg.find("got 'not_a_real_arch_xyz'"), std::string::npos) << msg;
     }
 }
+
+// Who counts K/V memory before the recipe exists asks here: Qwen4 stores F32 as F16, and counting
+// what was asked for made --expert-cache-gb refuse a start that fits.
+TEST(ModelRegistry, StoredKvTypeIsWhatTheRecipeKeeps) {
+    register_builtin_models();
+    EXPECT_EQ(stored_kv_type("qwen4exp", GGML_TYPE_F32), GGML_TYPE_F16);
+    for (const ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) EXPECT_EQ(stored_kv_type("qwen4exp", t), t);
+    for (const char* arch : {"qwen3", "qwen35moe", "gemma3", "gemma4", "not_a_real_arch_xyz"})
+        for (const ggml_type t : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0})
+            EXPECT_EQ(stored_kv_type(arch, t), t) << arch;
+}

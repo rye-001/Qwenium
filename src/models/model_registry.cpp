@@ -42,6 +42,13 @@ std::map<std::string, std::vector<std::string>>& host_mapped()
     static std::map<std::string, std::vector<std::string>> r;
     return r;
 }
+
+// Apart from ModelEntry for the same reason.
+std::map<std::string, StoredKvTypeRule>& stored_kv_rules()
+{
+    static std::map<std::string, StoredKvTypeRule> r;
+    return r;
+}
 } // namespace
 
 void register_host_mapped_tensors(const std::string& architecture,
@@ -56,6 +63,19 @@ std::vector<std::string> lookup_host_mapped_tensors(const std::string& architect
     std::lock_guard<std::mutex> g(registry_mu());
     auto it = host_mapped().find(architecture);
     return it == host_mapped().end() ? std::vector<std::string>{} : it->second;
+}
+
+void register_stored_kv_type(const std::string& architecture, StoredKvTypeRule rule)
+{
+    std::lock_guard<std::mutex> g(registry_mu());
+    stored_kv_rules()[architecture] = rule;
+}
+
+ggml_type stored_kv_type(const std::string& architecture, ggml_type requested)
+{
+    std::lock_guard<std::mutex> g(registry_mu());
+    auto it = stored_kv_rules().find(architecture);
+    return it == stored_kv_rules().end() ? requested : it->second(requested);
 }
 
 void register_model(const std::string& architecture,
@@ -218,6 +238,7 @@ void register_builtin_models()
         qwen_tokenizer_config(), std::make_unique<Qwen4ChatTemplate>());
     // The 11.5 GB n-gram table is only ever row-gathered: read in place.
     register_host_mapped_tensors("qwen4exp", {"per_layer_token_embd.weight"});
+    register_stored_kv_type("qwen4exp", &Qwen4ForwardPass::stored_kv_type);
 
     register_model("gemma",
         [](const Model& m, const ModelMetadata* meta, uint32_t ctx, uint32_t bs, ggml_type kvt) {

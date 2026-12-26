@@ -708,7 +708,9 @@ server, off by default, stage 3, 2026-12-20).** Design and decisions:
   available memory less 6 GB) and again after the scheduler is reserved
   (`reserve_worst_case`, real buffers and the OS footprint). Over either: exit
   with the numbers. The KV estimate before the load is from metadata alone: the
-  attention layers' K/V only. It leaves out recurrent state and, on Qwen4, the QSA
+  attention layers' K/V only, in the type the recipe stores (`stored_kv_type` in
+  `model_registry`: Qwen4 keeps F16 when F32 is asked for; until 2026-12-26 its K/V
+  was counted twice as large). It leaves out recurrent state and, on Qwen4, the QSA
   indexer cache, so it is NOT an upper bound there. "Available" is free +
   purgeable + file-backed pages (`external_page_count`), capped at RAM; inactive
   pages are not counted (they include anonymous pages only swapping can free).

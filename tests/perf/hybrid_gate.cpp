@@ -238,7 +238,7 @@ struct Engine {
             req.gb = expert_gb;
             req.ctx_per_slot = kCtx;
             req.slots = 2;                      // the two lanes
-            req.kv_type = GGML_TYPE_F32;        // the lanes' forward passes use the default
+            req.kv_type = stored_kv_type(model.get_metadata().architecture, GGML_TYPE_F32);   // the lanes' forward passes use the default
             req.flags.speculative = true;       // both drafters, as the server with --speculative mtp --draft-model
             req.flags.speculative_mode = "mtp";
             req.flags.draft_model = true;
@@ -270,7 +270,7 @@ struct Engine {
             qinf::engine::ExpertStreamingTotals t;
             t.ctx_per_slot = kCtx;
             t.slots = 2;
-            t.kv_type = GGML_TYPE_F32;
+            t.kv_type = stored_kv_type(model.get_metadata().architecture, GGML_TYPE_F32);
             t.schedulers = {sched, off.cache->scheduler(), on.cache->scheduler()};
             t.extra_bytes = drafter->weight_bytes() + drafter->kv_bytes() + drafter->compute_bytes() +
                             (on.fp->feature_ring() ? on.fp->feature_ring()->bytes() : 0) +
