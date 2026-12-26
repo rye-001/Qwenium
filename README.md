@@ -1,25 +1,33 @@
 # Qwenium
 
-**A local inference engine for a few model families, done well on a Mac.**
+**Run a serious coding agent on your MacBook. No cloud, no API key.**
 
-Qwenium runs Qwen and Gemma models on Apple Silicon. It is written in C++ on
-[ggml](https://github.com/ggml-org/ggml) and Metal, and ships as an
-OpenAI-compatible server, a CLI and a library. It is built for two jobs:
+Qwenium is an inference engine for Qwen and Gemma models on Apple Silicon. It
+does a few models and does them well, instead of running everything. You get an
+OpenAI-compatible server, a terminal chat and a C++ library.
 
-- **A local backend for coding agents.** Qwen 4 35B-A3B with up to 192K tokens
-  of context on a 48 GB MacBook, with tool calling, and with conversations that
-  stay warm in memory and on disk, so a turn reads only what is new.
-- **Answers you can check.** Attention, expert routing and token choices can be
-  read from the forward pass itself, and a greedy run can be repeated.
+- **Long conversations stay quick.** Qwen 4 35B-A3B with up to 192K tokens of
+  context on a 48 GB MacBook. Each turn reads only what is new, and yesterday's
+  conversation comes back from disk in about a second.
+- **Fast where agents spend their time.** The engine guesses several tokens ahead
+  and checks them in one go: about 89 tokens per second in real coding work.
+- **Polite to your Mac.** After three idle minutes macOS can take the model's
+  memory back for your other programs. The next request wakes it in about 2 seconds.
+- **Bigger than your memory.** Mixture-of-experts models can keep their experts
+  on the SSD: Qwen 4 at 8 bits, 60 GB of files, runs on the same 48 GB machine.
+- **Answers you can check.** See where the model looked and what decided its answer.
 
 ## Quick start
+
+You need a Mac with Apple Silicon, the Xcode command line tools, CMake 3.20 or
+newer, and a model as a GGUF file.
 
 ```bash
 cmake -B build -DGGML_USE_METAL=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 
-./build/bin/qwenium-server -m model.gguf -c 8192 -s 2     # http://localhost:8080/v1
-./build/bin/qwenium model.gguf --chat                     # or chat in the terminal
+./build/bin/qwenium model.gguf --chat                                      # chat in the terminal
+./build/bin/qwenium-server -m model.gguf -c 8192 -s 2 --host 127.0.0.1     # or serve on port 8080
 ```
 
 ```bash
@@ -28,37 +36,58 @@ curl -s http://localhost:8080/v1/chat/completions \
   -d '{"messages": [{"role": "user", "content": "Explain quicksort"}], "max_tokens": 300}'
 ```
 
-`-c` is the context per slot (default 2048) and `-s` the number of concurrent
-requests (1–10, default 10). Both cost memory; on Qwen4 a slot takes it as its
-conversation grows. `--help` on either binary lists every flag.
+`-c` is the context per conversation and `-s` how many requests run at once (1 to
+10). `--help` lists every flag.
 
-> The server has no authentication and listens on every network your machine is
-> on. Add `--host 127.0.0.1` to keep it to this machine.
+> The server has no authentication. Without `--host 127.0.0.1` it listens on
+> every network your Mac is on.
 
-### As a coding-agent backend
+## Use it with a coding agent
 
 ```bash
-./build/bin/qwenium-server -m Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf \
-  -c 131072 -s 3 --fast-compaction --speculative suffix \
+./build/bin/qwenium-server -m Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  -c 196608 -s 2 --speculative suffix --mmap-weights \
   --conv-store ~/.cache/qwenium --host 127.0.0.1
 ```
 
-The chat prefix cache is on by default, and so is the persistent decode graph on
-Qwen 4. `scripts/serve-qwen4.sh` holds the whole daily command (Qwen 4 IQ4_XS, two
-slots, 192K, the drafter below, the conversation store, the request trace);
-arguments after it override its own, and `--help` lists every flag.
+Point any OpenAI-compatible agent at `http://localhost:8080/v1`. Qwenium is
+developed against [Qwen Code](https://github.com/QwenLM/qwen-code) and has been
+its daily backend since December 2026; with it, add `--fast-compaction`.
 
-Point any OpenAI-compatible agent at `http://localhost:8080/v1`. Developed
-against [Qwen Code](https://github.com/QwenLM/qwen-code), which has been its
-daily load since December 2026. One working morning, with the drafter below on:
-231 requests, prompts up to 98K tokens, none failed, 94% of the prompt tokens
-reused, and half of the prompts read in under 1.5 seconds.
+This command gives you the long context, tool calling, copy-ahead, and
+conversations that survive a restart. For the last bit of speed, add a drafter
+model (see [Go faster](#go-faster)). [`scripts/serve-qwen4.sh`](scripts/serve-qwen4.sh)
+is the complete setup we use every day.
+
+## Performance
+
+Real coding work with Qwen Code on a MacBook Pro M5 Pro, 48 GB, December 2026,
+with the drafter on:
+
+| Qwen 4 35B-A3B | 4 bits (UD-IQ4_XS) | 8 bits (Q8_0), experts on the SSD |
+|---|---:|---:|
+| Writing, one reply at a time | 89 tok/s | 35 tok/s |
+| Reading 4K or more new tokens | 1,600 tok/s | 570 tok/s |
+| Typical wait before a reply starts | 1.2 s | 3.5 s |
+| Prompt tokens reused, not read again | 89 % | 94 % |
+| Typical prompt | 43K tokens | 114K tokens |
+| Requests counted | 681 | 100 |
+
+Typical means the median. In tests with 4 bits:
+
+- A new prompt of 10K tokens is read at 2,185 tok/s, and one of 192K in about two minutes.
+- A conversation of 192K tokens is back from disk in 1.3 seconds.
+- The server holds 22 GiB after the start, and 30 GiB with two conversations of 167K tokens.
+
+Writing speed depends on the text: edits and repeated code go fastest. Each reply
+gets slower when several run at once. The fastest reading needs an M5 and the
+4-bit file above; other chips and quants work too, with ggml's standard kernels.
 
 ## Models
 
-| Model | Design | Images | Tools | Memory (quant) |
+| Model | Design | Images | Tools | Weights in memory |
 |---|---|:-:|:-:|---|
-| **Qwen 4** 35B-A3B | DeltaNet + sparse attention + MoE, 192K context | – | ✓ | ~16 GB (Q2_K_XL) ¹ |
+| **Qwen 4** 35B-A3B | DeltaNet + sparse attention + MoE | – | ✓ | 16 GB (Q2_K_XL), 20 GB (IQ4_XS) ¹ |
 | **Qwen 3.6** 35B-A3B | DeltaNet + attention + MoE | ✓ | ✓ | 13–16 GB (Q2–Q3) |
 | **Qwen 3.5 / 3.8** 0.8B–27B | DeltaNet + attention | ✓ | ✓ | 1.4–14 GB |
 | **Qwen 2.5 / 3** | Transformer | – | Qwen 3 | 0.6–9 GB |
@@ -66,166 +95,104 @@ reused, and half of the prompts read in under 1.5 seconds.
 | **Gemma 1 / 2 / 3** | Transformer | Gemma 3 | – | 1.5–6 GB |
 | **EmbeddingGemma 2** | Encoder: text and image embeddings | ✓ | – | < 1 GB |
 
-Memory is weights only; context comes on top. Apart from Qwen 4, the engine is
-designed for contexts up to about 10K.
+Context comes on top. Qwen 4 is the one for long conversations; the others are
+designed for up to about 10K tokens.
 
 ¹ Plus an 11.5 GB table that is read in place from the file, not copied to the GPU.
 
-**Bigger than memory.** `--expert-cache-gb N` (MoE models, Metal) leaves the
-experts on the SSD and keeps N GB of them cached on the GPU; the whole process
-stays within 65% of RAM. Qwen 4 at Q8_0 (38 GB plus a 22 GB table) runs on a
-48 GB Mac at 25–32 tok/s with a 17–18 GB cache; prefill is about 800 tok/s,
-limited by the SSD. Not with images.
+## Go faster
 
-## What it does
+Guessing ahead costs no quality: the model itself checks every guess, and a wrong
+one is thrown away.
 
-**Serving**
-- `/v1/chat/completions`, `/v1/completions` and `/v1/embeddings` (`--embed`),
-  with streaming, batched decoding and per-request sampling.
-- Tool calling, streamed or not, in each model's own format. `tool_choice`
-  `required` or a named function is enforced by a grammar.
-- On Qwen 3.5 and later, long prompts are read in chunks, so other replies keep
-  moving meanwhile.
-- `grammar`: constrain the output with GBNF.
-- Images as `image_url`, or `--image` in the CLI, with a `--mmproj` file.
-
-**Not reading the same text twice**
-
-| Flag | Keeps |
+| Flag | What it does |
 |---|---|
-| (on by default; `--no-chat-prefix-cache` turns it off) | Each conversation's state in its slot, with checkpoints to rewind to and copies for forks. A client resends its history; no handle is needed |
-| `--conv-store DIR` | Conversations on disk, across evictions and restarts (Qwen 4; default cap 20 GB, 3 days) |
-| `--fast-compaction` | Qwen Code's summary requests answered from the conversation in the slot, without a think block (Qwen 4; needs the chat prefix cache) |
-| `--prefix-cache DIR` | A recurring system prompt on disk |
+| `--speculative suffix` | Copies ahead when the model repeats earlier text, as it does when editing code |
+| `--draft-model FILE` | Qwen 4, server only: `suffix` plus a small DFlash2 drafter that guesses the rest. About 0.45 GB. The GGUF must carry `dflash.target_feature_tap` |
+| `--speculative mtp` | Uses the model's own draft head, no extra file (Qwen 4, and experimental on Qwen 3.6) |
+| `--short-list FILE` | Qwen 4: checks guesses against a few thousand words instead of 248,320, about 3 % faster. Make the file with `make-short-list` |
+| `--tune guess-profile=FILE` | Qwen 4 with a drafter: how far to guess on your Mac and model file. Measure it in minutes with `make-guess-profile` |
+| `--flash-attn` | Attention in one kernel, 5–32 % faster writing. Qwen 4 does this already |
+
+The two `make-` tools are built together with the tests. The
+[server guide](src/server/README_server.md) has the details.
+
+## Never read the same text twice
+
+| Flag | What it keeps |
+|---|---|
+| on by default | Each conversation in its slot. Clients just resend their history |
+| `--conv-store DIR` | Conversations on disk, across restarts (Qwen 4; 20 GB and 3 days unless you say otherwise) |
+| `--fast-compaction` | Answers Qwen Code's summary requests from the conversation already in memory (Qwen 4) |
+| `--prefix-cache DIR` | A recurring system prompt |
 | `--image-embed-cache DIR` | Encoded images |
 
-The cache directories hold your conversations and images in a recoverable form.
-Treat them as private.
+These folders hold your conversations and images in a recoverable form. Treat them
+as private.
 
-**Speed options**
-- `--speculative suffix` copies ahead when the model repeats earlier text, as
-  it does when editing code. `pld` is a simpler lookup (not on Qwen 4), and
-  `mtp` uses Qwen 3.6's trained draft head (experimental).
-- `--draft-model FILE` (Qwen 4, server only; alone it means `--speculative dflash`) is `suffix`
-  plus a small DFlash2 drafter model for the steps copying has nothing for. On
-  recorded coding chats it was about 1.12× faster than `suffix` alone, about
-  1.2× on short tasks. It takes about 0.45 GB of memory plus 57 MB per slot, and drafts
-  only while one reply is decoding. The drafter GGUF must carry
-  `dflash.target_feature_tap`.
-- `--speculative mtp` on Qwen 4 is `suffix` plus the model's own trained
-  draft head (the NextN block in the GGUF) for the steps copying has nothing
-  for. It needs no extra file. Memory: the head's cache and residual ring,
-  about 3 KB per token of context plus 128 MB per slot (about 0.4 GB per slot
-  at 128 K). Prefill takes about 6% longer (the head sees every token), and
-  it drafts only while one reply is decoding. `--tune mtp-max-draft=K` is its depth
-  (default 2 on Qwen 4, 1 on Qwen 3.6). Saved conversations (`--conv-store`)
-  then also hold the head's rows, so a store written with `mtp` and one
-  written without it are separate (neither reads the other's nodes).
-- `--draft-sampling match|sampled` (default `match`; with `--speculative dflash`
-  or, on Qwen 4, `mtp`): `match` keeps a guess when the sampler draws it;
-  `sampled` lets the drafter draw its guess from its own distribution and keeps
-  it with probability min(1, p/q). Both give the output distribution of plain
-  decoding; with `sampled` the same seed gives different text than `match`
-  (a request with a `seed` repeats its text on a fresh server while it is the only
-  one decoding: the drafter's draws have a generator per slot, seeded from it. A
-  repeat that takes the warm cached-prefix path can differ, with `match` too).
-  At temperature 0 and for copied text nothing changes.
-- `--persistent-graph` reuses the decode graph between steps. On by default on
-  Qwen 4 (`--no-persistent-graph` turns it off); opt-in on Qwen 3.5 and later and
-  Gemma 3, where it is token-stable, not bit-identical.
-- `--flash-attn` fuses attention into one kernel: 5–32% faster decode depending
-  on the model. Not for Qwen 4, whose sparse attention is already fused.
-- `--kv-f16` halves the attention cache. Qwen 4 always uses it.
+## Use less memory
 
-**Operations**
-- `/health` reports counters, and answers 503 when the engine can no longer
-  serve.
-- `--request-trace FILE` logs timings and cache use per request, without text.
-- `--mmap-weights` reads the weights from the model file's own pages instead of a
-  copy: ready in seconds, and after 3 idle minutes macOS can use the memory for
-  other programs. The next request brings the model back in about 2 s.
-- `--tune NAME[=VALUE]` (repeatable) holds the knobs that help to find a bug and
-  that nobody needs daily: `pld-ngram`, `pld-max-draft`, `suffix-max-match`,
-  `suffix-min-match`, `suffix-max-draft`, `suffix-max-indexed`, `suffix-length`,
-  `mtp-max-draft`, `no-multi-speculation`, `prefill-decode-steps`,
-  `no-prefill-interleave`, `no-slot-fork`, `slot-room`, `slot-checkpoints` and `guess-profile`
-  (what checking guesses costs on your setup, measured by `make-guess-profile`). Before December
-  22, 2026 each was a flag of its own; the old flag is refused and names its
-  replacement.
-- `--conversational`, the `conversation_id` field and `/v1/conversations` were
-  removed on the same day. A request that sends `conversation_id` gets a 400.
-- The CLI can save a session and resume it later (`--save-session`,
-  `--load-session`; not on Qwen 4).
+| Flag | What it does |
+|---|---|
+| `--mmap-weights` | Uses the model file's own pages: ready in seconds, and macOS can reclaim them after 3 idle minutes |
+| `--expert-cache-gb N` | MoE models bigger than memory: experts stay on the SSD, N GB of them are kept at hand. Not with images |
+| `--kv-f16` | Halves the attention cache. Qwen 4 always does this |
+
+On Qwen 4 a conversation takes memory as it grows, not all at the start.
+
+## The API
+
+- `/v1/chat/completions`, `/v1/completions`, `/v1/models`, and `/v1/embeddings` with `--embed`.
+- Streaming, several requests at once, and sampling settings per request.
+- Tool calling in each model's own format. `tool_choice` can require a tool, and a
+  grammar enforces it.
+- `grammar` forces the output into a format you define (GBNF).
+- Images as `image_url`, or `--image` in the terminal, with a `--mmproj` file.
+- `/health` shows counters and answers 503 when the engine can no longer serve.
+- `--request-trace FILE` logs timings and cache use, never your text.
 
 ## Answers you can check
 
-- **Where it looked.** The attention rows of any layer and head are readable
-  from the same forward pass, on every generative model except Qwen 4.
-- **What decided it.** Greedy decoding of a single request is repeatable, so
-  you can remove a line of the input, run again and see what changed. MoE
-  expert choices can be captured and replayed.
-- **Proof.** A snapshot names the model, quant and kernel path that made it, and
-  refuses to load on any mismatch. The model check covers the file's header and
-  tensor table, not the weight data, so a fine-tune can pass as its base.
+- **Where it looked.** Read the attention of any layer and head from the same
+  pass that wrote the answer (every generative model except Qwen 4).
+- **What decided it.** Remove a line of the input, run again, see what changed. A
+  single greedy request repeats, so the difference comes from your edit.
+- **Proof.** A saved session names the model, quant and kernels that made it, and
+  refuses to load on a mismatch. The check covers the file's header and tensor
+  table, not the weights, so a fine-tune can pass as its base.
 
-Programs that link the engine use one API for this,
-[`engine/readout`](src/engine/readout.h). Turning these signals into citations
-or verdicts is the client's job.
-
-## Performance
-
-Qwen 4 35B-A3B (UD-Q2_K_XL) on a MacBook Pro M5 Pro, 48 GB, December 2026:
-
-| | tok/s |
-|---|---|
-| Decode, one request, 1K / 32K context | 61 / 55 |
-| Decode, 2 / 3 requests at 8K, total | 78 / 88 |
-| Prefill, 6K–27K prompts | 1,080–1,160 |
-
-- **Speculation comes on top** and depends on the text. Live coding sessions
-  averaged 65–70 tok/s for a reply decoding alone, and about 40 tok/s each when
-  several ran at once.
-- **llama.cpp is faster on raw speed.** In side-by-side runs its prefill was
-  about 1.1× faster. Its decode was 1.24–1.29× faster on 11 December; Qwenium's
-  decode has improved by roughly 20% at 1K since, and the comparison has not
-  been repeated.
-- **Batching depends on the model:** ten requests at once give about 4× the
-  throughput of one on a dense 14B, but at most about 1.6× on Qwen 3.6
-  ([details](docs/note-batch-scaling-cross-family.md)).
+Your own programs get all of this through one API,
+[`engine/readout`](src/engine/readout.h).
 
 ## Working on the code
 
-```
-src/
-├── layers/        one module per layer type (attention, DeltaNet, MoE, QSA, ...)
-├── models/        one recipe per model, composed from those layers
-├── state/         KV cache and recurrent state
-├── graph_inputs/  typed inputs: tokens, positions, masks, images
-├── engine/        the loaded model, one step over it, the readout API
-├── sampling/      sampling, grammars, speculative decoding
-├── session/       snapshots and the on-disk caches
-├── loader/        GGUF, tokenizers, chat templates, tool formats
-├── vision/        image encoders
-├── image/         image decoding and resizing
-├── server/        the HTTP server
-└── cli/           the terminal client
-```
+Every layer type is a module, and a model is a recipe that puts modules together.
+An interface counts as done only when it hosts both a Qwen and a Gemma model.
 
-Adding a model means adding a recipe. An interface counts as done only once it
-hosts both a Qwen and a Gemma model. Start with
-[`docs/architecture.md`](docs/architecture.md), the map of the system as built;
-[`CLAUDE.md`](CLAUDE.md) has the short list of rules.
+| Folder in `src/` | Holds |
+|---|---|
+| `layers/`, `models/` | Layer modules, and one recipe per model |
+| `state/`, `graph_inputs/` | Caches and recurrent state; typed inputs |
+| `engine/`, `session/` | The loaded model and one step over it; saved sessions and disk caches |
+| `sampling/` | Sampling, grammars, guessing ahead |
+| `loader/` | GGUF, tokenizers, chat templates, tool formats |
+| `vision/`, `image/` | Image encoders, and preparing images |
+| `server/`, `cli/` | The two programs |
+
+Start with [`docs/architecture.md`](docs/architecture.md), the map of the system as
+built, and [`CLAUDE.md`](CLAUDE.md), the short list of rules. Curious how the speed
+was found? Read [how we research](docs/how-we-research.md).
 
 ```bash
 cmake -B build -DQWEN3_BUILD_TESTS=ON -DGGML_USE_METAL=ON
 cmake --build build -j
 ./build/bin/unit-tests          # most modules; needs no model
-ctest --test-dir build          # everything; model tests read *_MODEL_PATH
 ```
 
-A module `src/<dir>/<module>.cpp` has its test in
-`tests/unit/test_<module>.cpp`. Issues and PRs are welcome; please keep the
-codebase small and modular.
+Tests that load a model find it through `*_MODEL_PATH` variables. Run those one at
+a time: each one takes the memory of a whole model.
+
+Issues and pull requests are welcome. Please keep the codebase small and modular.
 
 ## Credits
 
