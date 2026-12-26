@@ -109,7 +109,8 @@ QweniumServerIntegration::QweniumServerIntegration(const std::string& model_path
     if (expert_streaming) {
         expert_streaming->ctx_per_slot = static_cast<uint32_t>(max_ctx_per_slot_);
         expert_streaming->slots = static_cast<uint32_t>(max_slots_);
-        expert_streaming->kv_type = kv_type_;
+        const ggml_type stored_kv = stored_kv_type(model_.get_metadata().architecture, kv_type_);
+        expert_streaming->kv_type = stored_kv;
         // Drafters (stage 5b): what they add to the pre-load estimate. The head's experts are
         // weights (prepare loads them resident), counted there.
         expert_streaming->drafter_bytes = 0;
@@ -124,7 +125,7 @@ QweniumServerIntegration::QweniumServerIntegration(const std::string& model_path
             const uint64_t kvd = static_cast<uint64_t>(md.attention_head_count_kv) * md.attention_key_length;
             const uint64_t idx_dim = kv.get_uint32("qwen4exp.attention.indexer.key_length");
             const uint64_t hc = kv.get_uint32("qwen4exp.hyper_connection.count");
-            const uint64_t elem = ggml_type_size(kv_type_) / ggml_blck_size(kv_type_);   // blck 1 for F32/F16
+            const uint64_t elem = ggml_type_size(stored_kv) / ggml_blck_size(stored_kv);   // blck 1 for F32/F16
             // The head's indexer cache is one F16 key a row; the residual ring is F32.
             expert_streaming->drafter_bytes += static_cast<uint64_t>(max_slots_) *
                 (n_ctx * 2 * kvd * elem + n_ctx * idx_dim * 2 + uint64_t(kMtpRingRows) * hc * md.embedding_length * 4);
@@ -304,7 +305,7 @@ bool QweniumServerIntegration::check_expert_streaming() {
     qinf::engine::ExpertStreamingTotals totals;
     totals.ctx_per_slot = static_cast<uint32_t>(max_ctx_per_slot_);
     totals.slots = static_cast<uint32_t>(max_slots_);
-    totals.kv_type = kv_type_;
+    totals.kv_type = stored_kv_type(model_.get_metadata().architecture, kv_type_);
     totals.schedulers = scheds;
     if (drafter_) totals.extra_bytes += drafter_->weight_bytes() + drafter_->kv_bytes() + drafter_->compute_bytes() +
                                         (features_ ? features_->bytes() : 0);

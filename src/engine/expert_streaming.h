@@ -36,7 +36,7 @@ struct ExpertStreamingRequest {
     double   gb = 0.0;               // --expert-cache-gb, 2^30 bytes
     uint32_t ctx_per_slot = 0;       // context per slot
     uint32_t slots = 1;              // KV is sized for every slot
-    ggml_type kv_type = GGML_TYPE_F32;
+    ggml_type kv_type = GGML_TYPE_F32;   // as stored, not as asked for (model_registry.h, stored_kv_type)
     ExpertCacheRequest flags;        // the refusals (model_is_moe is filled in here)
     // Drafters (server): GPU bytes of what they add that the weights and KV above do not
     // count, estimated before the weights load (DFlash2: its file's tensors, K/V, the target's
@@ -53,7 +53,7 @@ std::string expert_streaming_prepare(::Model& model, const ExpertStreamingReques
 struct ExpertStreamingTotals {
     uint32_t ctx_per_slot = 0;
     uint32_t slots = 1;
-    ggml_type kv_type = GGML_TYPE_F32;
+    ggml_type kv_type = GGML_TYPE_F32;   // as stored
     // Every scheduler that was reserved: its compute buffers are counted.
     std::vector<ggml_backend_sched_t> schedulers;
     // GPU memory the front end allocated at start and that no scheduler or model

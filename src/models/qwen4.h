@@ -104,6 +104,12 @@ public:
                      ggml_type            kv_type = GGML_TYPE_F32);
     ~Qwen4ForwardPass() override;
 
+    // E5: flash_attn_ext_rows reads F16 (or quantized) K/V; an F32 cache would be converted on
+    // every step, so F32 is stored as F16. Registered too (model_registry.h, stored_kv_type).
+    static ggml_type stored_kv_type(ggml_type requested) {
+        return requested == GGML_TYPE_F32 ? GGML_TYPE_F16 : requested;
+    }
+
     int n_pos_per_token() const {
         return cfg_.base.mrope_sections.active ? MRopePositionsInput::kComponents : 1;
     }

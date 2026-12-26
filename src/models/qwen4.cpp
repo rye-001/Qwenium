@@ -185,10 +185,8 @@ Qwen4ForwardPass::Qwen4ForwardPass(const Model& model, const ModelMetadata* meta
     QINF_ASSERT(context_len <= kMaxContext,
         "Qwen4ForwardPass: parameter 'context_len' expected <= " + std::to_string(kMaxContext) +
         ", actual " + std::to_string(context_len));
-    // E5: flash_attn_ext_rows reads F16 (or quantized) K/V; an F32 cache would
-    // be converted on every step.
-    if (kv_type == GGML_TYPE_F32) {
-        kv_type = GGML_TYPE_F16;
+    if (stored_kv_type(kv_type) != kv_type) {
+        kv_type = stored_kv_type(kv_type);
         std::cout << "[qwen4] KV cache F16 (QSA attention; --kv-type q8_0 also accepted)" << std::endl;
     }
 

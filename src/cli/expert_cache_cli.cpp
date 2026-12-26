@@ -5,6 +5,7 @@
 #include "engine/model.h"
 #include "engine/worst_case_reserve.h"
 #include "../models/forward_pass_base.h"
+#include "../models/model_registry.h"
 
 #include <iostream>
 
@@ -16,7 +17,7 @@ std::string expert_cache_prepare(Model& model, const CliArgs& args) {
     req.gb = args.expert_cache_gb;
     req.ctx_per_slot = args.context_length;
     req.slots = 1;   // the CLI's estimate has always counted one slot; the real total is checked after the reservation
-    req.kv_type = args.kv_type;
+    req.kv_type = stored_kv_type(model.get_metadata().architecture, args.kv_type);
     req.flags.mmap_weights = args.mmap_weights;
     req.flags.speculative = args.speculative;
     req.flags.speculative_mode = args.speculative_mode;
@@ -42,7 +43,7 @@ std::string expert_cache_after_reserve(Model& model, ForwardPassBase& fp, ggml_b
     ExpertStreamingTotals totals;
     totals.ctx_per_slot = args.context_length;
     totals.slots = 1;
-    totals.kv_type = args.kv_type;
+    totals.kv_type = stored_kv_type(model.get_metadata().architecture, args.kv_type);
     totals.schedulers.push_back(sched);
     if (cache) totals.schedulers.push_back(cache->scheduler());
     return expert_streaming_check_total(model, totals);
