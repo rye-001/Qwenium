@@ -143,6 +143,8 @@ public:
     // Qwen4 only (the one recipe whose restore is gated); refused by name
     // otherwise. Call before configure_server.
     bool enable_conv_store(const std::string& dir, uint64_t max_bytes, uint32_t max_age_days);
+    // --reasoning-effort: refused by name for a model whose chats do not all take one.
+    bool set_reasoning_effort(const std::string& effort);
 
     ~QweniumServerIntegration();
 
@@ -215,6 +217,7 @@ public:
     // Tool calling: null when the model's chat template was never measured.
     const qinf::tools::ToolFormat* tool_format() const override { return tool_format_; }
     bool dates_prompts() const override { return !conv_store_; }
+    std::string default_reasoning_effort() const override { return reasoning_effort_; }
     // The id of the special token spelled `text`, or -1 when it is not one.
     int32_t special_token_id(const std::string& text) const override;
     const std::string& tool_template_sha16() const override { return tool_template_sha16_; }
@@ -473,6 +476,7 @@ private:
     std::unique_ptr<PrefixLibrary> text_prefix_lib_;
     int32_t turn_start_id_ = -1;                             // --fast-compaction: <|im_start|>
     std::shared_ptr<qinf::session::ConvStore> conv_store_;   // --conv-store
+    std::string reasoning_effort_;                           // --reasoning-effort
 
     ggml_type kv_type_ = GGML_TYPE_F32;  // --kv-type / --kv-f16 select otherwise
 

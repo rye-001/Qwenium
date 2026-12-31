@@ -219,6 +219,9 @@ TEST(ServerOptions, ValuesAreChecked) {
     expect_error({"--kv-type", "f8"}, "--kv-type: expected one of f32|f16|q8_0|q4_0, actual 'f8'");
     expect_error({"--expert-cache-gb", "-1"}, "--expert-cache-gb: expected a number of GB > 0, actual '-1'");
     expect_error({"--draft-sampling", "x"}, "--draft-sampling: expected match or sampled, actual 'x'");
+    expect_error({"--reasoning-effort", "most"}, "--reasoning-effort: expected low or medium or high or xhigh, actual 'most'");
+    EXPECT_EQ(parse({"--reasoning-effort", "high"}).options.reasoning_effort, "high");
+    EXPECT_EQ(parse({}).options.reasoning_effort, "");
     expect_error({"--ctx"}, "--ctx: expected a value, actual: end of arguments");
     expect_error({"--context", "5"}, "argument: expected a known flag, actual '--context'");
     expect_error({"--speculative", "other"}, "argument: expected a known flag, actual 'other'");
@@ -255,6 +258,7 @@ TEST(ServerOptions, EmbedRefusesGenerationFlags) {
     EXPECT_TRUE(parse({"--embed", "--kv-type", "f32"}).error.empty());
     expect_error({"--embed", "--slots", "2"}, "--embed: expected no --slots");
     expect_error({"--embed", "--kv-f16"}, "--embed: expected no --kv-f16");
+    expect_error({"--embed", "--reasoning-effort", "high"}, "--embed: expected no --reasoning-effort");
     expect_error({"--embed", "--speculative"}, "--embed: expected no --speculative");
     expect_error({"--embed", "--tune", "pld-ngram=3"}, "--embed: expected no --tune");
     expect_error({"--embed", "--no-chat-prefix-cache"}, "--embed: expected no --no-chat-prefix-cache");

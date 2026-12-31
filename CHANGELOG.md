@@ -15,6 +15,8 @@ available, and is named here.
   chat does not run it.
 - `--conv-store` keeps Muse's chats on disk too. A 33K chat is back in half a second
   after a restart, instead of 48 seconds of reading. With it, Muse is not told the date.
+- `--reasoning-effort` sets how much Muse thinks when a request does not say. A forced
+  tool call with thinking off is answered at once.
 - `make-guess-profile` measures any model that checks guesses, not only Qwen 4.
 - Gemma 1 and Gemma 2 are gone. 0.1.0 is the last release that runs them; a newer
   build refuses their files by name.

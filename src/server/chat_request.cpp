@@ -320,7 +320,10 @@ std::optional<Reject> parse_chat_request(const std::string& text, const IRouteMo
         }
         try {
             tool_req = parse_tool_request(text);
-            if (model.dates_prompts()) tool_req->chat.current_date = kStartDate;
+            qinf::tools::ToolChat& chat = tool_req->chat;
+            if (model.dates_prompts()) chat.current_date = kStartDate;
+            const std::string effort = model.default_reasoning_effort();
+            if (!effort.empty() && !chat.reasoning_effort && chat.enable_thinking != false) chat.reasoning_effort = effort;
         } catch (const std::exception& e) {
             return Reject{400, std::string(e.what())};
         }
