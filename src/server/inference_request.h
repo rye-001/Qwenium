@@ -291,7 +291,7 @@ private:
 // =============================================================================
 // The integration owns the engine calls; the scheduler only asks for the next
 // one. Each step() is one engine call (one chunk of at most
-// ForwardPassBase::kPrefillChunk tokens, or a checkpoint save before it) taken
+// ForwardPassBase::prefill_chunk() tokens, or a checkpoint save before it) taken
 // under the integration's model lock and released again, so the scheduler can
 // run a batched decode step, or another request's chunk, between two steps.
 // The calls and their chunk offsets are exactly those of the monolithic

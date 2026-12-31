@@ -90,8 +90,8 @@ public:
         // A KV-only recipe keeps only the prompt end whatever this says.
         size_t slot_checkpoints = 8;
         // Prefill interleaved with decode (--tune no-prefill-interleave clears it).
-        // A text prefill runs as one chunk (<= 2048 tokens) per scheduler turn,
-        // each followed by batched decode steps for the decoding slots, and
+        // A text prefill runs as one chunk (ForwardPassBase::prefill_chunk(), usually
+        // 2048 tokens) per scheduler turn, each followed by batched decode steps for the decoding slots, and
         // concurrent prefills take turns chunk by chunk, so a 60 K cold prompt
         // no longer freezes every other slot's decode and a small request is not
         // stuck behind a big one. Cancel and timeout are checked between chunks.

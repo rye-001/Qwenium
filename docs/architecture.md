@@ -294,7 +294,8 @@ the context size, so conversations saved under another `-c` are read again. Loca
 `~/qwenium-traces/ctx192`.
 
 **Chunked prefill (2026-12-06, E2).** `ForwardPassBase::run_prefill` splits a
-prompt longer than `kPrefillChunk` (2048) into head-less `feed_tokens` chunks
+prompt longer than one chunk (`prefill_chunk()`: `kPrefillChunk` = 2048, and 4096 on
+Qwen4 with streamed experts, below) into head-less `feed_tokens` chunks
 plus a final chunk with the head, for recipes that opt in
 (`supports_chunked_prefill`; Qwen4, the `qwen35` recipe since 2026-12-07, and
 `qwen35moe` / Qwen 3.6 35B since 2026-12-08). Prompts within one chunk take the
@@ -841,6 +842,16 @@ server, off by default, stage 3, 2026-12-20).** Design and decisions:
   0.5-1.6 s (stage 1: 1.7-2.6 s); the first 64 decode tokens after a 4096-token
   prompt run at 13 / 20 / 32 tok/s with 16 / 102 / 170 experts (resident 54-59;
   hit rate .47 / .87 / .96, against .46 / .78 / .78 without the fill).
+- **Wider prompt chunks (2026-12-31).** Every chunk above the SHORT limit reads all layers' experts
+  from the SSD, whatever its length, so with 2,048 tokens a chunk the GPU waited for the SSD half of the
+  time (Q8_0: 34 GB a chunk). `ForwardPassBase::prefill_chunk()` is the one place that says how wide a
+  chunk is; loops, server plan, start log and `reserve_worst_case` ask it. Qwen4 answers 4,096 with
+  expert banks and without the MTP head (whose residual ring is sized for 2,048), every other pass
+  2,048. Q8_0, 16 GB cache, M5 Pro, mains: 8,192 tokens behind 8 K at 1,431 tok/s instead of 799, the
+  same scores to the bit; on the server a cold 25 K prompt in 20.0 s instead of 33.3, beside a writing
+  slot in 27.0 instead of 50.7, the same replies; that slot waits at most 3.1 s for a token (4.0 before).
+  The compute buffer grows from 0.5 to 1.1 GB and is in the start check. 8,192 tokens would give 1,564
+  tok/s for 2.2 GB. Qwen 3.6 and Gemma 4 with streamed experts keep their widths: not measured.
 - **The server (stage 3, 2026-12-20).** `qwenium-server --expert-cache-gb N`.
   *Memory:* the pre-load check counts the KV of every slot; after the main
   scheduler's reserve, the persistent graph's scheduler (`--persistent-graph`) and
@@ -2000,7 +2011,7 @@ the roles it plays:
 inference thread, inside the engine's model lock: a cold 58 K Qwen4 prompt
 froze every other slot's decode for about a minute, and a 7.4 K side request
 took 135 s (76 s queued) where llama.cpp, which interleaves, took 52 s. The
-engine already chunked internally (`ForwardPassBase::kPrefillChunk` = 2048)
+engine already chunked internally (`ForwardPassBase::prefill_chunk()`, usually 2048)
 but never yielded. Now the prefill is a resumable **job**:
 - *Seam.* `set_prefill_interleave(PrefillBeginFunc)`; the integration returns a
   `PrefillJob` whose `step()` is one engine call — a head-less
@@ -2008,8 +2019,8 @@ but never yielded. Now the prefill is a resumable **job**:
   the LM head and the first-token sample — taken under `model_mutex_` and
   released again (`ChunkedPrefill` in `engine_adapter.cpp`). The calls and their
   chunk offsets are written once, as data, in `src/server/prefill_plan.h`:
-  head-less spans split at the checkpoint cuts, each counted in 2048-token
-  chunks from the span's own start, the last span's final chunk with the head.
+  head-less spans split at the checkpoint cuts, each counted in chunks of
+  `prefill_chunk()` tokens from the span's own start, the last span's final chunk with the head.
   `tests/unit/test_prefill_plan.cpp` checks that list against a reference that
   spells out the engine's own recursion (`feed_tokens`, `run_prefill`) for many
   sizes, cuts and a leading BOS, so the numerics are the monolithic ones.
@@ -2208,7 +2219,7 @@ slot state on disk and reads it back.
   ends are always saved, so a graceful restart restores what it restored
   before; after a request that fails before its end, up to 255 tokens fewer.
 - *Correctness.* A restored slot is bitwise the state of the slot that wrote the
-  nodes. A node on a cold prefill's 2048-token chunk grid is bitwise that cold
+  nodes. A node on a cold prefill's own chunk grid (2048 tokens, 4096 with streamed experts) is bitwise that cold
   prefill too. A node from a warm turn, or a reply node (rows from decode steps),
   equals the live warm slot, not an uncut cold prefill (different chunk offsets,
   the Metal split effect above; "transparent" is a dense result). Nodes are

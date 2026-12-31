@@ -30,6 +30,9 @@ available, and is named here.
 - Muse sometimes calls a tool by a doubled name (`glob.glob`). The server reads it as `glob`
   when only that exists, and logs it; before, the client refused the call.
 - `make-guess-profile` measures any model that checks guesses, not only Qwen 4.
+- Qwen4 with its experts on the SSD (`--expert-cache-gb`) reads long prompts 1.7 times as
+  fast: 25K tokens in 20 seconds instead of 33 (8-bit file, M5 Pro). It reads 4,096 tokens
+  at a time instead of 2,048, for 0.6 GB more memory. The replies stay the same.
 - Gemma 1 and Gemma 2 are gone. 0.1.0 is the last release that runs them; a newer
   build refuses their files by name.
 

@@ -34,8 +34,8 @@ std::ostream& operator<<(std::ostream& os, const Event& e) {
 // recipe but Qwen4 has it.
 class ChunkLogRecipe : public ForwardPassBase {
 public:
-    ChunkLogRecipe(const Model& m, const ModelMetadata* md, bool chunks, bool listens)
-        : ForwardPassBase(m, md), chunks_(chunks), listens_(listens) {
+    ChunkLogRecipe(const Model& m, const ModelMetadata* md, bool chunks, bool listens, size_t width = kPrefillChunk)
+        : ForwardPassBase(m, md), chunks_(chunks), listens_(listens), width_(width) {
         ggml_init_params p = {1u << 20, nullptr, true};
         ctx_ = ggml_init(p);
     }
@@ -44,6 +44,7 @@ public:
     std::vector<Event> log;
 
     bool supports_chunked_prefill() const override { return chunks_; }
+    size_t prefill_chunk() const override { return width_; }
     bool feed_tokens_supported() const override { return true; }
     void announce_next_chunk(const std::vector<int32_t>& t, uint32_t slot, int pos) override {
         if (!listens_) { ForwardPassBase::announce_next_chunk(t, slot, pos); return; }
@@ -69,6 +70,7 @@ public:
 
 private:
     bool chunks_, listens_;
+    size_t width_;
     ggml_context* ctx_ = nullptr;
     uint32_t rows_ = 0;
 };
@@ -117,6 +119,21 @@ TEST_F(ChunkHint, NothingToAnnounceForOneChunkOrWithoutChunking) {
     ChunkLogRecipe whole(model, &md, /*chunks=*/false, true);
     whole.feed_tokens(tokens_from(0, 3 * K), 0, cpu.sched, 0);
     EXPECT_EQ(whole.log, (std::vector<Event>{read(3 * K, 0)}));
+}
+
+// A recipe's own width counts everywhere: both loops, the hint, and what the server's plan asks for.
+TEST_F(ChunkHint, ARecipeMayReadWiderChunks) {
+    constexpr int W = 2 * K;
+    ChunkLogRecipe feed(model, &md, true, true, W);
+    EXPECT_EQ(feed.feed_chunk_size(), static_cast<size_t>(W));
+    EXPECT_EQ(feed.head_chunk_size(), static_cast<size_t>(W));
+    feed.feed_tokens(tokens_from(0, W + 7), 0, cpu.sched, 0);
+    EXPECT_EQ(feed.log, (std::vector<Event>{next(7, W), read(W, 0), read(7, W)}));
+    ChunkLogRecipe head(model, &md, true, true, W);
+    EXPECT_THROW(head.run_prefill(tokens_from(0, W + K), 0, 0, cpu.sched), std::logic_error);
+    EXPECT_EQ(head.log, (std::vector<Event>{next(K, W), read(W, 0), read(K, W)}));
+    ChunkLogRecipe usual(model, &md, true, true);
+    EXPECT_EQ(usual.feed_chunk_size(), static_cast<size_t>(K));
 }
 
 // A recipe that keeps the default hint reads the same chunks.

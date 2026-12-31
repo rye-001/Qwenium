@@ -206,6 +206,7 @@ public:
     void configure_server(qinf::InferenceServer& server);
     
     int max_ctx_per_slot() const { return max_ctx_per_slot_; }
+    size_t prefill_chunk() const { return forward_pass_->prefill_chunk(); }   // for the start log
     const qinf::SamplingDefaults& sampling_defaults() const override { return sampling_defaults_; }
     int max_slots() const { return max_slots_; }
     // What one recurrent checkpoint costs in host RAM (all recurrent states of
@@ -396,7 +397,7 @@ private:
     IMtpHead* head_ = nullptr;
     std::unique_ptr<MtpHeadDrafter> mtp_drafter_;
     bool draft_sampled_ = false;   // --draft-sampling sampled
-    static constexpr uint32_t kMtpRingRows = 4096;   // a prefill chunk (2048) + kMtpLagLimit + a verify pass, with room
+    static constexpr uint32_t kMtpRingRows = 4096;   // a prefill chunk (2048: Qwen4 reads no wider ones with the head on) + kMtpLagLimit + a verify pass, with room
     static constexpr uint32_t kMtpLagLimit = 1024;
     // Per slot and checkpoint position: the KV rows then, and the trunk's residual of the
     // last of them (the head's next input), so a rewind or a fork goes on without a gap.
