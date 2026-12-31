@@ -6,7 +6,7 @@
 // (GemmaChatTemplate lives in src/loader/chat_template.h.)
 //
 // Composes existing layer modules + Gemma-specific ops:
-//   - build_rms_norm_gemma:  (x / rms(x)) * (1 + w)
+//   - build_rms_norm:        (x / rms(x)) * w  (the GGUF stores every norm as 1 + w)
 //   - build_embed_scale:     embedding * sqrt(hidden_size)  (in fp32)
 //   - build_ffn_geglu_tanh:  down(geglu_tanh(gate(x), up(x)))
 //   - tied embeddings:       LM head reuses token_embd.weight

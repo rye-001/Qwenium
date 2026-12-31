@@ -43,6 +43,7 @@ protected:
     static std::string path_;
 
     static void SetUpTestSuite() {
+        register_builtin_models();
         path_ = find_gemma_path();
     }
 
@@ -76,7 +77,7 @@ TEST_F(Gemma1ModelFile, TokenizerRoundTripsSimpleText) {
 
     Model model;
     model.load_metadata(path_);
-    Tokenizer tok(&model.get_metadata());
+    Tokenizer tok(&model.get_metadata(), lookup_tokenizer_config(model.get_metadata().architecture));
 
     const std::string text = "Hello world";
     auto ids = tok.encode(text);
@@ -93,7 +94,7 @@ TEST_F(Gemma1ModelFile, TokenizerRoundTripsSimpleText) {
 TEST_F(Gemma1ModelFile, DiagnoseTokenizationOfChatSegment) {
     Model model;
     model.load_metadata(path_);
-    Tokenizer tok(&model.get_metadata());
+    Tokenizer tok(&model.get_metadata(), lookup_tokenizer_config(model.get_metadata().architecture));
 
     auto print_ids = [&](const std::string& label, const std::vector<int32_t>& ids) {
         std::cerr << label << " (" << ids.size() << "): ";
@@ -163,7 +164,7 @@ TEST_F(Gemma1ModelFile, DumpInpLScaledForCompareWithHF) {
     model.load_metadata(path_);
     model.load_tensors();
 
-    Tokenizer tok(&model.get_metadata());
+    Tokenizer tok(&model.get_metadata(), lookup_tokenizer_config(model.get_metadata().architecture));
     auto tokens = tok.encode("The capital of France is");
     tokens.insert(tokens.begin(), 2);  // BOS
     std::cerr << "tokens: [";
@@ -268,18 +269,17 @@ TEST_F(Gemma1ModelFile, DumpInpLScaledForCompareWithHF) {
     }
 }
 
-// Sanity check: with the canonical "The capital of France is" prompt and
-// greedy decoding, the top-1 predicted token should decode to text that
-// contains "Paris" (or its leading-space variant). This is a coarse test
-// — it doesn't require numeric logit agreement, just that the model is
-// pointing at the right ballpark answer. If the forward pass is wired
-// correctly, Gemma 1 2B-it answers this trivially.
-TEST_F(Gemma1ModelFile, GreedyTop1OnTrivialPromptIsSensible) {
+// Sanity check on "The capital of France is", next to llama.cpp on the same
+// file and tokens (2026-12-28, Gemma_2b_it_v1p1 F32): it ranks "..." first and
+// " Paris" second, 0.35 behind. An instruction model asked without its chat
+// template does not put Paris first. A gap above 0.6 means the head is wrong:
+// with the final norm's +1 added twice it was 1.32.
+TEST_F(Gemma1ModelFile, ParisIsCloseToTheTopAsInLlamaCpp) {
     Model model;
     model.load_metadata(path_);
     model.load_tensors();
 
-    Tokenizer tok(&model.get_metadata());
+    Tokenizer tok(&model.get_metadata(), lookup_tokenizer_config(model.get_metadata().architecture));
     auto tokens = tok.encode("The capital of France is");
     tokens.insert(tokens.begin(), 2);  // explicit BOS
 
@@ -306,12 +306,11 @@ TEST_F(Gemma1ModelFile, GreedyTop1OnTrivialPromptIsSensible) {
                   << " logit=" << last[idx[k]]
                   << " text='" << tok.decode(idx[k]) << "'\n";
     }
-    int top1 = idx[0];
-    std::string top1_text = tok.decode(top1);
-
-    // Loose assertion: anything mentioning Paris counts.
-    EXPECT_NE(top1_text.find("Paris"), std::string::npos)
-        << "model didn't predict Paris for the trivial prompt — logits look wrong";
+    int paris = -1;
+    for (int k = 0; k < 10 && paris < 0; ++k)
+        if (tok.decode(idx[k]).find("Paris") != std::string::npos) paris = idx[k];
+    ASSERT_GE(paris, 0) << "' Paris' is not among the first ten";
+    EXPECT_LT(last[idx[0]] - last[paris], 0.6f);
 }
 
 TEST_F(Gemma1ModelFile, PrefillProducesFiniteLogits) {
@@ -321,7 +320,7 @@ TEST_F(Gemma1ModelFile, PrefillProducesFiniteLogits) {
     model.load_metadata(path_);
     model.load_tensors();
 
-    Tokenizer tok(&model.get_metadata());
+    Tokenizer tok(&model.get_metadata(), lookup_tokenizer_config(model.get_metadata().architecture));
     auto tokens = tok.encode("Hello");
     ASSERT_FALSE(tokens.empty());
     // Add Gemma's BOS (id=2) at the start, mirroring HF's add_bos_token=true.
