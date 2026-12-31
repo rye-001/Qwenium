@@ -423,6 +423,16 @@ private:
     bool   staging_ = false;   // set while the single-slot verify graph is built
     // The multi-slot pass under construction (verify_batch); null otherwise.
     const std::vector<Staged>* batch_ = nullptr;
+    // The pass under construction reads a prompt: no decode step and no check of guesses.
+    bool is_prompt_pass(bool decode) const { return !decode && !batch_ && !keeping_ && !staging_; }
+    // The tables of an attention tap are extra memory here, rows x tokens x heads per armed layer, and the
+    // scheduler never gives a buffer back: 2,048 tokens over 100 K rows would be 12 GB, wired. Refused
+    // before anything is built. 512 MiB: 72 tokens over 100 K rows for one layer (user, 2026-12-31).
+    static constexpr size_t kMaxTableBytes = 512ull * 1024 * 1024;
+    void require_tables_fit(size_t n_tok, size_t n_rows) const;
+    // Narrower than reads_intermediates: an attention tap computes its table beside the layer's own
+    // steps (layers/qsa, write_weights), so a tapped pass keeps the fast ones and its scores' bits.
+    bool plain_ops() const { return policy_.output_hidden || routing_capture_ != nullptr; }
     void commit_staged(const std::vector<uint32_t>& keep, ggml_backend_sched_t scheduler);
 
     // Commits that ride along (replay_commits_, kept check graphs only): commit_verified only

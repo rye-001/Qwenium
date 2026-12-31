@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "../../src/layers/qsa.h"
@@ -468,6 +469,170 @@ TEST(Qsa, SharedReadingIsTheSameAttention) {
             EXPECT_LT(diff, 1e-3f * largest) << T << " tokens from row " << row0;
         }
     ggml_backend_free(be);
+}
+
+// write_weights: the table kq_soft.<il> is the softmax over exactly the rows each token read, 0 on
+// every other row of the slot, and the layer's own result keeps its bits. Worked out here by hand from
+// x (Q), the K cells after the step, and the scores: the best visible blocks, plus the token's own
+// open block. Slot 1 of two with different room, at the real head sizes, above and below the
+// length where a chunk is read together, from inside a block, and with no complete block at all.
+void check_weight_table(ggml_backend_t be, bool shared_reading) {
+    constexpr int E = 32, D = 256, H = 16, Hkv = 2, Di = 128, Hi = 4, Pool = 4, Top = 16;
+    const SlotRows rows = SlotRows::equal(2, 384, 384).with_room(0, 100);
+    const int R = static_cast<int>(rows.total());
+    std::mt19937 rng(5);
+    std::normal_distribution<float> normal;
+    const auto random = [&](int64_t n, float s) { std::vector<float> v(static_cast<size_t>(n)); for (float& x : v) x = s * normal(rng); return v; };
+    const auto wq = random(E * 2 * H * D, .2f), wk = random(E * Hkv * D, .2f), wv = random(E * Hkv * D, .2f), wo = random(H * D * E, .1f),
+               iq = random(E * Hi * Di, .2f), ik = random(E * Di, .2f), x0 = random(E * 64, 1.f), k0 = random(Hkv * D * R, 1.f),
+               v0 = random(Hkv * D * R, 1.f), ix0 = random(Di * R, 1.f), ones = std::vector<float>(D, 1.f);
+    const auto f16 = [](const std::vector<float>& v) { std::vector<ggml_fp16_t> o(v.size()); ggml_fp32_to_fp16_row(v.data(), o.data(), static_cast<int64_t>(v.size())); return o; };
+    const auto k16 = f16(k0), v16 = f16(v0), ix16 = f16(ix0);
+    const auto get = [](ggml_tensor* t) {
+        std::vector<float> v(static_cast<size_t>(ggml_nelements(t)));
+        if (t->type == GGML_TYPE_F32) { ggml_backend_tensor_get(t, v.data(), 0, ggml_nbytes(t)); return v; }
+        std::vector<ggml_fp16_t> h(v.size());
+        ggml_backend_tensor_get(t, h.data(), 0, ggml_nbytes(t));
+        ggml_fp16_to_fp32_row(h.data(), v.data(), static_cast<int64_t>(v.size()));
+        return v;
+    };
+    struct Out { std::vector<float> out, att, table, score, k, v; uint32_t n_pool; };
+
+    const auto run = [&](uint32_t row0, int T, bool write) {
+        std::vector<uint32_t> slot(T, 1), row(T);
+        for (int t = 0; t < T; ++t) row[t] = row0 + t;
+        QsaStepPlan plan = make_qsa_plan(slot, row, rows, Pool, Top, 1);
+        if (write) name_open_rows(plan, row0);
+        ggml_context* ctx = ggml_init({2048 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
+        const auto t2 = [&](int a, int b) { return ggml_new_tensor_2d(ctx, GGML_TYPE_F32, a, b); };
+        const auto t1 = [&](int a) { return ggml_new_tensor_1d(ctx, GGML_TYPE_F32, a); };
+        ggml_tensor* x = t2(E, T);
+        QsaAttnWeights qw{t2(E, 2 * H * D), t1(D), t2(E, Hkv * D), t1(D), t2(E, Hkv * D), t2(H * D, E),
+                          t2(E, Hi * Di), t2(E, Di), t1(Di), t1(Di)};
+        ggml_tensor* kv_k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Hkv * D, R, 1);
+        ggml_tensor* kv_v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Hkv * D, R, 1);
+        ggml_tensor* ix   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Di, R, 1);
+        ggml_tensor* pos  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
+        ggml_cgraph* gf = ggml_new_graph(ctx);
+        const QsaPlanTensors pt = build_qsa_plan_tensors(ctx, gf, plan);
+        QsaAttnParams hp{D, H, Hkv, 64, Hi, Di, 10000.0f, 384, kEps, MRopeSections{}};
+        hp.shared_reading = shared_reading;
+        hp.write_weights  = write;
+        ggml_tensor* out = build_qsa_attention(ctx, gf, x, qw, hp, kv_k, kv_v, ix, pt, pos, 0);
+        ggml_build_forward_expand(gf, out);
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i)
+            EXPECT_TRUE(ggml_backend_supports_op(be, ggml_graph_node(gf, i))) << ggml_op_desc(ggml_graph_node(gf, i));
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+        const auto set = [](ggml_tensor* t, const std::vector<float>& v) { ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t)); };
+        set(x, x0); set(qw.q, wq); set(qw.k, wk); set(qw.v, wv); set(qw.out, wo); set(qw.idx_q, iq); set(qw.idx_k, ik);
+        set(qw.q_norm, ones); set(qw.k_norm, ones); set(qw.idx_q_norm, ones); set(qw.idx_k_norm, ones);
+        ggml_backend_tensor_set(kv_k, k16.data(), 0, ggml_nbytes(kv_k)); ggml_backend_tensor_set(kv_v, v16.data(), 0, ggml_nbytes(kv_v));
+        ggml_backend_tensor_set(ix, ix16.data(), 0, ggml_nbytes(ix));
+        const std::vector<int32_t> zeros(T, 0);   // no rotation: Q is then easy to work out by hand
+        ggml_backend_tensor_set(pos, zeros.data(), 0, ggml_nbytes(pos));
+        StepContext step; step.gf = gf;
+        QsaPlanInput(plan).set_input(step);
+        EXPECT_EQ(ggml_backend_graph_compute(be, gf), GGML_STATUS_SUCCESS);
+        Out o{get(out), get(ggml_graph_get_tensor(gf, "qsa_attn.0")), {}, {}, get(kv_k), get(kv_v), plan.n_pool};
+        ggml_tensor* table = ggml_graph_get_tensor(gf, "kq_soft.0");
+        EXPECT_EQ(table != nullptr, write);
+        if (table) {
+            EXPECT_TRUE(ggml_is_contiguous(table));
+            EXPECT_EQ(table->ne[0], row0 + T); EXPECT_EQ(table->ne[1], T); EXPECT_EQ(table->ne[2], H);
+            o.table = get(table);
+        }
+        if (plan.n_pool > 0) o.score = get(ggml_graph_get_tensor(gf, "qsa_score.0"));
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return o;
+    };
+
+    for (int T : {2, 20, 33, 64})
+        for (uint32_t row0 : {0u, 1u, 30u, 200u, 201u}) {
+            const std::string where = std::to_string(T) + " tokens from row " + std::to_string(row0);
+            const Out plain = run(row0, T, false), o = run(row0, T, true);
+            EXPECT_EQ(0, std::memcmp(plain.out.data(), o.out.data(), o.out.size() * sizeof(float))) << where << ": the layer's result changed";
+            const int n_kv = static_cast<int>(row0) + T;
+            ASSERT_EQ(o.table.size(), static_cast<size_t>(n_kv) * T * H) << where;
+            double worst = 0, worst_att = 0, largest_att = 0;
+            int wrong_rows = 0;
+            for (int t = 0; t < T; ++t) {
+                const int r = static_cast<int>(row0) + t, visible = (r + 1) / Pool;
+                // The blocks the table names (a row counts when any head gives it weight), judged by their
+                // scores. Not a sorted list of our own: equal scores (0 is common here) may go either way.
+                std::vector<int> read;
+                int picked = 0;
+                float least_in = INFINITY, most_out = -INFINITY;
+                for (int b = 0; b < static_cast<int>(o.n_pool); ++b) {
+                    bool in = false;
+                    for (int h = 0; h < H; ++h) for (int k = 0; k < Pool; ++k)
+                        in = in || o.table[b * Pool + k + static_cast<size_t>(n_kv) * (t + static_cast<size_t>(T) * h)] != 0.0f;
+                    const float s = o.score[b + static_cast<size_t>(t) * o.n_pool];
+                    if (b >= visible) {   // not complete at this token: at most its own open block has weight
+                        EXPECT_FALSE(in && b * Pool > r) << where << ", token " << t << ": block " << b << " lies behind it";
+                        continue;
+                    }
+                    if (in) { ++picked; least_in = std::min(least_in, s); for (int k = 0; k < Pool; ++k) read.push_back(b * Pool + k); }
+                    else most_out = std::max(most_out, s);
+                }
+                EXPECT_EQ(picked, std::min(visible, Top)) << where << ", token " << t;
+                EXPECT_GE(least_in, most_out) << where << ", token " << t << ": a better block was left out";
+                for (int j = visible * Pool; j <= r; ++j) read.push_back(j);
+                std::vector<char> is_read(n_kv, 0);
+                for (int j : read) is_read[j] = 1;
+                const std::vector<double> xt(x0.begin() + static_cast<size_t>(t) * E, x0.begin() + static_cast<size_t>(t + 1) * E);
+                const std::vector<double> q = mv(wq, E, 2 * H * D, xt.data());
+                for (int h = 0; h < H; ++h) {
+                    std::vector<double> qh(q.begin() + 2 * h * D, q.begin() + (2 * h + 1) * D);
+                    rms(qh.data(), D, ones);
+                    const size_t of_head = static_cast<size_t>(h / (H / Hkv)) * D;
+                    const auto cell = [&](const std::vector<float>& c, int j) { return c.data() + (rows.first[1] + j) * static_cast<size_t>(Hkv * D) + of_head; };
+                    std::vector<double> a(read.size());
+                    double top = -1e300, sum = 0;
+                    for (size_t i = 0; i < read.size(); ++i) {
+                        const float* kc = cell(o.k, read[i]);
+                        a[i] = 0;
+                        for (int c = 0; c < D; ++c) a[i] += qh[c] * kc[c];
+                        a[i] /= std::sqrt(static_cast<double>(D));
+                        top = std::max(top, a[i]);
+                    }
+                    for (double& w : a) { w = std::exp(w - top); sum += w; }
+                    const float* got = o.table.data() + static_cast<size_t>(n_kv) * (t + static_cast<size_t>(T) * h);
+                    for (size_t i = 0; i < read.size(); ++i) worst = std::max(worst, std::fabs(a[i] / sum - got[read[i]]));
+                    for (int j = 0; j < n_kv; ++j) if (!is_read[j] && got[j] != 0.0f) ++wrong_rows;
+                    for (int c = 0; c < D; ++c) {   // and it is what the layer itself did: weights x V
+                        double y = 0;
+                        for (int j : read) y += static_cast<double>(got[j]) * cell(o.v, j)[c];
+                        const double want = o.att[static_cast<size_t>(c) + D * (h + static_cast<size_t>(H) * t)];
+                        worst_att = std::max(worst_att, std::fabs(y - want));
+                        largest_att = std::max(largest_att, std::fabs(want));
+                    }
+                }
+            }
+            EXPECT_LT(worst, 2e-3) << where << ": weights against the hand calculation";
+            EXPECT_EQ(wrong_rows, 0) << where << ": rows no token read must be exactly 0";
+            EXPECT_LT(worst_att, 0.01 * largest_att) << where << ": weights x V against the layer's own attention";
+        }
+}
+
+TEST(Qsa, WeightTableIsWhatTheTokensRead) {
+    ggml_backend_t be = ggml_backend_cpu_init();
+    check_weight_table(be, false);
+    check_weight_table(be, true);
+    ggml_backend_free(be);
+}
+
+TEST(Qsa, WeightTableIsWhatTheTokensReadMetal) {
+#ifndef GGML_USE_METAL
+    GTEST_SKIP() << "Metal is not compiled in";
+#else
+    ggml_backend_t be = ggml_backend_metal_init();
+    ASSERT_NE(be, nullptr);
+    check_weight_table(be, false);
+    const QsaAttnParams hp{256, 16, 2, 64, 4, 128, 10000.0f, 384, kEps, MRopeSections{}};
+    if (qsa_shared_reading_supported(be, hp, GGML_TYPE_F16, 384, 4, 16)) check_weight_table(be, true);
+    ggml_backend_free(be);
+#endif
 }
 
 // The indexer cache is F16 (models/qwen4.cpp): the choice it drives must not change. Same blocks

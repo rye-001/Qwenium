@@ -62,8 +62,19 @@ struct QsaStepPlan {
     // is masked either way. -1 = not so, pool_rep names the rows.
     int64_t  pool_first = -1;
 
+    // Only for a graph that writes the attention weights out (name_open_rows; layers/qsa,
+    // QsaAttnParams::write_weights): the table row where the slot begins, the slot's rows once
+    // the step has run, and which of them belong to a token's own open block. Empty = not asked.
+    int64_t  slot_first = 0;
+    uint32_t n_kv       = 0;
+    std::vector<float> open_rows;         // F32 [n_kv · T], 1 own open block / 0
+
     uint32_t n_sel() const { return n_top * kpool + tail_len; }
 };
+
+// Fills slot_first, n_kv and open_rows of the plan of a prompt pass: ONE slot, its first
+// token at row `row0` of the slot. Fails loud on a plan of several slots.
+void name_open_rows(QsaStepPlan& plan, uint32_t row0);
 
 // The sizes of a plan — every quantity that fixes a QSA graph's topology and
 // tensor shapes — without building its row lists. Same arguments as

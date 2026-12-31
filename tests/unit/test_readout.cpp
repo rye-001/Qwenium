@@ -8,6 +8,9 @@
 //   QWEN36_MODEL_PATH  qwen35moe hybrid   QWEN35_MODEL_PATH  qwen35 hybrid
 //   QWEN3_MODEL_PATH   qwen3 transformer  GEMMA3_MODEL_PATH  gemma3
 //   GEMMA4_MODEL_PATH  gemma4             GEMMA4_MOE_MODEL_PATH (routing legs)
+//   QWEN4_MODEL_PATH   qwen4exp           MUSE_MODEL_PATH    muse-glimmer
+// Qwen4 writes its table down in a prompt pass only, and only for an armed layer; a tap in
+// its decode step is refused. More on it: test_qwen4_readout.cpp.
 // Each leg self-skips when its variable is unset. One model resident at a time.
 //
 // And the reason the API exists: every override a Spec sets is restored after
@@ -106,7 +109,12 @@ protected:
     // Tap layers from the prefill graph itself (the seam is the tensor name).
     std::vector<int> discover_tap_layers() {
         fp_->clear_slot(0); fp_->set_cache_pos(0, 0);
+        // Every layer armed: Qwen4 builds the tensor for armed layers only.
+        std::vector<int> every;
+        for (uint32_t il = 0; il < model_->get_metadata().block_count; ++il) every.push_back((int)il);
+        fp_->set_attention_taps(every);
         ggml_cgraph* gf = fp_->build_prefill_graph(prompt_of(8), 0, 0, false);
+        fp_->set_attention_taps({});
         std::vector<int> out;
         for (uint32_t il = 0; il < model_->get_metadata().block_count; ++il)
             if (ggml_graph_get_tensor(gf, ("kq_soft." + std::to_string(il)).c_str())) out.push_back((int)il);
@@ -221,6 +229,14 @@ TEST_P(ReadoutTest, DecodeIsBitwiseTheHandWrittenSequence) {
     const std::vector<int> layers = {tap_layers_.front(), tap_layers_.back()};
     fresh();
     fp_->run_prefill(p, 0, 0, sched_);
+    if (model_->get_metadata().architecture == "qwen4exp") {
+        ro::Spec tap;
+        tap.tap_layers = layers;
+        EXPECT_THROW(ro::decode(*fp_, sched_, 0, fp_->get_rope_pos(0), p.back(), tap), std::runtime_error);
+        EXPECT_EQ(24u, fp_->get_cache_pos(0));
+        ggml_backend_sched_reset(sched_);
+        return;
+    }
     std::vector<float> want_logits;
     const std::vector<Tap> want = raw_decode(p.back(), layers, &want_logits);
 
@@ -277,7 +293,7 @@ TEST_P(ReadoutTest, RefusesEmptyTokensAndACutDecode) {
 namespace {
 std::vector<std::string> legs() {
     return {"QWEN36_MODEL_PATH", "QWEN35_MODEL_PATH", "QWEN3_MODEL_PATH", "GEMMA3_MODEL_PATH",
-            "GEMMA4_MODEL_PATH", "GEMMA4_MOE_MODEL_PATH"};
+            "GEMMA4_MODEL_PATH", "GEMMA4_MOE_MODEL_PATH", "QWEN4_MODEL_PATH", "MUSE_MODEL_PATH"};
 }
 }  // namespace
 INSTANTIATE_TEST_SUITE_P(Recipes, ReadoutTest, ::testing::ValuesIn(legs()),

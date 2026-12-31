@@ -1129,6 +1129,19 @@ target_compile_definitions(qwen4-short-prefill-tests PRIVATE
 target_compile_features(qwen4-short-prefill-tests PRIVATE cxx_std_17)
 gtest_discover_tests(qwen4-short-prefill-tests)
 
+# Reading Qwen4's attention and stopping its prompt pass early (engine/readout).
+# Real model; self-skips when absent.
+add_executable(qwen4-readout-tests
+    unit/test_qwen4_readout.cpp
+)
+target_link_libraries(qwen4-readout-tests PRIVATE
+    GTest::gtest_main qinf-orchestration qinf-models qinf-engine qinf-loader ggml)
+target_compile_definitions(qwen4-readout-tests PRIVATE
+    QINF_MODELS_DIR="${PROJECT_SOURCE_DIR}/models"
+    QINF_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_compile_features(qwen4-readout-tests PRIVATE cxx_std_17)
+gtest_discover_tests(qwen4-readout-tests)
+
 # Qwen4 slots that take memory as they fill: the same bits as slots with all their
 # room. Real model; self-skips when absent.
 add_executable(qwen4-slot-room-tests

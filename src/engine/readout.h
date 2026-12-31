@@ -37,9 +37,16 @@ struct Spec {
     // -1 = the full stack. >= 0 = stop the prefill's layer loop after this
     // physical layer (ForwardPassBase::set_truncate_after_layer). Prefill only:
     // a decode with a layer cut is refused (no recipe honours it on decode).
+    // The later layers of the slot then hold nothing for these tokens: go on in
+    // it with the same cut, or clear it. Refused where something else needs the
+    // layers left out (the MTP head, a drafter's feature taps).
     int last_layer = -1;
     // Attention taps (ForwardPassBase::set_attention_taps). Empty = no taps.
-    // `tap_heads` empty = every head of each tapped layer.
+    // `tap_heads` empty = every head of each tapped layer. Qwen4: prompt passes
+    // only; a tap on its decode step is refused. Its tables are extra memory
+    // that stays allocated, so a pass whose tables would pass 512 MiB (layers x
+    // rows x tokens x heads x 4 bytes, whatever tap_heads says) is refused too:
+    // read the text untapped, tap only the tokens that ask.
     std::vector<int> tap_layers;
     std::vector<int> tap_heads;
     // Read the step's output logits (Result::logits).
@@ -50,6 +57,8 @@ struct Spec {
     const RoutingTrace* replay = nullptr;
     // Prefill attention implementation for this call. Unset = leave as is.
     // Taps require Materialized; a tap with Flash fails loud at mark time.
+    // Qwen4 has one implementation and ignores this: leave it unset there. Its
+    // taps are computed beside it, and the pass keeps its scores' bits.
     std::optional<ForwardPassBase::AttnImpl> prefill_attn;
     // Decode only: restrict the output head to these token ids (grammar). Empty
     // = the full vocabulary.

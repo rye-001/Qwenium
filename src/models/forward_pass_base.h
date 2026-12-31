@@ -544,7 +544,8 @@ public:
     // graphs (the Phase-3 "prefill + batched decode" scope decision).
     // True when the caller reads values from inside the graph: hidden state,
     // attention taps or an MoE routing capture. A recipe then builds the plain
-    // ops, not the fused ones, so every intermediate tensor exists.
+    // ops, not the fused ones, so every intermediate tensor exists. (Qwen4 asks
+    // a narrower question: a tap's table does not come from its plain ops.)
     bool reads_intermediates() const {
         return policy_.output_hidden || !policy_.attention_taps.empty() || routing_capture_ != nullptr;
     }
@@ -556,7 +557,8 @@ public:
     // The Qemmi-Lens trust layer reads each tapped attention layer's
     // post-softmax row `kq_soft.<il>` (the distribution over KV positions for
     // the query token). Those tensors are already NAMED by layers/attention.cpp
-    // on every recipe, so this seam is recipe-agnostic (Gemma hosts it inert)
+    // on every recipe (but Qwen4, which adds the table for an armed layer of a
+    // prompt pass: layers/qsa), so this seam is recipe-agnostic (Gemma hosts it inert)
     // and requires zero layer/recipe edits — the same "mark an existing node as
     // an output" trick as D3 set_output_hidden above. Default (empty layer set)
     // ⇒ nothing is marked ⇒ the graph is node-for-node what it is today, so the
