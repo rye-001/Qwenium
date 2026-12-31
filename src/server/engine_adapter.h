@@ -357,6 +357,8 @@ private:
     // One copy-speculation pass over several slots (the CopySpeculateBatchFunc
     // body). The rows of the pass are bounded in total, not per slot.
     bool run_copy_step_batch(const std::vector<qinf::InferenceServer::CopySlot>& slots);
+    // After a step: its draft for `slot` was the drafter's, for the trace and the log.
+    void note_drafter_step(uint32_t slot);
 
     // Totals since the server started; printed when the next request arrives.
     void log_speculative_stats();

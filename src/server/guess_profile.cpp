@@ -41,12 +41,28 @@ std::string number(double v) {
     return o.str();
 }
 
+// An array of rising numbers above 0, exactly as many as `out` holds.
+void read_rising(const std::string& path, const json& from, const char* name, double* out, size_t count) {
+    const json& ms = need(path, from, name, &json::is_array, (std::to_string(count) + " numbers").c_str());
+    if (ms.size() != count) refuse(path, std::string("field '") + name + "'", std::to_string(count) + " numbers", std::to_string(ms.size()));
+    double before = 0.0;
+    for (size_t i = 0; i < count; ++i) {
+        const std::string field = std::string("field '") + name + "' [" + std::to_string(i) + "]";
+        if (!ms[i].is_number()) refuse(path, field, "a number", ms[i].dump().substr(0, 60));
+        const double v = ms[i].get<double>();
+        if (!(v > before) || !std::isfinite(v)) refuse(path, field, "more than the entry before it (" + number(before) + ")", number(v));
+        out[i] = before = v;
+    }
+}
+
 }  // namespace
 
 draft_value::PriceList GuessProfile::prices() const {
     draft_value::PriceList p{};
     p.check[0] = 1.0;
     for (int k = 1; k <= draft_value::kMaxVerifyTokens; ++k) p.check[k] = check_ms[static_cast<size_t>(k - 1)] / check_ms[0];
+    if (shared_check_ms)
+        for (int k = 2; k <= draft_value::kMaxVerifyTokens; ++k) p.shared[k] = (*shared_check_ms)[static_cast<size_t>(k - 2)] / check_ms[0];
     return p;
 }
 
@@ -74,16 +90,8 @@ GuessProfile read_guess_profile(const std::string& path) {
     p.made_for.expert_cache_gb = need(path, m, "expert_cache_gb", &json::is_number, "a number").get<double>();
     p.made_for.short_list      = need(path, m, "short_list", &json::is_boolean, "true or false").get<bool>();
 
-    const json& ms = need(path, j, "check_ms", &json::is_array, "16 numbers");
-    if (ms.size() != p.check_ms.size()) refuse(path, "field 'check_ms'", "16 numbers", std::to_string(ms.size()));
-    double before = 0.0;
-    for (size_t i = 0; i < ms.size(); ++i) {
-        const std::string field = "field 'check_ms' [" + std::to_string(i) + "]";
-        if (!ms[i].is_number()) refuse(path, field, "a number", ms[i].dump().substr(0, 60));
-        const double v = ms[i].get<double>();
-        if (!(v > before) || !std::isfinite(v)) refuse(path, field, "more than the entry before it (" + number(before) + ")", number(v));
-        p.check_ms[i] = before = v;
-    }
+    read_rising(path, j, "check_ms", p.check_ms.data(), p.check_ms.size());
+    if (j.contains("shared_check_ms")) read_rising(path, j, "shared_check_ms", p.shared_check_ms.emplace().data(), p.check_ms.size() - 1);
     p.drafter_ms = need(path, j, "drafter_ms", &json::is_number, "a number").get<double>();
     if (!(p.drafter_ms >= 0.0)) refuse(path, "field 'drafter_ms'", "0 or more", number(p.drafter_ms));
 
@@ -113,6 +121,8 @@ void write_guess_profile(const std::string& path, const GuessProfile& p) {
                      {"expert_cache_gb", p.made_for.expert_cache_gb}, {"short_list", p.made_for.short_list}};
     const auto rounded = [](double v) { return std::round(v * 1000.0) / 1000.0; };
     for (double v : p.check_ms) j["check_ms"].push_back(rounded(v));
+    if (p.shared_check_ms)
+        for (double v : *p.shared_check_ms) j["shared_check_ms"].push_back(rounded(v));
     j["drafter_ms"] = rounded(p.drafter_ms);
     if (p.drafter_accept)
         for (const auto& row : p.drafter_accept->p) {

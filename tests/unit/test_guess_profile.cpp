@@ -63,6 +63,24 @@ TEST(GuessProfile, ReadsBackWhatWasWritten) {
         for (int b = 0; b < 7; ++b) EXPECT_FLOAT_EQ(r.drafter_accept->p[d][b], qinf::kQwen4Dflash2Accept.p[d][b]);
 }
 
+TEST(GuessProfile, HoldsThePricesOfAPassOverTwoSlots) {
+    GuessProfile p = streamed();
+    EXPECT_FALSE(p.prices().has_shared());
+    auto& ms = p.shared_check_ms.emplace();
+    for (size_t i = 0; i < ms.size(); ++i) ms[i] = 51.0 + static_cast<double>(i);
+    const std::string path = temp("shared.json");
+    write_guess_profile(path, p);
+    const auto prices = read_guess_profile(path).prices();
+    ASSERT_TRUE(prices.has_shared());
+    EXPECT_DOUBLE_EQ(prices.shared[2], 51.0 / 34.0);
+    EXPECT_DOUBLE_EQ(prices.shared[16], 65.0 / 34.0);
+    ms[3] = 1.0;
+    write_guess_profile(path, p);
+    try { read_guess_profile(path); FAIL(); } catch (const std::exception& e) {
+        EXPECT_NE(std::string(e.what()).find("field 'shared_check_ms' [3] expected more than the entry before it (53), actual 1"), std::string::npos) << e.what();
+    }
+}
+
 TEST(GuessProfile, RefusesAWrongFileByItsField) {
     const auto has = [](const std::string& text, const std::string& part) { EXPECT_NE(text.find(part), std::string::npos) << "'" << text << "' lacks '" << part << "'"; };
     has(refusal("qwenium-guess-profile", "other"), "field 'format' expected 'qwenium-guess-profile', actual 'other'");

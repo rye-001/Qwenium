@@ -16,7 +16,9 @@
 //   drafter's most likely path (DrafterGuess::plan), which the model state
 //   alone decides; the draws never enter. The price: past the first position
 //   where a draw leaves that path, the value is an estimate for another path.
-// Several decoding slots (propose_valued) use the copy source alone.
+// Several decoding slots (propose_valued) use the copy source alone, or with
+//   HybridDraftConfig::shared the same choice slot by slot; the lengths are then
+//   chosen over all slots (draft_value::allocate).
 // Layering: sampling/ does not depend on models/, so the drafter is reached
 //   through a std::function (the MtpDraft pattern).
 // Unit test: tests/unit/test_hybrid_draft.cpp
@@ -112,6 +114,7 @@ struct HybridDraftConfig {
     double drafter_cost = 0.3;    // one drafter pass, in plain decode steps
     const DrafterAcceptTable* table = nullptr;   // required
     const draft_value::PriceList* prices = &draft_value::kQwen4Prices;   // of this setup; both outlive the source
+    bool shared = false;          // the drafter also guesses when several slots share a pass
 
     // The MTP head as the drafter. A pass is 2.3 ms of about 17.6 ms (0.13 plain
     // steps); depth 2 costs a second pass when it runs, so 0.2 is counted. Copy is
@@ -189,7 +192,23 @@ public:
     }
 
     bool values_drafts() const override { return true; }
-    ValuedDraft propose_valued(const DraftContext& ctx) override { return copy_->propose_valued(ctx); }
+    // One slot's part of a pass over several. The drafter's pass is spent either way, so it
+    // enters both sides of the comparison, as in choose().
+    ValuedDraft propose_valued(const DraftContext& ctx) override {
+        ValuedDraft copy = copy_->propose_valued(ctx);
+        if (!config_.shared) return copy;
+        if (ctx.slot >= last_.size()) last_.resize(ctx.slot + 1, Source::None);
+        last_[ctx.slot] = Source::Copy;
+        const Choice plain_copy = best(copy.accept, 0.0);
+        if ((plain_copy.length > 0 && plain_copy.value >= config_.theta) || ctx.generated_tokens.empty()) return copy;
+        ++drafter_calls_;
+        DrafterGuess g = drafter_(ctx.slot, ctx.generated_tokens.back());
+        require_probs(g);
+        std::vector<double> accept = accept_of(g.probs);
+        if (best(accept, config_.drafter_cost).value <= best(copy.accept, config_.drafter_cost).value) return copy;
+        last_[ctx.slot] = Source::Drafter;
+        return {std::move(g.tokens), std::move(accept)};
+    }
     bool needs_hidden_state() const override { return false; }
 
     // Where the last propose() for `slot` took its draft from.
@@ -223,10 +242,7 @@ private:
         ++drafter_calls_;
         DrafterGuess g = drawn ? sampled_drafter_(ctx.slot, ctx.generated_tokens.back(), ctx.temperature, rng_of(ctx.slot))
                                : drafter_(ctx.slot, ctx.generated_tokens.back());
-        if (g.tokens.size() != g.probs.size())
-            throw std::runtime_error("HybridDraft: drafter 'probs' expected one per token (" +
-                                     std::to_string(g.tokens.size()) + "), actual " +
-                                     std::to_string(g.probs.size()));
+        require_probs(g);
         if (drawn && (g.spread.size() != g.tokens.size() || g.plan.size() != g.tokens.size()))
             throw std::runtime_error("HybridDraft: drafter 'spread' and 'plan' expected one per token (" +
                                      std::to_string(g.tokens.size()) + "), actual " +
@@ -239,6 +255,13 @@ private:
             return take(ctx.slot, Source::Drafter, std::move(g.tokens), std::move(g.spread), d.length);
         if (c.length > 0) return take(ctx.slot, Source::Copy, std::move(copy.tokens), {}, c.length);
         return {};
+    }
+
+    static void require_probs(const DrafterGuess& g) {
+        if (g.tokens.size() != g.probs.size())
+            throw std::runtime_error("HybridDraft: drafter 'probs' expected one per token (" +
+                                     std::to_string(g.tokens.size()) + "), actual " +
+                                     std::to_string(g.probs.size()));
     }
 
     struct Choice {

@@ -42,12 +42,13 @@ struct Rig {
     const std::vector<int32_t> prompt{1, 2}, generated{3};
     const std::vector<float> hidden;
 
-    explicit Rig(double theta = 1.3) {
+    explicit Rig(double theta = 1.3, bool shared = false) {
         auto c = std::make_unique<FakeCopy>();
         copy = c.get();
         qinf::HybridDraftConfig cfg;
         cfg.theta = theta;
         cfg.table = &t;
+        cfg.shared = shared;
         hybrid = std::make_unique<HybridDraft>(
             std::move(c), [this](uint32_t, int32_t pending) { ++calls; EXPECT_EQ(pending, 3); return guess; }, cfg);
     }
@@ -100,6 +101,26 @@ TEST(HybridDraft, SeveralSlotsUseCopyAlone) {
     const auto v = r.hybrid->propose_valued({r.prompt, r.generated, r.hidden, 0, 0, -1});
     EXPECT_EQ(v.tokens, (std::vector<int32_t>{10}));
     EXPECT_EQ(r.calls, 0);
+}
+
+TEST(HybridDraft, SharedTheDrafterGuessesForASlotOfSeveral) {
+    Rig r(1.3, /*shared=*/true);
+    const auto ask = [&] { return r.hybrid->propose_valued({r.prompt, r.generated, r.hidden, 0, 0, -1}); };
+    r.guess = {{20, 21}, {0.999f, 0.6f}};
+    auto v = ask();   // nothing to copy: its guesses, uncut, with their chances
+    EXPECT_EQ(v.tokens, (std::vector<int32_t>{20, 21}));
+    ASSERT_EQ(v.accept.size(), 2u);
+    EXPECT_NEAR(v.accept[1], 0.995 * 0.6, 1e-6);
+    EXPECT_EQ(r.hybrid->last_source(0), Source::Drafter);
+    EXPECT_EQ(r.calls, 1);
+    r.copy->next = {{10, 11, 12, 13}, {0.99, 0.98, 0.97, 0.96}};
+    EXPECT_EQ(ask().tokens.front(), 10);   // a good copy: the drafter is not asked
+    EXPECT_EQ(r.hybrid->last_source(0), Source::Copy);
+    EXPECT_EQ(r.calls, 1);
+    r.copy->next = {{10}, {0.5}};
+    r.guess = {{20}, {0.1f}};
+    EXPECT_EQ(ask().tokens, (std::vector<int32_t>{10}));   // asked, and worse
+    EXPECT_EQ(r.calls, 2);
 }
 
 TEST(HybridDraft, ACopySourceWithoutValuesIsRefused) {

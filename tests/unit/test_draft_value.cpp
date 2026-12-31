@@ -147,3 +147,17 @@ TEST(MultiSlot, ASlotsCapIsRespected) {
     EXPECT_LE(a.length[1], 3);
     EXPECT_GT(a.length[1], 0);
 }
+
+// Two slots with a measured list: flat from 4 to 8 tokens and dear from 9 on, as on Muse Glimmer.
+TEST(MultiSlot, AMeasuredListPricesTwoSlots) {
+    PriceList p = kQwen4Prices;
+    for (int k = 2; k <= 16; ++k) p.shared[k] = k < 4 ? 1.3 : k <= 8 ? 1.65 + 0.01 * k : 2.6 + 0.01 * k;
+    const std::vector<double> fair = {0.7, 0.5, 0.35, 0.25, 0.2, 0.15, 0.1};
+    const Allocation a = allocate({fair, fair}, {15, 15}, 16, p);
+    EXPECT_EQ(a.length, (std::vector<int>{3, 3})) << "the flat stretch is filled and not left";
+    EXPECT_NEAR(a.value, (2 + 2 * 1.55) / p.shared[8], 1e-9);
+    EXPECT_EQ(allocate({fair, {}}, {15, 0}, 16, p).length, (std::vector<int>{6, 0})) << "a slot that may not guess leaves its room";
+    EXPECT_EQ(allocate({fair, fair}, {15, 15}, 16).length, allocate({fair, fair}, {15, 15}, 16, kQwen4Prices).length);
+    // Three slots have no list of their own.
+    EXPECT_EQ(allocate({fair, fair, fair}, {15, 15, 15}, 16, p).length, allocate({fair, fair, fair}, {15, 15, 15}, 16).length);
+}

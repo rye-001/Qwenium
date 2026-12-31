@@ -1246,13 +1246,7 @@ bool QweniumServerIntegration::run_copy_step(int slot_id, const std::vector<int3
             return settle_pick(slot_id, slot_samplers_[slot_id]->sample_sparse(scores, ids, {}));
         });
     if (slot_openers_[slot_id] && slot_openers_[slot_id]->opened()) slot_openers_[slot_id].reset();
-    if (stepped && hybrid_ && hybrid_->last_source(slot) == qinf::HybridDraft::Source::Drafter) {
-        const auto d = spec_->last_draft(slot);
-        from_drafter_[slot] = true;
-        drafter_steps_++;
-        drafter_drafted_ += d.drafted;
-        drafter_accepted_ += d.accepted;
-    }
+    if (stepped) note_drafter_step(slot);
     return stepped;
 }
 
@@ -1286,7 +1280,8 @@ bool QweniumServerIntegration::run_copy_step_batch(const std::vector<qinf::Infer
     for (const auto& s : slots) {
         const uint32_t slot = static_cast<uint32_t>(s.slot_id);
         const uint32_t rows = forward_pass_->get_cache_pos(slot);
-        if (slot < from_drafter_.size()) from_drafter_[slot] = false;
+        if (slot >= from_drafter_.size()) from_drafter_.resize(slot + 1, false);
+        from_drafter_[slot] = false;
         if (rows >= ctx) return false;   // the batched step reports it
         mtp_keep_up(slot);
         qinf::SpeculativeDecoder::BatchSlot b;
@@ -1300,14 +1295,26 @@ bool QweniumServerIntegration::run_copy_step_batch(const std::vector<qinf::Infer
         b.emit      = s.emit;
         batch.push_back(std::move(b));
     }
-    return spec_->copy_step_batch(
+    const bool stepped = spec_->copy_step_batch(
         batch, max_rows,
         [&](const std::vector<qinf::SpeculativeDecoder::Rows>& rows) {
             std::vector<ForwardPassBase::VerifyRequest> requests;
             for (const auto& [slot, tokens] : rows) requests.push_back({slot, tokens});
             return forward_pass_->verify_batch(requests, scheduler_);
         },
-        [&](const std::vector<uint32_t>& keep) { forward_pass_->commit_batch(keep, scheduler_); });
+        [&](const std::vector<uint32_t>& keep) { forward_pass_->commit_batch(keep, scheduler_); }, guess_prices_);
+    if (stepped)
+        for (const auto& b : batch) note_drafter_step(b.slot);
+    return stepped;
+}
+
+void QweniumServerIntegration::note_drafter_step(uint32_t slot) {
+    const auto d = spec_->last_draft(slot);
+    if (d.drafted == 0 || !hybrid_ || hybrid_->last_source(slot) != qinf::HybridDraft::Source::Drafter) return;
+    from_drafter_[slot] = true;
+    drafter_steps_++;
+    drafter_drafted_ += d.drafted;
+    drafter_accepted_ += d.accepted;
 }
 
 void QweniumServerIntegration::log_speculative_stats() {

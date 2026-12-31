@@ -451,7 +451,8 @@ public:
     bool batches() const { return draft_source_->values_drafts(); }
 
     bool copy_step_batch(const std::vector<BatchSlot>& slots, uint32_t max_rows,
-                         const VerifyBatchFunc& verify, const CommitBatchFunc& commit)
+                         const VerifyBatchFunc& verify, const CommitBatchFunc& commit,
+                         const draft_value::PriceList& prices = draft_value::kQwen4Prices)
     {
         assert(vocab_size_ > 0 && "Must set vocab_size before calling");
         if (slots.size() < 2 || slots.size() > static_cast<std::size_t>(draft_value::kMaxMultiSlots))
@@ -472,7 +473,7 @@ public:
             drafts[s] = draft_source_->propose_valued(ctx);
             accept[s] = drafts[s].accept;
         }
-        const draft_value::Allocation a = draft_value::allocate(accept, cap, static_cast<int>(max_rows));
+        const draft_value::Allocation a = draft_value::allocate(accept, cap, static_cast<int>(max_rows), prices);
         std::size_t drafting = 0;
         for (int d : a.length) drafting += d > 0 ? 1 : 0;
         if (drafting == 0) return false;

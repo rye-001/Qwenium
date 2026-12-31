@@ -96,13 +96,16 @@ public:
     bool supports_chunked_prefill() const override { return true; }
     bool supports_flash_attn() const override { return true; }
 
-    // Guesses, one slot at a time. 16: ggml's kernels for few rows end there.
-    static constexpr uint32_t kMaxVerify = 16;
+    // Guesses, of one slot or of two in one pass. 16: ggml's kernels for few rows end there.
+    static constexpr uint32_t kMaxVerify = 16, kMaxVerifySlots = 2;
     bool supports_copy_speculation() const override { return true; }
     uint32_t max_verify_tokens() const override { return kMaxVerify; }
     std::vector<float> verify_tokens(const std::vector<int32_t>& tokens, uint32_t slot,
                                      ggml_backend_sched_t scheduler) override;
     void commit_verified(uint32_t keep, uint32_t slot, ggml_backend_sched_t scheduler) override;
+    uint32_t max_verify_slots() const override { return kMaxVerifySlots; }
+    std::vector<float> verify_batch(const std::vector<VerifyRequest>& requests, ggml_backend_sched_t scheduler) override;
+    void commit_batch(const std::vector<uint32_t>& keep, ggml_backend_sched_t scheduler) override;
 
     bool supports_feature_tap(FeatureTapKind kind) const override { return kind == FeatureTapKind::LayerInput; }
     void enable_feature_taps(FeatureTapKind kind, const std::vector<uint32_t>& layers, uint32_t ring_rows) override;
@@ -114,13 +117,13 @@ public:
         if (window_kv_) window_kv_->advance(n_tokens, slot_idx);
     }
     void clear_slot(uint32_t slot_idx) override {
-        if (unsettled_.n > 0 && unsettled_.slot == slot_idx) unsettled_ = {};
+        forget_check(slot_idx);
         if (taps_) taps_->clear(slot_idx);
         kv_cache_->clear_slot(slot_idx);
         if (window_kv_) window_kv_->clear_slot(slot_idx);
     }
     void set_cache_pos(uint32_t pos, uint32_t slot_idx) override {
-        if (unsettled_.n > 0 && unsettled_.slot == slot_idx) unsettled_ = {};   // says itself where the slot stands
+        forget_check(slot_idx);   // says itself where the slot stands
         if (window_kv_) window_kv_->set_pos(pos, slot_idx);   // refuses a rewind whose rows are gone
         if (taps_) taps_->rewind(slot_idx, pos);
         kv_cache_->set_pos(pos, slot_idx);
@@ -150,10 +153,9 @@ public:
     }
 
 private:
-    // What a pass is, beyond its tokens: slots[g] owns the next n_each of them.
+    // What a pass is, beyond its tokens: slots[g] owns the next n[g] of them.
     struct Pass {
-        std::vector<uint32_t> slots;
-        uint32_t              n_each   = 1;
+        std::vector<uint32_t> slots, n;
         bool                  rotated  = false;     // multiplies in whole numbers
         bool                  flash    = false;     // how attention with a mask runs
         // Masks of the full and of the window layers, [columns, tokens of the pass];
@@ -174,8 +176,14 @@ private:
                              uint32_t il, uint32_t n_tokens, const Pass& pass);
     // The input for the rows of a pass that go into the ring; null without taps.
     ggml_tensor* build_tap_cols(ggml_cgraph* gf, uint32_t n_tokens, uint32_t slot_idx, uint32_t first_row);
-    // Throws when `slot` still waits for commit_verified.
+    // A check awaiting its commit: rows [first, first + n) of `slot`.
+    struct Check { uint32_t slot, first, n; };
+    // Throws when `slot` still waits for its commit.
     void require_settled(uint32_t slot, const char* what) const;
+    void forget_check(uint32_t slot) {
+        for (size_t g = unsettled_.size(); g-- > 0;)
+            if (unsettled_[g].slot == slot) unsettled_.erase(unsettled_.begin() + static_cast<std::ptrdiff_t>(g));
+    }
 
     MuseGlimmerConfig                config_;
     uint32_t                         n_slots_;
@@ -187,7 +195,7 @@ private:
 
     std::unique_ptr<FeatureRing> taps_;          // null = off: no node, no memory
     std::vector<int32_t>         tap_of_layer_;  // per layer its place in the ring, -1 = not tapped
-    struct { uint32_t slot = 0, first = 0, n = 0; } unsettled_;   // the check awaiting commit_verified; n = 0: none
+    std::vector<Check>           unsettled_;     // in the order of the pass
 
     // Reading many tokens: a layer's matrices in whole numbers, unpacked once per
     // pass (layers/rotated_matrix, OnTheWay). Null where the backend cannot.
