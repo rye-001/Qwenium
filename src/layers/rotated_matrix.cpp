@@ -10,6 +10,9 @@
 
 namespace {
 
+// OnTheWay rotates in blocks of this many numbers: two blocks of Q4_K, what one SIMD group holds (patches/0020).
+constexpr int64_t kBlock = 512;
+
 [[noreturn]] void refuse(const std::string& what, const std::string& expected, const std::string& actual) {
     throw std::runtime_error("rotated_matrix: " + what + " expected " + expected + ", actual " + actual);
 }
@@ -20,7 +23,11 @@ int64_t rows_of(const RotatedSource& src) {
     return rows;
 }
 
-void check(const RotatedSource& src) {
+bool columns_fit(int64_t n, RotatedRows rows) {
+    return n >= 1 && (rows == RotatedRows::Kept ? (n & (n - 1)) == 0 : n % kBlock == 0);
+}
+
+void check(const RotatedSource& src, RotatedRows rows) {
     if (src.matrices.empty()) refuse("slot 'matrices'", "at least one", "none");
     const int64_t n = src.matrices[0] ? src.matrices[0]->ne[0] : 0;
     for (const ggml_tensor* m : src.matrices) {
@@ -29,7 +36,10 @@ void check(const RotatedSource& src) {
             refuse(std::string("tensor '") + m->name + "'", "a contiguous matrix of " + std::to_string(n) + " columns",
                    std::to_string(m->ne[0]) + " x " + std::to_string(m->ne[1]) + " x " + std::to_string(m->ne[2]));
     }
-    if (n < 1 || (n & (n - 1))) refuse("number of columns", "a power of two", std::to_string(n));
+    if (!columns_fit(n, rows))
+        refuse("number of columns", rows == RotatedRows::Kept ? "a power of two" : "a multiple of " + std::to_string(kBlock), std::to_string(n));
+    if (rows == RotatedRows::OnTheWay && src.matrices.size() != 1)
+        refuse("slot 'matrices'", "one matrix when its rows are made on the way", std::to_string(src.matrices.size()));
     if (src.part_rows.empty() || src.part_rows.size() > GGML_MUL_MAT_ROT_MAX_PARTS)
         refuse("slot 'part_rows'", "1 to " + std::to_string(GGML_MUL_MAT_ROT_MAX_PARTS) + " entries", std::to_string(src.part_rows.size()));
     const int64_t parts = std::accumulate(src.part_rows.begin(), src.part_rows.end(), int64_t{0});
@@ -59,17 +69,23 @@ void on_all_cores(int64_t n, F f) {
 
 }  // namespace
 
-bool rotated_matrix_supported(ggml_backend_t backend, const RotatedSource& src)
+bool rotated_matrix_supported(ggml_backend_t backend, const RotatedSource& src, RotatedRows rows)
 {
     if (!backend) return false;
-    if (!src.matrices.empty() && src.matrices[0] && (src.matrices[0]->ne[0] & (src.matrices[0]->ne[0] - 1))) return false;
-    check(src);
+    if (!src.matrices.empty() && src.matrices[0] && !columns_fit(src.matrices[0]->ne[0], rows)) return false;
+    check(src, rows);
     ggml_context* ctx = ggml_init({8 * ggml_tensor_overhead(), nullptr, true});
-    const int64_t n = src.matrices[0]->ne[0], rows = rows_of(src);
-    ggml_tensor* op = ggml_mul_mat_rot(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_I8, n, rows), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, rows),
-                                       ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 2), src.part_rows.data(),
-                                       static_cast<int>(src.part_rows.size()));
-    const bool ok = ggml_backend_supports_op(backend, op);
+    const int64_t n = src.matrices[0]->ne[0], m = rows_of(src);
+    ggml_tensor* scales = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, m);
+    ggml_tensor* w = rows == RotatedRows::Kept ? ggml_new_tensor_2d(ctx, GGML_TYPE_I8, n, m)
+                                               : ggml_rot_rows(ctx, src.matrices[0], scales, static_cast<int>(kBlock));
+    ggml_tensor* op = ggml_mul_mat_rot(ctx, w, scales, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 2), src.part_rows.data(),
+                                       static_cast<int>(src.part_rows.size()),
+                                       static_cast<int>(rows == RotatedRows::Kept ? n : kBlock));
+    bool ok = ggml_backend_supports_op(backend, op);
+    if (rows == RotatedRows::OnTheWay)
+        ok = ok && ggml_backend_supports_op(backend, w) &&
+             ggml_backend_supports_op(backend, ggml_rot_row_scales(ctx, src.matrices[0], static_cast<int>(kBlock)));
     ggml_free(ctx);
     return ok;
 }
@@ -77,9 +93,11 @@ bool rotated_matrix_supported(ggml_backend_t backend, const RotatedSource& src)
 std::vector<ggml_tensor*> build_rotated_mul_mat(ggml_context* ctx, const RotatedMatrix& m, ggml_tensor* x)
 {
     if (!m) refuse("matrix", "set", "empty");
-    if (x->ne[0] != m.w->ne[0]) refuse("numbers per token", std::to_string(m.w->ne[0]), std::to_string(x->ne[0]));
-    const int64_t T = x->ne[1];
-    ggml_tensor* all = ggml_mul_mat_rot(ctx, m.w, m.scales, x, m.part_rows.data(), static_cast<int>(m.part_rows.size()));
+    const int64_t n = m.w ? m.w->ne[0] : m.from->ne[0], T = x->ne[1];
+    if (x->ne[0] != n) refuse("numbers per token", std::to_string(n), std::to_string(x->ne[0]));
+    ggml_tensor* w   = m.w ? m.w : ggml_rot_rows(ctx, m.from, m.scales, static_cast<int>(kBlock));
+    ggml_tensor* all = ggml_mul_mat_rot(ctx, w, m.scales, x, m.part_rows.data(), static_cast<int>(m.part_rows.size()),
+                                        static_cast<int>(m.w ? n : kBlock));
     std::vector<ggml_tensor*> out;
     size_t at = 0;
     for (const int32_t rows : m.part_rows) {
@@ -89,13 +107,14 @@ std::vector<ggml_tensor*> build_rotated_mul_mat(ggml_context* ctx, const Rotated
     return out;
 }
 
-RotatedMatrices::RotatedMatrices(ggml_backend_t backend, const std::vector<RotatedSource>& sources)
+RotatedMatrices::RotatedMatrices(ggml_backend_t backend, const std::vector<RotatedSource>& sources, RotatedRows rows)
 {
-    for (const RotatedSource& s : sources) check(s);
+    for (const RotatedSource& s : sources) check(s, rows);
     ctx_ = ggml_init({(2 * sources.size() + 1) * ggml_tensor_overhead(), nullptr, true});
     for (const RotatedSource& s : sources) {
         RotatedMatrix m;
-        m.w         = ggml_new_tensor_2d(ctx_, GGML_TYPE_I8, s.matrices[0]->ne[0], rows_of(s));
+        if (rows == RotatedRows::Kept) m.w    = ggml_new_tensor_2d(ctx_, GGML_TYPE_I8, s.matrices[0]->ne[0], rows_of(s));
+        else                           m.from = s.matrices[0];
         m.scales    = ggml_new_tensor_1d(ctx_, GGML_TYPE_F32, rows_of(s));
         m.part_rows = s.part_rows;
         all_.push_back(std::move(m));
@@ -106,7 +125,28 @@ RotatedMatrices::RotatedMatrices(ggml_backend_t backend, const std::vector<Rotat
         ggml_free(ctx_);
         refuse("buffer", "allocated", "null");
     }
+    if (rows == RotatedRows::Kept) keep_rows(sources);
+    else                           count_scales(backend);
+}
 
+void RotatedMatrices::count_scales(ggml_backend_t backend)
+{
+    for (const RotatedMatrix& m : all_) {   // one graph per matrix: short GPU work, whatever the model's size
+        ggml_context* ctx = ggml_init({8 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
+        ggml_cgraph*  gf  = ggml_new_graph(ctx);
+        ggml_tensor*  s   = ggml_rot_row_scales(ctx, m.from, static_cast<int>(kBlock));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, s, m.scales));
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        const ggml_status status = buf ? ggml_backend_graph_compute(backend, gf) : GGML_STATUS_ALLOC_FAILED;
+        if (buf) ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        if (status != GGML_STATUS_SUCCESS)
+            refuse(std::string("scales of tensor '") + m.from->name + "'", "counted", ggml_status_to_string(status));
+    }
+}
+
+void RotatedMatrices::keep_rows(const std::vector<RotatedSource>& sources)
+{
     std::vector<uint8_t> raw;
     std::vector<int8_t>  ints;
     std::vector<float>   scales;

@@ -6,6 +6,16 @@ available, and is named here.
 
 ## Unreleased
 
+- Muse Glimmer 1.5 30B (Meta, dense) comes in: the same next words as llama.cpp,
+  and chat with thinking and tool calls through the server. Two kernels of its own
+  read 33K tokens in 45 seconds instead of 125 (M5 Pro) and need 3.5 GB less memory
+  on the way. With its drafter it writes about 40 tokens a second instead of 17, more
+  where it repeats the chat. Three of its four layers keep only the last 2,048 tokens:
+  a 64K chat takes 1 GB instead of 3.3, one of 192K 2.7 instead of 10. The terminal
+  chat does not run it.
+- `--conv-store` keeps Muse's chats on disk too. A 33K chat is back in half a second
+  after a restart, instead of 48 seconds of reading. With it, Muse is not told the date.
+- `make-guess-profile` measures any model that checks guesses, not only Qwen 4.
 - Gemma 1 and Gemma 2 are gone. 0.1.0 is the last release that runs them; a newer
   build refuses their files by name.
 

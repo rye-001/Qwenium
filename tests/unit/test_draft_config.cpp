@@ -41,6 +41,13 @@ TEST(DraftConfig, SuffixLengthDefaultsToExpectedValueAndFindsTheMarkers) {
         EXPECT_EQ(c.markers.turn_start, 5);
         EXPECT_NE(c.table, nullptr);
     }
+    // Muse has none of these tokens: one region, plain text.
+    auto none = suffix_path_config_from_flags(-1, -1, -1, SIZE_MAX, 32, {});
+    set_suffix_length(none, "value", {"a", "<|message|>"});
+    EXPECT_TRUE(none.by_value);
+    EXPECT_EQ(none.markers.think_open, -1);
+    EXPECT_EQ(none.markers.turn_start, -1);
+    EXPECT_EQ(draft_value::region_of({0, 1}, {1}, none.markers), draft_value::Region::Text);
     auto tau = suffix_path_config_from_flags(-1, -1, -1, SIZE_MAX, 32, {});
     set_suffix_length(tau, "tau", {});          // the earlier rule needs no marker
     EXPECT_FALSE(tau.by_value);

@@ -78,7 +78,15 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < cases["cases"].size(); ++i) {
             const common_json& c = cases["cases"][i];
             const std::string name = c["name"].get<std::string>();
+            if (c.contains("only")) {   // only the templates it names
+                bool mine = false;
+                for (size_t k = 0; k < c["only"].size(); ++k)
+                    mine |= c["only"][k].get<std::string>() == ent.path().filename().string();
+                if (!mine) continue;
+            }
             common_json inp = common_json::object();
+            // As py/capture_tool_chat_ref.py: a fixed date for a template that prints it.
+            if (src.find("current_date") != std::string::npos) inp["current_date"] = "2026-12-29";
             inp["messages"] = c["messages"];
             // declare_tools false: tools undefined, the template's no-tools branch.
             if (c.contains("tools") && c.value("declare_tools", true)) inp["tools"] = cases["tool_sets"][c["tools"].get<std::string>()];

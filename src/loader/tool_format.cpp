@@ -430,6 +430,20 @@ ojson type_xml_value(const std::string& raw, const ojson* schema, const std::str
     bad_call(field, join_types(ts), ojson(raw).dump());
 }
 
+// A parsed call joins the reply: its tool looked up, its arguments checked.
+void keep_call(ParsedCall c, const std::string& where, const ToolChat& chat, ParsedReply& r) {
+    const ojson* tool = tool_named(chat.tools, c.name);
+    if (!tool && chat.allow_undeclared_calls) {
+        c.undeclared = true;   // passed through; no schema to check
+    } else if (!tool) {
+        std::string names;
+        for (const ojson& t : chat.tools) names += (names.empty() ? "" : ", ") + t["function"]["name"].get<std::string>();
+        bad_call(where + ".name", "one of the request's tools (" + names + ")", "\"" + c.name + "\"");
+    }
+    if (tool) check_arguments(c, where, *tool);
+    r.calls.push_back(std::move(c));
+}
+
 // Calls follow one another separated only by whitespace; after the last only
 // whitespace or a trailer (the end-of-turn marker the server may leave) may
 // follow — text after a call is not an answer the template ever renders.
@@ -441,16 +455,7 @@ void parse_calls(const std::string& text, size_t pos, const std::string& opener,
         const std::string where = "tool_calls[" + std::to_string(r.calls.size()) + "]";
         ParsedCall c;
         const size_t end = parse_one(text, pos, where, c);
-        const ojson* tool = tool_named(chat.tools, c.name);
-        if (!tool && chat.allow_undeclared_calls) {
-            c.undeclared = true;   // passed through; no schema to check
-        } else if (!tool) {
-            std::string names;
-            for (const ojson& t : chat.tools) names += (names.empty() ? "" : ", ") + t["function"]["name"].get<std::string>();
-            bad_call(where + ".name", "one of the request's tools (" + names + ")", "\"" + c.name + "\"");
-        }
-        if (tool) check_arguments(c, where, *tool);
-        r.calls.push_back(std::move(c));
+        keep_call(std::move(c), where, chat, r);
         pos = skip_ws(text, end);
         if (pos == text.size()) break;
         if (at(text, pos, opener)) continue;
@@ -711,15 +716,17 @@ private:
     ToolResponseTest test_;
 };
 
-// A Qwen-XML value is raw text with no escaping, so it may itself contain
-// "</parameter>" (source code that handles this format does). The closer is the
-// first one the call goes on from: "<parameter=" or "</function>" follows. With
-// none, the first occurrence, which the caller then reports as malformed.
-size_t value_end(const std::string& s, size_t v) {
-    const size_t first = s.find("</parameter>", v);
-    for (size_t c = first; c != std::string::npos; c = s.find("</parameter>", c + 1)) {
-        const size_t next = skip_ws(s, c + 12);
-        if (at(s, next, "<parameter=") || at(s, next, "</function>")) return c;
+// An XML-like value is raw text with no escaping, so it may itself contain its
+// own closer (source code that handles this format does). The closer is the
+// first one the call goes on from: the next parameter's opener or the call's end
+// follows. With none, the first occurrence, which the caller then reports as
+// malformed.
+size_t value_end(const std::string& s, size_t v, const std::string& closer,
+                 const std::string& next_param, const std::string& call_end) {
+    const size_t first = s.find(closer, v);
+    for (size_t c = first; c != std::string::npos; c = s.find(closer, c + 1)) {
+        const size_t next = skip_ws(s, c + closer.size());
+        if (at(s, next, next_param) || at(s, next, call_end)) return c;
     }
     return first;
 }
@@ -893,7 +900,7 @@ public:
                 const std::string field = where + ".arguments." + key;
                 size_t v = key_end + 1;
                 if (at(s, v, "\n")) ++v;   // the template's newline after the tag
-                const size_t close = value_end(s, v);
+                const size_t close = value_end(s, v, "</parameter>", "<parameter=", "</function>");
                 if (close == std::string::npos)
                     bad_call(field, "a value closed by </parameter>", "unterminated, " + snippet(s, v));
                 std::string raw = s.substr(v, close - v);
@@ -1534,6 +1541,358 @@ private:
     Params p_;
 };
 
+// ── Atem: Muse Glimmer ───────────────────────────────────────────────────────
+// A Muse turn is a list of messages, each with a recipient:
+//   <|start|>assistant to=self<|message|>THINKING<|eom|>
+//   <|start|>assistant to=commentary<|message|>TEXT WHILE IT WORKS<|eom|>
+//   <|start|>assistant to=NAME<|message|><atem:function_calls>…</atem:function_calls><|eom|>
+//   <|start|>assistant to=user<|message|>ANSWER<|eot|>
+// <|eom|> ends a message, <|eot|> the turn. The generation prompt is
+// "<|start|>assistant", so a reply starts with its first recipient — with tools
+// or without: a chat without tools is rendered and read here too (plain_chats).
+
+const std::string kStart = "<|start|>", kMessage = "<|message|>", kEom = "<|eom|>", kEot = "<|eot|>";
+const std::string kAtemOpen = "<atem:function_calls>", kAtemClose = "</atem:function_calls>";
+const std::string kInvokeOpen = "<atem:invoke name=\"", kInvokeClose = "</atem:invoke>";
+const std::string kParamOpen = "<atem:parameter name=\"", kParamClose = "</atem:parameter>";
+
+class MuseToolFormat : public ToolFormat {
+public:
+    StreamMarks stream_marks() const override { return {kAtemOpen, {kStart, kMessage, kEom, kEot}}; }
+    ToolDialect dialect() const override { return ToolDialect::Atem; }
+    const char* call_opener() const override { return kAtemOpen.c_str(); }
+    const char* vocabulary_marker() const override { return kMessage.c_str(); }
+    bool plain_chats() const override { return true; }
+    std::vector<std::string> extra_stops() const override { return {}; }   // <|eot|> is a stop token of the GGUF
+    const char* system_turn_end() const override { return kEot.c_str(); }
+
+    // The number the template writes for each effort. Thinking cannot be
+    // switched off in this format; enable_thinking false is served as "low".
+    static std::string strength_of(const ToolChat& chat) {
+        if (chat.enable_thinking == false && chat.reasoning_effort && *chat.reasoning_effort != "low")
+            refuse("reasoning_effort", "\"low\" or absent when enable_thinking is false", "\"" + *chat.reasoning_effort + "\"");
+        const std::string e = chat.enable_thinking == false ? "low" : chat.reasoning_effort.value_or("xhigh");
+        if (e == "low")    return "8";
+        if (e == "medium") return "32";
+        if (e == "high")   return "256";
+        if (e == "xhigh")  return "512";
+        refuse("reasoning_effort", "\"low\", \"medium\", \"high\" or \"xhigh\"", "\"" + e + "\"");
+    }
+
+    std::string render(const ToolChat& chat) const override {
+        check_chat(chat, /*system_anywhere=*/true);
+        refuse_kwarg_absent_from_template(chat.preserve_thinking, "preserve_thinking");
+        const std::string strength = strength_of(chat);
+        const auto& msgs = chat.messages;
+
+        // The system turn: parts joined by a blank line. A leading system
+        // message is one of them, its "effort" renamed as the template does.
+        std::string out = kStart + "system" + kMessage +
+                          "You are an open source large language model trained by Meta Superintelligence Labs\n\n"
+                          "Knowledge cutoff: 2026-02-28.";
+        if (!chat.current_date.empty()) out += "\n\nCurrent date: " + chat.current_date + ".";
+        size_t first = 0;
+        std::string instructions;
+        if (msgs[0].role == "system") {
+            instructions = esc(msgs[0].content);
+            for (const auto& [from, to] : {std::pair<const char*, const char*>{"Reasoning effort", "Reasoning strength"},
+                                           {"Reasoning Effort", "Reasoning Strength"},
+                                           {"reasoning effort", "reasoning strength"},
+                                           {"REASONING EFFORT", "REASONING STRENGTH"}})
+                replace_all(instructions, from, to);
+            first = 1;
+        }
+        if (!instructions.empty()) out += "\n\n" + instructions;
+        if (chat.declare_tools) out += "\n\n" + py_strip(tool_definitions(chat.tools));
+        std::string lower = instructions;
+        for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (lower.find("reasoning strength:") == std::string::npos)
+            out += "\n\nReasoning strength: " + strength + ".";
+        out += "\n\n" + recipients(chat) + kEot;
+
+        for (size_t i = first; i < msgs.size(); ++i) {
+            const ToolTurn& m = msgs[i];
+            const std::string content = esc(m.content);
+            if (m.role == "system" || m.role == "user") {
+                out += kStart + m.role + kMessage + content + kEot;
+            } else if (m.role == "tool") {
+                std::string name;   // as the template looks it up: the last call with this id
+                for (const ToolTurn& t : msgs)
+                    for (const ToolCall& c : t.tool_calls)
+                        if (c.id == m.tool_call_id) name = c.name;
+                out += kStart + "tool " + esc_header(name) + kMessage + "<tool_output name=\"" + esc_attr(name) + "\">\n" +
+                       content + "\n</tool_output>" + kEot;
+            } else {
+                const bool thought = m.reasoning && !m.reasoning->empty();
+                if (thought) out += to("self") + esc(*m.reasoning) + kEom;
+                if (!m.tool_calls.empty()) {
+                    if (!content.empty()) out += to("commentary") + content + kEom;
+                    const bool goes_on = i + 1 < msgs.size() && msgs[i + 1].role == m.role;
+                    for (size_t k = 0; k < m.tool_calls.size(); ++k)
+                        out += to(esc_header(m.tool_calls[k].name)) + call_text(m.tool_calls[k]) +
+                               (k + 1 < m.tool_calls.size() || goes_on ? kEom : kEot);
+                } else if (!content.empty() || !thought) {
+                    out += to("user") + content + kEot;
+                }
+            }
+        }
+        if (chat.add_generation_prompt) out += kStart + "assistant";
+        return out;
+    }
+
+    // " to=self<|message|>…<|eom|><|start|>assistant to=NAME<|message|>…". self is
+    // reasoning, commentary and user are content, any other recipient is a tool.
+    // Texts are kept as written, not trimmed: history then renders the reply back
+    // to the tokens the model wrote. Several messages of one kind are joined by a
+    // blank line.
+    ParsedReply parse(const std::string& text, const ToolChat& chat) const override {
+        ParsedReply r;
+        const auto add = [](std::string& to, const std::string& part) {
+            if (!part.empty()) to += (to.empty() ? "" : "\n\n") + part;
+        };
+        size_t pos = 0;   // at a header: what follows "<|start|>assistant"
+        while (pos < text.size()) {
+            const size_t bar = text.find(kMessage, pos);
+            if (bar == std::string::npos) {
+                // The header of a message still to come, or — the reply left the
+                // format — plain text.
+                if (!may_be_header(text.substr(pos))) add(r.content, text.substr(pos));
+                break;
+            }
+            const std::string recipient = recipient_of(text.substr(pos, bar - pos));
+            const size_t body = bar + kMessage.size();
+            const size_t end = std::min({text.find(kEom, body), text.find(kEot, body), text.find(kStart, body), text.size()});
+            const std::string part = text.substr(body, end - body);
+            if (recipient == "self") add(r.reasoning, part);
+            else if (recipient == "commentary" || recipient == "user") add(r.content, part);
+            else parse_block(part, recipient, chat, r);
+
+            pos = end;
+            if (at(text, pos, kEom)) pos += kEom.size();
+            else if (at(text, pos, kEot)) break;           // the turn is over
+            pos = skip_ws(text, pos);
+            if (!at(text, pos, kStart)) {
+                if (pos < text.size()) add(r.content, text.substr(pos));   // text without a header
+                break;
+            }
+            pos += kStart.size();
+            const std::string role = "assistant";
+            if (text.size() - pos <= role.size()) break;   // a header still being written
+            if (!at(text, pos, role)) break;               // another speaker's turn is not this reply
+            pos += role.size();
+        }
+        return r;
+    }
+
+    // One call, after the first message: that one is the model's thinking and
+    // runs free up to its <|eom|> (the gate). A reply that thinks on, or answers
+    // at once, breaks the choice and is refused by the server.
+    ToolGrammar grammar(const ToolChat& chat, const std::string* only_tool) const override {
+        ToolGrammar g;
+        std::string calls, rules;
+        const auto tools = grammar_tools(chat, only_tool);
+        for (size_t i = 0; i < tools.size(); ++i) {
+            const ojson& f = (*tools[i])["function"];
+            const std::string name = f["name"].get<std::string>(), n = std::to_string(i);
+            calls += (calls.empty() ? "" : " | ") + std::string("a-fn-") + n;
+            rules += "a-fn-" + n + " ::= " +
+                     gbnf_lit(name + kMessage + kAtemOpen + "\n" + kInvokeOpen + name + "\">\n") + " a-param-" + n + "*\n";
+            const ojson* params = params_of(*tools[i]);
+            std::string alts;
+            if (params && params->contains("properties") && (*params)["properties"].is_object())
+                for (auto it = (*params)["properties"].begin(); it != (*params)["properties"].end(); ++it) {
+                    const ojson* ps = it.value().is_object() ? &it.value() : nullptr;
+                    const std::string v = typed_value(ps, "a-text", enum_alternatives(ps, gbnf_lit), "json-object",
+                        "json-array", "( \"true\" | \"false\" )", "\"null\"", "a-text");
+                    alts += (alts.empty() ? "" : " | ") + gbnf_lit(it.key() + "\">") + " " + v;
+                }
+            if (alts.empty()) alts = "[^>\\n\"]+ \"\\\">\" a-text";   // no declared parameters: any name
+            rules += "a-param-" + n + " ::= " + gbnf_lit(kParamOpen) + " ( " + alts + " ) " + gbnf_lit(kParamClose + "\n") + "\n";
+        }
+        // Free text until </atem:parameter>: no prefix of the closer, then it.
+        std::string text;
+        for (size_t n = 0; n < kParamClose.size(); ++n)
+            text += (n ? " | " : "") + (n ? gbnf_lit(kParamClose.substr(0, n)) + " " : std::string()) +
+                    (n ? std::string("[^<") + kParamClose[n] + "]" : std::string("[^<]"));
+        g.gbnf = "root ::= " + gbnf_lit(kStart + "assistant to=") + " ( " + calls + " ) " +
+                 gbnf_lit(kInvokeClose + "\n" + kAtemClose) + "\n" + rules + "a-text ::= ( " + text + " )*\n" + kJsonRules;
+        g.gate_closer = kEom;
+        g.gate_start_inside = true;
+        return g;
+    }
+
+private:
+    static std::string to(const std::string& recipient) { return kStart + "assistant to=" + recipient + kMessage; }
+
+    static void replace_all(std::string& s, const std::string& from, const std::string& to) {
+        for (size_t p = 0; (p = s.find(from, p)) != std::string::npos; p += to.size()) s.replace(p, from.size(), to);
+    }
+    // The template's esc macros: text from the client cannot become structure.
+    static std::string esc(std::string s) {
+        replace_all(s, "<|", "< |");
+        replace_all(s, "<image>", "< image>");
+        replace_all(s, "<video>", "< video>");
+        return s;
+    }
+    static std::string esc_header(const std::string& s) {
+        std::string t = esc(s);
+        std::replace(t.begin(), t.end(), '\r', ' ');
+        std::replace(t.begin(), t.end(), '\n', ' ');
+        return t;
+    }
+    static std::string esc_attr(const std::string& s) {
+        std::string t = esc_header(s);
+        replace_all(t, "&", "&amp;");
+        replace_all(t, "\"", "&quot;");
+        replace_all(t, "'", "&#39;");
+        replace_all(t, "<", "&lt;");
+        replace_all(t, ">", "&gt;");
+        return t;
+    }
+    static std::string unescape_attr(std::string s) {
+        replace_all(s, "&quot;", "\"");
+        replace_all(s, "&#39;", "'");
+        replace_all(s, "&lt;", "<");
+        replace_all(s, "&gt;", ">");
+        replace_all(s, "&amp;", "&");
+        return s;
+    }
+
+    static std::string call_text(const ToolCall& c) {
+        std::string s = kAtemOpen + "\n" + kInvokeOpen + esc_attr(c.name) + "\">\n";
+        for (auto it = c.arguments.begin(); it != c.arguments.end(); ++it) {
+            const ojson& v = it.value();
+            const std::string text = v.is_boolean() || v.is_null() || v.is_object() || v.is_array()
+                                         ? py_dumps(v)
+                                         : py_str(v, "tool_calls[].function.arguments." + it.key());
+            s += kParamOpen + esc_attr(it.key()) + "\">" + esc(text) + kParamClose + "\n";
+        }
+        return s + kInvokeClose + "\n" + kAtemClose;
+    }
+
+    static std::string function_line(const ojson& f) {
+        std::string desc = truthy(f, "description") ? py_str(f["description"], "tools[].function.description") : "";
+        std::string line = "\n{\"name\": " + esc(py_dumps(f["name"])) + ", \"description\": ";
+        if (truthy(f, "defer_loading"))
+            return line + esc(py_dumps(desc + " [deferred: use tool_search to load full schema]")) + ", \"defer_loading\": true}";
+        std::string params = "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}";
+        if (truthy(f, "parameters")) {
+            params = py_dumps(f["parameters"]);
+            if (!f["parameters"].contains("additionalProperties")) {
+                params.pop_back();
+                params += ", \"additionalProperties\": false}";
+            }
+        }
+        return line + esc(py_dumps(desc)) + ", \"parameters\": " + esc(params) + "}";
+    }
+
+    static std::string tool_definitions(const ojson& tools) {
+        std::string s =
+            "In this environment you have access to a set of tools you can use to answer the user's question.\n\n"
+            "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n"
+            "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n"
+            "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n"
+            "</atem:function_calls>\n\n"
+            "String and scalar parameters should be specified as is, while lists and objects should use JSON format. "
+            "Note that spaces for string values are not stripped. The output is not expected to be valid XML and is "
+            "parsed with regular expressions.\n"
+            "Here are the functions available in JSONSchema format:\n"
+            "// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas";
+        for (const ojson& t : tools) s += function_line(t["function"]);
+        return s +
+            "\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call "
+            "as its own message (one tool call per message) in consecutive messages, as shown below:\n"
+            "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather "
+            "than `example_tool_name_1.example_function_name_1`)\n\n"
+            "to=example_tool_name_1.example_function_name_1\n\n"
+            "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n"
+            "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n"
+            "</atem:invoke>\n</atem:function_calls>\n\n"
+            "to=example_tool_name_2.example_function_name_2\n\n"
+            "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n"
+            "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n"
+            "\"multiple\" lines\n</atem:parameter>\n"
+            "<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n"
+            "</atem:invoke>\n</atem:function_calls>\n\n"
+            "Tool Use Constraints:\n"
+            "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them "
+            "across separate messages in the same assistant turn, one per message.";
+    }
+
+    static std::string recipients(const ToolChat& chat) {
+        std::string s =
+            "Use the appropriate recipient for each message:\n\n"
+            "- \"self\": private reasoning and tool planning.\n"
+            "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including "
+            "messages sent to the user before or between tool calls.\n";
+        std::string tools;
+        if (chat.declare_tools) {
+            s += "- \"tool\" or \"[tool name]\": the name of the tool to call.\n";
+            tools = "\"" + esc_header("[func_name] (e.g., " + chat.tools[0]["function"]["name"].get<std::string>() + ")") + "\", ";
+        }
+        return s +
+            "- \"user\": messages that end the assistant turn, such as a completed response or clarification question "
+            "that waits for the user's reply; do not use for pre-tool updates or partial responses.\n"
+            "\n# Valid recipients: \"self\", \"commentary\", " + tools + "\"user\".";
+    }
+
+    // " to=NAME" → NAME; a header without one addresses the user.
+    static std::string recipient_of(const std::string& header) {
+        const std::string h = py_strip(header);
+        return starts_with(h, "to=") ? py_strip(h.substr(3)) : "user";
+    }
+    // Whether `s`, the end of the text, can still grow into " to=NAME<|message|>".
+    static bool may_be_header(const std::string& s) {
+        const std::string h = s.substr(skip_ws(s, 0));
+        if (h.size() <= 3) return starts_with("to=", h);
+        return starts_with(h, "to=") && h.size() < 100 && h.find('\n') == std::string::npos;
+    }
+
+    // <atem:function_calls>\n<atem:invoke name="N">\n<atem:parameter name="K">V</atem:parameter>\n…
+    // V is raw text, typed by the tool's schema; spaces count.
+    static void parse_block(const std::string& s, const std::string& recipient, const ToolChat& chat, ParsedReply& r) {
+        const auto where = [&] { return "tool_calls[" + std::to_string(r.calls.size()) + "]"; };
+        size_t p = skip_ws(s, 0);
+        if (!at(s, p, kAtemOpen))
+            bad_call(where(), kAtemOpen + " in the message to \"" + recipient + "\"", p < s.size() ? snippet(s, p) : "nothing");
+        p = skip_ws(s, p + kAtemOpen.size());
+        const auto quoted = [&](size_t& q, const std::string& opener, const std::string& what) {
+            const size_t from = q + opener.size(), close = s.find("\">", from);
+            if (close == std::string::npos) bad_call(where(), what + " closed by '\">'", "unterminated, " + snippet(s, q));
+            q = close + 2;
+            return unescape_attr(s.substr(from, close - from));
+        };
+        do {
+            const std::string w = where();
+            if (!at(s, p, kInvokeOpen)) bad_call(w, kInvokeOpen + "NAME\">", p < s.size() ? snippet(s, p) : "the end");
+            ParsedCall c;
+            c.name = quoted(p, kInvokeOpen, "a name");
+            c.arguments = ojson::object();
+            const ojson* tool = tool_named(chat.tools, c.name);
+            const ojson* params = tool ? params_of(*tool) : nullptr;
+            p = skip_ws(s, p);
+            while (at(s, p, kParamOpen)) {
+                const std::string key = quoted(p, kParamOpen, "a parameter name");
+                const std::string field = w + ".arguments." + key;
+                const size_t close = value_end(s, p, kParamClose, kParamOpen, kInvokeClose);
+                if (close == std::string::npos)
+                    bad_call(field, "a value closed by " + kParamClose, "unterminated, " + snippet(s, p));
+                if (c.arguments.contains(key)) bad_call(field, "each parameter once", "a second value");
+                c.arguments[key] = type_xml_value(s.substr(p, close - p), property_schema(params, key), field);
+                p = skip_ws(s, close + kParamClose.size());
+            }
+            if (!at(s, p, kInvokeClose))
+                bad_call(w, kParamOpen + "...\"> or " + kInvokeClose, p < s.size() ? snippet(s, p) : "the end");
+            p = skip_ws(s, p + kInvokeClose.size());
+            keep_call(std::move(c), w, chat, r);
+        } while (at(s, p, kInvokeOpen));
+        const std::string after = "after tool_calls[" + std::to_string(r.calls.size() - 1) + "]";
+        if (!at(s, p, kAtemClose)) bad_call(after, kAtemClose, p < s.size() ? snippet(s, p) : "the end");
+        p = skip_ws(s, p + kAtemClose.size());
+        if (p != s.size()) bad_call(after, "the end of the message", snippet(s, p));
+    }
+};
+
 // ── The measured templates ───────────────────────────────────────────────────
 // One row per template whose renderings are captured in
 // tests/fixtures/chat_tools/<sha16>/ and gated byte for byte (G1).
@@ -1558,6 +1917,7 @@ const std::vector<Measured>& measured() {
     static const Qwen4ToolFormat qwen4;
     static const G gemma4_26b({/*filter_every_properties_map=*/true,  /*turn_end_on_rendered_content=*/false});
     static const G gemma4_12b({/*filter_every_properties_map=*/false, /*turn_end_on_rendered_content=*/true});
+    static const MuseToolFormat muse;
     static const std::vector<Measured> rows = {
         {"57f1fd00f0013a2b", &qwen3_06b},   // Qwen3-0.6B
         {"8428c815ac94d820", &qwen3_17b},   // Qwen3-1.7B
@@ -1568,6 +1928,7 @@ const std::vector<Measured>& measured() {
         {"50383841da44f207", &qwen4},       // Qwen4-35B-A3B (Unsloth template)
         {"85a08664d16d8f3b", &gemma4_26b},  // Gemma 4 26B-A4B-it
         {"36e3a42e5cf14cd0", &gemma4_12b},  // Gemma 4 12B-it
+        {"ea996e9c9830d740", &muse},        // Muse Glimmer 1.5 30B
     };
     return rows;
 }
@@ -1579,6 +1940,7 @@ const char* to_string(ToolDialect d) {
     case ToolDialect::HermesJson: return "hermes-json";
     case ToolDialect::QwenXml:    return "qwen-xml";
     case ToolDialect::Gemma4:     return "gemma4";
+    case ToolDialect::Atem:       return "atem";
     }
     return "?";
 }

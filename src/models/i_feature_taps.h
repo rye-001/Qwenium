@@ -8,10 +8,10 @@
 // chunk, head-less chunk, decode, persistent decode, verify, verify_batch)
 // writes its rows into the recipe's FeatureRing; nothing is read back.
 //
-// Cross-family check (on paper, not implemented): for a Gemma 4 recipe,
-// LayerInput of layer L is its residual stream entering L, one row per token,
-// written the same way; AttnInput is the normed input of its attention
-// sublayer. Qwen4 offers AttnInput only (its HcMix.mixed).
+// LayerInput of layer L is the residual stream entering L, one row per token;
+// AttnInput is the normed input of its attention sublayer. Qwen4 offers
+// AttnInput (its HcMix.mixed), Muse Glimmer LayerInput; on paper a Gemma 4
+// recipe could give either the same way.
 
 #include "../state/feature_ring.h"
 

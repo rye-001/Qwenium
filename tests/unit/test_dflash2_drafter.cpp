@@ -287,6 +287,28 @@ TEST(CheckDflash2, AcceptsAFittingDrafter) {
     const Dflash2Config c = check_dflash2(good_drafter(), kTarget);
     EXPECT_EQ(c.target_layers, (std::vector<uint32_t>{1, 2}));
     EXPECT_EQ(c.mask_token, 99);
+    EXPECT_EQ(c.tap, FeatureTapKind::AttnInput);
+    EXPECT_TRUE(c.causal);
+}
+
+// Muse Glimmer's drafter says nothing of its tap, its order and its rotation, and was trained on blocks of 16.
+TEST(CheckDflash2, AbsentKeysMeanWhatTheFormatSays) {
+    ModelMetadata m = good_drafter(), plain;
+    plain.architecture = m.architecture;
+    plain.tensor_inventory = m.tensor_inventory;
+    for (const char* k : {"block_count", "embedding_length", "feed_forward_length", "attention.head_count", "attention.head_count_kv",
+                          "attention.key_length", "attention.value_length", "attention.sliding_window", "conv_kernel_size",
+                          "conv_group_size", "selector_rank", "selector_top_k", "context_length"})
+        plain.raw_kv.set(std::string("dflash.") + k, m.raw_kv.get_uint32(std::string("dflash.") + k));
+    plain.raw_kv.set("dflash.block_size", uint32_t{16});
+    plain.raw_kv.set("dflash.rope.freq_base", 10000.0f);
+    plain.raw_kv.set("dflash.attention.layer_norm_rms_epsilon", 1e-6f);
+    plain.raw_kv.set("dflash.target_layers", std::vector<uint32_t>{1, 2});
+    plain.raw_kv.set("tokenizer.ggml.mask_token_id", uint32_t{99});
+    const Dflash2Config c = check_dflash2(plain, kTarget);
+    EXPECT_EQ(c.tap, FeatureTapKind::LayerInput);
+    EXPECT_FALSE(c.causal);
+    EXPECT_EQ(c.block, 8u) << "a pass has 8 rows, whatever the drafter was trained on";
 }
 
 TEST(CheckDflash2, RefusesByNameExpectedAndActual) {
@@ -296,8 +318,12 @@ TEST(CheckDflash2, RefusesByNameExpectedAndActual) {
     EXPECT_TRUE(has(m, "architecture") && has(m, "'dflash'") && has(m, "'llama'")) << m;
     m = refusal([](ModelMetadata& x) { x.tensor_inventory.erase("selector_hidden.weight"); });
     EXPECT_TRUE(has(m, "selector") && has(m, "absent")) << m;
-    m = refusal([](ModelMetadata& x) { x.raw_kv.set("dflash.target_feature_tap", std::string("layer_input")); });
-    EXPECT_TRUE(has(m, "target_feature_tap") && has(m, "attn_input") && has(m, "layer_input")) << m;
+    m = refusal([](ModelMetadata& x) { x.raw_kv.set("dflash.target_feature_tap", std::string("ffn_input")); });
+    EXPECT_TRUE(has(m, "target_feature_tap") && has(m, "'layer_input' or 'attn_input'") && has(m, "'ffn_input'")) << m;
+    m = refusal([](ModelMetadata& x) { x.raw_kv.set("dflash.block_size", uint32_t{4}); });
+    EXPECT_TRUE(has(m, "block_size") && has(m, "8 or more") && has(m, "actual 4")) << m;
+    m = refusal([](ModelMetadata& x) { x.raw_kv.set("dflash.rope.dimension_count", uint32_t{8}); });
+    EXPECT_TRUE(has(m, "rope.dimension_count") && has(m, "expected 16") && has(m, "actual 8")) << m;
     m = refusal([](ModelMetadata&) {}, DraftTargetShape{64, 100, 4});
     EXPECT_TRUE(has(m, "hidden size") && has(m, "64") && has(m, "32")) << m;
     m = refusal([](ModelMetadata&) {}, DraftTargetShape{32, 200, 4});

@@ -1,0 +1,69 @@
+<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs
+
+Knowledge cutoff: 2026-02-28.
+
+Current date: 2026-12-29.
+
+In this environment you have access to a set of tools you can use to answer the user's question.
+
+You can invoke a function by writing a "<atem:function_calls>" block like the following:
+<atem:function_calls>
+<atem:invoke name="$FUNCTION_NAME">
+<atem:parameter name="$PARAMETER_NAME">$PARAMETER_VALUE</atem:parameter>
+...
+</atem:invoke>
+</atem:function_calls>
+
+String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.
+Here are the functions available in JSONSchema format:
+// Tool metadata
+{"name": "", "description": ""}
+// Function schemas
+{"name": "create_event", "description": "Termin anlegen — für Kalender ✓", "parameters": {"type": "object", "properties": {"title": {"type": "string", "description": "Titel"}, "attendees": {"type": "array", "items": {"type": "string"}, "description": "E-mail addresses"}, "duration_min": {"type": "integer", "description": "Length in minutes"}, "all_day": {"type": "boolean", "description": "All-day event"}, "location": {"type": "object", "properties": {"name": {"type": "string", "description": "Place"}, "lat": {"type": "number", "description": "Latitude"}}, "required": ["name"], "description": "Where"}}, "required": ["title", "duration_min"], "additionalProperties": false}}
+
+Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:
+(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)
+
+to=example_tool_name_1.example_function_name_1
+
+<atem:function_calls>
+<atem:invoke name="example_tool_name_1.example_function_name_1">
+<atem:parameter name="example_parameter_1">value_1</atem:parameter>
+</atem:invoke>
+</atem:function_calls>
+
+to=example_tool_name_2.example_function_name_2
+
+<atem:function_calls>
+<atem:invoke name="example_tool_name_2.example_function_name_2">
+<atem:parameter name="example_parameter_2">This is the value for the second parameter
+that can span
+"multiple" lines
+</atem:parameter>
+<atem:parameter name="example_parameter_3">value_3</atem:parameter>
+</atem:invoke>
+</atem:function_calls>
+
+Tool Use Constraints:
+You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.
+
+Reasoning strength: 512.
+
+Use the appropriate recipient for each message:
+
+- "self": private reasoning and tool planning.
+- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.
+- "tool" or "[tool name]": the name of the tool to call.
+- "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.
+
+# Valid recipients: "self", "commentary", "[func_name] (e.g., create_event)", "user".<|eot|><|start|>user<|message|>Lege einen Termin in München an: „Planung“, 90 Minuten.<|eot|><|start|>assistant to=create_event<|message|><atem:function_calls>
+<atem:invoke name="create_event">
+<atem:parameter name="title">Planung „Q4“ — ✓</atem:parameter>
+<atem:parameter name="attendees">["anna@example.com", "jörg@example.com"]</atem:parameter>
+<atem:parameter name="duration_min">90</atem:parameter>
+<atem:parameter name="all_day">false</atem:parameter>
+<atem:parameter name="location">{"name": "München", "lat": 48.137}</atem:parameter>
+</atem:invoke>
+</atem:function_calls><|eot|><|start|>tool create_event<|message|><tool_output name="create_event">
+{"ok": true, "id": "evt-7"}
+</tool_output><|eot|><|start|>assistant

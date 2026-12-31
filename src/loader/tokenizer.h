@@ -2,6 +2,7 @@
 
 #include "engine/model.h"
 #include "tokenizer_config.h"
+#include <array>
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
@@ -54,6 +55,8 @@ private:
     int32_t unk_token_id_;
     std::unordered_set<int32_t> special_token_ids_;
     std::unordered_map<std::string, int32_t> special_tokens_;
+    // Bytes some special token starts with: the only places worth comparing at.
+    std::array<bool, 256> special_first_byte_{};
     
     // ── Pre-tokenization ─────────────────────────────────────────────────────
     // Which pattern to segment with. This is a property of the CHECKPOINT, not
@@ -64,18 +67,19 @@ private:
     // than silently acquiring someone else's segmentation.
     //
     // Qwen2 and Qwen35 differ only in whether combining marks join a letter
-    // run: Qwen35 uses [\p{L}\p{M}]+, Qwen2 uses \p{L}+.
-    enum class PreTokenizerKind { Gpt2, Qwen2, Qwen35 };
+    // run: Qwen35 uses [\p{L}\p{M}]+, Qwen2 uses \p{L}+. O200k is GPT-4o's
+    // pattern: words also split by case, digits go in threes (Muse Glimmer).
+    enum class PreTokenizerKind { Gpt2, Qwen2, Qwen35, O200k };
     PreTokenizerKind pre_kind_ = PreTokenizerKind::Gpt2;
 
     // tiktoken-style BPE (llama.cpp's `ignore_merges`): a pre-token that is
     // already a vocabulary entry is emitted as that one id, with no merges.
     // Set by `tokenizer.ggml.pre` = "qwen4" (Qwen4: Qwen35 segmentation +
-    // ignore_merges). Without it, a whole-word entry whose merge path the
+    // ignore_merges) and "inkling2" (Muse Glimmer: O200k + ignore_merges). Without it, a whole-word entry whose merge path the
     // merges list does not reach splits into pieces llama.cpp never emits.
     bool ignore_merges_ = false;
 
-    // Gpt2 only. The Qwen kinds cannot use std::regex at all — see
+    // Gpt2 only. The other kinds cannot use std::regex at all — see
     // pretokenize_qwen().
     std::regex pretokenization_regex_;
 

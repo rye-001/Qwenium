@@ -1,6 +1,7 @@
 #pragma once
 
 #include "layer_state.h"
+#include "kv_row_store.h"
 #include "slot_rows.h"
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -79,7 +80,7 @@ inline std::string kv_type_requires_flash_refusal(ggml_type t) {
            "actual: --flash-attn is off";
 }
 
-class simple_kv_cache : public LayerState {
+class simple_kv_cache : public LayerState, public KvRowStore {
 public:
     // n_embd_v = 0: a K-only cache, one row store per layer (Qwen4's indexer
     // keys). It has no V tensor (get_v_cache_tensor is null; the V calls below
@@ -250,8 +251,9 @@ public:
     // (r1 - r0) * row_bytes() of them. write_rows does not move the slot's
     // position (set_pos does). Fail-loud on a bad slot or range.
     size_t row_bytes() const;
-    void read_rows(uint32_t slot, uint32_t r0, uint32_t r1, uint8_t* out) const;
-    void write_rows(uint32_t slot, uint32_t r0, uint32_t r1, const uint8_t* in);
+    size_t span_bytes(uint32_t r0, uint32_t r1) const override { return row_bytes() * (r1 - r0); }
+    void read_rows(uint32_t slot, uint32_t r0, uint32_t r1, uint8_t* out) const override;
+    void write_rows(uint32_t slot, uint32_t r0, uint32_t r1, const uint8_t* in) override;
 
     // --- L2 session snapshot (AppendKV lane) ---
     // Serialize / restore the [0, positions[slot]) K/V span for one slot. The
@@ -271,7 +273,7 @@ public:
     // CompatHeader::build_path_tag so an L2 blob built under a different path is
     // refused fail-loud rather than producing a divergent resume. See
     // docs/plan-session-snapshot.md (build_path_tag).
-    uint64_t path_tag() const;
+    uint64_t path_tag() const override;
 
     // Fold an owner-defined value into path_tag(). The cache does not interpret
     // it: it exists because the bytes in a KV cache depend on more than the
@@ -280,7 +282,7 @@ public:
     // every later layer's K/V, so a prefill done under flash is NOT
     // interchangeable with one done materialized. Stamped by
     // ForwardPassBase::set_attn_impl so no snapshot call site can forget it.
-    void set_path_salt(uint64_t salt) { path_salt_ = salt; }
+    void set_path_salt(uint64_t salt) override { path_salt_ = salt; }
 
 private:
     uint64_t path_salt_ = 0;

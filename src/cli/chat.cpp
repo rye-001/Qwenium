@@ -264,6 +264,11 @@ for (size_t i = 0; i < raw_vocab.size(); ++i) {
         std::cout << "System Prompt: " << system_content << std::endl;
 
         const ChatTemplate& tmpl = *lookup_chat_template(chat_meta.architecture);
+        if (!tmpl.appends_turns())
+            throw std::runtime_error(
+                "chat: architecture '" + chat_meta.architecture + "': expected a chat format whose next turn "
+                "can be appended, actual: its replies are several messages that must be parsed "
+                "(talk to it through qwenium-server)");
         std::string system_turn = tmpl.render({chat_history.back()}, false);
         std::vector<int32_t> system_tokens = tokenizer->encode(system_turn);
 

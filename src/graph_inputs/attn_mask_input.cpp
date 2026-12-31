@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 #include <vector>
 
 void AttnMaskInput::set_input(const StepContext& step) {
@@ -12,6 +13,10 @@ void AttnMaskInput::set_input(const StepContext& step) {
 
     const uint32_t n_kv   = static_cast<uint32_t>(t->ne[0]);
     const size_t   n_rows = step.n_rows();
+
+    if (first_rows_.size() > 1 && first_rows_.size() != n_rows)
+        throw std::runtime_error("AttnMaskInput: slot '" + slot_ + "' first_rows: expected 1 or " + std::to_string(n_rows) +
+                                 " entries, actual " + std::to_string(first_rows_.size()));
 
     // Bidirectional image span (absolute positions), disabled when bidi_len_==0.
     const bool    has_bidi  = (bidi_len_ > 0) && (bidi_start_ >= 0);
@@ -39,19 +44,21 @@ void AttnMaskInput::set_input(const StepContext& step) {
         // comparing against the position masks off most of the image.
         const int64_t q_row = step.row_kv(r);
         const bool q_in_span = has_bidi && q_pos >= span_lo && q_pos < span_hi;
-        for (uint32_t j = 0; j < n_kv; ++j) {
-            const bool causal = (static_cast<int64_t>(j) <= q_row);
+        const int64_t first = first_rows_.empty() ? 0 : first_rows_[first_rows_.size() == 1 ? 0 : r];
+        for (uint32_t col = 0; col < n_kv; ++col) {
+            const int64_t j = first + col;
+            const bool causal = (j <= q_row);
             const bool in_win = (window_ == 0) ||
-                                (q_row - static_cast<int64_t>(j) <
+                                (q_row - j <
                                  static_cast<int64_t>(window_));
             // Both query and key inside the image span => attend regardless of
             // causal order or window (image tokens see the whole image). Every
             // other pair keeps the standard causal+window rule.
             const bool j_in_span = has_bidi &&
-                                   static_cast<int64_t>(j) >= span_lo &&
-                                   static_cast<int64_t>(j) < span_hi;
+                                   j >= span_lo &&
+                                   j < span_hi;
             const bool allow = (q_in_span && j_in_span) || (causal && in_win);
-            row[j] = allow ? 0.0f : -INFINITY;
+            row[col] = allow ? 0.0f : -INFINITY;
         }
         // Upload when the block is full or this is the last row.
         if ((r + 1) % rows_per_block == 0 || r + 1 == n_rows) {

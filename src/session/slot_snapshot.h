@@ -21,6 +21,7 @@
 #include "session/compat_header.h"
 
 class ForwardPassBase;
+class KvRowStore;
 class simple_kv_cache;
 struct ModelMetadata;
 
@@ -31,6 +32,7 @@ namespace qinf::snapshot {
 // single-cache recipes (Qwen35, Gemma3) are byte-identical to a single-cache
 // header.
 uint64_t combined_path_tag(const std::vector<simple_kv_cache*>& caches);
+uint64_t combined_path_tag(const std::vector<KvRowStore*>& stores);   // what the conversation store saves
 
 // Node-identity header: arch + shape + weights_hash + the live KV kernel-path
 // tag(s). A blob from a different model / quant / backend mismatches and is
@@ -59,7 +61,7 @@ void restore_slot(ForwardPassBase& fp, uint32_t slot,
 
 // ── A span of a slot (the conversation store, session/conv_store.h) ──────────
 // Append-only rows may be moved a range at a time: the rows of BOS-free
-// positions [begin, end) of every cache (KV order), plus the recurrent states
+// positions [begin, end) of every row store (row_stores order), plus the recurrent states
 // as they are NOW, which must be those of `end`. `bos_id` = the leading BOS
 // the prefill adds at row 0, or -1; with one, position p is row p + 1 and the
 // span from begin == 0 holds row 0 too.

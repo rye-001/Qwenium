@@ -12,15 +12,17 @@
 // wrong ones included: with streamed experts it is their experts that are read for nothing. The third checks 8 to 15 of
 // the text's own next tokens, as a copied draft would. A price is the MEAN over its rounds, rare slow ones included.
 // Nothing of the texts goes into the file. Texts like the ones the model will write, 10,000 tokens or more each.
-// Qwen4 with a DFlash2 drafter only. One model in memory; run it alone and on mains power.
+// A model that checks guesses (Qwen4, Muse Glimmer) with its DFlash2 drafter. One model in memory; run it alone and on mains power.
 #include "engine/decode_graph_cache.h"
+#include "engine/decode_step.h"
 #include "engine/expert_streaming.h"
 #include "engine/model.h"
 #include "engine/worst_case_reserve.h"
 #include "loader/tokenizer.h"
 #include "models/dflash2_drafter.h"
+#include "models/i_feature_taps.h"
+#include "models/i_short_list.h"
 #include "models/model_registry.h"
-#include "models/qwen4.h"
 #include "models/short_list_file.h"
 #include "sampling/sampling.h"
 #include "server/guess_profile.h"
@@ -130,22 +132,30 @@ int run(int argc, char** argv) {
     model.load_tensors();
     ggml_backend_sched_t sched = model.get_scheduler();
 
-    auto base = create_forward_pass(model, &meta, ctx, 1);
-    auto* fp = dynamic_cast<Qwen4ForwardPass*>(base.get());
-    if (!fp) throw std::runtime_error("--model: architecture expected qwen4exp, actual '" + meta.architecture + "'");
+    // As the server holds them: F16 rows where the recipe takes them, fused attention.
+    auto fp = create_forward_pass(model, &meta, ctx, 1, stored_kv_type(meta.architecture, GGML_TYPE_F16));
+    if (fp->supports_flash_attn()) fp->set_attn_impl(ForwardPassBase::AttnImpl::Flash);
+    auto* taps   = dynamic_cast<IFeatureTaps*>(fp.get());
+    auto* lister = dynamic_cast<IShortList*>(fp.get());
+    if (!fp->supports_copy_speculation() || !taps)
+        throw std::runtime_error("--model: architecture expected one that checks a drafter's guesses, actual '" + meta.architecture + "'");
     std::unique_ptr<ShortListFile> list;
     if (!args.short_list.empty()) {
+        if (!lister) throw std::runtime_error("--short-list: architecture expected one that checks with a short list, actual '" + meta.architecture + "'");
         list = std::make_unique<ShortListFile>(args.short_list, model.get_backend_metal(), model.get_output_weight());
-        fp->set_short_list(list->head());
+        lister->set_short_list(list->head());
     }
     Dflash2Drafter drafter(args.drafter, model, 1);
     if (list) drafter.set_short_list(list->head());
-    fp->enable_feature_taps(drafter.config().tap, drafter.config().target_layers, drafter.ring_rows());
+    taps->enable_feature_taps(drafter.config().tap, drafter.config().target_layers, drafter.ring_rows());
     qinf::engine::reserve_worst_case(*fp, sched, 1, ctx);
-    drafter.reserve(*fp->feature_ring());
-    enable_persistent_decode(fp);
-    DecodeGraphCache cache(model, fp);
-    qinf::engine::reserve_decode_headroom(*fp, cache.scheduler(), 1, ctx);
+    drafter.reserve(*taps->feature_ring());
+    std::unique_ptr<DecodeGraphCache> cache;   // a recipe without kept decode graphs builds each step
+    if (fp->supports_persistent_decode()) {
+        enable_persistent_decode(fp.get());
+        cache = std::make_unique<DecodeGraphCache>(model, fp.get());
+        qinf::engine::reserve_decode_headroom(*fp, cache->scheduler(), 1, ctx);
+    }
     fp->reserve_verify_staging();
 
     const Tokenizer tokenizer(&meta);
@@ -168,7 +178,7 @@ int run(int argc, char** argv) {
             throw std::runtime_error("text '" + path + "' expected " + std::to_string(kStart + 1024) + " tokens or more, actual " + std::to_string(text.size()));
         fp->clear_slot(0);
         for (int at = 0; at < kStart; at += kChunk) fp->feed_tokens({text.begin() + at, text.begin() + at + kChunk}, 0, sched, at);
-        cache.invalidate();
+        if (cache) cache->invalidate();
         int at = kStart, done = 0;
         const int end = std::min(static_cast<int>(text.size()), static_cast<int>(ctx)) - kWidest - 1;
         for (; done < per_text && at < end; ++done) {
@@ -179,7 +189,7 @@ int run(int argc, char** argv) {
                 fed.insert(fed.end(), text.begin() + at + 1, text.begin() + at + 1 + n);
             } else {
                 const auto t0 = std::chrono::steady_clock::now();
-                const DraftGuess g = drafter.draft(0, fed[0], static_cast<uint32_t>(at), *fp->feature_ring());
+                const DraftGuess g = drafter.draft(0, fed[0], static_cast<uint32_t>(at), *taps->feature_ring());
                 if (counted) drafting.add(ms_since(t0));
                 const int n = std::uniform_int_distribution<int>(0, static_cast<int>(g.tokens.size()))(rng);
                 fed.insert(fed.end(), g.tokens.begin(), g.tokens.begin() + n);
@@ -188,13 +198,15 @@ int run(int argc, char** argv) {
             while (keep < fed.size() && fed[keep] == text[static_cast<size_t>(at) + keep]) ++keep;
 
             const auto t0 = std::chrono::steady_clock::now();
-            if (fed.size() == 1) {
-                ggml_cgraph* gf = cache.step({fed[0]}, {0u}, {at});
+            if (fed.size() == 1 && !cache) {
+                decode_step(fp.get(), sched, &sampler, fed[0], 0, {}, no_words, static_cast<uint32_t>(vocab), /*force_dense=*/true);
+            } else if (fed.size() == 1) {
+                ggml_cgraph* gf = cache->step({fed[0]}, {0u}, {at});
                 std::vector<float> scores = fp->get_output_logits_for_slot(gf, 0);
                 fp->advance_cache(1, 0);
                 sampler.sample(scores, {}, no_words);
-            } else if (list && fp->can_verify_listed(0, static_cast<uint32_t>(fed.size()))) {
-                const auto l = fp->verify_tokens_listed(fed, 0, sched);
+            } else if (list && lister->can_verify_listed(0, static_cast<uint32_t>(fed.size()))) {
+                const auto l = lister->verify_tokens_listed(fed, 0, sched);
                 const std::ptrdiff_t w = static_cast<std::ptrdiff_t>(l.scores.size() / fed.size());
                 for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(keep); ++i) {
                     std::vector<float> row(l.scores.begin() + i * w, l.scores.begin() + (i + 1) * w);

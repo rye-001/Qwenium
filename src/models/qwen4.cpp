@@ -281,7 +281,7 @@ void Qwen4ForwardPass::rotate_matrices(ggml_backend_t backend)
             sources.push_back({{L.qkv_gate}, {n_qkv, n_z}});
         else
             sources.push_back({{L.blk.attn_qkv_weight, L.blk.attn_gate_weight}, {n_qkv, n_z}});
-        const ggml_tensor* gate = L.blk.moe_shexp_gate_w;
+        ggml_tensor* gate = L.blk.moe_shexp_gate_w;
         sources.push_back({{gate, L.blk.moe_shexp_up_weight},
                            {static_cast<int32_t>(gate->ne[1]), static_cast<int32_t>(L.blk.moe_shexp_up_weight->ne[1])}});
         sources.push_back({{L.blk.moe_shexp_down_weight}, {static_cast<int32_t>(L.blk.moe_shexp_down_weight->ne[1])}});

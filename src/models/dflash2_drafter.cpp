@@ -18,7 +18,7 @@
 
 namespace {
 
-constexpr uint32_t kBlockRows = 8;   // the block this file is written for
+constexpr uint32_t kBlockRows = 8;   // rows of a pass; a drafter trained on longer blocks runs on the first 8
 constexpr size_t   kGraphNodes = 4096;
 
 [[noreturn]] void refuse(const std::string& what, const std::string& expected, const std::string& actual) {
@@ -75,19 +75,21 @@ Dflash2Config check_dflash2(const ModelMetadata& meta, const DraftTargetShape& t
     if (!meta.tensor_inventory.count("selector_hidden.weight"))
         refuse("tensor 'selector_hidden.weight' (the DFlash2 selector)", "present", "absent");
 
-    const std::optional<std::string> tap = kv.get_string_opt("dflash.target_feature_tap");
-    if (!tap) refuse("key 'dflash.target_feature_tap'", "'attn_input'", "absent");
-    if (*tap != "attn_input") refuse("key 'dflash.target_feature_tap'", "'attn_input'", "'" + *tap + "'");
+    // What the format means by an absent key: the layer input, a block that sees itself whole, a head turned whole.
+    const std::string tap = kv.get_string_opt("dflash.target_feature_tap").value_or("layer_input");
+    if (tap != "layer_input" && tap != "attn_input")
+        refuse("key 'dflash.target_feature_tap'", "'layer_input' or 'attn_input'", "'" + tap + "'");
 
     Dflash2Config c;
-    c.tap       = FeatureTapKind::AttnInput;
+    c.tap       = tap == "attn_input" ? FeatureTapKind::AttnInput : FeatureTapKind::LayerInput;
+    c.causal    = kv.get_bool_opt("dflash.attention.causal").value_or(false);
     c.n_layers  = u32("block_count");
     c.n_embd    = u32("embedding_length");
     c.n_ff      = u32("feed_forward_length");
     c.n_head    = u32("attention.head_count");
     c.n_head_kv = u32("attention.head_count_kv");
     c.head_dim  = u32("attention.key_length");
-    c.block     = u32("block_size");
+    c.block     = kBlockRows;
     c.window    = u32("attention.sliding_window");
     c.kernel    = u32("conv_kernel_size");
     c.group     = u32("conv_group_size");
@@ -100,11 +102,11 @@ Dflash2Config check_dflash2(const ModelMetadata& meta, const DraftTargetShape& t
         refuse("key 'tokenizer.ggml.mask_token_id'", "present", "absent");
     c.mask_token = static_cast<int32_t>(kv.get_uint32("tokenizer.ggml.mask_token_id"));
 
-    expect_eq("key 'dflash.block_size'", kBlockRows, c.block);
+    if (u32("block_size") < kBlockRows)
+        refuse("key 'dflash.block_size'", std::to_string(kBlockRows) + " or more", std::to_string(u32("block_size")));
     expect_eq("key 'dflash.attention.value_length'", c.head_dim, u32("attention.value_length"));
-    expect_eq("key 'dflash.rope.dimension_count'", c.head_dim, u32("rope.dimension_count"));
-    if (!kv.get_bool_opt("dflash.attention.causal").value_or(false))
-        refuse("key 'dflash.attention.causal'", "true", "false or absent");
+    if (kv.contains("dflash.rope.dimension_count"))
+        expect_eq("key 'dflash.rope.dimension_count'", c.head_dim, u32("rope.dimension_count"));
     if (kv.contains("dflash.logit_scale") && kv.get_float("dflash.logit_scale") != 1.0f)
         refuse("key 'dflash.logit_scale'", "1", std::to_string(kv.get_float("dflash.logit_scale")));
     if (c.kernel == 0 || c.group == 0 || c.n_embd % c.group != 0)
@@ -660,8 +662,8 @@ DraftGuess Dflash2Drafter::run_block(uint32_t slot, int32_t pending, uint32_t po
         in_pos[i] = static_cast<int32_t>(pos + i);
         cols[i] = static_cast<int64_t>(slot) * R + ring_rows_ + i;
     }
-    // Causal, windowed: query i sees ring rows holding positions in
-    // (pos + i - window, pos), and block rows up to itself.
+    // Windowed: query i sees ring rows holding positions in (pos + i - window, pos), and
+    // the block's rows: up to itself in a causal drafter, else all of them.
     const ggml_fp16_t keep = ggml_fp32_to_fp16(0.0f);
     const ggml_fp16_t drop = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
     std::vector<ggml_fp16_t> m(static_cast<size_t>(R * n), drop);
@@ -670,7 +672,7 @@ DraftGuess Dflash2Drafter::run_block(uint32_t slot, int32_t pending, uint32_t po
             if (pos + i < static_cast<int64_t>(p) + cfg_.window)
                 m[static_cast<size_t>(i * R + p % ring_rows_)] = keep;
     for (int64_t i = 0; i < n; ++i)
-        for (int64_t b = 0; b <= i; ++b) m[static_cast<size_t>(i * R + ring_rows_ + b)] = keep;
+        for (int64_t b = 0; b < (cfg_.causal ? i + 1 : n); ++b) m[static_cast<size_t>(i * R + ring_rows_ + b)] = keep;
 
     refuse_streamed_nodes(g.gf);
     ggml_backend_sched_reset(sched_);

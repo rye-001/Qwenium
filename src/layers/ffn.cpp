@@ -1,6 +1,9 @@
 #include "ffn.h"
+#include "rotated_matrix.h"
 #include "ggml.h"
 #include <cstdio>
+#include <stdexcept>
+#include <string>
 
 // Extracted from ForwardPassBase::ffn_swiglu (src/models/forward_pass_base.cpp).
 // Logic is identical — only ctx_ → ctx parameter.
@@ -12,15 +15,24 @@ ggml_tensor* build_ffn_swiglu(
     ggml_tensor*  up,
     ggml_tensor*  down,
     int           il,
-    Phase         /*phase*/)
+    Phase         /*phase*/,
+    const RotatedFfn* rotated)
 {
     char name[128];
 
-    ggml_tensor* tmp = ggml_mul_mat(ctx, up, cur);
+    if (rotated && !(rotated->gate && rotated->up && rotated->down))
+        throw std::runtime_error("build_ffn_swiglu: layer " + std::to_string(il) +
+                                 " slot 'rotated': expected gate, up and down, actual: one is null");
+    const RotatedFfn r = rotated ? *rotated : RotatedFfn{};
+    auto mul = [&](ggml_tensor* w, const RotatedMatrix* whole_numbers, ggml_tensor* x) {
+        return whole_numbers ? build_rotated_mul_mat(ctx, *whole_numbers, x).at(0) : ggml_mul_mat(ctx, w, x);
+    };
+
+    ggml_tensor* tmp = mul(up, r.up, cur);
     snprintf(name, sizeof(name), "ffn_up.%d", il);
     ggml_set_name(tmp, name);
 
-    cur = ggml_mul_mat(ctx, gate, cur);
+    cur = mul(gate, r.gate, cur);
     snprintf(name, sizeof(name), "ffn_gate.%d", il);
     ggml_set_name(cur, name);
 
@@ -28,7 +40,7 @@ ggml_tensor* build_ffn_swiglu(
     snprintf(name, sizeof(name), "ffn_swiglu.%d", il);
     ggml_set_name(cur, name);
 
-    cur = ggml_mul_mat(ctx, down, cur);
+    cur = mul(down, r.down, cur);
     return cur;
 }
 

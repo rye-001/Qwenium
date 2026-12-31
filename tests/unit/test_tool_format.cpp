@@ -45,6 +45,13 @@ const ojson& cases() {
     return c;
 }
 
+// A case with "only" belongs to the templates it names.
+bool applies(const ojson& c, const std::string& sha16) {
+    if (!c.contains("only")) return true;
+    for (const ojson& h : c["only"]) if (h == sha16) return true;
+    return false;
+}
+
 // cases.json is already normalised the way the server will normalise an OpenAI
 // request (content strings, arguments objects).
 ToolChat chat_of(const ojson& c) {
@@ -68,6 +75,7 @@ ToolChat chat_of(const ojson& c) {
     if (kw.contains("enable_thinking"))   chat.enable_thinking = kw["enable_thinking"].get<bool>();
     if (kw.contains("preserve_thinking")) chat.preserve_thinking = kw["preserve_thinking"].get<bool>();
     if (kw.contains("reasoning_effort"))  chat.reasoning_effort = kw["reasoning_effort"].get<std::string>();
+    chat.current_date = kw.value("current_date", std::string("2026-12-29"));   // the captures' date
     return chat;
 }
 
@@ -97,11 +105,14 @@ std::string refusal(const std::string& sha16, const ToolChat& chat) {
 bool has_preserve(const std::string& h) {
     return h == "55d4931433fe502b" || h == "12827f24b742ea4e" || h == "50383841da44f207";
 }
-bool has_effort(const std::string& h)   { return h == "12827f24b742ea4e" || h == "50383841da44f207"; }
+bool has_effort(const std::string& h) {
+    return h == "12827f24b742ea4e" || h == "50383841da44f207" || h == "ea996e9c9830d740";
+}
 
 const std::string kQwen35 = "7f0e529032c25183", kQwen38_27 = "12827f24b742ea4e",
                   kGemma26 = "85a08664d16d8f3b", kGemma12 = "36e3a42e5cf14cd0",
-                  kQwen3 = "57f1fd00f0013a2b", kQwen4 = "50383841da44f207";
+                  kQwen3 = "57f1fd00f0013a2b", kQwen4 = "50383841da44f207",
+                  kMuse = "ea996e9c9830d740";
 
 }  // namespace
 
@@ -128,16 +139,19 @@ TEST(ToolFormat, DialectPerTemplate) {
         EXPECT_EQ(d(h), ToolDialect::QwenXml) << h;
     EXPECT_EQ(d(kGemma26), ToolDialect::Gemma4);
     EXPECT_EQ(d(kGemma12), ToolDialect::Gemma4);
+    EXPECT_EQ(d(kMuse), ToolDialect::Atem);
 }
 
 // G1: byte for byte against Hugging Face's rendering, every template × case.
 TEST(ToolFormat, RendersLikeHuggingFaceOnEveryMeasuredTemplate) {
-    int compared = 0, refused = 0, template_refused = 0, later_system = 0;
+    int compared = 0, refused = 0, template_refused = 0, later_system = 0, all = 0;
     for (const std::string& h : qinf::tools::measured_tool_templates()) {
         const bool gemma = qinf::tools::lookup_tool_format(h)->dialect() == qinf::tools::ToolDialect::Gemma4;
         for (const ojson& c : cases()["cases"]) {
+            if (!applies(c, h)) continue;
             const std::string name = c["name"].get<std::string>();
             const ToolChat chat = chat_of(c);
+            ++all;
             const bool needs_preserve = chat.preserve_thinking.has_value();
             const bool needs_effort = chat.reasoning_effort.has_value();
             if ((needs_preserve && !has_preserve(h)) || (needs_effort && !has_effort(h))) {
@@ -153,11 +167,11 @@ TEST(ToolFormat, RendersLikeHuggingFaceOnEveryMeasuredTemplate) {
                 ++template_refused;
                 continue;
             }
-            // A later system message: only Qwen4's template renders it as a turn of
-            // its own; the rest merge or drop it, so it is refused (S5).
+            // A later system message: only Qwen4's and Muse's templates render it as a
+            // turn of its own; the rest merge or drop it, so it is refused (S5).
             bool later = false;
             for (size_t i = 1; i < chat.messages.size(); ++i) later |= chat.messages[i].role == "system";
-            if (later && h != kQwen4) {
+            if (later && h != kQwen4 && h != kMuse) {
                 EXPECT_NE(refusal(h, chat).find("\"system\" only as the first message"), std::string::npos)
                     << h << "/" << name << ": " << refusal(h, chat);
                 ++later_system;
@@ -168,12 +182,21 @@ TEST(ToolFormat, RendersLikeHuggingFaceOnEveryMeasuredTemplate) {
                 ASSERT_EQ(expected.rfind("<bos>", 0), 0u) << h << "/" << name;
                 expected.erase(0, 5);
             }
+            // Muse cannot stop thinking and its template ignores enable_thinking; we
+            // serve false as its lowest strength.
+            if (h == kMuse && chat.enable_thinking == false) {
+                const std::string xhigh = "Reasoning strength: 512.";
+                const size_t at = expected.find(xhigh);
+                ASSERT_NE(at, std::string::npos) << name;
+                expected.replace(at, xhigh.size(), "Reasoning strength: 8.");
+            }
             EXPECT_EQ(render(h, chat), expected) << h << "/" << name;
             ++compared;
         }
     }
-    EXPECT_EQ(compared, 9 * 31 - refused - template_refused - later_system);
-    EXPECT_EQ(refused, 6 * 2 /*preserve*/ + 7 * 4 /*effort*/);
+    EXPECT_EQ(all, 10 * 31 + 8 /*Muse only*/);
+    EXPECT_EQ(compared, all - refused - template_refused - later_system);
+    EXPECT_EQ(refused, 7 * 2 /*preserve*/ + 7 * 4 /*effort*/);
     // Qwen4: effort_medium_no_tools_history; Qwen3.5, 3.8-9B: second_system_message.
     EXPECT_EQ(template_refused, 3);
     EXPECT_EQ(later_system, 6);
@@ -188,6 +211,7 @@ TEST(ToolFormat, LlamaCppAgreesWithHuggingFaceExceptTheRecordedCases) {
                                           kGemma12 + "/number_null_escape_forms"};
     for (const std::string& h : qinf::tools::measured_tool_templates())
         for (const ojson& c : cases()["cases"]) {
+            if (!applies(c, h)) continue;
             const std::string name = c["name"].get<std::string>();
             if (fs::exists(kFx / h / (name + ".hf.err"))) {   // both engines raise
                 EXPECT_TRUE(fs::exists(kFx / h / (name + ".llamacpp.err"))) << h << "/" << name;
@@ -238,6 +262,7 @@ TEST(ToolFormat, UndeclaredRendersTheSameWithoutTheToolList) {
     for (const std::string& h : qinf::tools::measured_tool_templates()) {
         const auto* f = qinf::tools::lookup_tool_format(h);
         for (const ojson& c : cases()["cases"]) {
+            if (!applies(c, h)) continue;
             ToolChat with = chat_of(c);
             with.declare_tools = false;
             ToolChat without = with;
@@ -339,7 +364,7 @@ TEST(ToolFormat, Qwen4ChatTemplateRendersLikeHuggingFace) {
     const Qwen4ChatTemplate tmpl;
     int compared = 0;
     for (const ojson& c : cases()["cases"]) {
-        if (c.value("declare_tools", true)) continue;
+        if (c.value("declare_tools", true) || !applies(c, kQwen4)) continue;
         const ojson kw = c.value("kwargs", ojson::object());
         if (kw.contains("reasoning_effort") || kw.contains("preserve_thinking")) continue;
         bool tool_free = true;
@@ -412,7 +437,11 @@ TEST(ToolFormat, ParsesBackWhatTheTemplateRendersAsAModelTurn) {
     for (const std::string& h : qinf::tools::measured_tool_templates()) {
         const auto dialect = qinf::tools::lookup_tool_format(h)->dialect();
         for (const ojson& c : cases()["cases"]) {
+            if (!applies(c, h)) continue;
             const std::string name = c["name"].get<std::string>();
+            // Escaped text and values without a schema do not come back as sent:
+            // MuseReadsItsOwnCalls below.
+            if (name == "muse_control_text_is_broken_up" || name == "muse_odd_tools") continue;
             const ToolChat full = chat_of(c);
             for (size_t k = 0; k < full.messages.size(); ++k) {
                 if (full.messages[k].tool_calls.empty()) continue;
@@ -453,7 +482,9 @@ TEST(ToolFormat, ParsesBackWhatTheTemplateRendersAsAModelTurn) {
                     EXPECT_TRUE(same_json(r.calls[i].arguments, m.tool_calls[i].arguments))
                         << what << ": " << r.calls[i].arguments.dump() << " vs " << m.tool_calls[i].arguments.dump();
                 }
-                if (dialect != qinf::tools::ToolDialect::Gemma4)
+                if (dialect == qinf::tools::ToolDialect::Atem)   // text is kept as written
+                    EXPECT_EQ(r.content, m.content) << what;
+                else if (dialect != qinf::tools::ToolDialect::Gemma4)
                     EXPECT_EQ(r.content, py_strip_ascii(m.content)) << what;
                 const bool shown = m.reasoning && gen.find(*m.reasoning) != std::string::npos;
                 EXPECT_EQ(r.reasoning, shown ? *m.reasoning : "") << what;
@@ -647,6 +678,7 @@ struct ToyVocab {
 ToyVocab toy_for(qinf::tools::ToolDialect d) {
     if (d == qinf::tools::ToolDialect::Gemma4)
         return ToyVocab({"<|tool_call>", "<tool_call|>", "<|\"|>", "<|channel>", "<channel|>", "<|tool_response>"});
+    if (d == qinf::tools::ToolDialect::Atem) return ToyVocab({"<|start|>", "<|message|>", "<|eom|>", "<|eot|>"});
     return ToyVocab({"<tool_call>", "</tool_call>", "<think>", "</think>"});
 }
 
@@ -682,10 +714,14 @@ TEST(ToolFormat, RequiredGrammarAcceptsWhatTheTemplateRendersAsACall) {
     for (const std::string& h : qinf::tools::measured_tool_templates()) {
         const auto* fmt = qinf::tools::lookup_tool_format(h);
         const ToyVocab vocab = toy_for(fmt->dialect());
-        const std::string call_end = fmt->dialect() == qinf::tools::ToolDialect::Gemma4 ? "<tool_call|>" : "</tool_call>";
+        const bool muse = fmt->dialect() == qinf::tools::ToolDialect::Atem;
+        const std::string call_end = fmt->dialect() == qinf::tools::ToolDialect::Gemma4 ? "<tool_call|>"
+                                     : muse ? "</atem:function_calls>" : "</tool_call>";
         for (const ojson& c : cases()["cases"]) {
+            if (!applies(c, h)) continue;
             const std::string name = c["name"].get<std::string>();
             if (name == "number_null_escape_forms" || name == "content_then_call") continue;   // asserted below
+            if (name == "muse_control_text_is_broken_up") continue;   // calls after two finished turns
             const ToolChat full = chat_of(c);
             for (size_t k = 0; k < full.messages.size(); ++k) {
                 const ToolTurn& m = full.messages[k];
@@ -704,6 +740,7 @@ TEST(ToolFormat, RequiredGrammarAcceptsWhatTheTemplateRendersAsACall) {
                 if (!g.gate_closer.empty()) {
                     const size_t close = gen.find(g.gate_closer);
                     if (close != std::string::npos) gen = gen.substr(close + g.gate_closer.size());
+                    else if (muse) gen = "<|start|>assistant" + gen;   // as if a thought had come first
                 }
                 gen = gen.substr(0, gen.find(call_end) + call_end.size());
                 const std::string what = h + "/" + name + " k=" + std::to_string(k);
@@ -882,7 +919,9 @@ TEST(ToolFormat, UndeclaredCallPassesThroughUnderAutoInEveryDialect) {
     const std::string xml = "<tool_call>\n<function=agent>\n<parameter=prompt>\nhi\n</parameter>\n</function>\n</tool_call>";
     const std::string gemma = "<|tool_call>call:agent{prompt:<|\"|>hi<|\"|>}<tool_call|>";
     const std::vector<std::pair<std::string, std::string>> cases = {
-        {kQwen3, hermes}, {kQwen35, xml}, {kQwen4, xml}, {kGemma12, gemma}};
+        {kQwen3, hermes}, {kQwen35, xml}, {kQwen4, xml}, {kGemma12, gemma},
+        {kMuse, " to=agent<|message|><atem:function_calls>\n<atem:invoke name=\"agent\">\n"
+                "<atem:parameter name=\"prompt\">hi</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"}};
     for (const auto& [sha, text] : cases) {
         ToolChat chat = case_named("tools_only");
         EXPECT_NE(parse_error(sha, text, chat).find("tool_calls[0].name: expected one of the request's tools"),
@@ -914,4 +953,94 @@ TEST(ToolFormat, DeclaredCallsKeepTheirValidationWhenUndeclaredAreAllowed) {
     EXPECT_FALSE(r.calls[0].undeclared);
     EXPECT_NE(parse_error(kQwen3, "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {}}\n</tool_call>", chat)
                   .find("tool_calls[0].arguments.city: expected present (required)"), std::string::npos);
+}
+
+// ── Muse: a reply is several addressed messages ─────────────────────────────
+
+namespace {
+std::string atem(const std::string& name, const std::string& params) {
+    return "<atem:function_calls>\n<atem:invoke name=\"" + name + "\">\n" + params + "</atem:invoke>\n</atem:function_calls>";
+}
+std::string param(const std::string& name, const std::string& value) {
+    return "<atem:parameter name=\"" + name + "\">" + value + "</atem:parameter>\n";
+}
+const std::string kNext = "<|eom|><|start|>assistant";
+}  // namespace
+
+TEST(ToolFormat, MuseSortsMessagesByRecipient) {
+    const ToolChat chat = case_named("tools_only");
+    const ParsedReply r = parse(kMuse,
+        " to=self<|message|>Two cities.\n" + kNext + " to=commentary<|message|>I look both up." + kNext +
+        " to=self<|message|>Paris first." + kNext + " to=get_weather<|message|>" + atem("get_weather", param("city", "Paris")) +
+        kNext + " to=get_time<|message|>" + atem("get_time", param("tz", "Europe/Rome")) + "<|eot|>", chat);
+    EXPECT_EQ(r.reasoning, "Two cities.\n\n\nParis first.");   // as written, joined by a blank line
+    EXPECT_EQ(r.content, "I look both up.");
+    ASSERT_EQ(r.calls.size(), 2u);
+    EXPECT_EQ(r.calls[0].name, "get_weather");
+    EXPECT_EQ(r.calls[1].arguments["tz"], "Europe/Rome");
+
+    const ParsedReply plain = parse(kMuse, " to=self<|message|>Easy." + kNext + " to=user<|message|> 4 \n", chat);
+    EXPECT_EQ(plain.reasoning, "Easy.");
+    EXPECT_EQ(plain.content, " 4 \n");
+    EXPECT_EQ(parse(kMuse, "<|message|>No recipient.", chat).content, "No recipient.");
+}
+
+// History renders a reply back to the text the model wrote: what it said is
+// never read twice by the next turn.
+TEST(ToolFormat, MuseHistoryRendersTheReplyAsItWasWritten) {
+    ToolChat chat = case_named("tools_only");
+    const std::string before = render(kMuse, chat);
+    const std::string reply = " to=self<|message|>\nHm. " + kNext + " to=commentary<|message|>One moment.\n" + kNext +
+        " to=get_weather<|message|>" + atem("get_weather", param("city", " Paris\n") + param("unit", "celsius")) + "<|eot|>";
+    const ParsedReply r = parse(kMuse, reply, chat);
+    ToolTurn t{"assistant", r.content};
+    t.reasoning = r.reasoning;
+    t.tool_calls = {ToolCall{"c", r.calls.at(0).name, r.calls.at(0).arguments}};
+    chat.messages.push_back(t);
+    chat.add_generation_prompt = false;
+    EXPECT_EQ(render(kMuse, chat), before + reply);
+}
+
+TEST(ToolFormat, MuseTypesValuesAndKeepsText) {
+    ToolChat chat = case_named("bool_true_arg");
+    const ParsedReply r = parse(kMuse, " to=create_event<|message|>" + atem("create_event",
+        param("title", "<b>\n</atem:parameter> stays </b>\n") + param("all_day", "true") + param("duration_min", "90")), chat);
+    ASSERT_EQ(r.calls.size(), 1u);
+    EXPECT_EQ(r.calls[0].arguments["title"], "<b>\n</atem:parameter> stays </b>\n");
+    EXPECT_EQ(r.calls[0].arguments["all_day"], true);
+    EXPECT_EQ(r.calls[0].arguments["duration_min"], 90);
+}
+
+TEST(ToolFormat, MuseNamesWhatIsMalformed) {
+    const ToolChat chat = case_named("tools_only");
+    const std::string to = " to=get_weather<|message|>";
+    EXPECT_NE(parse_error(kMuse, to + "Paris please<|eot|>", chat)
+                  .find("tool_calls[0]: expected <atem:function_calls> in the message to \"get_weather\""), std::string::npos);
+    EXPECT_NE(parse_error(kMuse, to + "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Par", chat)
+                  .find("tool_calls[0].arguments.city: expected a value closed by </atem:parameter>"), std::string::npos);
+    EXPECT_NE(parse_error(kMuse, to + atem("get_weather", ""), chat)
+                  .find("tool_calls[0].arguments.city: expected present (required)"), std::string::npos);
+    EXPECT_NE(parse_error(kMuse, to + atem("get_weather", param("city", "a") + param("city", "b")), chat)
+                  .find("each parameter once"), std::string::npos);
+}
+
+// The registry's template is the format without tools and without the date.
+TEST(ToolFormat, MuseChatTemplateIsAViewOfTheFormat) {
+    const MuseChatTemplate tmpl;
+    EXPECT_EQ(tmpl.render({{"user", "Hello."}}, true), slurp(kFx / kMuse / "muse_no_date.hf.txt"));
+    const std::string system = tmpl.render({{"system", "Be brief."}}, false);
+    EXPECT_EQ(tmpl.render({{"system", "Be brief."}, {"user", "Hi"}}, true),
+              system + "<|start|>user<|message|>Hi<|eot|><|start|>assistant");
+    EXPECT_FALSE(tmpl.appends_turns());
+}
+
+// A header still being written shows nothing; a reply without any header is text.
+TEST(ToolFormat, MuseHeadersInProgressAndMissing) {
+    const ToolChat chat = case_named("tools_only");
+    for (const char* t : {" ", " t", " to=", " to=us", " to=self<|message|>x<|eom|><|start|>assis",
+                          " to=self<|message|>x<|eom|><|start|>assistant to=u"})
+        EXPECT_EQ(parse(kMuse, t, chat).content, "") << t;
+    EXPECT_EQ(parse(kMuse, "Hello there.", chat).content, "Hello there.");
+    // The next speaker's turn is not part of the reply.
+    EXPECT_EQ(parse(kMuse, " to=user<|message|>Done.<|eom|><|start|>user<|message|>And?", chat).content, "Done.");
 }

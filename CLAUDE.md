@@ -99,6 +99,10 @@ see `docs/plan-gemma-impl.md`:
 
 Gemma 1 and 2 left after 0.1.0, the last release that runs them.
 
+Muse Glimmer 1.5 30B (Meta, dense; arch `muse-glimmer`, 2026-12-29) — the second
+daily model behind Qwen Code, being brought in step by step: `docs/architecture.md`
+§1, plan in `docs/plan-muse-glimmer.md` (local).
+
 **Cross-family rule (load-bearing).** Any plan, interface, or refactor that
 touches the forward pass MUST be designed and grounded against at least one
 Qwen recipe AND at least one Gemma recipe before it is considered complete.

@@ -23,6 +23,7 @@
 struct ggml_context;
 struct ggml_tensor;
 struct ggml_cgraph;
+class CheckpointedState;  // state/checkpointed_state.h
 class DeltaNetState;  // L2 snapshot reach-through (OverwriteRecurrent lane)
 
 // forward_pass_base.h — the base every model recipe derives from.
@@ -338,8 +339,8 @@ public:
     // the KV position moves by n. commit_verified(keep) then makes the slot's
     // state that of having fed only the first `keep` of them (1..n). Exactly
     // one commit per verify, before any other pass on the slot (fail-loud).
-    // Family-neutral: a pure-attention recipe would commit by moving the KV
-    // position, a checkpoint hybrid by restore + feed. Only Qwen4 implements it.
+    // Family-neutral: a pure-attention recipe commits by moving the KV position
+    // (Muse Glimmer), a hybrid settles its recurrent state too (Qwen4).
     virtual bool supports_copy_speculation() const { return false; }
     // The largest n verify_tokens takes.
     virtual uint32_t max_verify_tokens() const { return 0; }
@@ -427,6 +428,20 @@ public:
         DeltaNetState* one = snapshot_recurrent();
         if (one) return {one};
         return {};
+    }
+
+    // Everything of a slot that a rewind needs a saved copy of: the recurrent
+    // states, and rows a recipe gives up as it goes (Muse Glimmer's window
+    // layers). What the server checkpoints, forks and rewinds by.
+    virtual std::vector<CheckpointedState*> checkpointed_states();
+    // True: a slot restored from the conversation store (row_stores, and what the
+    // checkpointed states add) is the slot that was saved, and a test holds it to that.
+    virtual bool supports_conversation_store() const { return false; }
+    // The rows of a slot the conversation store saves, in a fixed order.
+    virtual std::vector<KvRowStore*> row_stores() {
+        std::vector<KvRowStore*> out;
+        for (simple_kv_cache* c : snapshot_kv_caches()) out.push_back(c);
+        return out;
     }
 
     // Typed inputs the most-recently-built graph owns. Populated by the
@@ -740,9 +755,11 @@ protected:
     //
     // The final norm is x * w for every recipe: converters store Gemma's norm
     // weights as 1 + w. final_softcap: cap * tanh(x / cap) on the logits, 0 = off.
+    // logit_scale: a multiplier on the logits before the soft cap, 1 = off (Muse).
     void build_output_head(ggml_cgraph* gf, ggml_tensor* cur,
                            ggml_tensor* valid_idx = nullptr,
-                           float final_softcap = 0.0f);
+                           float final_softcap = 0.0f,
+                           float logit_scale = 1.0f);
 
     // The head for a recipe whose final normalisation is its own: Qwen4's
     // last hyper-connection mixer IS the output norm (there is no
@@ -768,7 +785,7 @@ protected:
 private:
     // The two halves of the head either side of the final norm.
     ggml_tensor* arm_sparse_head(ggml_cgraph* gf, ggml_tensor* valid_idx);
-    void build_logits(ggml_cgraph* gf, ggml_tensor* cur, ggml_tensor* valid_idx, float final_softcap);
+    void build_logits(ggml_cgraph* gf, ggml_tensor* cur, ggml_tensor* valid_idx, float final_softcap, float logit_scale = 1.0f);
 protected:
 
     // Substitute a span of precomputed image-token embeddings into the scaled
@@ -1034,7 +1051,7 @@ protected:
             salt = static_cast<uint64_t>(std::hash<std::string>{}("attn=flash-prefill"));
         else if (dp_flash)
             salt = static_cast<uint64_t>(std::hash<std::string>{}("attn=flash-decode"));
-        for (simple_kv_cache* c : snapshot_kv_caches())
+        for (KvRowStore* c : row_stores())
             if (c) c->set_path_salt(salt);
     }
 

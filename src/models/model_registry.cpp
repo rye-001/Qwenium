@@ -7,6 +7,7 @@
 #include "gemma3.h"
 #include "gemma4.h"
 #include "gemma_embedding2.h"
+#include "muse_glimmer.h"
 
 #include <map>
 #include <mutex>
@@ -264,6 +265,15 @@ void register_builtin_models()
         // <tool_call|> because the prompt structure doesn't match its
         // training distribution.
         std::make_unique<Gemma4ChatTemplate>());
+
+    // Muse Glimmer 1.5 (Meta, dense 30B). Its chat and tool format is one thing
+    // (loader/tool_format, Atem); the template here is a view of it.
+    register_model("muse-glimmer",
+        [](const Model& m, const ModelMetadata* meta, uint32_t ctx, uint32_t bs, ggml_type kvt) {
+            return std::make_unique<MuseGlimmerForwardPass>(m, meta, ctx, bs, kvt);
+        },
+        validate_muse_glimmer_inventory,
+        muse_glimmer_tokenizer_config(), std::make_unique<MuseChatTemplate>());
 
     // EmbeddingGemma-2 — an encoder (2026-10-07). No chat template; batch size
     // and KV type have nothing to size (no slots, no cache). Driven through

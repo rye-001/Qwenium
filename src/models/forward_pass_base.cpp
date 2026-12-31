@@ -1,4 +1,5 @@
 #include "forward_pass_base.h"
+#include "../state/deltanet_state.h"
 
 #include <cstdlib>
 #include <cstdio>
@@ -102,7 +103,7 @@ ggml_tensor* ForwardPassBase::arm_sparse_head(ggml_cgraph* gf, ggml_tensor* vali
     return valid_idx;
 }
 
-void ForwardPassBase::build_logits(ggml_cgraph* gf, ggml_tensor* cur, ggml_tensor* valid_idx, float final_softcap) {
+void ForwardPassBase::build_logits(ggml_cgraph* gf, ggml_tensor* cur, ggml_tensor* valid_idx, float final_softcap, float logit_scale) {
     ggml_tensor* weight = model_.get_output_weight()
         ? model_.get_output_weight()
         : model_.get_token_embedding_weight();
@@ -112,7 +113,11 @@ void ForwardPassBase::build_logits(ggml_cgraph* gf, ggml_tensor* cur, ggml_tenso
         ggml_set_name(weight, "output_weight_k");
     }
     cur = ggml_mul_mat(arena_.ctx(), weight, cur);
-    // Final logit soft-capping (Gemma 4; cap == 0 → off). Applied before the
+    // Output multiplier (Muse Glimmer; 1 = off), before the soft cap.
+    if (logit_scale != 1.0f) {
+        cur = ggml_scale(arena_.ctx(), cur, logit_scale);
+    }
+    // Final logit soft-capping (Gemma 4, Muse; cap == 0 → off). Applied before the
     // "logits" name so get_output_logits
     // reads the capped values, matching the recipe's prefill head.
     if (final_softcap > 0.0f) {
@@ -122,14 +127,14 @@ void ForwardPassBase::build_logits(ggml_cgraph* gf, ggml_tensor* cur, ggml_tenso
     ggml_build_forward_expand(gf, cur);
 }
 
-void ForwardPassBase::build_output_head(ggml_cgraph* gf, ggml_tensor* cur, ggml_tensor* valid_idx, float final_softcap) {
+void ForwardPassBase::build_output_head(ggml_cgraph* gf, ggml_tensor* cur, ggml_tensor* valid_idx, float final_softcap, float logit_scale) {
     valid_idx = arm_sparse_head(gf, valid_idx);
 
     // x * w for every recipe: Gemma's GGUFs store the output norm as 1 + w.
     cur = build_norm(gf, cur, model_.get_output_norm_weight(), -1);
     set_tensor_name(gf, cur, "final_norm");
 
-    build_logits(gf, cur, valid_idx, final_softcap);
+    build_logits(gf, cur, valid_idx, final_softcap, logit_scale);
 }
 
 void ForwardPassBase::build_output_head_prenormed(ggml_cgraph* gf, ggml_tensor* cur) {
@@ -202,6 +207,12 @@ ggml_tensor* ForwardPassBase::build_image_substitution(
     graph_inputs_.add(std::make_unique<ImageEmbeddingsInput>(std::move(embd)));
     image_spliced_ = true;  // guarded in set_prefill_inputs
     return inpL;
+}
+
+std::vector<CheckpointedState*> ForwardPassBase::checkpointed_states() {
+    std::vector<CheckpointedState*> out;
+    for (DeltaNetState* s : recurrent_states()) out.push_back(s);
+    return out;
 }
 
 std::vector<ggml_tensor*> ForwardPassBase::build_decode_layer_masks(
