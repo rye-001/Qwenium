@@ -1,0 +1,7 @@
+<bos><|turn>system
+<turn|>
+<|turn>user
+What is the weather in Paris?<turn|>
+<|turn>model
+<|channel>thought
+<channel|>

@@ -1,0 +1,6 @@
+<bos><|turn>system
+You are a terse assistant.<|tool>declaration:get_weather{description:<|"|>Current weather for a city.<|"|>,parameters:{properties:{city:{description:<|"|>City name<|"|>,type:<|"|>STRING<|"|>},unit:{description:<|"|>Temperature unit<|"|>,enum:[<|"|>celsius<|"|>,<|"|>fahrenheit<|"|>],type:<|"|>STRING<|"|>}},required:[<|"|>city<|"|>],type:<|"|>OBJECT<|"|>}}<tool|><|tool>declaration:get_time{description:<|"|>Current local time in a time zone.<|"|>,parameters:{properties:{tz:{description:<|"|>IANA time zone, e.g. Europe/Paris<|"|>,type:<|"|>STRING<|"|>}},required:[<|"|>tz<|"|>],type:<|"|>OBJECT<|"|>}}<tool|><turn|>
+<|turn>user
+Weather and time in Paris?<turn|>
+<|turn>model
+<|tool_call>call:get_weather{city:<|"|>Paris<|"|>,unit:<|"|>celsius<|"|>}<tool_call|><|tool_call>call:get_time{tz:<|"|>Europe/Paris<|"|>}<tool_call|><|tool_response>response:get_time{value:<|"|>14:05<|"|>}<tool_response|><|tool_response>response:get_weather{value:<|"|>15 C, sunny<|"|>}<tool_response|>

@@ -1,0 +1,940 @@
+{
+  "_doc": "Tool-request render cases (docs/plan-tool-calling.md gate G1). Rendered by every measured GGUF template into <sha16>/<case>.txt by py/capture_tool_chat_ref.py (Python jinja2, HF's environment) and tools/capture_tool_chat_ref.cpp (llama.cpp's Jinja engine). Normalised as the server will normalise an OpenAI request: content null -> \"\", tool_calls[].function.arguments parsed from its JSON string into an object (key order kept). 'tools' names a set in 'tool_sets'. 'kwargs' are template variables (enable_thinking, preserve_thinking, reasoning_effort); an absent key is undefined in the template. 'declare_tools': false renders the tools as undeclared (tools=None to the template, the template's no-tools branch) — how tool_choice \"none\" is served; the case keeps its 'tools' set, which the server still holds for parsing.",
+  "tool_sets": {
+    "weather": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "description": "Current weather for a city.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string",
+                "description": "City name"
+              },
+              "unit": {
+                "type": "string",
+                "enum": [
+                  "celsius",
+                  "fahrenheit"
+                ],
+                "description": "Temperature unit"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          }
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "get_time",
+          "description": "Current local time in a time zone.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "tz": {
+                "type": "string",
+                "description": "IANA time zone, e.g. Europe/Paris"
+              }
+            },
+            "required": [
+              "tz"
+            ]
+          }
+        }
+      }
+    ],
+    "rich": [
+      {
+        "type": "function",
+        "function": {
+          "name": "create_event",
+          "description": "Termin anlegen — für Kalender ✓",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string",
+                "description": "Titel"
+              },
+              "attendees": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "E-mail addresses"
+              },
+              "duration_min": {
+                "type": "integer",
+                "description": "Length in minutes"
+              },
+              "all_day": {
+                "type": "boolean",
+                "description": "All-day event"
+              },
+              "location": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "Place"
+                  },
+                  "lat": {
+                    "type": "number",
+                    "description": "Latitude"
+                  }
+                },
+                "required": [
+                  "name"
+                ],
+                "description": "Where"
+              }
+            },
+            "required": [
+              "title",
+              "duration_min"
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "cases": [
+    {
+      "name": "tools_only",
+      "tools": "weather",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        }
+      ]
+    },
+    {
+      "name": "system_tools",
+      "tools": "weather",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a terse assistant."
+        },
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        }
+      ]
+    },
+    {
+      "name": "tools_think_on",
+      "tools": "weather",
+      "kwargs": {
+        "enable_thinking": true
+      },
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a terse assistant."
+        },
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        }
+      ]
+    },
+    {
+      "name": "tools_think_off",
+      "tools": "weather",
+      "kwargs": {
+        "enable_thinking": false
+      },
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a terse assistant."
+        },
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        }
+      ]
+    },
+    {
+      "name": "one_call_result",
+      "tools": "weather",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "city": "Paris"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_1",
+          "content": "{\"temp_c\": 15, \"sky\": \"sunny\"}"
+        }
+      ]
+    },
+    {
+      "name": "one_call_result_think_off",
+      "tools": "weather",
+      "kwargs": {
+        "enable_thinking": false
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "city": "Paris"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_1",
+          "content": "15 C, sunny"
+        }
+      ]
+    },
+    {
+      "name": "two_parallel_calls",
+      "tools": "weather",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a terse assistant."
+        },
+        {
+          "role": "user",
+          "content": "Weather and time in Paris?"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_a",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "city": "Paris",
+                  "unit": "celsius"
+                }
+              }
+            },
+            {
+              "id": "call_b",
+              "type": "function",
+              "function": {
+                "name": "get_time",
+                "arguments": {
+                  "tz": "Europe/Paris"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_a",
+          "content": "15 C, sunny"
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_b",
+          "content": "14:05"
+        }
+      ]
+    },
+    {
+      "name": "content_then_call",
+      "tools": "weather",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        },
+        {
+          "role": "assistant",
+          "content": "Let me check that.",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "city": "Paris"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_1",
+          "content": "15 C, sunny"
+        }
+      ]
+    },
+    {
+      "name": "final_answer_then_next_query",
+      "tools": "weather",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a terse assistant."
+        },
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "city": "Paris"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_1",
+          "content": "15 C, sunny"
+        },
+        {
+          "role": "assistant",
+          "content": "It is 15 C and sunny in Paris."
+        },
+        {
+          "role": "user",
+          "content": "And what time is it there?"
+        }
+      ]
+    },
+    {
+      "name": "reasoning_in_history",
+      "tools": "weather",
+      "kwargs": {
+        "enable_thinking": true
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "reasoning_content": "The user wants the weather. I should call get_weather.",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "city": "Paris"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_1",
+          "content": "15 C, sunny"
+        }
+      ]
+    },
+    {
+      "name": "reasoning_before_last_query",
+      "tools": "weather",
+      "kwargs": {
+        "enable_thinking": true
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "reasoning_content": "Call get_weather for Paris.",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "city": "Paris"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_1",
+          "content": "15 C, sunny"
+        },
+        {
+          "role": "assistant",
+          "content": "15 C and sunny.",
+          "reasoning_content": "The tool said 15 C."
+        },
+        {
+          "role": "user",
+          "content": "Thanks. Time there?"
+        }
+      ]
+    },
+    {
+      "name": "preserve_thinking",
+      "tools": "weather",
+      "kwargs": {
+        "enable_thinking": true,
+        "preserve_thinking": true
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        },
+        {
+          "role": "assistant",
+          "content": "15 C and sunny.",
+          "reasoning_content": "Answer from memory."
+        },
+        {
+          "role": "user",
+          "content": "Time there?"
+        }
+      ]
+    },
+    {
+      "name": "rich_args_non_ascii",
+      "tools": "rich",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Lege einen Termin in München an: „Planung“, 90 Minuten."
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "create_event",
+                "arguments": {
+                  "title": "Planung „Q4“ — ✓",
+                  "attendees": [
+                    "anna@example.com",
+                    "jörg@example.com"
+                  ],
+                  "duration_min": 90,
+                  "all_day": false,
+                  "location": {
+                    "name": "München",
+                    "lat": 48.137
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_1",
+          "content": "{\"ok\": true, \"id\": \"evt-7\"}"
+        }
+      ]
+    },
+    {
+      "name": "bool_true_arg",
+      "tools": "rich",
+      "messages": [
+        {
+          "role": "user",
+          "content": "All-day planning day."
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "create_event",
+                "arguments": {
+                  "title": "Planning",
+                  "duration_min": 480,
+                  "all_day": true
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_1",
+          "content": "ok"
+        }
+      ]
+    },
+    {
+      "name": "number_null_escape_forms",
+      "tools": "rich",
+      "messages": [
+        {
+          "role": "user",
+          "content": "  Edge cases, padded with spaces.  "
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "create_event",
+                "arguments": {
+                  "title": "Line1\nTab\t\"q\" back\\slash \u0001 end",
+                  "duration_min": 2.0,
+                  "all_day": null,
+                  "location": {
+                    "name": "x",
+                    "lat": 1e-05
+                  },
+                  "attendees": [],
+                  "Zeta": 1e+16,
+                  "alpha": 0.0001,
+                  "huge": 1000000000000000.0,
+                  "neg": -0.5,
+                  "big_int": 12345678901234
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_1",
+          "content": "  padded result  "
+        }
+      ]
+    },
+    {
+      "name": "user_quotes_tool_tags",
+      "tools": "weather",
+      "kwargs": {
+        "enable_thinking": true
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "city": "Paris"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_1",
+          "content": "15 C, sunny"
+        },
+        {
+          "role": "assistant",
+          "content": "15 C and sunny.",
+          "reasoning_content": "From the tool."
+        },
+        {
+          "role": "user",
+          "content": "What do the <tool_response> and </tool_response> tags mean here?"
+        }
+      ]
+    },
+    {
+      "name": "call_with_blank_content",
+      "tools": "weather",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        },
+        {
+          "role": "assistant",
+          "content": "  ",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "city": "Paris"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_1",
+          "content": "15 C, sunny"
+        }
+      ]
+    },
+    {
+      "name": "effort_low",
+      "tools": "weather",
+      "kwargs": {
+        "reasoning_effort": "low"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        }
+      ]
+    },
+    {
+      "name": "effort_medium_no_tools_history",
+      "tools": "weather",
+      "kwargs": {
+        "reasoning_effort": "medium",
+        "enable_thinking": true
+      },
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a terse assistant."
+        },
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        }
+      ]
+    },
+    {
+      "name": "undeclared_user_only",
+      "tools": "weather",
+      "declare_tools": false,
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        }
+      ]
+    },
+    {
+      "name": "undeclared_system",
+      "tools": "weather",
+      "declare_tools": false,
+      "messages": [
+        {
+          "role": "system",
+          "content": "  You are a terse assistant.\n"
+        },
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        }
+      ]
+    },
+    {
+      "name": "undeclared_blank_system",
+      "tools": "weather",
+      "declare_tools": false,
+      "messages": [
+        {
+          "role": "system",
+          "content": ""
+        },
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        }
+      ]
+    },
+    {
+      "name": "undeclared_think_on",
+      "tools": "weather",
+      "declare_tools": false,
+      "kwargs": {
+        "enable_thinking": true
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        }
+      ]
+    },
+    {
+      "name": "undeclared_think_off",
+      "tools": "weather",
+      "declare_tools": false,
+      "kwargs": {
+        "enable_thinking": false
+      },
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a terse assistant."
+        },
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        }
+      ]
+    },
+    {
+      "name": "undeclared_after_result",
+      "tools": "weather",
+      "declare_tools": false,
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "city": "Paris"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_1",
+          "content": "{\"temp_c\": 15, \"sky\": \"sunny\"}"
+        }
+      ]
+    },
+    {
+      "name": "undeclared_after_result_think_off",
+      "tools": "weather",
+      "declare_tools": false,
+      "kwargs": {
+        "enable_thinking": false
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "city": "Paris"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_1",
+          "content": "{\"temp_c\": 15, \"sky\": \"sunny\"}"
+        }
+      ]
+    },
+    {
+      "name": "undeclared_effort_low",
+      "tools": "weather",
+      "declare_tools": false,
+      "kwargs": {
+        "reasoning_effort": "low"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        }
+      ]
+    },
+    {
+      "name": "tool_results_out_of_order",
+      "tools": "weather",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a terse assistant."
+        },
+        {
+          "role": "user",
+          "content": "Weather and time in Paris?"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_a",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "city": "Paris",
+                  "unit": "celsius"
+                }
+              }
+            },
+            {
+              "id": "call_b",
+              "type": "function",
+              "function": {
+                "name": "get_time",
+                "arguments": {
+                  "tz": "Europe/Paris"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_b",
+          "content": "14:05"
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_a",
+          "content": "15 C, sunny"
+        }
+      ]
+    },
+    {
+      "name": "effort_xhigh",
+      "tools": "weather",
+      "kwargs": {
+        "reasoning_effort": "xhigh"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        }
+      ]
+    },
+    {
+      "name": "preserve_thinking_off",
+      "tools": "weather",
+      "kwargs": {
+        "enable_thinking": true,
+        "preserve_thinking": false
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        },
+        {
+          "role": "assistant",
+          "content": "15 C and sunny.",
+          "reasoning_content": "Answer from memory."
+        },
+        {
+          "role": "user",
+          "content": "Time there?"
+        }
+      ]
+    },
+    {
+      "name": "second_system_message",
+      "tools": "weather",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a coding agent."
+        },
+        {
+          "role": "system",
+          "content": "Working directory: /tmp/project"
+        },
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+<|im_start|>system
+You are a terse assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "get_weather", "description": "Current weather for a city.", "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"], "description": "Temperature unit"}}, "required": ["city"]}}}
+{"type": "function", "function": {"name": "get_time", "description": "Current local time in a time zone.", "parameters": {"type": "object", "properties": {"tz": {"type": "string", "description": "IANA time zone, e.g. Europe/Paris"}}, "required": ["tz"]}}}
+</tools>
+
+For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
+<tool_call>
+{"name": <function-name>, "arguments": <args-json-object>}
+</tool_call><|im_end|>
+<|im_start|>user
+Weather and time in Paris?<|im_end|>
+<|im_start|>assistant
+<tool_call>
+{"name": "get_weather", "arguments": {"city": "Paris", "unit": "celsius"}}
+</tool_call>
+<tool_call>
+{"name": "get_time", "arguments": {"tz": "Europe/Paris"}}
+</tool_call><|im_end|>
+<|im_start|>user
+<tool_response>
+15 C, sunny
+</tool_response>
+<tool_response>
+14:05
+</tool_response><|im_end|>
+<|im_start|>assistant

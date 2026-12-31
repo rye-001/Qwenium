@@ -38,7 +38,7 @@ size_t calculate_scratch_size(const ModelMetadata& metadata,
                                size_t batch_size = 512);
 
 void print_usage(const char* program_name) {
-    std::cout << "Qwen-3 Specialized Inference Engine\n\n";
+    std::cout << "Qwen and Gemma models on Apple Silicon\n\n";
     std::cout << "Usage: " << program_name << " [OPTIONS] MODEL_PATH\n\n";
     std::cout << "Arguments:\n";
     std::cout << "  MODEL_PATH              Path to GGUF model file\n\n";
@@ -320,7 +320,7 @@ void limit_memory(size_t max_bytes) {
 
 int main(int argc, char** argv) {
     // limit_memory(4L * 1024 * 1024 * 1024);  // 4 GB limit
-    std::cout << "Qwen-3 Specialized Inference Engine v0.1.0\n" << std::endl;
+    std::cout << "Qwenium 0.1.0\n" << std::endl;
     
     CliArgs args;
     if (!parse_args(argc, argv, args) || args.help) {

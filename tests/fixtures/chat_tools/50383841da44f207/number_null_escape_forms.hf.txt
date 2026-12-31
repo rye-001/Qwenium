@@ -1,0 +1,63 @@
+<|im_start|>system
+Reasoning effort is set to high.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "create_event", "description": "Termin anlegen — für Kalender ✓", "parameters": {"type": "object", "properties": {"title": {"type": "string", "description": "Titel"}, "attendees": {"type": "array", "items": {"type": "string"}, "description": "E-mail addresses"}, "duration_min": {"type": "integer", "description": "Length in minutes"}, "all_day": {"type": "boolean", "description": "All-day event"}, "location": {"type": "object", "properties": {"name": {"type": "string", "description": "Place"}, "lat": {"type": "number", "description": "Latitude"}}, "required": ["name"], "description": "Where"}}, "required": ["title", "duration_min"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+  Edge cases, padded with spaces.  <|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=create_event>
+<parameter=title>
+Line1
+Tab	"q" back\slash  end
+</parameter>
+<parameter=duration_min>
+2.0
+</parameter>
+<parameter=all_day>
+null
+</parameter>
+<parameter=location>
+{"name": "x", "lat": 1e-05}
+</parameter>
+<parameter=attendees>
+[]
+</parameter>
+<parameter=Zeta>
+1e+16
+</parameter>
+<parameter=alpha>
+0.0001
+</parameter>
+<parameter=huge>
+1000000000000000.0
+</parameter>
+<parameter=neg>
+-0.5
+</parameter>
+<parameter=big_int>
+12345678901234
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+  padded result  
+<|im_end|>
+<|im_start|>assistant
+<think>

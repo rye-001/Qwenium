@@ -1,0 +1,81 @@
+<|im_start|>system
+Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.
+
+# Tools
+
+You have access to the following functions:
+
+<tools>
+{"type": "function", "function": {"name": "create_event", "description": "Termin anlegen — für Kalender ✓", "parameters": {"type": "object", "properties": {"title": {"type": "string", "description": "Titel"}, "attendees": {"type": "array", "items": {"type": "string"}, "description": "E-mail addresses"}, "duration_min": {"type": "integer", "description": "Length in minutes"}, "all_day": {"type": "boolean", "description": "All-day event"}, "location": {"type": "object", "properties": {"name": {"type": "string", "description": "Place"}, "lat": {"type": "number", "description": "Latitude"}}, "required": ["name"], "description": "Where"}}, "required": ["title", "duration_min"]}}}
+</tools>
+
+If you choose to call a function ONLY reply in the following format with NO suffix:
+
+<tool_call>
+<function=example_function_name>
+<parameter=example_parameter_1>
+value_1
+</parameter>
+<parameter=example_parameter_2>
+This is the value for the second parameter
+that can span
+multiple lines
+</parameter>
+</function>
+</tool_call>
+
+<IMPORTANT>
+Reminder:
+- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags
+- Required parameters MUST be specified
+- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after
+- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
+</IMPORTANT><|im_end|>
+<|im_start|>user
+Edge cases, padded with spaces.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+<tool_call>
+<function=create_event>
+<parameter=title>
+Line1
+Tab	"q" back\slash  end
+</parameter>
+<parameter=duration_min>
+2.0
+</parameter>
+<parameter=all_day>
+null
+</parameter>
+<parameter=location>
+{"name": "x", "lat": 1e-05}
+</parameter>
+<parameter=attendees>
+[]
+</parameter>
+<parameter=Zeta>
+1e+16
+</parameter>
+<parameter=alpha>
+0.0001
+</parameter>
+<parameter=huge>
+1000000000000000.0
+</parameter>
+<parameter=neg>
+-0.5
+</parameter>
+<parameter=big_int>
+12345678901234
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+<tool_response>
+padded result
+</tool_response><|im_end|>
+<|im_start|>assistant
+<think>

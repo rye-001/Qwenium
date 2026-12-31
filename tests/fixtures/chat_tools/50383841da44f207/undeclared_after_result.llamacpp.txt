@@ -1,0 +1,17 @@
+<|im_start|>system
+Reasoning effort is set to high.<|im_end|>
+<|im_start|>user
+What is the weather in Paris?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=get_weather>
+<parameter=city>
+Paris
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"temp_c": 15, "sky": "sunny"}
+<|im_end|>
+<|im_start|>assistant
+<think>

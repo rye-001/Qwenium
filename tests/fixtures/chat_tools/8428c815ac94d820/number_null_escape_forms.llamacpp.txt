@@ -1,0 +1,25 @@
+<|im_start|>system
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "create_event", "description": "Termin anlegen — für Kalender ✓", "parameters": {"type": "object", "properties": {"title": {"type": "string", "description": "Titel"}, "attendees": {"type": "array", "items": {"type": "string"}, "description": "E-mail addresses"}, "duration_min": {"type": "integer", "description": "Length in minutes"}, "all_day": {"type": "boolean", "description": "All-day event"}, "location": {"type": "object", "properties": {"name": {"type": "string", "description": "Place"}, "lat": {"type": "number", "description": "Latitude"}}, "required": ["name"], "description": "Where"}}, "required": ["title", "duration_min"]}}}
+</tools>
+
+For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
+<tool_call>
+{"name": <function-name>, "arguments": <args-json-object>}
+</tool_call><|im_end|>
+<|im_start|>user
+  Edge cases, padded with spaces.  <|im_end|>
+<|im_start|>assistant
+<tool_call>
+{"name": "create_event", "arguments": {"title": "Line1\nTab\t\"q\" back\\slash \u0001 end", "duration_min": 2.0, "all_day": null, "location": {"name": "x", "lat": 1e-05}, "attendees": [], "Zeta": 1e+16, "alpha": 0.0001, "huge": 1000000000000000.0, "neg": -0.5, "big_int": 12345678901234}}
+</tool_call><|im_end|>
+<|im_start|>user
+<tool_response>
+  padded result  
+</tool_response><|im_end|>
+<|im_start|>assistant

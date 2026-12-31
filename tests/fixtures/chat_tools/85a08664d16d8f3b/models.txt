@@ -1,0 +1,2 @@
+gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf arch=gemma4 bos='<bos>' eos='<turn|>'
+google_gemma-4-26B-A4B-it-Q2_K.gguf arch=gemma4 bos='<bos>' eos='<turn|>'

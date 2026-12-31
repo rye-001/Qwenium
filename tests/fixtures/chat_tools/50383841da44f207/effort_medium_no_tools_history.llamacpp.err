@@ -1,0 +1,1 @@
+ ------------ While executing CallExpression at line 100, column 24 in source: ...low', 'off') -%}↵    {{- raise_exception('Unexpected reasoning effort ' ~ reason...                                            ^ Error: Jinja Exception: Unexpected reasoning effort medium. Supported efforts are xhigh, high, low and off.
