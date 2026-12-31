@@ -2,8 +2,8 @@
 
 **Run a serious coding agent on your MacBook. No cloud, no API key.**
 
-Qwenium is an inference engine for Qwen and Gemma models on Apple Silicon. It
-does a few models and does them well, instead of running everything. You get an
+Qwenium is an inference engine for Qwen, Gemma and Muse models on Apple Silicon.
+It does a few models and does them well, instead of running everything. You get an
 OpenAI-compatible server, a terminal chat and a C++ library.
 
 - **Long conversations stay quick.** Qwen 4 35B-A3B with up to 192K tokens of
@@ -57,37 +57,58 @@ its daily backend since December 2026; with it, add `--fast-compaction`.
 This command gives you the long context, tool calling, copy-ahead, and
 conversations that survive a restart. For the last bit of speed, add a drafter
 model (see [Go faster](#go-faster)). [`scripts/serve-qwen4.sh`](scripts/serve-qwen4.sh)
-is the complete setup we use every day.
+is our complete setup for it.
+
+**Or with Muse.** Muse Glimmer 1.5 30B thinks in fewer words and takes chats just as
+long. It writes slower than Qwen 4, so give it its drafter:
+
+```bash
+./build/bin/qwenium-server -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --draft-model dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  -c 196608 -s 2 --flash-attn --kv-f16 --reasoning-effort high \
+  --conv-store ~/.cache/qwenium-muse --fast-compaction --host 127.0.0.1
+```
+
+Start Qwen Code with a model name that begins with `qwen`, such as `-m qwen-muse`.
+Only then does it ask for its small background checks without long thinking.
 
 ## Performance
 
 Real coding work with Qwen Code on a MacBook Pro M5 Pro, 48 GB, December 2026,
 with the drafter on:
 
-| Qwen 4 35B-A3B | 4 bits (UD-IQ4_XS) | 8 bits (Q8_0), experts on the SSD |
-|---|---:|---:|
-| Writing, one reply at a time | 89 tok/s | 35 tok/s |
-| Reading 4K or more new tokens | 1,600 tok/s | 570 tok/s |
-| Typical wait before a reply starts | 1.2 s | 3.5 s |
-| Prompt tokens reused, not read again | 89 % | 94 % |
-| Typical prompt | 43K tokens | 114K tokens |
-| Requests counted | 681 | 100 |
+| | Qwen 4, 4 bits (UD-IQ4_XS) | Qwen 4, 8 bits (Q8_0), experts on the SSD | Muse 30B, 4 bits (Q4_K), first day |
+|---|---:|---:|---:|
+| Writing, one reply at a time | 89 tok/s | 35 tok/s | 25 tok/s |
+| Reading 4K or more new tokens | 1,600 tok/s | 570 tok/s | 680 tok/s |
+| Typical wait before a reply starts | 1.2 s | 3.5 s | 3.3 s |
+| Prompt tokens reused, not read again | 89 % | 94 % | 92 % |
+| Typical prompt | 43K tokens | 114K tokens | 20K tokens |
+| Requests counted | 681 | 100 | 180 |
 
-Typical means the median. In tests with 4 bits:
+Typical means the median. In tests with Qwen 4 at 4 bits:
 
 - A new prompt of 10K tokens is read at 2,185 tok/s, and one of 192K in about two minutes.
 - A conversation of 192K tokens is back from disk in 1.3 seconds.
 - The server holds 22 GiB after the start, and 30 GiB with two conversations of 167K tokens.
 
+In tests with Muse:
+
+- It writes 41 tok/s in a short chat with its drafter, and 17 without.
+- A new prompt of 33K tokens is read in 45 seconds. After a restart, that chat is
+  back from disk in half a second.
+- The server holds about 24 GB with one conversation of 92K tokens.
+
 Writing speed depends on the text: edits and repeated code go fastest. Each reply
 gets slower when several run at once. The fastest reading needs an M5 and the
-4-bit file above; other chips and quants work too, with ggml's standard kernels.
+4-bit files above; other chips and quants work too, with ggml's standard kernels.
 
 ## Models
 
 | Model | Design | Images | Tools | Weights in memory |
 |---|---|:-:|:-:|---|
 | **Qwen 4** 35B-A3B | DeltaNet + sparse attention + MoE | – | ✓ | 16 GB (Q2_K_XL), 20 GB (IQ4_XS) ¹ |
+| **Muse Glimmer 1.5** 30B | Transformer with sliding windows | – | ✓ | 16 GB (Q4_K) ² |
 | **Qwen 3.6** 35B-A3B | DeltaNet + attention + MoE | ✓ | ✓ | 13–16 GB (Q2–Q3) |
 | **Qwen 3.5 / 3.8** 0.8B–27B | DeltaNet + attention | ✓ | ✓ | 1.4–14 GB |
 | **Qwen 2.5 / 3** | Transformer | – | Qwen 3 | 0.6–9 GB |
@@ -95,15 +116,16 @@ gets slower when several run at once. The fastest reading needs an M5 and the
 | **Gemma 3** 1B, 4B | Transformer | ✓ | – | 2–8 GB |
 | **EmbeddingGemma 2** | Encoder: text and image embeddings | ✓ | – | < 1 GB |
 
-Context comes on top. Qwen 4 is the one for long conversations; the others are
-designed for up to about 10K tokens.
+Context comes on top. Qwen 4 and Muse are the ones for long conversations, up to
+192K tokens; the others are designed for up to about 10K.
 
 This is a garden, not a jungle: models come in when they earn their place and leave
 when their job is done, as Gemma 1 and 2 did after 0.1.0. The
 [changelog](CHANGELOG.md) names the last release that ran each model, and that
 release stays available.
 
-¹ Plus an 11.5 GB table that is read in place from the file, not copied to the GPU.
+¹ Plus an 11.5 GB table that is read in place from the file, not copied to the GPU.<br>
+² Plus 1.9 GB for its drafter. Runs in the server, not in the terminal chat.
 
 ## Go faster
 
@@ -113,10 +135,10 @@ one is thrown away.
 | Flag | What it does |
 |---|---|
 | `--speculative suffix` | Copies ahead when the model repeats earlier text, as it does when editing code |
-| `--draft-model FILE` | Qwen 4, server only: `suffix` plus a small DFlash2 drafter that guesses the rest. About 0.45 GB. The GGUF must carry `dflash.target_feature_tap` |
+| `--draft-model FILE` | Qwen 4 and Muse, server only: `suffix` plus a small DFlash2 drafter that guesses the rest. 0.45 GB for Qwen 4, whose drafter file must carry `dflash.target_feature_tap`; 1.9 GB for Muse |
 | `--speculative mtp` | Uses the model's own draft head, no extra file (Qwen 4, and experimental on Qwen 3.6) |
 | `--short-list FILE` | Qwen 4: checks guesses against a few thousand words instead of 248,320, about 3 % faster. Make the file with `make-short-list` |
-| `--tune guess-profile=FILE` | Qwen 4 with a drafter: how far to guess on your Mac and model file. Measure it in minutes with `make-guess-profile` |
+| `--tune guess-profile=FILE` | With a drafter: how far to guess on your Mac and model file. Measure it in minutes with `make-guess-profile`. Worth it for Muse: the built-in numbers are Qwen 4's |
 | `--flash-attn` | Attention in one kernel, 5–32 % faster writing. Qwen 4 does this already |
 
 The two `make-` tools are built together with the tests. The
@@ -127,8 +149,8 @@ The two `make-` tools are built together with the tests. The
 | Flag | What it keeps |
 |---|---|
 | on by default | Each conversation in its slot. Clients just resend their history |
-| `--conv-store DIR` | Conversations on disk, across restarts (Qwen 4; 20 GB and 3 days unless you say otherwise) |
-| `--fast-compaction` | Answers Qwen Code's summary requests from the conversation already in memory (Qwen 4) |
+| `--conv-store DIR` | Conversations on disk, across restarts (Qwen 4 and Muse; 20 GB and 3 days unless you say otherwise) |
+| `--fast-compaction` | Answers Qwen Code's summary requests from the conversation already in memory (Qwen 4 and Muse) |
 | `--prefix-cache DIR` | A recurring system prompt |
 | `--image-embed-cache DIR` | Encoded images |
 
@@ -151,7 +173,8 @@ On Qwen 4 a conversation takes memory as it grows, not all at the start.
 - Streaming, several requests at once, and sampling settings per request.
 - Tool calling in each model's own format. `tool_choice` can require a tool, and a
   grammar enforces it.
-- `grammar` forces the output into a format you define (GBNF).
+- `grammar` forces the output into a format you define (GBNF; not with Muse).
+- `--reasoning-effort` sets how much Muse thinks when a request does not say.
 - Images as `image_url`, or `--image` in the terminal, with a `--mmproj` file.
 - `/health` shows counters and answers 503 when the engine can no longer serve.
 - `--request-trace FILE` logs timings and cache use, never your text.
@@ -159,7 +182,7 @@ On Qwen 4 a conversation takes memory as it grows, not all at the start.
 ## Answers you can check
 
 - **Where it looked.** Read the attention of any layer and head from the same
-  pass that wrote the answer (every generative model except Qwen 4).
+  pass that wrote the answer (the Qwen models up to 3.8, and Gemma).
 - **What decided it.** Remove a line of the input, run again, see what changed. A
   single greedy request repeats, so the difference comes from your edit.
 - **Proof.** A saved session names the model, quant and kernels that made it, and
