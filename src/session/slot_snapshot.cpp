@@ -17,15 +17,19 @@
 
 namespace qinf::snapshot {
 
-uint64_t combined_path_tag(const std::vector<simple_kv_cache*>& caches) {
+uint64_t combined_path_tag(const std::vector<KvRowStore*>& stores) {
     uint64_t tag = 0;
     bool first = true;
-    for (const simple_kv_cache* c : caches) {
+    for (const KvRowStore* c : stores) {
         const uint64_t pt = c->path_tag();
         tag = first ? pt : (tag * 1099511628211ull) ^ pt;
         first = false;
     }
     return tag;
+}
+
+uint64_t combined_path_tag(const std::vector<simple_kv_cache*>& caches) {
+    return combined_path_tag(std::vector<KvRowStore*>(caches.begin(), caches.end()));
 }
 
 qinf::session::CompatHeader make_snapshot_header(
@@ -151,9 +155,9 @@ void restore_slot(ForwardPassBase& fp, uint32_t slot,
 }
 
 namespace {
-size_t span_bytes(const std::vector<simple_kv_cache*>& caches, size_t n_rows) {
+size_t span_bytes(const std::vector<KvRowStore*>& stores, uint32_t r0, uint32_t r1) {
     size_t bytes = 0;
-    for (const simple_kv_cache* c : caches) bytes += c->row_bytes() * n_rows;
+    for (const KvRowStore* c : stores) bytes += c->span_bytes(r0, r1);
     return bytes;
 }
 }  // namespace
@@ -166,16 +170,16 @@ SlotSpan capture_span(ForwardPassBase& fp, uint32_t slot, int32_t bos_id, size_t
                                  std::to_string(bos + end) + ", actual " + std::to_string(pos));
     const uint32_t r0 = static_cast<uint32_t>(begin == 0 ? 0 : bos + begin);
     const uint32_t r1 = static_cast<uint32_t>(bos + end);
-    const std::vector<simple_kv_cache*> caches = fp.snapshot_kv_caches();
+    const std::vector<KvRowStore*> stores = fp.row_stores();
     SlotSpan out;
-    out.rows.resize(span_bytes(caches, r1 - r0));
+    out.rows.resize(span_bytes(stores, r0, r1));
     uint8_t* at = out.rows.data();
-    for (const simple_kv_cache* c : caches) {
+    for (const KvRowStore* c : stores) {
         c->read_rows(slot, r0, r1, at);
-        at += c->row_bytes() * (r1 - r0);
+        at += c->span_bytes(r0, r1);
     }
     qinf::session::SnapshotWriter w;
-    for (DeltaNetState* st : fp.recurrent_states()) st->serialize_slot(w, slot);
+    for (const CheckpointedState* st : fp.checkpointed_states()) st->write_span_state(w, slot);
     out.state = w.buffer();
     return out;
 }
@@ -186,16 +190,16 @@ void load_span(ForwardPassBase& fp, uint32_t slot, int32_t bos_id, size_t begin,
     const size_t bos = bos_id >= 0 ? 1 : 0;
     const uint32_t r0 = static_cast<uint32_t>(begin == 0 ? 0 : bos + begin);
     const uint32_t r1 = static_cast<uint32_t>(bos + begin + tokens.size());
-    const std::vector<simple_kv_cache*> caches = fp.snapshot_kv_caches();
-    const size_t bytes = span_bytes(caches, r1 - r0);
+    const std::vector<KvRowStore*> stores = fp.row_stores();
+    const size_t bytes = span_bytes(stores, r0, r1);
     if (rows.size() != bytes)
         throw qinf::session::ConvStoreError("conv store: slot " + std::to_string(slot) +
             ": row bytes expected " + std::to_string(bytes) + ", actual " + std::to_string(rows.size()));
     fp.make_room(slot, r1);
     const uint8_t* at = rows.data();
-    for (simple_kv_cache* c : caches) {
+    for (KvRowStore* c : stores) {
         c->write_rows(slot, r0, r1, at);
-        at += c->row_bytes() * (r1 - r0);
+        at += c->span_bytes(r0, r1);
     }
     std::vector<int32_t> ids;
     if (begin == 0 && bos) ids.push_back(bos_id);
@@ -204,7 +208,7 @@ void load_span(ForwardPassBase& fp, uint32_t slot, int32_t bos_id, size_t begin,
     if (!state) return;
     try {
         qinf::session::SnapshotReader r(*state);
-        for (DeltaNetState* st : fp.recurrent_states()) st->deserialize_slot(r, slot);
+        for (CheckpointedState* st : fp.checkpointed_states()) st->read_span_state(r, slot);
         if (r.remaining() != 0)
             throw std::runtime_error("state bytes left over expected 0, actual " +
                                      std::to_string(r.remaining()));

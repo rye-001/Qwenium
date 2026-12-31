@@ -26,6 +26,7 @@
 // Unit test: tests/unit/test_deltanet_state.cpp
 
 #include "layer_state.h"
+#include "checkpointed_state.h"
 #include "recurrent_state.h"  // for CheckpointId / kInvalidCheckpoint
 #include "session/section_ids.h"
 #include "session/snapshot_section.h"
@@ -79,7 +80,7 @@ struct DeltaNetReplay {
     ggml_tensor* cols  = nullptr; // I32 [conv_kernel-1]: the columns of `conv` that are the history after them
 };
 
-class DeltaNetState : public LayerState {
+class DeltaNetState : public LayerState, public CheckpointedState {
 public:
     struct Hparams {
         uint32_t       n_dn_layers;    // number of DeltaNet layers (logical index 0..n-1)
@@ -100,27 +101,27 @@ public:
 
     // Snapshot the full DeltaNet state (recurrent + conv, all layers) for seq_id.
     // Returns a CheckpointId usable for restore() or release().
-    CheckpointId checkpoint(int seq_id);
+    CheckpointId checkpoint(int seq_id) override;
 
     // Overwrite the live state for the original seq_id from the snapshot.
     // Does NOT release the checkpoint; caller must call release() when done.
-    void restore(CheckpointId id);
+    void restore(CheckpointId id) override;
 
     // Overwrite the live state of dst_slot (any slot, not only the one the
     // snapshot was taken from) with the snapshot. Same rules as restore(): the
     // checkpoint stays valid, caller releases it. A slot fork uses this to put
     // a source slot's earlier state into a fresh slot (docs/architecture.md §6,
     // slot fork). restore(id) == restore_into(id, the checkpoint's own slot).
-    void restore_into(CheckpointId id, uint32_t dst_slot);
+    void restore_into(CheckpointId id, uint32_t dst_slot) override;
 
     // Host bytes one checkpoint holds (all layers, recurrent + conv).
-    size_t checkpoint_bytes() const {
+    size_t checkpoint_bytes() const override {
         return static_cast<size_t>(hp_.n_dn_layers) *
                (rec_slot_floats_ + conv_slot_floats_) * sizeof(float);
     }
 
     // Free the snapshot. Throws std::runtime_error on double-release or kInvalidCheckpoint.
-    void release(CheckpointId id);
+    void release(CheckpointId id) override;
 
     // Return the ggml tensor for layer dn_idx suitable for view-based graph building.
     // Shape: [rec_slot_floats, n_slots], type F32.
@@ -149,6 +150,8 @@ public:
     // per-slot float widths fail-loud. Co-located section: DeltaNetStateSection.
     void serialize_slot(qinf::session::SnapshotWriter& w, uint32_t slot) const;
     void deserialize_slot(qinf::session::SnapshotReader& r, uint32_t slot);
+    void write_span_state(qinf::session::SnapshotWriter& w, uint32_t slot) const override { serialize_slot(w, slot); }
+    void read_span_state(qinf::session::SnapshotReader& r, uint32_t slot) override { deserialize_slot(r, slot); }
 
     // Allocate the staging buffers for passes of up to max_tokens rows over up
     // to max_slots slots (once; a second call with another size throws). Not

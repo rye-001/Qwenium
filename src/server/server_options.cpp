@@ -123,7 +123,7 @@ const std::vector<Row>& table() {
         {"--conv-store", nullptr, Kind::Text, 0, 0, nullptr,
          nullptr, nullptr, nullptr, nullptr, false,
          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.conv_store_dir = v; },
-         "  --conv-store DIR          (qwen4exp; needs the chat prefix cache): "
+         "  --conv-store DIR          (qwen4exp, muse-glimmer; needs the chat prefix cache): "
          "keep slot state on disk and restore an evicted or finished "
          "conversation instead of prefilling it again. Off by default\n"},
         {"--conv-store-max-gb", nullptr, Kind::Integer, 1, 4096, nullptr,
@@ -203,17 +203,17 @@ const std::vector<Row>& table() {
          "  --speculative [pld|mtp|suffix|dflash]  Opt-in: speculative "
          "decoding; bare/pld = Prompt Lookup, mtp = trained "
          "NextN head (MTP GGUFs only; qwen4exp: copy first, else the head), suffix = session-scoped "
-         "adaptive-length lookup (qwen4exp: suffix only, run as copy speculation: "
+         "adaptive-length lookup (qwen4exp, muse-glimmer: suffix only, run as copy speculation: "
          "one pass per step, exact at any temperature). Engages only when exactly one "
          "slot is active (falls back to batched decode otherwise, "
          "logged once) and never on a slot running a per-request "
-         "grammar. Token-stable, not byte-identical. dflash (qwen4exp): suffix "
+         "grammar. Token-stable, not byte-identical. dflash (qwen4exp, muse-glimmer): suffix "
          "plus a drafter model for the steps copying has nothing for; needs "
          "--draft-model (which alone already means dflash).\n"},
         {"--draft-model", nullptr, Kind::Text, 0, 0, nullptr,
          nullptr, nullptr, nullptr, nullptr, false,
          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.draft_model_path = v; },
-         "  --draft-model PATH        DFlash2 drafter GGUF (must carry dflash.target_feature_tap). "
+         "  --draft-model PATH        DFlash2 drafter GGUF made for this model. "
          "Alone it means --speculative dflash; with any other --speculative mode it is refused\n"},
         {"--short-list", nullptr, Kind::Text, 0, 0, nullptr,
          nullptr, nullptr, nullptr, nullptr, false,
@@ -300,13 +300,13 @@ const std::vector<Knob>& tune_table() {
         {{"suffix-length", nullptr, Kind::Choice, 0, 0, "value|tau",
           nullptr, nullptr, nullptr, nullptr, false,
           [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.suffix_length = v; },
-          "    suffix-length=value|tau qwen4exp copy drafting: draft length "
+          "    suffix-length=value|tau copy speculation: draft length "
           "by expected value per region (default) or the earlier probability "
           "cut\n"}, "value|tau"},
         {{"guess-profile", nullptr, Kind::Text, 0, 0, nullptr,
           nullptr, nullptr, nullptr, nullptr, false,
           [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.guess_profile_path = v; },
-          "    guess-profile=FILE      qwen4exp: what checking guesses costs on this setup "
+          "    guess-profile=FILE      copy speculation: what checking guesses costs on this setup "
           "(JSON, from make-guess-profile), instead of the built-in list for UD-IQ4_XS with --short-list "
           "on an M5 Pro. Refused when it was made for another model file, drafter, chip or expert cache\n"}, "FILE"},
         {{"no-multi-speculation", nullptr, Kind::Switch, 0, 0, nullptr,
@@ -519,7 +519,7 @@ std::string check_combinations(const ServerOptions& o, const std::vector<bool>& 
         return "--tune suffix-length: expected 'value' with --speculative dflash (it chooses between copy "
                "and the drafter by value), actual 'tau'";
     if (!o.guess_profile_path.empty() && !(o.speculative && o.speculative_mode != "pld"))
-        return "--tune guess-profile: expected --speculative suffix, dflash or mtp (qwen4exp), actual " + mode;
+        return "--tune guess-profile: expected --speculative suffix, dflash or mtp, actual " + mode;
     if (!o.guess_profile_path.empty() && o.suffix_length == "tau")
         return "--tune guess-profile: expected --tune suffix-length 'value' (the other rule has no prices), actual 'tau'";
     // mtp also needs the model's head: the adapter checks that after the load.

@@ -71,7 +71,9 @@ void QweniumServerIntegration::load_guess_profile(const std::string& path, const
         built_in.chip = "Apple M5 Pro";
         built_in.expert_cache_gb = 0.0;
         built_in.short_list = true;
-        const std::string misfit = guess_profile_misfit(built_in, here);
+        std::string misfit = guess_profile_misfit(built_in, here);
+        if (const std::string& arch = model_.get_metadata().architecture; arch != "qwen4exp")
+            misfit = "architecture qwen4exp, here " + arch + (misfit.empty() ? "" : "; " + misfit);
         std::cout << "Guess prices: built in (Qwen4 UD-IQ4_XS)";
         if (!misfit.empty())
             std::cout << ", measured for another setup: " << misfit << ". Guesses may be too long or too short; make-guess-profile "
@@ -95,7 +97,9 @@ void QweniumServerIntegration::load_drafter(const std::string& path, const Dflas
     auto* taps = dynamic_cast<IFeatureTaps*>(forward_pass_.get());
     if (!taps || !taps->supports_feature_tap(config.tap))
         throw std::runtime_error("--draft-model: architecture '" + model_.get_metadata().architecture +
-                                 "' expected to offer the attn_input feature tap, actual: it does not");
+                                 "' expected to offer the feature tap the drafter reads, " +
+                                 (config.tap == FeatureTapKind::AttnInput ? "attn_input" : "layer_input (also meant by a file without "
+                                  "'dflash.target_feature_tap')") + ", actual: it does not");
     drafter_ = std::make_unique<Dflash2Drafter>(path, model_, static_cast<uint32_t>(max_slots_));
     if (short_list_file_) drafter_->set_short_list(short_list_file_->head());
     taps->enable_feature_taps(config.tap, config.target_layers, drafter_->ring_rows());

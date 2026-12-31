@@ -2,6 +2,7 @@
 
 add_library(qinf-state STATIC
     kv_cache_simple.cpp
+    kv_cache_window.cpp
     recurrent_state.cpp
     deltanet_state.cpp
     feature_ring.cpp

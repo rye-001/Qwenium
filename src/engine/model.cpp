@@ -763,6 +763,18 @@ void Model::assign_tensor_pointers(const std::unordered_map<std::string, ggml_te
                 blocks_[i].attn_k_weight      = require(prefix + "attn_k.weight");
                 blocks_[i].attn_v_weight      = require(prefix + "attn_v.weight");
                 blocks_[i].attn_output_weight = require(prefix + "attn_output.weight");
+            } else if (metadata_.architecture == "muse-glimmer") {
+                // Muse Glimmer: QK norm and a gate on the attention output in
+                // every layer. The two norms after the halves are fetched by
+                // the recipe, like Gemma 3's.
+                blocks_[i].ffn_norm_weight    = require(prefix + "ffn_norm.weight");
+                blocks_[i].attn_q_weight      = require(prefix + "attn_q.weight");
+                blocks_[i].attn_k_weight      = require(prefix + "attn_k.weight");
+                blocks_[i].attn_v_weight      = require(prefix + "attn_v.weight");
+                blocks_[i].attn_q_norm_weight = require(prefix + "attn_q_norm.weight");
+                blocks_[i].attn_k_norm_weight = require(prefix + "attn_k_norm.weight");
+                blocks_[i].attn_gate_weight   = require(prefix + "attn_gate.weight");
+                blocks_[i].attn_output_weight = require(prefix + "attn_output.weight");
             } else if (metadata_.architecture == "gemma4") {
                 // Gemma 4 (G4.8):
                 //   - QK-norm weights ARE bound to the block (q_norm/k_norm slots)

@@ -17,6 +17,7 @@ add_library(qinf-models STATIC
     gemma3.cpp
     gemma4.cpp           # tokenizer/chat surface + G4.8 stub
     gemma_embedding2.cpp # encoder: EmbeddingGemma-2 (no cache, no decode)
+    muse_glimmer.cpp     # Muse Glimmer 1.5 (dense; gate on the attention output, window layers)
     model_registry.cpp
     dflash2_drafter.cpp  # DFlash2 drafter (never a target; not in the registry)
     mtp_head_drafter.cpp # guesses from a recipe's own MTP head (IMtpHead)

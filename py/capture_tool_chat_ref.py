@@ -12,6 +12,9 @@ tests/fixtures/chat_tools/<sha16>/ (sha16 = sha256 of the template, 16 hex):
     <case>.hf.txt    the rendering, add_generation_prompt=true; or
     <case>.hf.err    the template's own refusal (raise_exception), one line
 
+A template that prints the date gets current_date DATE (it would print today's
+otherwise). A case with "only" is rendered by the templates it names.
+
 bos_token is "<bos>" for gemma4 and "" otherwise, the eos_token the GGUF's id
 names. Run with the repo venv (jinja2 3.1.6, transformers 5.3.0):
 
@@ -24,6 +27,7 @@ import transformers
 from transformers.utils.chat_template_utils import render_jinja_template
 
 FX = "tests/fixtures/chat_tools"
+DATE = "2026-12-29"
 SZ = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
 FMT = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
 
@@ -89,6 +93,10 @@ def main():
             for n in sorted(names):
                 g.write(f"{n} arch={arch} bos={bos!r} eos={eos!r}\n")
         for c in cases["cases"]:
+            if sha16 not in c.get("only", [sha16]):
+                continue
+            kwargs = {"current_date": DATE} if "current_date" in tmpl else {}
+            kwargs.update(c.get("kwargs", {}))
             tools = cases["tool_sets"][c["tools"]] if "tools" in c and c.get("declare_tools", True) else None
             base = os.path.join(d, c["name"])
             for stale in (base + ".hf.txt", base + ".hf.err"):
@@ -97,7 +105,7 @@ def main():
             try:
                 rendered, _ = render_jinja_template(
                     conversations=[c["messages"]], tools=tools, chat_template=tmpl,
-                    add_generation_prompt=True, bos_token=bos, eos_token=eos, **c.get("kwargs", {}))
+                    add_generation_prompt=True, bos_token=bos, eos_token=eos, **kwargs)
                 with open(base + ".hf.txt", "w", encoding="utf-8", newline="") as g:
                     g.write(rendered[0])
             except jinja2.exceptions.TemplateError as e:

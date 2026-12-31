@@ -102,6 +102,32 @@ Tokenizer::Tokenizer(const ModelMetadata* metadata, const TokenizerConfig& confi
     // Initialize byte mapping for proper UTF-8 handling
     initialize_byte_mapping();
     
+    // Which pre-tokenizer this CHECKPOINT asks for. Unknown values keep the
+    // GPT-2 pattern: a model nobody measured must not silently inherit
+    // someone else's segmentation. The mapping mirrors llama.cpp's
+    // llama-vocab.cpp so a GGUF tokenizes the same here as it does there.
+    const std::string& pre = metadata_->tokenizer_pre;
+    if (pre == "qwen35") {
+        pre_kind_ = PreTokenizerKind::Qwen35;
+    } else if (pre == "qwen4") {
+        // llama-vocab.cpp: QWEN35 pre-type + ignore_merges (Qwen4 is
+        // tiktoken-encoded).
+        pre_kind_ = PreTokenizerKind::Qwen35;
+        ignore_merges_ = true;
+    } else if (pre == "qwen2" || pre == "deepseek-r1-qwen" || pre == "megrez") {
+        pre_kind_ = PreTokenizerKind::Qwen2;
+    } else if (pre == "inkling2") {
+        // llama-vocab.cpp: GPT4O pre-type + ignore_merges (Muse Glimmer).
+        pre_kind_ = PreTokenizerKind::O200k;
+        ignore_merges_ = true;
+    } else {
+        pre_kind_ = PreTokenizerKind::Gpt2;
+    }
+
+    // The regex is the GPT-2 kind's alone, and it holds every special token: a
+    // vocabulary with thousands of them (Muse: 2,048) must not pay for it.
+    if (pre_kind_ != PreTokenizerKind::Gpt2) return;
+
     // Build a comprehensive regex for pre-tokenization
     std::string special_token_pattern;
     for (const auto& [token_str, token_id] : special_tokens_) {
@@ -125,24 +151,6 @@ Tokenizer::Tokenizer(const ModelMetadata* metadata, const TokenizerConfig& confi
         special_token_pattern + "|" + base_pattern,
         std::regex_constants::ECMAScript
     );
-
-    // Which pre-tokenizer this CHECKPOINT asks for. Unknown values keep the
-    // GPT-2 pattern: a model nobody measured must not silently inherit
-    // someone else's segmentation. The mapping mirrors llama.cpp's
-    // llama-vocab.cpp so a GGUF tokenizes the same here as it does there.
-    const std::string& pre = metadata_->tokenizer_pre;
-    if (pre == "qwen35") {
-        pre_kind_ = PreTokenizerKind::Qwen35;
-    } else if (pre == "qwen4") {
-        // llama-vocab.cpp: QWEN35 pre-type + ignore_merges (Qwen4 is
-        // tiktoken-encoded).
-        pre_kind_ = PreTokenizerKind::Qwen35;
-        ignore_merges_ = true;
-    } else if (pre == "qwen2" || pre == "deepseek-r1-qwen" || pre == "megrez") {
-        pre_kind_ = PreTokenizerKind::Qwen2;
-    } else {
-        pre_kind_ = PreTokenizerKind::Gpt2;
-    }
 }
 
 
@@ -172,6 +180,10 @@ void Tokenizer::initialize_special_tokens() {
             special_tokens_[s] = it->second;
             special_token_ids_.insert(it->second);
         }
+    }
+    for (const auto& [tok, id] : special_tokens_) {
+        (void)id;
+        if (!tok.empty()) special_first_byte_[static_cast<unsigned char>(tok[0])] = true;
     }
 }
 
@@ -337,6 +349,126 @@ bool is_letter(uint32_t cp) {
 }
 #undef RANGES
 
+// Letters with a case, for the o200k pattern, which splits words where lower
+// case turns to upper. {first, last, step}: scripts such as Latin Extended
+// alternate upper and lower, hence step 2. Unicode 14 (Python unicodedata),
+// categories Lu + Lt and Ll, up to U+FFFF; ASCII is handled in the functions.
+// A letter in neither table (Arabic, Hebrew, CJK, ...) has no case.
+struct CaseRun { uint32_t first, last, step; };
+const CaseRun kUpper[] = {
+    {0x00C0, 0x00D6, 1}, {0x00D8, 0x00DE, 1}, {0x0100, 0x0136, 2}, {0x0139, 0x0147, 2},
+    {0x014A, 0x0178, 2}, {0x0179, 0x017D, 2}, {0x0181, 0x0182, 1}, {0x0184, 0x0186, 2},
+    {0x0187, 0x0189, 2}, {0x018A, 0x018B, 1}, {0x018E, 0x0191, 1}, {0x0193, 0x0194, 1},
+    {0x0196, 0x0198, 1}, {0x019C, 0x019D, 1}, {0x019F, 0x01A0, 1}, {0x01A2, 0x01A6, 2},
+    {0x01A7, 0x01A9, 2}, {0x01AC, 0x01AE, 2}, {0x01AF, 0x01B1, 2}, {0x01B2, 0x01B3, 1},
+    {0x01B5, 0x01B7, 2}, {0x01B8, 0x01B8, 1}, {0x01BC, 0x01BC, 1}, {0x01C4, 0x01C5, 1},
+    {0x01C7, 0x01C8, 1}, {0x01CA, 0x01CB, 1}, {0x01CD, 0x01DB, 2}, {0x01DE, 0x01EE, 2},
+    {0x01F1, 0x01F2, 1}, {0x01F4, 0x01F6, 2}, {0x01F7, 0x01F8, 1}, {0x01FA, 0x0232, 2},
+    {0x023A, 0x023B, 1}, {0x023D, 0x023E, 1}, {0x0241, 0x0243, 2}, {0x0244, 0x0246, 1},
+    {0x0248, 0x024E, 2}, {0x0370, 0x0372, 2}, {0x0376, 0x0376, 1}, {0x037F, 0x037F, 1},
+    {0x0386, 0x0388, 2}, {0x0389, 0x038A, 1}, {0x038C, 0x038E, 2}, {0x038F, 0x0391, 2},
+    {0x0392, 0x03A1, 1}, {0x03A3, 0x03AB, 1}, {0x03CF, 0x03CF, 1}, {0x03D2, 0x03D4, 1},
+    {0x03D8, 0x03EE, 2}, {0x03F4, 0x03F4, 1}, {0x03F7, 0x03F9, 2}, {0x03FA, 0x03FA, 1},
+    {0x03FD, 0x042F, 1}, {0x0460, 0x0480, 2}, {0x048A, 0x04C0, 2}, {0x04C1, 0x04CD, 2},
+    {0x04D0, 0x052E, 2}, {0x0531, 0x0556, 1}, {0x10A0, 0x10C5, 1}, {0x10C7, 0x10C7, 1},
+    {0x10CD, 0x10CD, 1}, {0x13A0, 0x13F5, 1}, {0x1C90, 0x1CBA, 1}, {0x1CBD, 0x1CBF, 1},
+    {0x1E00, 0x1E94, 2}, {0x1E9E, 0x1EFE, 2}, {0x1F08, 0x1F0F, 1}, {0x1F18, 0x1F1D, 1},
+    {0x1F28, 0x1F2F, 1}, {0x1F38, 0x1F3F, 1}, {0x1F48, 0x1F4D, 1}, {0x1F59, 0x1F5F, 2},
+    {0x1F68, 0x1F6F, 1}, {0x1F88, 0x1F8F, 1}, {0x1F98, 0x1F9F, 1}, {0x1FA8, 0x1FAF, 1},
+    {0x1FB8, 0x1FBC, 1}, {0x1FC8, 0x1FCC, 1}, {0x1FD8, 0x1FDB, 1}, {0x1FE8, 0x1FEC, 1},
+    {0x1FF8, 0x1FFC, 1}, {0x2102, 0x2102, 1}, {0x2107, 0x2107, 1}, {0x210B, 0x210D, 1},
+    {0x2110, 0x2112, 1}, {0x2115, 0x2115, 1}, {0x2119, 0x211D, 1}, {0x2124, 0x212A, 2},
+    {0x212B, 0x212D, 1}, {0x2130, 0x2133, 1}, {0x213E, 0x213F, 1}, {0x2145, 0x2145, 1},
+    {0x2183, 0x2183, 1}, {0x2C00, 0x2C2F, 1}, {0x2C60, 0x2C62, 2}, {0x2C63, 0x2C64, 1},
+    {0x2C67, 0x2C6D, 2}, {0x2C6E, 0x2C70, 1}, {0x2C72, 0x2C72, 1}, {0x2C75, 0x2C75, 1},
+    {0x2C7E, 0x2C80, 1}, {0x2C82, 0x2CE2, 2}, {0x2CEB, 0x2CED, 2}, {0x2CF2, 0x2CF2, 1},
+    {0xA640, 0xA66C, 2}, {0xA680, 0xA69A, 2}, {0xA722, 0xA72E, 2}, {0xA732, 0xA76E, 2},
+    {0xA779, 0xA77D, 2}, {0xA77E, 0xA786, 2}, {0xA78B, 0xA78D, 2}, {0xA790, 0xA792, 2},
+    {0xA796, 0xA7AA, 2}, {0xA7AB, 0xA7AE, 1}, {0xA7B0, 0xA7B4, 1}, {0xA7B6, 0xA7C4, 2},
+    {0xA7C5, 0xA7C7, 1}, {0xA7C9, 0xA7C9, 1}, {0xA7D0, 0xA7D0, 1}, {0xA7D6, 0xA7D8, 2},
+    {0xA7F5, 0xA7F5, 1}, {0xFF21, 0xFF3A, 1},
+};
+const CaseRun kLower[] = {
+    {0x00B5, 0x00B5, 1}, {0x00DF, 0x00F6, 1}, {0x00F8, 0x00FF, 1}, {0x0101, 0x0137, 2},
+    {0x0138, 0x0148, 2}, {0x0149, 0x0177, 2}, {0x017A, 0x017E, 2}, {0x017F, 0x0180, 1},
+    {0x0183, 0x0185, 2}, {0x0188, 0x0188, 1}, {0x018C, 0x018D, 1}, {0x0192, 0x0192, 1},
+    {0x0195, 0x0195, 1}, {0x0199, 0x019B, 1}, {0x019E, 0x019E, 1}, {0x01A1, 0x01A5, 2},
+    {0x01A8, 0x01AA, 2}, {0x01AB, 0x01AD, 2}, {0x01B0, 0x01B0, 1}, {0x01B4, 0x01B6, 2},
+    {0x01B9, 0x01BA, 1}, {0x01BD, 0x01BF, 1}, {0x01C6, 0x01C6, 1}, {0x01C9, 0x01C9, 1},
+    {0x01CC, 0x01DC, 2}, {0x01DD, 0x01EF, 2}, {0x01F0, 0x01F0, 1}, {0x01F3, 0x01F5, 2},
+    {0x01F9, 0x0233, 2}, {0x0234, 0x0239, 1}, {0x023C, 0x023C, 1}, {0x023F, 0x0240, 1},
+    {0x0242, 0x0242, 1}, {0x0247, 0x024F, 2}, {0x0250, 0x0293, 1}, {0x0295, 0x02AF, 1},
+    {0x0371, 0x0373, 2}, {0x0377, 0x0377, 1}, {0x037B, 0x037D, 1}, {0x0390, 0x0390, 1},
+    {0x03AC, 0x03CE, 1}, {0x03D0, 0x03D1, 1}, {0x03D5, 0x03D7, 1}, {0x03D9, 0x03EF, 2},
+    {0x03F0, 0x03F3, 1}, {0x03F5, 0x03F5, 1}, {0x03F8, 0x03F8, 1}, {0x03FB, 0x03FC, 1},
+    {0x0430, 0x045F, 1}, {0x0461, 0x0481, 2}, {0x048B, 0x04BF, 2}, {0x04C2, 0x04CE, 2},
+    {0x04CF, 0x052F, 2}, {0x0560, 0x0588, 1}, {0x10D0, 0x10FA, 1}, {0x10FD, 0x10FF, 1},
+    {0x13F8, 0x13FD, 1}, {0x1C80, 0x1C88, 1}, {0x1D00, 0x1D2B, 1}, {0x1D6B, 0x1D77, 1},
+    {0x1D79, 0x1D9A, 1}, {0x1E01, 0x1E95, 2}, {0x1E96, 0x1E9D, 1}, {0x1E9F, 0x1EFF, 2},
+    {0x1F00, 0x1F07, 1}, {0x1F10, 0x1F15, 1}, {0x1F20, 0x1F27, 1}, {0x1F30, 0x1F37, 1},
+    {0x1F40, 0x1F45, 1}, {0x1F50, 0x1F57, 1}, {0x1F60, 0x1F67, 1}, {0x1F70, 0x1F7D, 1},
+    {0x1F80, 0x1F87, 1}, {0x1F90, 0x1F97, 1}, {0x1FA0, 0x1FA7, 1}, {0x1FB0, 0x1FB4, 1},
+    {0x1FB6, 0x1FB7, 1}, {0x1FBE, 0x1FBE, 1}, {0x1FC2, 0x1FC4, 1}, {0x1FC6, 0x1FC7, 1},
+    {0x1FD0, 0x1FD3, 1}, {0x1FD6, 0x1FD7, 1}, {0x1FE0, 0x1FE7, 1}, {0x1FF2, 0x1FF4, 1},
+    {0x1FF6, 0x1FF7, 1}, {0x210A, 0x210A, 1}, {0x210E, 0x210F, 1}, {0x2113, 0x2113, 1},
+    {0x212F, 0x212F, 1}, {0x2134, 0x2134, 1}, {0x2139, 0x2139, 1}, {0x213C, 0x213D, 1},
+    {0x2146, 0x2149, 1}, {0x214E, 0x214E, 1}, {0x2184, 0x2184, 1}, {0x2C30, 0x2C5F, 1},
+    {0x2C61, 0x2C61, 1}, {0x2C65, 0x2C66, 1}, {0x2C68, 0x2C6C, 2}, {0x2C71, 0x2C73, 2},
+    {0x2C74, 0x2C76, 2}, {0x2C77, 0x2C7B, 1}, {0x2C81, 0x2CE3, 2}, {0x2CE4, 0x2CE4, 1},
+    {0x2CEC, 0x2CEE, 2}, {0x2CF3, 0x2CF3, 1}, {0x2D00, 0x2D25, 1}, {0x2D27, 0x2D27, 1},
+    {0x2D2D, 0x2D2D, 1}, {0xA641, 0xA66D, 2}, {0xA681, 0xA69B, 2}, {0xA723, 0xA72F, 2},
+    {0xA730, 0xA731, 1}, {0xA733, 0xA771, 2}, {0xA772, 0xA778, 1}, {0xA77A, 0xA77C, 2},
+    {0xA77F, 0xA787, 2}, {0xA78C, 0xA78E, 2}, {0xA791, 0xA793, 2}, {0xA794, 0xA795, 1},
+    {0xA797, 0xA7A9, 2}, {0xA7AF, 0xA7AF, 1}, {0xA7B5, 0xA7C3, 2}, {0xA7C8, 0xA7CA, 2},
+    {0xA7D1, 0xA7D9, 2}, {0xA7F6, 0xA7F6, 1}, {0xA7FA, 0xA7FA, 1}, {0xAB30, 0xAB5A, 1},
+    {0xAB60, 0xAB68, 1}, {0xAB70, 0xABBF, 1}, {0xFB00, 0xFB06, 1}, {0xFB13, 0xFB17, 1},
+    {0xFF41, 0xFF5A, 1},
+};
+template <size_t n>
+bool in_case_runs(uint32_t cp, const CaseRun (&runs)[n]) {
+    // Sorted by `first`, and runs do not overlap: only the last one that starts
+    // at or before cp can hold it.
+    const CaseRun* it = std::upper_bound(runs, runs + n, cp,
+        [](uint32_t c, const CaseRun& r) { return c < r.first; });
+    if (it == runs) return false;
+    --it;
+    return cp <= it->last && (cp - it->first) % it->step == 0;
+}
+bool is_upper(uint32_t cp) { return cp < 0x80 ? cp >= 'A' && cp <= 'Z' : in_case_runs(cp, kUpper); }
+bool is_lower(uint32_t cp) { return cp < 0x80 ? cp >= 'a' && cp <= 'z' : in_case_runs(cp, kLower); }
+
+// The pieces the Qwen and the o200k pattern share.
+
+// (?i:'s|'t|'re|'ve|'m|'ll|'d) at i: its length, 0 if there is none.
+size_t contraction_len(const std::vector<uint32_t>& cp, size_t i) {
+    auto lower = [](uint32_t c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; };
+    const size_t N = cp.size();
+    if (i >= N || cp[i] != '\'' || i + 1 >= N) return 0;
+    const uint32_t a = lower(cp[i + 1]);
+    if (a == 's' || a == 't' || a == 'm' || a == 'd') return 2;
+    if (i + 2 >= N) return 0;
+    const uint32_t b = lower(cp[i + 2]);
+    return (a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l') ? 3 : 0;
+}
+
+// \s*[\r\n]+ | \s+(?!\S) | \s+ at i: the end of the match, i if there is none.
+size_t space_run_end(const std::vector<uint32_t>& cp, size_t i) {
+    const size_t N = cp.size();
+    // \s*[\r\n]+ — greedy \s* with backtracking, i.e. the whitespace run
+    // truncated at its LAST newline. This is the alternative the GPT-2 pattern
+    // lacks, and the reason "\n\n" used to split.
+    size_t j = i, after_nl = i;
+    while (j < N && is_space(cp[j])) {
+        if (cp[j] == '\r' || cp[j] == '\n') after_nl = j + 1;
+        ++j;
+    }
+    if (after_nl > i || j == i) return after_nl;
+    // \s+(?!\S) — a whitespace run only up to the last character when more text
+    // follows (the GPT-2 "keep one space for the next word" rule); the whole run
+    // at end of input, or when it is a single space (\s+).
+    return (j == N || j - 1 == i) ? j : j - 1;
+}
+
 }  // namespace
 
 // Scans one special-token-free stretch of text, appending pre-tokens to `out`.
@@ -361,27 +493,15 @@ static void qwen_scan(const std::string& s, bool marks_join_words,
         if (marks_join_words && is_mark(cp[k])) return false;
         return true;
     };
-    auto lower = [](uint32_t c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; };
-
     size_t i = 0;
     while (i < N) {
         const size_t start = i;
 
         // 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
-        if (cp[i] == '\'' && i + 1 < N) {
-            const uint32_t a = lower(cp[i + 1]);
-            size_t len = 0;
-            if (a == 's' || a == 't' || a == 'm' || a == 'd') len = 2;
-            else if (i + 2 < N) {
-                const uint32_t b = lower(cp[i + 2]);
-                if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') ||
-                    (a == 'l' && b == 'l')) len = 3;
-            }
-            if (len) {
-                i += len;
-                out.push_back(s.substr(at[start], at[i] - at[start]));
-                continue;
-            }
+        if (const size_t len = contraction_len(cp, i)) {
+            i += len;
+            out.push_back(s.substr(at[start], at[i] - at[start]));
+            continue;
         }
 
         // 2. [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+   (the optional prefix is one
@@ -419,36 +539,9 @@ static void qwen_scan(const std::string& s, bool marks_join_words,
             }
         }
 
-        // 5. \s*[\r\n]+  — greedy \s* with backtracking, i.e. the whitespace
-        //    run truncated at its LAST newline. This is the alternative the
-        //    GPT-2 pattern lacks, and the reason "\n\n" used to split.
-        {
-            size_t j = i, last_nl = std::string::npos;
-            while (j < N && is_space(cp[j])) {
-                if (cp[j] == '\r' || cp[j] == '\n') last_nl = j;
-                ++j;
-            }
-            if (last_nl != std::string::npos) {
-                i = last_nl + 1;
-                out.push_back(s.substr(at[start], at[i] - at[start]));
-                continue;
-            }
-        }
-
-        // 6. \s+(?!\S)  — a whitespace run only up to the last character when
-        //    more text follows (the GPT-2 "keep one space for the next word"
-        //    rule); the whole run at end of input.
-        if (is_space(cp[i])) {
-            size_t j = i;
-            while (j < N && is_space(cp[j])) ++j;
-            const size_t end = (j == N) ? j : j - 1;
-            if (end > i) {
-                i = end;
-                out.push_back(s.substr(at[start], at[i] - at[start]));
-                continue;
-            }
-            // 7. \s+
-            i = j;
+        // 5. \s*[\r\n]+   6. \s+(?!\S)   7. \s+
+        if (const size_t end = space_run_end(cp, i); end > i) {
+            i = end;
             out.push_back(s.substr(at[start], at[i] - at[start]));
             continue;
         }
@@ -461,11 +554,95 @@ static void qwen_scan(const std::string& s, bool marks_join_words,
     }
 }
 
+// GPT-4o's pattern (o200k; llama.cpp's LLAMA_VOCAB_PRE_TYPE_GPT4O), used by Muse
+// Glimmer. With C = (?i:'s|'t|'re|'ve|'m|'ll|'d), M the combining marks, "upper"
+// = upper-case or caseless letters and marks, "lower" = lower-case or caseless
+// letters and marks:
+//
+//   [^\r\n\p{L}\p{N}]? upper* lower+ C?
+//   | [^\r\n\p{L}\p{N}]? upper+ lower* C?
+//   | \p{N}{1,3}
+//   |  ?[^\s\p{L}\p{N}]+[\r\n/]*
+//   | \s*[\r\n]+ | \s+(?!\S) | \s+
+static void o200k_scan(const std::string& s, std::vector<std::string>& out) {
+    std::vector<uint32_t> cp;
+    std::vector<size_t>   at;
+    for (size_t i = 0; i < s.size();) { at.push_back(i); cp.push_back(utf8_next(s, i)); }
+    at.push_back(s.size());
+    const size_t N = cp.size();
+
+    auto word_cp  = [&](size_t k) { return is_letter(cp[k]) || is_mark(cp[k]); };
+    auto upper_cp = [&](size_t k) { return word_cp(k) && !is_lower(cp[k]); };
+    auto lower_cp = [&](size_t k) { return word_cp(k) && !is_upper(cp[k]); };
+    auto punct_cp = [&](size_t k) { return !is_space(cp[k]) && !is_letter(cp[k]) && !is_number(cp[k]); };
+    auto prefix_cp = [&](size_t k) {
+        return cp[k] != '\r' && cp[k] != '\n' && !is_letter(cp[k]) && !is_number(cp[k]);
+    };
+
+    // upper* lower+ from j: the end of the match, j if there is none. upper* is
+    // greedy, so it gives back only as much as lower+ needs: nothing when a
+    // lower-case letter follows, else everything after the run's last caseless
+    // character, which lower+ then takes alone.
+    auto upper_then_lower = [&](size_t j) {
+        size_t e = j;
+        while (e < N && upper_cp(e)) ++e;
+        if (e < N && lower_cp(e)) {
+            while (e < N && lower_cp(e)) ++e;
+            return e;
+        }
+        while (e > j && !lower_cp(e - 1)) --e;
+        return e;
+    };
+    // upper+ lower* from j, reached only when no lower-case letter follows the run.
+    auto upper_run = [&](size_t j) {
+        size_t e = j;
+        while (e < N && upper_cp(e)) ++e;
+        return e;
+    };
+
+    size_t i = 0;
+    while (i < N) {
+        const size_t start = i;
+        size_t end = i;
+
+        // The two word alternatives, each with the optional prefix first. A mark
+        // can be the prefix or part of the word, so "without" is a real retry.
+        for (int alt = 0; alt < 2 && end == start; ++alt) {
+            for (int with_prefix = prefix_cp(i) ? 1 : 0; with_prefix >= 0 && end == start; --with_prefix) {
+                const size_t j = i + static_cast<size_t>(with_prefix);
+                const size_t e = alt == 0 ? upper_then_lower(j) : upper_run(j);
+                if (e > j) end = e + contraction_len(cp, e);
+            }
+        }
+        // \p{N}{1,3}
+        if (end == start) {
+            while (end < N && end < start + 3 && is_number(cp[end])) ++end;
+        }
+        //  ?[^\s\p{L}\p{N}]+[\r\n/]*
+        if (end == start) {
+            const size_t j = cp[i] == ' ' ? i + 1 : i;
+            size_t e = j;
+            while (e < N && punct_cp(e)) ++e;
+            if (e > j) {
+                while (e < N && (cp[e] == '\r' || cp[e] == '\n' || cp[e] == '/')) ++e;
+                end = e;
+            }
+        }
+        if (end == start) end = space_run_end(cp, i);
+        if (end == start) ++end;   // unreachable for well-formed input: never spin
+
+        out.push_back(s.substr(at[start], at[end] - at[start]));
+        i = end;
+    }
+}
+
 std::vector<std::string> Tokenizer::pretokenize(const std::string& text) const {
     switch (pre_kind_) {
         case PreTokenizerKind::Qwen2:
         case PreTokenizerKind::Qwen35:
             return pretokenize_qwen(text);
+        case PreTokenizerKind::O200k:
+            return split_on_special_tokens(text, o200k_scan);
         case PreTokenizerKind::Gpt2:
         default:
             return pretokenize_gpt2(text);
@@ -506,6 +683,7 @@ std::vector<std::string> Tokenizer::split_on_special_tokens(
     size_t plain = 0;   // start of the current non-special stretch
     size_t i = 0;
     while (i < text.size()) {
+        if (!special_first_byte_[static_cast<unsigned char>(text[i])]) { ++i; continue; }
         size_t best = 0;
         for (const auto& [tok, id] : special_tokens_) {
             (void)id;

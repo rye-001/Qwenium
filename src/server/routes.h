@@ -31,6 +31,10 @@ public:
 
     // Tool calling: null when the model's chat template was never measured.
     virtual const qinf::tools::ToolFormat* tool_format() const = 0;
+    // Does a chat format that can tell the model the date do so? Not with chats kept on
+    // disk: the date stands at the top of the prompt, and after a restart on another day
+    // every one of them would be read again from its first token.
+    virtual bool dates_prompts() const { return true; }
     virtual const std::string& tool_template_sha16() const = 0;
     virtual int32_t special_token_id(const std::string& text) const = 0;
 

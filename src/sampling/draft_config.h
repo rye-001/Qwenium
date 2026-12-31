@@ -49,14 +49,19 @@ inline void set_suffix_length(SuffixPathConfig& c, const std::string& mode,
     if (mode == "tau") return;
     if (!mode.empty() && mode != "value")
         throw std::runtime_error("--suffix-length: expected 'value' or 'tau', actual '" + mode + "'");
-    const auto id_of = [&id_to_token](const char* text) {
-        for (std::size_t i = 0; i < id_to_token.size(); ++i)
-            if (id_to_token[i] == text) return static_cast<int32_t>(i);
-        throw std::runtime_error(std::string("--suffix-length value: expected a marker token '") + text +
-                                 "' in the vocabulary, actual: none");
-    };
-    c.markers = {id_of("<think>"), id_of("</think>"), id_of("<tool_call>"),
-                 id_of("</tool_call>"), id_of("<|im_start|>")};
+    // Qwen's marker tokens tell thinking, text and tool calls apart. A vocabulary without any of them (Muse
+    // writes its parts with several tokens) has one region, text; one with only some is not a format we know.
+    constexpr const char* kNames[] = {"<think>", "</think>", "<tool_call>", "</tool_call>", "<|im_start|>"};
+    int32_t ids[] = {-1, -1, -1, -1, -1};
+    int found = 0;
+    for (std::size_t i = 0; i < id_to_token.size(); ++i)
+        for (int k = 0; k < 5; ++k)
+            if (ids[k] < 0 && id_to_token[i] == kNames[k]) { ids[k] = static_cast<int32_t>(i); ++found; }
+    for (int k = 0; k < 5; ++k)
+        if (found > 0 && ids[k] < 0)
+            throw std::runtime_error(std::string("--suffix-length value: expected a marker token '") + kNames[k] +
+                                     "' in the vocabulary, actual: none");
+    c.markers = {ids[0], ids[1], ids[2], ids[3], ids[4]};
     c.table = &draft_value::kQwen4Accept;
     c.by_value = true;
 }

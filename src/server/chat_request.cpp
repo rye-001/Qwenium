@@ -18,6 +18,19 @@ using json = nlohmann::json;
 
 namespace {
 
+// The day this server started, for a chat format that tells the model the date
+// (ToolChat::current_date). Not today's: the date stands at the top of the
+// prompt, so at midnight every open conversation would be read again from its
+// first token.
+const std::string kStartDate = [] {
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+    localtime_r(&now, &local);
+    char buf[16];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d", &local);
+    return std::string(buf);
+}();
+
 // Extract a chat message's text. OpenAI allows `content` to be a string OR an
 // array of content parts ({type:"text", text:"..."}); join the text parts.
 static std::string chat_content_to_text(const json& content) {
@@ -288,19 +301,26 @@ std::optional<Reject> parse_chat_request(const std::string& text, const IRouteMo
     // back into tool_calls (docs/plan-tool-calling.md). Validated in full
     // before anything is queued; a model without a measured tool format
     // refuses it by name.
+    // A format that structures every reply (Muse: several addressed messages)
+    // takes the chats without tools the same way: as requests that declare none.
     std::optional<ToolRequest>& tool_req = call.tool;
-    if (is_tool_request(body)) {
+    const bool plain_by_format = !is_tool_request(body) && model.tool_format() && model.tool_format()->plain_chats();
+    if (plain_by_format && body.contains("grammar") && !body["grammar"].is_null() && body["grammar"] != "")
+        return Reject{400, "'grammar': expected absent (this model's replies are addressed messages, and a "
+                           "grammar would have to cover them), actual: present"};
+    if (plain_by_format || is_tool_request(body)) {
         if (!model.tool_format()) {
             std::string measured;
             for (const auto& h : qinf::tools::measured_tool_templates()) measured += (measured.empty() ? "" : ", ") + h;
             return Reject{400,
-                "'tools': expected a model with a measured tool format (hermes-json, qwen-xml or gemma4; "
+                "'tools': expected a model with a measured tool format (hermes-json, qwen-xml, gemma4 or atem; "
                 "measured chat templates " + measured + "), actual: " + model.model_label() +
                 ", chat template " + (model.tool_template_sha16().empty() ? std::string("absent")
                                                                                 : model.tool_template_sha16())};
         }
         try {
             tool_req = parse_tool_request(text);
+            if (model.dates_prompts()) tool_req->chat.current_date = kStartDate;
         } catch (const std::exception& e) {
             return Reject{400, std::string(e.what())};
         }

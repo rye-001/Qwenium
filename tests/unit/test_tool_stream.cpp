@@ -47,6 +47,13 @@ const ojson& cases() {
     return c;
 }
 
+// A case with "only" belongs to the templates it names.
+bool applies(const ojson& c, const std::string& sha16) {
+    if (!c.contains("only")) return true;
+    for (const ojson& h : c["only"]) if (h == sha16) return true;
+    return false;
+}
+
 // As test_tool_format.cpp: cases.json is already normalised.
 ToolChat chat_of(const ojson& c) {
     ToolChat chat;
@@ -69,6 +76,7 @@ ToolChat chat_of(const ojson& c) {
     if (kw.contains("enable_thinking"))   chat.enable_thinking = kw["enable_thinking"].get<bool>();
     if (kw.contains("preserve_thinking")) chat.preserve_thinking = kw["preserve_thinking"].get<bool>();
     if (kw.contains("reasoning_effort"))  chat.reasoning_effort = kw["reasoning_effort"].get<std::string>();
+    chat.current_date = kw.value("current_date", std::string("2026-12-29"));   // the captures' date
     return chat;
 }
 
@@ -107,6 +115,7 @@ TEST(ToolStream, DeltasEqualTheNonStreamedParseOnEveryMeasuredTemplate) {
         const auto* f = qinf::tools::lookup_tool_format(h);
         const std::string opener = f->stream_marks().call_opener;
         for (const ojson& c : cases()["cases"]) {
+            if (!applies(c, h)) continue;
             const ToolChat full = chat_of(c);
             for (size_t k = 0; k < full.messages.size(); ++k) {
                 if (full.messages[k].role != "assistant") continue;
@@ -285,5 +294,35 @@ TEST(ToolStream, AnUndeclaredCallPassesThroughStreamedLikeNonStreamed) {
         EXPECT_EQ(got.calls[0].name, "agent") << step;
         EXPECT_EQ(got.calls[0].arguments.dump(), direct.calls[0].arguments.dump()) << step;
         EXPECT_EQ(content + rest.content, "") << step;   // "Delegating." is reasoning
+    }
+}
+
+// Muse can think again after it has said something: the later thought streams
+// too, and the deltas still add up to the non-streamed reply.
+TEST(ToolStream, MuseThinksAgainAfterACommentary) {
+    const auto* f = qinf::tools::lookup_tool_format("ea996e9c9830d740");
+    ToolChat chat;
+    chat.tools = ojson::array();
+    chat.declare_tools = false;
+    chat.messages.push_back(ToolTurn{"user", "Go."});
+    const std::string next = "<|eom|><|start|>assistant";
+    const std::string reply = " to=self<|message|>One." + next + " to=commentary<|message|>Working." + next +
+                              " to=self<|message|>Two." + next + " to=user<|message|>Done.";
+    const ParsedReply want = f->parse(reply, chat);
+    EXPECT_EQ(want.reasoning, "One.\n\nTwo.");
+    EXPECT_EQ(want.content, "Working.\n\nDone.");
+    for (size_t step = 1; step <= 8; ++step) {
+        ToolStream ts(*f, chat);
+        std::string reasoning, content;
+        for (size_t i = 0; i < reply.size(); i += step) {
+            const StreamDelta d = ts.feed(reply.substr(i, step));
+            reasoning += d.reasoning;
+            content += d.content;
+        }
+        EXPECT_EQ(reasoning, want.reasoning) << "step=" << step << ": before the end already";
+        StreamDelta rest;
+        ts.finish(reply, rest);
+        EXPECT_EQ(reasoning + rest.reasoning, want.reasoning) << "step=" << step;
+        EXPECT_EQ(content + rest.content, want.content) << "step=" << step;
     }
 }

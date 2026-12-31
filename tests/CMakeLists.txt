@@ -1280,6 +1280,7 @@ gtest_discover_tests(norm-tests)
 add_executable(layer-tests
     unit/test_layer_state.cpp
     unit/test_kv_cache_simple.cpp
+    unit/test_kv_cache_window.cpp
     unit/test_recurrent_state.cpp
     unit/test_attention.cpp
     unit/test_ffn.cpp
@@ -1437,6 +1438,37 @@ target_compile_definitions(qwen4-tokenizer-tests PRIVATE
     QINF_TEST_FIXTURES_DIR="${PROJECT_SOURCE_DIR}/tests/fixtures")
 target_compile_features(qwen4-tokenizer-tests PRIVATE cxx_std_17)
 gtest_discover_tests(qwen4-tokenizer-tests)
+
+# Muse Glimmer tokenizer: `inkling2` pre = GPT-4o segmentation + ignore_merges.
+# Toy vocabularies; the last test wants MUSE_MODEL_PATH (metadata only).
+add_executable(muse-tokenizer-tests
+    unit/test_tokenizer_muse.cpp
+)
+target_link_libraries(muse-tokenizer-tests PRIVATE
+    GTest::gtest_main
+    qinf-loader
+    qinf-models
+)
+target_compile_definitions(muse-tokenizer-tests PRIVATE
+    QINF_TEST_FIXTURES_DIR="${PROJECT_SOURCE_DIR}/tests/fixtures")
+target_compile_features(muse-tokenizer-tests PRIVATE cxx_std_17)
+gtest_discover_tests(muse-tokenizer-tests)
+
+# Muse Glimmer recipe: config and inventory without a model; the forward pass
+# with MUSE_MODEL_PATH.
+add_executable(muse-glimmer-tests
+    unit/test_muse_glimmer.cpp
+)
+target_link_libraries(muse-glimmer-tests PRIVATE
+    GTest::gtest_main
+    qinf-models
+    qinf-snapshot
+    qinf-loader
+    qinf-engine
+    ggml
+)
+target_compile_features(muse-glimmer-tests PRIVATE cxx_std_17)
+gtest_discover_tests(muse-glimmer-tests)
 
 add_executable(gemma4-chat-template-tests
     unit/test_chat_template_gemma4.cpp
@@ -1890,6 +1922,7 @@ add_executable(qwen4-module-tests
     unit/test_qsa_plan_input.cpp
     unit/test_qsa.cpp
     unit/test_qsa_attn.cpp
+    unit/test_causal_attn.cpp
 )
 target_link_libraries(qwen4-module-tests PRIVATE
     GTest::gtest_main

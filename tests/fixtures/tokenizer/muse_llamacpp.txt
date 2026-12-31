@@ -1,0 +1,34 @@
+# Muse Glimmer tokenizer reference from llama.cpp 6a1e889f7 (llama-tokenize --no-bos --ids, specials parsed)
+# model: Muse-Glimmer-1.5-30B-INT4-Q4_K (meta-models); 'text' lines escape \n, \r, \t and \\
+text Hello, world! How are you today?
+tokens 9 19873 24 3817 13 2403 583 650 6961 43
+text task: search result | query: Which planet is known as the Red Planet?
+tokens 16 17412 38 4707 1289 721 6167 38 10146 20807 373 5711 486 290 6109 58332 43
+text std::vector<int32_t> tokens = tokenizer.encode("getHTTPResponseCode");\n    if (tokens.size() > 2048) {\n\treturn nullptr; // too long\n    }\n\n\n
+tokens 38 4738 779 8889 11315 1271 936 42 22274 319 94156 38708 623 555 19117 3907 3319 1248 277 563 330 72445 5742 504 1299 220 12264 36 21 414 1871 16621 39 648 5042 1936 198 277 9978
+text XMLHttpRequest parseJSONFile IOError camelCaseWord SCREAMING_SNAKE iPhone15ProMax
+tokens 23 17004 7063 2843 9428 9929 2460 12791 2463 103666 7508 16044 333 11017 1964 3107 2074 6726 4742 597 8121 859 1037 7253
+text Die Stückzahl der Übergabe beträgt 1234567,89 € – für Größe L. ÄÖÜ äöü ß
+tokens 26 8699 98866 25302 1022 115311 5436 56241 220 7235 19596 35 24 6189 13975 1071 3574 92296 432 26 21504 11399 20665 4828 828 733 104669
+text مولانا می‌گوید: سخن را بلند کن نه صدایت را. ۱۲۳۴۵ كتابٌ
+tokens 22 58685 152522 4587 183808 38 182362 7011 170651 13079 36681 64287 39058 7011 26 220 134719 33978 38360 34661 7199 57934 64220
+text DON'T don't We'll I'M they'VE it's 'twas o'clock
+tokens 15 173549 59842 5863 69671 5384 57 1451 19 20221 5749 481 96 12521 289 187149
+text https://example.com/a/b?x=1&y=2\n//comment\n/* block */\n---\n\n  - item\n\t- tab  \n
+tokens 30 2271 1050 15860 1127 11159 4790 43 100 41 29 18 101 41 30 198 405 13929 198 4390 4061 1342 19068 220 430 2589 198 197 25 7373 3322
+text 日本語のテキストと中文字符。한국어 ภาษาไทย हिन्दी
+tokens 16 21764 16728 1169 169866 2202 54350 23459 693 40832 3824 220 90238 935 36930 154812 98999
+text Ünïcödé Ελληνικά ΑΒΓ Русский ТЕКСТ Ђорђе ǅ İstanbul
+tokens 22 20665 90 14323 79 20003 397 150284 28484 13466 89938 38866 157827 2558 95622 12285 266 224 670 112880 102420 227 68267
+text emoji 👩‍💻🚀 → ≠ ½ ² 3.14159265 0xFF 1e-08
+tokens 29 80484 45843 115 12817 68733 132 114590 222 8295 77340 220 18215 220 6111 220 31 26 13944 28821 3195 220 28 100 3627 220 29 81 25 2834
+text <|start|>user<|message|>Read the file.<|eot|><|start|>assistant to=self<|message|>
+tokens 13 200022 1556 200023 5859 290 2017 26 200008 200022 140680 328 19669 200023
+text a  b   c\n \n  d\r\n\r\ne 
+tokens 11 77 220 297 256 271 59714 220 269 57966 81 220
+text café résumé été ẍY
+tokens 10 1349 53389 143987 325 7908 415 7908 831 50508 69
+text $100 #tag @name _private __init__ 50% (a+b)*c != d && e || f
+tokens 25 16 1135 919 8125 829 946 1015 4350 3251 3996 766 220 1175 17 330 77 39084 8441 79 1988 269 1932 325 2598 288
+text supercalifragilisticexpialidocious antidisestablishmentarianism
+tokens 17 14408 2357 278 364 2096 149363 664 52683 547 189804 1880 4304 46752 363 179627 13043 2041

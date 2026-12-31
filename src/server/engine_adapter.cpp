@@ -188,13 +188,13 @@ QweniumServerIntegration::QweniumServerIntegration(const std::string& model_path
         tool_format_ = qinf::tools::lookup_tool_format(tool_template_sha16_);
     }
     if (tool_format_) {
-        const std::string opener = tool_format_->call_opener();
+        const std::string opener = tool_format_->vocabulary_marker();
         const int32_t opener_id = tokenizer_->get_special_token_id(opener);
         const auto& vocab = model_.get_metadata().id_to_token;
         if (opener_id < 0 || static_cast<size_t>(opener_id) >= vocab.size() || vocab[opener_id] != opener)
             throw std::runtime_error(
                 "QweniumServerIntegration: tool format " + std::string(qinf::tools::to_string(tool_format_->dialect())) +
-                " call opener '" + opener + "': expected one special token, actual: not in the vocabulary");
+                " marker '" + opener + "': expected one special token, actual: not in the vocabulary");
         std::cout << "Tool calling: " << qinf::tools::to_string(tool_format_->dialect())
                   << " (template " << tool_template_sha16_ << ")" << std::endl;
     } else {
@@ -355,9 +355,9 @@ bool QweniumServerIntegration::enable_fast_compaction() {
 
 bool QweniumServerIntegration::enable_conv_store(const std::string& dir, uint64_t max_bytes, uint32_t max_age_days) {
     const auto& md = model_.get_metadata();
-    if (md.architecture != "qwen4exp") {
-        std::cerr << "--conv-store: expected a qwen4exp model (the one recipe whose restore from "
-                     "disk is gated), actual " << md.architecture << std::endl;
+    if (!forward_pass_->supports_conversation_store()) {
+        std::cerr << "--conv-store: expected a model whose restore from disk is gated (qwen4exp, "
+                     "muse-glimmer), actual " << md.architecture << std::endl;
         return false;
     }
     qinf::session::ConvStore::Options opt;
@@ -365,6 +365,7 @@ bool QweniumServerIntegration::enable_conv_store(const std::string& dir, uint64_
     opt.max_bytes = max_bytes;
     opt.max_age_days = max_age_days;
     opt.identity = qinf::snapshot::make_snapshot_header(md, forward_pass_->snapshot_kv_caches());
+    opt.identity.build_path_tag = qinf::snapshot::combined_path_tag(forward_pass_->row_stores());
     // A ggml or kernel-patch change can change the rows' bits.
     opt.identity.qwenium_version = std::hash<std::string>{}(
         std::string(ggml_version()) + "/" + ggml_commit());
@@ -583,7 +584,7 @@ void QweniumServerIntegration::configure_server(qinf::InferenceServer& server) {
                                       static_cast<uint32_t>(dst),
                                       static_cast<uint32_t>(rows));
             if (from != qinf::InferenceServer::ForkFrom::KvOnly) {
-                const std::vector<DeltaNetState*> states = forward_pass_->recurrent_states();
+                const std::vector<CheckpointedState*> states = forward_pass_->checkpointed_states();
                 const std::vector<CheckpointId>& ids = checkpoint_ids(src, pos, "fork");
                 if (ids.size() != states.size())
                     throw std::runtime_error(
@@ -602,7 +603,7 @@ void QweniumServerIntegration::configure_server(qinf::InferenceServer& server) {
             std::lock_guard<std::mutex> lock(model_mutex_);
             save_checkpoint(slot_id, pos);
         },
-        /*kv_only=*/forward_pass_->recurrent_states().empty());
+        /*kv_only=*/forward_pass_->checkpointed_states().empty());
 
     // Prompt-end rewind for --chat-prefix-cache (P5, 2026-12-06): save every
     // recurrent state of the slot after a prompt's prefill; a later turn
@@ -617,7 +618,7 @@ void QweniumServerIntegration::configure_server(qinf::InferenceServer& server) {
         },
         [this](int slot_id, int rows, size_t pos) {
             std::lock_guard<std::mutex> lock(model_mutex_);
-            const std::vector<DeltaNetState*> states = forward_pass_->recurrent_states();
+            const std::vector<CheckpointedState*> states = forward_pass_->checkpointed_states();
             const std::vector<CheckpointId>& ids = checkpoint_ids(slot_id, pos, "rewind");
             if (ids.size() != states.size())
                 throw std::runtime_error(
@@ -674,7 +675,7 @@ void QweniumServerIntegration::configure_server(qinf::InferenceServer& server) {
 
 size_t QweniumServerIntegration::recurrent_checkpoint_bytes() const {
     size_t cp_bytes = 0;
-    for (DeltaNetState* st : forward_pass_->recurrent_states())
+    for (CheckpointedState* st : forward_pass_->checkpointed_states())
         cp_bytes += st->checkpoint_bytes();
     return cp_bytes;
 }
@@ -1456,7 +1457,7 @@ void QweniumServerIntegration::conv_load(int slot_id, size_t begin, const std::v
 void QweniumServerIntegration::save_checkpoint(int slot_id, size_t pos) {
     release_checkpoint(slot_id, pos);
     std::vector<CheckpointId> ids;
-    for (DeltaNetState* st : forward_pass_->recurrent_states())
+    for (CheckpointedState* st : forward_pass_->checkpointed_states())
         ids.push_back(st->checkpoint(slot_id));
     slot_checkpoint_ids_.at(slot_id)[pos] = std::move(ids);
     if (head_) {
@@ -1478,7 +1479,7 @@ void QweniumServerIntegration::release_checkpoint(int slot_id, size_t pos) {
     auto& by_pos = slot_checkpoint_ids_[slot_id];
     auto it = by_pos.find(pos);
     if (it == by_pos.end()) return;
-    const std::vector<DeltaNetState*> states = forward_pass_->recurrent_states();
+    const std::vector<CheckpointedState*> states = forward_pass_->checkpointed_states();
     for (size_t i = 0; i < it->second.size() && i < states.size(); ++i)
         states[i]->release(it->second[i]);
     by_pos.erase(it);

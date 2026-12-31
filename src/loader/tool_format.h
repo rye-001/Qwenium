@@ -3,13 +3,15 @@
 // and the model's reply parsed back (docs/plan-tool-calling.md: P1 rendering,
 // P2 parsing).
 //
-// Three dialects, one per text protocol (split, not parameterised — no call
+// Four dialects, one per text protocol (split, not parameterised — no call
 // site uses two of them together):
 //   HermesJson — Qwen3:            <tool_call>\n{"name": …, "arguments": …}\n</tool_call>
 //   QwenXml    — Qwen3.5/3.6/3.8, Qwen4:  <tool_call>\n<function=N>\n<parameter=K>\nV\n</parameter>…
 //                (Qwen4 shares the call body, parser and grammar; its turn
 //                structure differs enough to be its own renderer)
 //   Gemma4     — Gemma 4:          <|tool_call>call:N{k:<|"|>v<|"|>}<tool_call|>
+//   Atem       — Muse Glimmer:     a reply is several addressed messages; a call is one to
+//                its tool: <atem:function_calls>\n<atem:invoke name="N">\n<atem:parameter name="K">V…
 // The per-checkpoint differences inside a dialect (thinking default, whether
 // past reasoning is re-rendered, the reasoning-effort sentence, how a scalar
 // argument prints, Gemma's schema key filter) are parameters, set by the
@@ -75,9 +77,13 @@ struct ToolChat {
     std::optional<bool>        enable_thinking;    // absent = the template's default
     std::optional<bool>        preserve_thinking;  // only where the template has it
     std::optional<std::string> reasoning_effort;   // only where the template has it
+    // "YYYY-MM-DD" for a template that tells the model the date (Muse); "" leaves
+    // the line out. It stands at the top of the prompt, so a new date means every
+    // conversation is read again from its start.
+    std::string                current_date;
 };
 
-enum class ToolDialect { HermesJson, QwenXml, Gemma4 };
+enum class ToolDialect { HermesJson, QwenXml, Gemma4, Atem };
 
 const char* to_string(ToolDialect d);
 
@@ -156,10 +162,17 @@ public:
     // values carry their own types. Throws ToolCallError.
     virtual ParsedReply parse(const std::string& generated, const ToolChat& chat) const = 0;
 
-    // The text that opens a call — one special token in every dialect (the
-    // server checks the vocabulary has it at startup, and the grammar for
-    // "required" begins with it).
+    // The text that opens a call.
     virtual const char* call_opener() const = 0;
+
+    // A special token the vocabulary must have for this format to work (the
+    // server checks it at startup): the call opener, where that is one token.
+    virtual const char* vocabulary_marker() const { return call_opener(); }
+
+    // True when every reply has this format's structure, with tools or without
+    // (Muse's addressed messages): a chat without tools is then rendered and
+    // parsed here too, as one that declares none.
+    virtual bool plain_chats() const { return false; }
 
     // Stop strings a tool request adds to the client's: Gemma 4 emits
     // <|tool_response> after a call and must stop there (Google's format page:

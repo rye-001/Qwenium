@@ -1,5 +1,7 @@
 #include "chat_template.h"
 
+#include "tool_format.h"
+
 #include <sstream>
 #include <string>
 
@@ -185,4 +187,34 @@ std::string Qwen4ChatTemplate::render(const std::vector<ChatMessage>& history,
 std::string Qwen4ChatTemplate::turn_end_suffix() const
 {
     return "<|im_end|>\n";
+}
+
+// ── MuseChatTemplate ──────────────────────────────────────────────────────────
+
+std::string MuseChatTemplate::render(const std::vector<ChatMessage>& history,
+                                     bool add_assistant_prompt,
+                                     std::optional<bool> enable_thinking) const
+{
+    qinf::tools::ToolChat chat;
+    chat.tools                 = qinf::tools::ojson::array();
+    chat.declare_tools         = false;
+    chat.enable_thinking       = enable_thinking;
+    chat.add_generation_prompt = add_assistant_prompt;
+    bool has_user = false;
+    for (const ChatMessage& m : history) {
+        has_user |= m.role == "user";
+        qinf::tools::ToolTurn t{m.role == "developer" ? "system" : m.role, m.content};
+        if (m.role == "assistant") t.reasoning = m.reasoning;
+        chat.messages.push_back(std::move(t));
+    }
+    const qinf::tools::ToolFormat& format = *qinf::tools::lookup_tool_format("ea996e9c9830d740");
+    if (has_user) return format.render(chat);
+    chat.messages.push_back({"user", ""});
+    const std::string out = format.render(chat), end = format.system_turn_end();
+    return out.substr(0, out.find(end) + end.size());
+}
+
+std::string MuseChatTemplate::turn_end_suffix() const
+{
+    return "<|eot|>";
 }

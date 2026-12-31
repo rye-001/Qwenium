@@ -39,10 +39,10 @@ ToolStream::ToolStream(const qinf::tools::ToolFormat& format, const qinf::tools:
 
 StreamDelta ToolStream::advance(const ParsedReply& r) {
     StreamDelta d;
-    // Reasoning only grows before any content went out; each part only by
-    // extension. A parse that would rewrite what was sent streams nothing now —
-    // finish() sends what is still consistent.
-    if (sent_content_.empty() && starts_with(r.reasoning, sent_reasoning_)) {
+    // Each part grows only by extension; reasoning may grow after content went
+    // out (Muse thinks again between its messages). A parse that would rewrite
+    // what was sent streams nothing now — finish() sends what is still consistent.
+    if (starts_with(r.reasoning, sent_reasoning_)) {
         d.reasoning = r.reasoning.substr(sent_reasoning_.size());
         sent_reasoning_ = r.reasoning;
     }

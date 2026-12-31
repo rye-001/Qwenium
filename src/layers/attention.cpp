@@ -364,6 +364,61 @@ ggml_tensor* build_attention(
     return build_attn_mha(ctx, gf, q, k, v, mha_mask, nullptr, kq_scale, pos, il, softcap, use_flash);
 }
 
+// ── build_causal_attention ───────────────────────────────────────────────────
+
+ggml_tensor* build_causal_attention(
+    ggml_context*    ctx,
+    ggml_cgraph*     gf,
+    simple_kv_cache* kv_cache,
+    ggml_tensor*     q,
+    ggml_tensor*     k,
+    ggml_tensor*     v,
+    float            kq_scale,
+    uint32_t         window,
+    int              layer_idx,
+    uint32_t         slot_idx,
+    int              il)
+{
+    const int64_t d = k->ne[0], n_head_kv = k->ne[1], n_tokens = k->ne[2];
+    const uint32_t n_rows = kv_cache->get_pos(slot_idx) + static_cast<uint32_t>(n_tokens);
+    if (n_rows < kCausalAttentionMinRows)
+        throw std::runtime_error(
+            "build_causal_attention: layer " + std::to_string(il) + " rows of the slot after this pass: expected at least " +
+            std::to_string(kCausalAttentionMinRows) + ", got: " + std::to_string(n_rows));
+
+    ggml_tensor* k_cached = kv_cache->cpy_k(ctx, k, layer_idx, slot_idx);
+    set_name(k_cached, "k_cached", il);
+    ggml_build_forward_expand(gf, k_cached);
+    ggml_tensor* v_cached = kv_cache->cpy_v(ctx, v, layer_idx, slot_idx);
+    set_name(v_cached, "v_cached", il);
+    ggml_build_forward_expand(gf, v_cached);
+
+    ggml_tensor* rows_k = ggml_reshape_3d(ctx, kv_cache->get_k(ctx, layer_idx, n_rows, slot_idx), d, n_head_kv, n_rows);
+    ggml_tensor* rows_v = ggml_reshape_3d(ctx, kv_cache->get_v(ctx, layer_idx, n_rows, slot_idx), d, n_head_kv, n_rows);
+    set_name(rows_k, "k_view", il);
+    set_name(rows_v, "v_view", il);
+
+    ggml_tensor* cur = ggml_causal_attn(ctx, q, rows_k, rows_v, kq_scale, static_cast<int>(window));
+    set_name(cur, "kqv_causal", il);
+    cur = ggml_reshape_2d(ctx, cur, cur->ne[0] * cur->ne[1], cur->ne[2]);
+    set_name(cur, "attn_recombined", il);
+    return cur;
+}
+
+bool causal_attention_supported(ggml_backend_t backend, int head_dim, int n_head, int n_head_kv, ggml_type kv_type)
+{
+    if (!backend || kv_type != GGML_TYPE_F16 || n_head_kv < 1 || n_head % n_head_kv != 0) return false;
+    ggml_context* ctx = ggml_init({8 * ggml_tensor_overhead(), nullptr, true});
+    bool ok = true;
+    for (const int n_tokens : {1, static_cast<int>(kCausalAttentionMinRows)}) {   // the kernels for few and for many
+        ggml_tensor* rows = ggml_new_tensor_3d(ctx, kv_type, head_dim, n_head_kv, kCausalAttentionMinRows);
+        ok = ok && ggml_backend_supports_op(backend, ggml_causal_attn(
+            ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim, n_head, n_tokens), rows, rows, 1.0f, 0));
+    }
+    ggml_free(ctx);
+    return ok;
+}
+
 // ── build_uncached_attention ─────────────────────────────────────────────────
 
 ggml_tensor* build_uncached_attention(

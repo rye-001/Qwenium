@@ -139,6 +139,7 @@ public:
     }
 
     bool supports_copy_speculation() const override { return true; }
+    bool supports_conversation_store() const override { return true; }
     uint32_t max_verify_tokens() const override { return kMaxVerify; }
     // Allocate what a verify pass needs now (it is otherwise created by the first verify): the
     // staging buffers and the kept check graphs, so a front end that checks memory at start counts them.

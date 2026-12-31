@@ -40,11 +40,13 @@ struct DraftTargetShape {
 
 struct Dflash2Config {
     uint32_t n_layers = 0, n_embd = 0, n_ff = 0, n_head = 0, n_head_kv = 0, head_dim = 0;
-    uint32_t block = 0, window = 0, kernel = 0, group = 0, rank = 0, top_k = 0;
+    uint32_t block = 0;   // rows of one pass: the pending token and the blanks. The file may be trained on more
+    uint32_t window = 0, kernel = 0, group = 0, rank = 0, top_k = 0;
     uint32_t ctx_train = 0;
     float    freq_base = 0.0f, eps = 0.0f;
     int32_t  mask_token = -1;
-    FeatureTapKind tap = FeatureTapKind::AttnInput;
+    FeatureTapKind tap = FeatureTapKind::LayerInput;
+    bool causal = false;  // a block row sees the rows before it; false: all rows of the block
     std::vector<uint32_t> target_layers;
 };
 

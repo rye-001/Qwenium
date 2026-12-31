@@ -1,0 +1,1 @@
+Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf arch=muse-glimmer bos='' eos='<|end_of_text|>'

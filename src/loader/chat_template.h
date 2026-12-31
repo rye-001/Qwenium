@@ -55,6 +55,12 @@ public:
     // to the first "</think>" is reasoning, the rest the answer. False for
     // every template whose model opens the block itself.
     virtual bool opens_reasoning(std::optional<bool> /*enable_thinking*/) const { return false; }
+
+    // True when a conversation goes on by appending the rendered next user turn
+    // to what is already read, as the terminal chat does. False for a format
+    // whose every render opens with its own system turn and whose replies must
+    // be parsed (Muse): only the server, which renders the whole history, talks it.
+    virtual bool appends_turns() const { return true; }
 };
 
 // ChatML chat template used by all Qwen family architectures.
@@ -133,4 +139,17 @@ public:
     bool opens_reasoning(std::optional<bool> enable_thinking) const override {
         return enable_thinking != false;
     }
+};
+
+// Muse Glimmer: rendered by its tool format (loader/tool_format, Atem), the one
+// place that knows the turn structure. No tools are declared and the date line is
+// left out: the server passes the date itself. A history of only a system message
+// renders the system turn alone.
+class MuseChatTemplate : public ChatTemplate {
+public:
+    std::string render(const std::vector<ChatMessage>& history,
+                       bool add_assistant_prompt,
+                       std::optional<bool> enable_thinking = std::nullopt) const override;
+    std::string turn_end_suffix() const override;
+    bool appends_turns() const override { return false; }
 };

@@ -129,6 +129,35 @@ TEST(AttnMaskInput, WideMaskUploadedInBlocksMatchesReference) {
     EXPECT_EQ(mismatches, 0u);
 }
 
+// A window cache's rows do not begin at row 0: column 0 stands for first_rows[r].
+TEST(AttnMaskInput, ColumnsMayStartAtALaterRow) {
+    const uint32_t n_kv = 9, n_rows = 2, window = 4;
+    std::vector<int32_t> toks(n_rows, 0), positions = {17, 6};
+    std::vector<uint32_t> slots = {0, 1};
+    for (const std::vector<uint32_t>& first : {std::vector<uint32_t>{10, 0}, std::vector<uint32_t>{3}}) {
+        Harness h(n_kv, n_rows, "kq_mask.w4");
+        StepContext step;
+        step.gf = h.gf;
+        step.tokens = &toks;
+        step.positions = &positions;
+        step.slots = &slots;
+        AttnMaskInput in("kq_mask.w4", window, -1, 0, first);
+        in.set_input(step);
+        std::vector<float> got(n_kv * n_rows);
+        ggml_backend_tensor_get(h.mask, got.data(), 0, got.size() * sizeof(float));
+        for (uint32_t r = 0; r < n_rows; ++r)
+            for (uint32_t c = 0; c < n_kv; ++c)
+                EXPECT_EQ(got[r * n_kv + c], ref(positions[r], first[first.size() == 1 ? 0 : r] + c, window)) << r << ", " << c;
+    }
+    Harness h(n_kv, n_rows, "kq_mask.w4");
+    StepContext step;
+    step.gf = h.gf;
+    step.tokens = &toks;
+    step.pos = 0;
+    AttnMaskInput wrong("kq_mask.w4", window, -1, 0, {1, 2, 3});
+    EXPECT_THROW(wrong.set_input(step), std::runtime_error);
+}
+
 TEST(AttnMaskInput, BatchedExplicitPositions) {
     const uint32_t n_kv = 10, n_rows = 3;
     Harness h(n_kv, n_rows, "kq_mask_b");

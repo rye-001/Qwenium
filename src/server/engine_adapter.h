@@ -209,11 +209,12 @@ public:
     // What one recurrent checkpoint costs in host RAM (all recurrent states of
     // one slot); 0 for a KV-only recipe, which saves positions but no state.
     size_t recurrent_checkpoint_bytes() const;
-    bool kv_only_recipe() const { return forward_pass_->recurrent_states().empty(); }
+    bool kv_only_recipe() const { return forward_pass_->checkpointed_states().empty(); }
     const ChatTemplate* chat_template() const override { return chat_template_; }
 
     // Tool calling: null when the model's chat template was never measured.
     const qinf::tools::ToolFormat* tool_format() const override { return tool_format_; }
+    bool dates_prompts() const override { return !conv_store_; }
     // The id of the special token spelled `text`, or -1 when it is not one.
     int32_t special_token_id(const std::string& text) const override;
     const std::string& tool_template_sha16() const override { return tool_template_sha16_; }
@@ -422,7 +423,7 @@ private:
 
     // Per slot: the saved recurrent checkpoints, by BOS-free position (the
     // server's slot_checkpoints.h set names the same positions). Each holds one
-    // id per recurrent_states() entry in order; a KV-only recipe has no ids but
+    // id per checkpointed_states() entry in order; a KV-only recipe has no ids but
     // still has the position (its rewind is set_cache_pos alone). Host RAM:
     // checkpoint_bytes() per checkpoint. Caller holds model_mutex_ (the clear-slot
     // callback does not: it runs on the inference thread, the only writer).

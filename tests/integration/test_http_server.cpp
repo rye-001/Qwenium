@@ -895,6 +895,46 @@ TEST_F(HttpServerChatTest, ToolCallReplyBecomesToolCalls) {
     EXPECT_EQ(choice["message"]["tool_calls"][0]["function"]["name"], "get_weather");
 }
 
+// Muse structures every reply, so a chat without tools is parsed too, and the
+// messages come back sorted: thinking, text, calls.
+TEST_F(HttpServerChatTest, MuseRepliesAreSortedWithAndWithoutTools) {
+    model_.use_tool_format("ea996e9c9830d740");
+    ASSERT_NE(model_.tool_format(), nullptr);
+    mock_->set_response_text(" to=self<|message|>Easy.<|eom|><|start|>assistant to=user<|message|>Four.");
+    auto res = post_chat({{"max_tokens", 200}});
+    ASSERT_TRUE(res);
+    ASSERT_EQ(res->status, 200) << res->body;
+    auto message = json::parse(res->body)["choices"][0]["message"];
+    EXPECT_EQ(message["reasoning_content"], "Easy.");
+    EXPECT_EQ(message["content"], "Four.");
+
+    res = post_chat({{"max_tokens", 200}, {"stream", true}});
+    ASSERT_TRUE(res);
+    std::string reasoning, content;
+    std::istringstream lines(res->body);
+    for (std::string line; std::getline(lines, line);) {
+        if (line.rfind("data: {", 0) != 0) continue;
+        const json delta = json::parse(line.substr(6))["choices"][0]["delta"];
+        reasoning += delta.value("reasoning_content", "");
+        content += delta.value("content", "");
+    }
+    EXPECT_EQ(reasoning, "Easy.");
+    EXPECT_EQ(content, "Four.");
+
+    mock_->set_response_text(" to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
+                             "<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>");
+    res = post_chat({{"max_tokens", 400},
+        {"tools", json::array({{{"type", "function"}, {"function", {{"name", "get_weather"},
+            {"parameters", {{"type", "object"}, {"properties", {{"city", {{"type", "string"}}}}}}}}}}})}});
+    ASSERT_TRUE(res);
+    ASSERT_EQ(res->status, 200) << res->body;
+    const auto choice = json::parse(res->body)["choices"][0];
+    EXPECT_EQ(choice["finish_reason"], "tool_calls");
+    EXPECT_EQ(choice["message"]["tool_calls"][0]["function"]["arguments"], "{\"city\":\"Paris\"}");
+
+    expect_refused({{"grammar", "root ::= \"a\""}}, "'grammar'");
+}
+
 TEST_F(HttpServerChatTest, ConversationIdIsRefusedNotIgnored) {
     auto res = post_chat({{"conversation_id", "new"}});
     ASSERT_TRUE(res);

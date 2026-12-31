@@ -33,6 +33,7 @@
 
 #include "layer.h"
 #include "ggml.h"
+#include "ggml-backend.h"
 #include <cstdint>
 #include <vector>
 
@@ -133,6 +134,29 @@ ggml_tensor* build_attention(
     // are graph leafs, which the allocator keeps all live at once, so a recipe
     // shares one per distinct mask pattern (same as build_gated_attention).
     ggml_tensor*      shared_mask = nullptr);
+
+// Prefill / single-slot attention by a rule instead of a mask (ggml_causal_attn, patches/0021): the
+// token of row r reads the rows up to r, with a window only the last `window` of them. The numbers of
+// build_attention with that mask, up to rounding, and no mask: at 64 K a chunk of 2,048 tokens has a
+// gigabyte of them. Made for many query heads per K/V head, which read their rows together.
+// q: [d, n_head, n_tokens]; k, v: [d, n_head_kv, n_tokens]. Result [d * n_head, n_tokens].
+ggml_tensor* build_causal_attention(
+    ggml_context*     ctx,
+    ggml_cgraph*      gf,
+    simple_kv_cache*  kv_cache,
+    ggml_tensor*      q,
+    ggml_tensor*      k,
+    ggml_tensor*      v,
+    float             kq_scale,
+    uint32_t          window,      // 0 = sees everything before it
+    int               layer_idx,   // the layer in kv_cache
+    uint32_t          slot_idx,
+    int               il);         // for names
+
+// Can `backend` run it? On Metal: GPUs with matrix units (M5 on), heads of 128, F16 rows, at least
+// kCausalAttentionMinRows of them. A slot that holds fewer after the pass takes build_attention.
+bool causal_attention_supported(ggml_backend_t backend, int head_dim, int n_head, int n_head_kv, ggml_type kv_type);
+constexpr uint32_t kCausalAttentionMinRows = GGML_CAUSAL_ATTN_MIN_ROWS;
 
 // Encoder attention: one pass over a whole sequence, no KV cache.
 // Q/K/V come straight from this pass's projections. The mask is the CALLER's:

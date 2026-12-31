@@ -11,7 +11,7 @@ namespace {
 using namespace qinf::server;
 
 // The completion path reads only the sampling defaults and the two renderers.
-class FakeModel final : public IRouteModel {
+class FakeModel : public IRouteModel {
 public:
     const qinf::SamplingDefaults& sampling_defaults() const override { return defaults_; }
     const ChatTemplate* chat_template() const override { return nullptr; }
@@ -69,6 +69,52 @@ TEST(ChatRequest, AnEmptyMessagesArrayIsRefused) {
     const auto bad = parse_chat_request(R"({"messages":[]})", FakeModel(), call);
     ASSERT_TRUE(bad);
     EXPECT_EQ(bad->message, "Missing or empty 'messages' array");
+}
+
+// A format that structures every reply renders the chats without tools too, and
+// is told the day the server started.
+class MuseModel final : public FakeModel {
+public:
+    const qinf::tools::ToolFormat* tool_format() const override {
+        return qinf::tools::lookup_tool_format("ea996e9c9830d740");
+    }
+};
+
+TEST(ChatRequest, AMuseChatWithoutToolsIsRenderedByItsFormat) {
+    ChatCall call;
+    const auto bad = parse_chat_request(
+        R"({"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"hi"}],"reasoning_effort":"high"})",
+        MuseModel(), call);
+    ASSERT_FALSE(bad) << bad->message;
+    ASSERT_TRUE(call.tool);
+    EXPECT_FALSE(call.tool->chat.declare_tools);
+    EXPECT_EQ(call.tool->chat.current_date.size(), 10u);
+    const std::string& p = call.req->prompt;
+    EXPECT_NE(p.find("Current date: " + call.tool->chat.current_date + ".\n\nBe brief.\n\nReasoning strength: 256."),
+              std::string::npos) << p;
+    EXPECT_EQ(p.substr(p.size() - 51), "<|start|>user<|message|>hi<|eot|><|start|>assistant") << p;
+    // The recurring part ends with the system turn.
+    EXPECT_EQ(call.req->cacheable_prefix_text, p.substr(0, p.find("<|eot|>") + 7));
+}
+
+// With a conversation store the prompt must read the same on another day, else
+// no saved chat is found again: the model says so and the date line stays out.
+TEST(ChatRequest, AModelThatDoesNotDateItsPromptsGetsNoDateLine) {
+    class Undated final : public FakeModel {
+    public:
+        const qinf::tools::ToolFormat* tool_format() const override {
+            return qinf::tools::lookup_tool_format("ea996e9c9830d740");
+        }
+        bool dates_prompts() const override { return false; }
+    };
+    ChatCall call;
+    const auto bad = parse_chat_request(
+        R"({"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"hi"}]})", Undated(), call);
+    ASSERT_FALSE(bad) << bad->message;
+    ASSERT_TRUE(call.tool);
+    EXPECT_TRUE(call.tool->chat.current_date.empty());
+    EXPECT_EQ(call.req->prompt.find("Current date"), std::string::npos) << call.req->prompt;
+    EXPECT_NE(call.req->prompt.find("Be brief."), std::string::npos) << call.req->prompt;
 }
 
 TEST(ChatRequest, AToolRequestWithoutAMeasuredFormatNamesTheModel) {
