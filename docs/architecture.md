@@ -174,7 +174,9 @@ Muse writes with **guesses** (`--draft-model`, §5: copy speculation and a DFlas
 the rule that chooses between them is Qwen4's). A check is a prompt pass that scores every
 position (`verify_tokens`, at most 16 tokens: from 17 on ggml's kernels cost twice as much), the
 commit moves the K/V position back to the last right word; there is no other state, and any other
-pass on that slot before the commit is refused. One slot at a time, no short list, no kept graphs.
+pass on that slot before the commit is refused. No short list, no kept graphs. **Two slots share one
+check** (`verify_batch`, 2026-12-29): a decode pass whose slots bring several tokens each, 16 in all;
+every slot attends its own rows, so there is nothing to stage, and the commit moves two positions.
 The drafter reads the **layer inputs** of layers 2, 14, 26, 38 and 50 (`IFeatureTaps`,
 `LayerInput`). Its prices are not Qwen4's: give the server a profile (`--tune guess-profile`, made
 by `make-guess-profile`; without one it says at the start that the built-in prices are for another
@@ -1319,7 +1321,7 @@ n-gram conv does the same with its staging row.
 *Several decoding slots in one pass* (2026-12-13, approved; on by default under
 `--speculative suffix`, `--tune no-multi-speculation` turns it off). The seam gains a
 pair beside the single-slot one, `ForwardPassBase::verify_batch` /
-`commit_batch`: 2..`max_verify_slots()` (Qwen4: 3) requests of distinct slots,
+`commit_batch`: 2..`max_verify_slots()` (Qwen4: 3, Muse: 2) requests of distinct slots,
 **16 rows in total** — past 16 rows the kernels change exactly as for one slot
 (measured: 24 rows, up to 2 logit off and a flipped token). The rows of all
 slots go through one decode-style graph (tokens, positions, QSA plan and n-gram
@@ -1345,8 +1347,21 @@ price over a single-slot pass of the same width is the per-slot DeltaNet chain
 1.75× / 1.08× at 1 K and 1.44× / 1.05× at 30 K; at temperature 1 (what the
 agent sends) 1.58× / 1.07× and 1.08× / 1.02×. Each token beyond the first in a
 verify pass costs 0.15–0.2 of a decode step (0.32 for the second). Gemma
-recipes are untouched; a pure-attention recipe could implement the seam with a
-position move.
+recipes are untouched; a pure-attention recipe implements the seam with a
+position move, as Muse does.
+
+*The drafter for two slots at once* (2026-12-29; on where the guess profile holds
+`shared_check_ms`, today Muse's). Each slot chooses between copy and the drafter as a sole
+slot does (`HybridDraftConfig::shared`, `HybridDraft::propose_valued`), one drafter pass
+after the other; the lengths are then chosen over both slots at the measured prices
+(`PriceList::shared`). Without the list, Qwen4 included, several slots copy only, at the
+built-in prices, as before. Muse Glimmer, M5 Pro, High Power Mode: a pass over two chats
+costs 71 ms with one token each, 90 to 93 with 3 to 8 tokens in all, 138 and more from 9 on;
+a check of its own for each chat would be 87 + 87. Two chats through the server, 300 tokens
+each, temperature 1: **14.3 → 19.7 tok/s each (+38 %)**, 2.7 tokens a pass. Beside a request
+that may not guess (a grammar) the chat gains too (12.8 → 16.8) and the other one writes a little
+slower (14.2 → 13.1), because it waits for the longer passes. Greedy replies are the same alone
+and together (two chats, and a forced tool call beside a chat).
 
 ### Drafter speculation (Qwen4, 2026-12-17; Muse Glimmer, 2026-12-29; `--speculative dflash --draft-model`, default off)
 
@@ -1433,7 +1448,7 @@ numbers before the guess, and dropping wrong guesses half-way through a check, w
 out on the same chats and are not built (+0.3 to 0.4 %, under 3 %). Data:
 `~/qwenium-traces/early-judge` (local).
 
-*Limits.* A sole decoding slot only (2+ slots take the copy path above);
+*Limits.* A sole decoding slot, or two with a measured price (above; else 2+ slots copy only);
 grammar and banned-token slots do not speculate, as before. A rewound slot
 (beyond the ring), a forked or a restored one starts with few or no features
 and drafts worse until the ring refills.
@@ -1456,7 +1471,10 @@ says in its log when chip, experts or short list are others. A profile (`server/
 JSON) holds another setup's own: 16 check times, the drafter pass, optionally the drafter's
 acceptance table, and what it was made for (fingerprints of the model and drafter files, chip,
 expert cache, short list). It is refused for anything else, field by field. Not in it: the copy
-table (`kQwen4Accept`, the client's habits) and the prices of a pass shared by several slots.
+table (`kQwen4Accept`, the client's habits) and the prices of a pass shared by three slots. Optional
+since 2026-12-29: `shared_check_ms`, a pass over two slots by its 2 to 16 tokens; with it the drafter
+guesses for two slots at once. The tool measures it for a recipe that checks two slots and builds its
+plain step anew (Muse; Qwen4's runs a kept graph and stays with the built-in list).
 `make-guess-profile` (`scripts/make_guess_profile.cpp`) measures one: the number of guesses a round
 gets is drawn, not chosen, because times taken from the engine's own choices mix the price of a
 guess with the kind of text.

@@ -185,6 +185,8 @@ bool QweniumServerIntegration::enable_speculative(const std::string& mode, int p
                     if (depth == 1) hc.drafter_cost = 0.127;   // one pass of 2.3 ms in 17.6
                 }
                 hc.prices = &guess_prices_;
+                // Where a pass shared by two slots has a measured price; elsewhere they copy only.
+                hc.shared = dflash && !sampled && multi_speculation_ && guess_prices_.has_shared();
                 if (guess_profile_) {
                     hc.drafter_cost = guess_profile_->drafter_cost();
                     if (guess_profile_->drafter_accept) {
@@ -207,8 +209,9 @@ bool QweniumServerIntegration::enable_speculative(const std::string& mode, int p
                 hybrid_ = hybrid.get();
                 source = std::move(hybrid);
                 std::cout << (mtp ? "MTP head drafter" : "Drafter") << " ON: it drafts when the copy draft is worth "
-                          << "under " << hc.theta << " plain steps, on a sole decoding slot only; grammar and "
-                             "banned-token slots do not speculate. Guesses: "
+                          << "under " << hc.theta << " plain steps, on " << (hc.shared ? "a sole decoding slot or for two at once"
+                                                                                    : "a sole decoding slot only")
+                          << "; grammar and banned-token slots do not speculate. Guesses: "
                           << (sampled ? "drawn from the drafter's spread and kept with probability min(1, p/q) "
                                         "(--draft-sampling sampled; the output distribution is the same, the "
                                         "text for a seed is not)"

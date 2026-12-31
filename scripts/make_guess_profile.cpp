@@ -11,6 +11,8 @@
 // guess by such a fit, 9.5 measured this way, 2026-12-26). Two rounds in three check 0 to 7 of the drafter's guesses,
 // wrong ones included: with streamed experts it is their experts that are read for nothing. The third checks 8 to 15 of
 // the text's own next tokens, as a copied draft would. A price is the MEAN over its rounds, rare slow ones included.
+// A recipe that checks two slots in one pass gets those prices too (shared_check_ms), from two chats that split 2 to 16
+// tokens at random. Not where a plain step runs a kept graph (Qwen4): its built-in prices were measured that way.
 // Nothing of the texts goes into the file. Texts like the ones the model will write, 10,000 tokens or more each.
 // A model that checks guesses (Qwen4, Muse Glimmer) with its DFlash2 drafter. One model in memory; run it alone and on mains power.
 #include "engine/decode_graph_cache.h"
@@ -28,6 +30,7 @@
 #include "server/guess_profile.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -47,6 +50,7 @@ constexpr int kStart  = 4096;      // tokens read before the first round: the ro
 constexpr int kWarm   = 20;        // rounds not counted
 constexpr int kLeast  = 5;         // rounds a width needs
 constexpr int kChunk  = 2048;
+constexpr int kSharedRounds = 12 * (kWidest - 1);
 
 struct Args {
     std::string model, drafter, out, short_list, note;
@@ -109,6 +113,42 @@ std::array<double, kWidest> rising(const std::vector<Mean>& of_width) {
     size_t at = 1;
     for (const Pool& p : pools)
         for (int i = 0; i < p.widths; ++i, ++at) out[at] = std::max(p.sum / p.n, out[at - 1] + 0.01);
+    return out;
+}
+
+// One pass over two slots, by its tokens in all. The words are the text's own; how many are kept is drawn.
+std::vector<Mean> shared_checks(ForwardPassBase& fp, ggml_backend_sched_t sched, const Tokens& text, size_t vocab, qinf::TemperatureSampler& sampler) {
+    const std::vector<std::string> no_words;
+    const int half = static_cast<int>(text.size()) / 2;
+    std::array<int, 2> at = {kStart / 2, half + kStart / 2};   // two chats of 2,048 tokens and more
+    for (uint32_t s = 0; s < 2; ++s) {
+        const int from = s ? half : 0;
+        for (int i = from; i < at[s]; i += kChunk) fp.feed_tokens({text.begin() + i, text.begin() + std::min(at[s], i + kChunk)}, s, sched, i - from);
+    }
+    std::mt19937 rng(7);
+    std::vector<Mean> out(static_cast<size_t>(kWidest) + 1);
+    const int rounds = kSharedRounds + kWarm;
+    for (int done = 0; done < rounds && at[0] + kWidest < half && at[1] + kWidest < static_cast<int>(text.size()); ++done) {
+        const int total = 2 + done % (kWidest - 1);   // every width as often as the others
+        const int first = std::uniform_int_distribution<int>(1, total - 1)(rng);
+        const std::array<int, 2> n = {first, total - first};
+        std::vector<ForwardPassBase::VerifyRequest> ask;
+        std::vector<uint32_t> keep;
+        for (uint32_t s = 0; s < 2; ++s) {
+            ask.push_back({s, {text.begin() + at[s], text.begin() + at[s] + n[s]}});
+            keep.push_back(std::uniform_int_distribution<uint32_t>(1, static_cast<uint32_t>(n[s]))(rng));
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::vector<float> l = fp.verify_batch(ask, sched);
+        for (int s = 0, row0 = 0; s < 2; row0 += n[s], ++s)
+            for (int i = row0; i < row0 + static_cast<int>(keep[s]); ++i) {
+                std::vector<float> row(l.begin() + static_cast<std::ptrdiff_t>(i * vocab), l.begin() + static_cast<std::ptrdiff_t>((i + 1) * vocab));
+                sampler.sample(row, {}, no_words);
+            }
+        fp.commit_batch(keep, sched);
+        if (done >= kWarm) out[static_cast<size_t>(total)].add(ms_since(t0));
+        for (int s = 0; s < 2; ++s) at[s] += static_cast<int>(keep[s]);
+    }
     return out;
 }
 
@@ -237,6 +277,24 @@ int run(int argc, char** argv) {
     p.note = args.note;
     p.check_ms = rising(of_width);
     p.drafter_ms = drafting.value();
+    std::vector<Mean> shared;
+    if (fp->max_verify_slots() > 1 && !cache) {
+        std::ifstream in(args.texts.front());
+        std::stringstream all;
+        all << in.rdbuf();
+        fp.reset();   // its rows first: one pass object in memory
+        fp = create_forward_pass(model, &meta, ctx, 2, stored_kv_type(meta.architecture, GGML_TYPE_F16));
+        if (fp->supports_flash_attn()) fp->set_attn_impl(ForwardPassBase::AttnImpl::Flash);
+        dynamic_cast<IFeatureTaps&>(*fp).enable_feature_taps(drafter.config().tap, drafter.config().target_layers, drafter.ring_rows());
+        qinf::engine::reserve_worst_case(*fp, sched, 2, ctx);
+        shared = shared_checks(*fp, sched, tokenizer.encode(all.str()), vocab, sampler);
+        for (int k = 2; k <= kWidest; ++k)
+            if (shared[static_cast<size_t>(k)].n < kLeast)
+                throw std::runtime_error("shared checks of " + std::to_string(k) + " tokens expected " + std::to_string(kLeast) +
+                                         " rounds or more, actual " + std::to_string(shared[static_cast<size_t>(k)].n) + ": a longer first text");
+        const auto by_width = rising(shared);
+        std::copy(by_width.begin() + 1, by_width.end(), p.shared_check_ms.emplace().begin());
+    }
     qinf::server::write_guess_profile(args.out, p);
     qinf::server::read_guess_profile(args.out);   // what the server will do with it
     const auto prices = p.prices();
@@ -244,6 +302,10 @@ int run(int argc, char** argv) {
     for (int k = 1; k <= kWidest; ++k)
         std::printf("%6d %8d %9.1f %16.1f %13.2f %10.2f\n", k, of_width[static_cast<size_t>(k)].n, of_width[static_cast<size_t>(k)].value(),
                     p.check_ms[static_cast<size_t>(k - 1)], prices.check_cost(k), qinf::draft_value::verify_cost(k));
+    if (p.shared_check_ms) {
+        std::printf("one pass over two chats, tokens in all: ms in the profile\n");
+        for (int k = 2; k <= kWidest; ++k) std::printf("%6d %8d %9.1f %16.1f\n", k, shared[static_cast<size_t>(k)].n, shared[static_cast<size_t>(k)].value(), (*p.shared_check_ms)[static_cast<size_t>(k - 2)]);
+    }
     std::printf("a drafter pass: %.1f ms = %.2f plain steps\nwritten: %s\n", p.drafter_ms, p.drafter_cost(), args.out.c_str());
     std::fflush(stdout);
     return 0;

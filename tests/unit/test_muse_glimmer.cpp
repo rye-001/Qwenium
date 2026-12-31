@@ -316,6 +316,77 @@ TEST_F(MuseGlimmerModel, StoredRewoundAndSharedSlotsGoOnTheSame) {
     }
 }
 
+// One check over two chats, a long one behind its window memory and a short one, with
+// different numbers of guesses: the scores of each as its own check gives them, the
+// commits apart, the taps of both in their own rows. With and without masks (slot 1 is
+// first shorter than attention by rule wants, then longer).
+TEST_F(MuseGlimmerModel, ACheckSharedByTwoChats) {
+    model_.load_tensors();
+    ggml_backend_sched_t sched = model_.get_scheduler();
+    const size_t vocab = model_.get_metadata().vocab_size;
+    std::vector<int32_t> text = {200000};
+    for (int i = 0; i < 7000; ++i) text.push_back(1000 + (i * 7919) % 50021);
+    auto fp = create_forward_pass(model_, &model_.get_metadata(), /*context_len=*/8192, /*max_batch=*/2, GGML_TYPE_F16);
+    auto* taps = dynamic_cast<IFeatureTaps*>(fp.get());
+    ASSERT_NE(taps, nullptr);
+    taps->enable_feature_taps(FeatureTapKind::LayerInput, {2, 50}, /*ring_rows=*/256);
+    const auto rows = [&](uint32_t slot, uint32_t first, uint32_t n) {
+        FeatureRing& ring = *taps->feature_ring();
+        std::vector<ggml_fp16_t> half(static_cast<size_t>(n) * ring.width());
+        for (uint32_t i = 0; i < n; ++i)
+            ggml_backend_tensor_get(ring.layer(1), half.data() + static_cast<size_t>(i) * ring.width(), ring.column(slot, first + i) * ring.layer(1)->nb[1], ring.width() * sizeof(ggml_fp16_t));
+        std::vector<float> out(half.size());
+        ggml_fp16_to_fp32_row(half.data(), out.data(), static_cast<int64_t>(half.size()));
+        return out;
+    };
+    int at[2] = {6500, 60};
+    for (int from = 0; from < at[0]; from += 2048) fp->feed_tokens({text.begin() + from, text.begin() + std::min(at[0], from + 2048)}, 0, sched, from);
+    fp->feed_tokens({text.begin(), text.begin() + at[1]}, 1, sched);
+    for (const int short_rows : {60, 200}) {
+        if (at[1] < short_rows) {
+            fp->feed_tokens({text.begin() + at[1], text.begin() + short_rows}, 1, sched, at[1]);
+            at[1] = short_rows;
+        }
+        const int n[2] = {5, 3}, keep[2] = {2, 3};
+        std::vector<float> alone[2], tapped[2];
+        std::vector<ForwardPassBase::VerifyRequest> ask;
+        for (uint32_t s : {0u, 1u}) {
+            ask.push_back({s, {text.begin() + at[s], text.begin() + at[s] + n[s]}});
+            alone[s] = fp->verify_tokens(ask[s].tokens, s, sched);
+            tapped[s] = rows(s, at[s], n[s]);
+            fp->set_cache_pos(at[s], s);
+        }
+        const std::vector<float> both = fp->verify_batch(ask, sched);
+        ASSERT_EQ(both.size(), 8 * vocab);
+        EXPECT_THROW(fp->verify_tokens({7}, 0, sched), std::runtime_error) << "a check before the commit";
+        EXPECT_THROW(fp->commit_batch({2}, sched), std::runtime_error) << "one entry for two chats";
+        EXPECT_THROW(fp->commit_batch({6, 1}, sched), std::runtime_error) << "more than was checked";
+        for (int s = 0, row = 0; s < 2; ++s) {
+            for (int i = 0; i < n[s]; ++i, ++row) {
+                const float *a = alone[s].data() + i * vocab, *b = both.data() + row * vocab;
+                float worst = 0.0f;
+                for (size_t k = 0; k < vocab; ++k) worst = std::max(worst, std::fabs(a[k] - b[k]));
+                EXPECT_LT(worst, 0.3f) << "chat " << s << ", word " << i;
+                EXPECT_EQ(std::max_element(a, a + vocab) - a, std::max_element(b, b + vocab) - b) << "chat " << s << ", word " << i;
+            }
+            const std::vector<float> now = rows(s, at[s], n[s]);
+            double num = 0, den = 0;
+            for (size_t i = 0; i < now.size(); ++i) {
+                num += (now[i] - tapped[s][i]) * (now[i] - tapped[s][i]);
+                den += now[i] * now[i];
+            }
+            EXPECT_GT(den, 0.0);
+            EXPECT_LT(std::sqrt(num / den), 1.0e-2) << "the tapped layer inputs of chat " << s;
+        }
+        fp->commit_batch({static_cast<uint32_t>(keep[0]), static_cast<uint32_t>(keep[1])}, sched);
+        EXPECT_THROW(fp->commit_batch({1, 1}, sched), std::runtime_error) << "committed once";
+        for (int s : {0, 1}) EXPECT_EQ(fp->get_cache_pos(s), static_cast<uint32_t>(at[s] += keep[s]));
+    }
+    EXPECT_THROW(fp->verify_batch({{0, {7}}, {0, {7}}}, sched), std::runtime_error) << "a chat twice";
+    EXPECT_THROW(fp->verify_batch({{0, std::vector<int32_t>(9, 7)}, {1, std::vector<int32_t>(8, 7)}}, sched), std::runtime_error) << "17 tokens";
+    EXPECT_THROW(fp->verify_batch({{0, {7}}, {1, {}}}, sched), std::runtime_error) << "nothing to check";
+}
+
 // Next-word scores against llama.cpp 6a1e889f7 (greedy top 4 of 202,048, same
 // file, same pieces): 60 tokens of C++ said 40 times. The first piece is short;
 // from the third on the window layers have lost sight of the start. Catches a

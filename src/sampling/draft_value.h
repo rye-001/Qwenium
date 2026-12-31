@@ -59,7 +59,11 @@ inline Region region_of(const std::vector<int32_t>& prompt,
 constexpr int kMaxVerifyTokens = 16;
 struct PriceList {
     double check[kMaxVerifyTokens + 1];   // [k] = k tokens; [0] = [1] = 1
+    // One pass over TWO slots by its tokens in all, [2] = one each; all 0 = not measured, the
+    // built-in multi_verify_cost then.
+    double shared[kMaxVerifyTokens + 1] = {};
 
+    bool has_shared() const { return shared[2] > 0.0; }
     double check_cost(int k) const {
         if (k < 1) return 1.0;
         if (k <= kMaxVerifyTokens) return check[k];
@@ -211,13 +215,17 @@ struct Allocation {
 // token j); cap[s] bounds slot s. Tokens are taken in order of probability and
 // the most valuable prefix of that order is kept: value = (slots + Σ accept) /
 // cost, which must beat the batched step's slots / batched_cost. max_rows
-// bounds the pass in total (one unfed token per slot plus the drafts).
+// bounds the pass in total (one unfed token per slot plus the drafts). Two slots
+// are priced by `prices` when it holds a measured list for them.
 inline Allocation allocate(const std::vector<std::vector<double>>& accept,
-                           const std::vector<int>& cap, int max_rows) {
+                           const std::vector<int>& cap, int max_rows,
+                           const PriceList& prices = kQwen4Prices) {
     const int slots = static_cast<int>(accept.size());
+    const bool measured = slots == 2 && prices.has_shared();
+    if (measured && max_rows > kMaxVerifyTokens) max_rows = kMaxVerifyTokens;
     Allocation best;
     best.length.assign(accept.size(), 0);
-    best.value = slots / batched_cost(slots);
+    best.value = slots / (measured ? prices.shared[2] : batched_cost(slots));
     std::vector<int> d(accept.size(), 0);
     double expected = 0;
     for (int rows = slots + 1, drafting = 0; rows <= max_rows; ++rows) {
@@ -232,7 +240,7 @@ inline Allocation allocate(const std::vector<std::vector<double>>& accept,
         drafting += d[pick] == 0 ? 1 : 0;
         ++d[pick];
         expected += p;
-        const double value = (slots + expected) / multi_verify_cost(slots, rows, drafting);
+        const double value = (slots + expected) / (measured ? prices.shared[rows] : multi_verify_cost(slots, rows, drafting));
         if (value > best.value) {
             best.value = value;
             best.length = d;
