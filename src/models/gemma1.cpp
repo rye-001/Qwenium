@@ -149,7 +149,8 @@ ggml_cgraph* Gemma1ForwardPass::build_prefill_graph(
         ggml_build_forward_expand(gf, inpL);
     }
 
-    // 3. Output head: Gemma final norm (1+w) → tied LM head matmul.
+    // 3. Output head: final norm → tied LM head matmul. The GGUF stores the
+    // output norm as (1+w) too, so it is the plain x * w, as in the blocks.
     // The post-block residual stream is kept alive unconditionally — it is
     // the head-less anchor (scheduler backend-propagation root; see the
     // qwen35/qwen36 guard comments) as well as a diagnostic.
@@ -166,7 +167,7 @@ ggml_cgraph* Gemma1ForwardPass::build_prefill_graph(
     // attention-only — no recurrent state — but still owes its own
     // KV-append mid-stream differential ("attention-only" is not a skip).
     if (want_logits) {
-        ggml_tensor* cur = build_rms_norm_gemma(
+        ggml_tensor* cur = build_rms_norm(
             arena_.ctx(), build_out_ids_slice(gf, inpL), model_.get_output_norm_weight(),
             meta_.rms_norm_eps, /*il=*/-1);
         set_tensor_name(gf, cur, "final_norm");
@@ -313,11 +314,10 @@ ggml_cgraph* Gemma1ForwardPass::build_decoding_graph(
         inpL = cur;
     }
 
-    // 3. Output head — Gemma final norm (1+w) + tied LM head, routed through
-    //    build_output_head so the sparse decode path (sparse_decode_ids_ →
-    //    ggml_get_rows on the output weight) is honored. gemma_final_norm=true
-    //    matches prefill's build_rms_norm_gemma final norm bit-for-bit.
-    build_output_head(gf, inpL, /*valid_idx=*/nullptr, /*gemma_final_norm=*/true);
+    // 3. Output head — final norm (plain x * w_gguf, see prefill) + tied LM
+    //    head, routed through build_output_head so the sparse decode path
+    //    (sparse_decode_ids_ → ggml_get_rows on the output weight) is honored.
+    build_output_head(gf, inpL, /*valid_idx=*/nullptr, /*gemma_final_norm=*/false);
 
     return gf;
 }
