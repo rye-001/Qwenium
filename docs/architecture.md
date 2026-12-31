@@ -194,8 +194,15 @@ history matches what is already read. The prompt states a date: the day the
 **server started** (`ToolChat::current_date`), because at midnight today's date
 would make every open conversation be read again from its first token. With
 `--conv-store` the date line stays out (`IRouteModel::dates_prompts`): it stands at the top,
-and no chat on disk would be found again after a restart on another day. Thinking
-cannot be switched off; `enable_thinking: false` is served as the lowest effort.
+and no chat on disk would be found again after a restart on another day. A free reply
+always thinks: `enable_thinking: false` is served as the lowest effort. A forced tool call
+with thinking off starts at the call's header (`MuseToolFormat::grammar`, no gate): Qwen
+Code's safety check of a command allows 256 tokens, and thinking first took up to all of
+them. On 26 made-up commands in its real prompt all were judged right, with 46 tokens each
+(lowest effort: all right too, 63 to 206 tokens). A request that says nothing about thinking
+gets `--reasoning-effort`, else the template's own level, xhigh (`IRouteModel::default_reasoning_effort`;
+refused for models whose chats do not all take a level). Qwen Code says something only for
+model names that begin with `qwen`.
 A client `grammar` is refused. The terminal chat refuses the model
 (`ChatTemplate::appends_turns`): it appends turns, and every Muse render starts
 with its own system turn. Checkpoints, forks and the conversation store (§6) work as on
@@ -2784,7 +2791,7 @@ shape — `input` a string or an array of up to 2048 strings, `encoding_format`
 default), `usage.prompt_tokens` — plus `/health` and `/v1/models` (id = the
 file name). The generation routes are not registered, and every generation-only
 flag (caches, `--speculative`, `--kv-type`, `--slots`,
-`--token-log`, `--request-trace`, `--no-repetition-guard`, `--no-gguf-sampling`,
+`--token-log`, `--request-trace`, `--no-repetition-guard`, `--no-gguf-sampling`, `--reasoning-effort`,
 `--no-chat-prefix-cache`, `--no-persistent-graph`, `--tune`) is refused before the load.
 
 **Images (2026-10-16):** `--mmproj` with `--embed` loads the model's

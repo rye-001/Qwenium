@@ -163,6 +163,11 @@ const std::vector<Row>& table() {
          "By default a request that leaves a field out gets the "
          "GGUF's value, then the built-in; with this flag an absent "
          "temperature is greedy and min_p is off\n"},
+        {"--reasoning-effort", nullptr, Kind::Choice, 0, 0, "low|medium|high|xhigh",
+         nullptr, nullptr, nullptr, nullptr, false,
+         [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.reasoning_effort = v; },
+         "  --reasoning-effort low|medium|high|xhigh  (muse-glimmer): how much the model thinks "
+         "when a request does not say. Default: the chat template's own, xhigh\n"},
         {"--flash-attn", nullptr, Kind::Switch, 0, 0, nullptr,
          nullptr, nullptr, nullptr, nullptr, true,
          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.flash_attn = true; },

@@ -379,6 +379,17 @@ bool QweniumServerIntegration::enable_conv_store(const std::string& dir, uint64_
     return true;
 }
 
+bool QweniumServerIntegration::set_reasoning_effort(const std::string& effort) {
+    if (!tool_format_ || !tool_format_->plain_chats()) {
+        std::cerr << "--reasoning-effort: expected a model that takes a thinking level in every chat "
+                     "(muse-glimmer), actual " << model_.get_metadata().architecture << std::endl;
+        return false;
+    }
+    reasoning_effort_ = effort;
+    std::cout << "Thinking level of a request that names none: " << effort << " (--reasoning-effort)" << std::endl;
+    return true;
+}
+
 QweniumServerIntegration::~QweniumServerIntegration() {
     log_persistent_graph_stats();
     log_expert_stats();
@@ -1608,6 +1619,7 @@ std::unique_ptr<QweniumServerIntegration> load_integration(const qinf::server::S
         return nullptr;
     integration.set_multi_speculation(opt.multi_speculation);
     if (opt.fast_compaction && !integration.enable_fast_compaction()) return nullptr;
+    if (!opt.reasoning_effort.empty() && !integration.set_reasoning_effort(opt.reasoning_effort)) return nullptr;
     if (!opt.conv_store_dir.empty() &&
         !integration.enable_conv_store(opt.conv_store_dir, static_cast<uint64_t>(opt.conv_store_max_gb) << 30,
                                      static_cast<uint32_t>(opt.conv_store_max_age_days)))

@@ -35,6 +35,9 @@ public:
     // disk: the date stands at the top of the prompt, and after a restart on another day
     // every one of them would be read again from its first token.
     virtual bool dates_prompts() const { return true; }
+    // The thinking level of a request that names none (--reasoning-effort); empty = the
+    // chat template's own. Only for a format that renders every chat (ToolFormat::plain_chats).
+    virtual std::string default_reasoning_effort() const { return {}; }
     virtual const std::string& tool_template_sha16() const = 0;
     virtual int32_t special_token_id(const std::string& text) const = 0;
 

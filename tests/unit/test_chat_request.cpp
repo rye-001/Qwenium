@@ -117,6 +117,29 @@ TEST(ChatRequest, AModelThatDoesNotDateItsPromptsGetsNoDateLine) {
     EXPECT_NE(call.req->prompt.find("Be brief."), std::string::npos) << call.req->prompt;
 }
 
+// --reasoning-effort speaks for a request that says nothing about thinking, and for no other.
+TEST(ChatRequest, TheServersThinkingLevelFillsAGap) {
+    class Set final : public FakeModel {
+    public:
+        const qinf::tools::ToolFormat* tool_format() const override {
+            return qinf::tools::lookup_tool_format("ea996e9c9830d740");
+        }
+        std::string default_reasoning_effort() const override { return "high"; }
+    };
+    const auto strength = [](const IRouteModel& model, const std::string& more) {
+        ChatCall call;
+        const auto bad = parse_chat_request(R"({"messages":[{"role":"user","content":"hi"}])" + more + "}", model, call);
+        if (bad) return bad->message;
+        const std::string& p = call.req->prompt, key = "Reasoning strength: ";
+        const size_t at = p.find(key) + key.size();
+        return p.substr(at, p.find('.', at) - at);
+    };
+    EXPECT_EQ(strength(MuseModel(), ""), "512");   // the template's own
+    EXPECT_EQ(strength(Set(), ""), "256");
+    EXPECT_EQ(strength(Set(), R"(,"reasoning_effort":"medium")"), "32");
+    EXPECT_EQ(strength(Set(), R"(,"chat_template_kwargs":{"enable_thinking":false})"), "8");
+}
+
 TEST(ChatRequest, AToolRequestWithoutAMeasuredFormatNamesTheModel) {
     ChatCall call;
     const auto bad = parse_chat_request(

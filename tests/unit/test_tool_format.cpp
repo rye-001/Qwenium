@@ -741,6 +741,8 @@ TEST(ToolFormat, RequiredGrammarAcceptsWhatTheTemplateRendersAsACall) {
                     const size_t close = gen.find(g.gate_closer);
                     if (close != std::string::npos) gen = gen.substr(close + g.gate_closer.size());
                     else if (muse) gen = "<|start|>assistant" + gen;   // as if a thought had come first
+                } else if (muse && gen.rfind(" to=self", 0) == 0) {   // thinking off: the call without the thought
+                    gen = gen.substr(gen.find("<|eom|><|start|>assistant") + std::string("<|eom|><|start|>assistant").size());
                 }
                 gen = gen.substr(0, gen.find(call_end) + call_end.size());
                 const std::string what = h + "/" + name + " k=" + std::to_string(k);
@@ -886,6 +888,12 @@ TEST(ToolFormat, RequiredGrammarGatesTheReasoningBlock) {
     EXPECT_EQ(g.gate_opener + g.gate_closer, "<|channel><channel|>");
     chat.enable_thinking = false;
     EXPECT_EQ(grammar_of(kQwen3, chat).gate_closer, "");
+    EXPECT_EQ(grammar_of(kMuse, chat).gate_closer, "");   // Muse: the call at once, its header first
+    EXPECT_EQ(grammar_of(kMuse, chat).gbnf.rfind("root ::= \" to=\"", 0), 0u) << grammar_of(kMuse, chat).gbnf.substr(0, 60);
+    chat.enable_thinking.reset();
+    g = grammar_of(kMuse, chat);
+    EXPECT_EQ(g.gate_closer, "<|eom|>");
+    EXPECT_TRUE(g.gate_start_inside);
 }
 
 // The live failure of 2026-10-27: under "required", Qwen3-0.6B's first token
@@ -907,7 +915,9 @@ TEST(ToolFormat, RequiredGrammarRefusesATextTokenAtTheStart) {
         for (size_t id = vocab.v.size() - 4; id < vocab.v.size(); ++id)
             EXPECT_EQ(std::count(valid.begin(), valid.end(), static_cast<int32_t>(id)), 0)
                 << h << ": " << ojson(vocab.v[id]).dump() << " is valid at the start";
-        EXPECT_NE(std::count(valid.begin(), valid.end(), static_cast<int32_t>(256)), 0)   // the call opener
+        // The call opener; Muse's call begins with its header, " to=NAME".
+        const int32_t opener = fmt->dialect() == qinf::tools::ToolDialect::Atem ? ' ' : 256;
+        EXPECT_NE(std::count(valid.begin(), valid.end(), opener), 0)
             << h << ": the opener is not valid at the start";
     }
 }

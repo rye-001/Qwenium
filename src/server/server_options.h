@@ -52,6 +52,7 @@ struct ServerOptions {
     std::string request_trace_path;
     bool repetition_guard = true;
     bool gguf_sampling = true;
+    std::string reasoning_effort;        // --reasoning-effort; empty = the chat template's own
     bool flash_attn = false;
     bool persistent_graph = false;       // --persistent-graph given (on for every recipe that can)
     bool no_persistent_graph = false;    // --no-persistent-graph given

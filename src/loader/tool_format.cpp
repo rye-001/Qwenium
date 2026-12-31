@@ -1686,9 +1686,11 @@ public:
 
     // One call, after the first message: that one is the model's thinking and
     // runs free up to its <|eom|> (the gate). A reply that thinks on, or answers
-    // at once, breaks the choice and is refused by the server.
+    // at once, breaks the choice and is refused by the server. With thinking off
+    // there is no such message: the grammar starts at the call's header.
     ToolGrammar grammar(const ToolChat& chat, const std::string* only_tool) const override {
         ToolGrammar g;
+        const bool thinks = chat.enable_thinking != false;
         std::string calls, rules;
         const auto tools = grammar_tools(chat, only_tool);
         for (size_t i = 0; i < tools.size(); ++i) {
@@ -1714,10 +1716,12 @@ public:
         for (size_t n = 0; n < kParamClose.size(); ++n)
             text += (n ? " | " : "") + (n ? gbnf_lit(kParamClose.substr(0, n)) + " " : std::string()) +
                     (n ? std::string("[^<") + kParamClose[n] + "]" : std::string("[^<]"));
-        g.gbnf = "root ::= " + gbnf_lit(kStart + "assistant to=") + " ( " + calls + " ) " +
+        g.gbnf = "root ::= " + gbnf_lit((thinks ? kStart + "assistant" : std::string()) + " to=") + " ( " + calls + " ) " +
                  gbnf_lit(kInvokeClose + "\n" + kAtemClose) + "\n" + rules + "a-text ::= ( " + text + " )*\n" + kJsonRules;
-        g.gate_closer = kEom;
-        g.gate_start_inside = true;
+        if (thinks) {
+            g.gate_closer = kEom;
+            g.gate_start_inside = true;
+        }
         return g;
     }
 
