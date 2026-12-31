@@ -1,0 +1,55 @@
+# Changelog
+
+Qwenium hosts a few models, each with a job. Models come in when they earn their
+place and leave when their job is done. The last release that ran them stays
+available, and is named here.
+
+## 0.1.0 (2026-12-28)
+
+The first release: nine months of work, from one Qwen model in a terminal to a
+daily backend for a coding agent.
+
+**Last release with Gemma 1 and Gemma 2.** They leave after this one. They taught
+the engine to host a second model family; what they brought in (sliding windows,
+sandwich norms) lives on in Gemma 3 and 4. If you need them, stay on 0.1.0.
+
+### What it runs
+
+- **Qwen 4** 35B-A3B, with up to 192K tokens of context on a 48 GB Mac
+- **Qwen 3.5, 3.6, 3.8**, with images and tool calling
+- **Qwen 2.5 and 3**
+- **Gemma 4** (dense and mixture of experts) and **Gemma 3**, with images
+- **Gemma 1 and 2**, text only
+- **EmbeddingGemma 2**, for text and images
+
+### What it does
+
+- An OpenAI-compatible server, a terminal chat and a C++ library.
+- Guesses several tokens ahead and checks them in one go: by copying earlier
+  text, with a small drafter model, or with the model's own draft head.
+- Keeps conversations in memory and on disk, so a turn reads only what is new.
+- Runs mixture-of-experts models bigger than memory, with the experts on the SSD.
+- Gives the model's memory back to macOS after three idle minutes.
+- Calls tools in each model's own format, and holds the output to a grammar.
+- Shows where the model looked and what decided its answer.
+
+### How fast
+
+Qwen 4 35B-A3B on a MacBook Pro M5 Pro, 48 GB, in real coding work with Qwen Code
+and a drafter (medians, December 2026):
+
+| | 4 bits (UD-IQ4_XS) | 8 bits (Q8_0), experts on the SSD |
+|---|---:|---:|
+| Writing, one reply at a time | 89 tok/s | 35 tok/s |
+| Reading 4K or more new tokens | 1,600 tok/s | 570 tok/s |
+
+### Good to know
+
+- Apple Silicon only, and you build it yourself: there are no ready-made programs
+  in this release.
+- The fastest reading needs an M5 and the 4-bit file above.
+- The server has no authentication. Start it with `--host 127.0.0.1` unless your
+  network is meant to reach it.
+- After a failed GPU command the server cannot go on. `/health` then answers 503;
+  restart it.
+- Flags and the C++ API may still change between 0.x releases.

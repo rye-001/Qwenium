@@ -1,0 +1,4 @@
+<bos><|turn>user
+What is the weather in Paris?<turn|>
+<|turn>model
+<|tool_call>call:get_weather{city:<|"|>Paris<|"|>}<tool_call|><|tool_response>response:get_weather{value:<|"|>{"temp_c": 15, "sky": "sunny"}<|"|>}<tool_response|>

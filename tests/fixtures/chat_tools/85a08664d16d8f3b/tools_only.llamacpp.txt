@@ -1,0 +1,7 @@
+<bos><|turn>system
+<|tool>declaration:get_weather{description:<|"|>Current weather for a city.<|"|>,parameters:{properties:{city:{description:<|"|>City name<|"|>,type:<|"|>STRING<|"|>},unit:{description:<|"|>Temperature unit<|"|>,enum:[<|"|>celsius<|"|>,<|"|>fahrenheit<|"|>],type:<|"|>STRING<|"|>}},required:[<|"|>city<|"|>],type:<|"|>OBJECT<|"|>}}<tool|><|tool>declaration:get_time{description:<|"|>Current local time in a time zone.<|"|>,parameters:{properties:{tz:{description:<|"|>IANA time zone, e.g. Europe/Paris<|"|>,type:<|"|>STRING<|"|>}},required:[<|"|>tz<|"|>],type:<|"|>OBJECT<|"|>}}<tool|><turn|>
+<|turn>user
+What is the weather in Paris?<turn|>
+<|turn>model
+<|channel>thought
+<channel|>

@@ -1,0 +1,1 @@
+Qwen3-0.6B-Q8_0.gguf arch=qwen3 bos='' eos='<|im_end|>'

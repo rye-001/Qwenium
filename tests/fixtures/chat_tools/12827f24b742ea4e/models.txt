@@ -1,0 +1,1 @@
+Qwen3.8-27B-Q3_K_M.gguf arch=qwen35 bos='' eos='<|im_end|>'

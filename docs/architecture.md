@@ -567,7 +567,7 @@ names included.
 
 **Expert streaming: MoE models bigger than RAM (`--expert-cache-gb N`, CLI and
 server, off by default, stage 3, 2026-12-20).** Design and decisions:
-[`plan-expert-streaming.md`](plan-expert-streaming.md); measurements:
+`plan-expert-streaming.md` (local); measurements:
 `~/qwenium-traces/moe-expert-streaming-step1.md`. The experts stay on the SSD;
 `N` GB (2^30 bytes) of GPU memory serve them.
 
@@ -874,7 +874,7 @@ defaults*). It defaulted to a 1.2 penalty until
 2026-08, which silently steered every temperature-0 generation and was the
 sole cause of an apparent forward-pass divergence from llama.cpp and HF that
 did not exist
-([`engine-divergence-probe-results.md`](engine-divergence-probe-results.md)). The chosen token is fed back as the next
+(`engine-divergence-probe-results.md` (local)). The chosen token is fed back as the next
 step's input. Exit on EOS, stop sequence, token budget, or (server) timeout.
 
 Rebuilding + reallocating that graph every step costs ~12 ms of galloc replan
@@ -1668,13 +1668,13 @@ flag-off processes agree byte-for-byte). `tests/smoke/server_text_cache_smoke.sh
 passes on that model because its gate compares a cache hit against a cache miss
 *with the flag on* — snapshot fidelity, which holds — and never compares flag-on
 against flag-off. Full measurement and the three options:
-[`note-moe-cache-transparency.md`](note-moe-cache-transparency.md). Until one is
+`note-moe-cache-transparency.md` (local). Until one is
 chosen, treat both caches as dense-only.
 
 A third mechanism, `--conversational` (reuse an *answer's* KV through an explicit
 `conversation_id` handle; warm ≠ cold by construction), was removed on 2026-12-22:
 the chat prefix cache covers the use without a handle, and no client used it.
-([`plan-warm-conversational-server.md`](plan-warm-conversational-server.md) is the
+(`plan-warm-conversational-server.md` (local) is the
 record.)
 
 **Prompt-end checkpoint (P5, 2026-12-06).** Until P5 the second reused a slot
@@ -2826,7 +2826,7 @@ Two distinct defects have made "every image request after the first" degenerate
 into token soup, and both fixes live in `ForwardPassBase` — the shared owner —
 so no recipe can miss one:
 
-- **Stale galloc buffer** ([`server-image-multirequest-bug.md`](server-image-multirequest-bug.md)).
+- **Stale galloc buffer** (`server-image-multirequest-bug.md` (local)).
   The image-prefill graph runs on the SAME scheduler as text prefill and decode;
   galloc re-plans across those alternating shapes and used to hand the
   substituted residual a reused buffer. Fixed by pinning that node as a graph
@@ -3490,7 +3490,7 @@ bytes per MoE layer that the Router path does not pay.
   tok/s), stable across 3 runs**, matching the standalone probe's 1.28×
   per-step prediction (two signals). Provenance:
   [`plan-persistent-decode-graph.md`](plan-persistent-decode-graph.md),
-  [`note-decode-overhead-probes.md`](note-decode-overhead-probes.md). It is
+  `note-decode-overhead-probes.md` (local). It is
   opt-in because the enabling bucketing is token-stable-not-byte-identical
   (§11) — a case where a measured win deliberately did NOT become the default.
 

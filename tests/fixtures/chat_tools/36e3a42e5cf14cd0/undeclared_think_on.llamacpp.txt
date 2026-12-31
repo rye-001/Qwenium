@@ -1,0 +1,6 @@
+<bos><|turn>system
+<|think|>
+<turn|>
+<|turn>user
+What is the weather in Paris?<turn|>
+<|turn>model

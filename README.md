@@ -98,6 +98,11 @@ gets slower when several run at once. The fastest reading needs an M5 and the
 Context comes on top. Qwen 4 is the one for long conversations; the others are
 designed for up to about 10K tokens.
 
+This is a garden, not a jungle: models come in when they earn their place and leave
+when their job is done. Gemma 1 and 2 leave after 0.1.0. The
+[changelog](CHANGELOG.md) names the last release that ran each model, and that
+release stays available.
+
 ¹ Plus an 11.5 GB table that is read in place from the file, not copied to the GPU.
 
 ## Go faster
@@ -186,7 +191,7 @@ was found? Read [how we research](docs/how-we-research.md).
 ```bash
 cmake -B build -DQWEN3_BUILD_TESTS=ON -DGGML_USE_METAL=ON
 cmake --build build -j
-./build/bin/unit-tests          # most modules; needs no model
+./build/bin/unit-tests          # runs without a model, and skips what needs one
 ```
 
 Tests that load a model find it through `*_MODEL_PATH` variables. Run those one at

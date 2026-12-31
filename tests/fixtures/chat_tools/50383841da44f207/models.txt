@@ -1,0 +1,1 @@
+Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf arch=qwen4exp bos='' eos='<|im_end|>'

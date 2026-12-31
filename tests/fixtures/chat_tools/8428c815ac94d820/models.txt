@@ -1,0 +1,1 @@
+Qwen3-1.7B-BF16.gguf arch=qwen3 bos='' eos='<|im_end|>'

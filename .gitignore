@@ -72,9 +72,9 @@ docs/demo
 # Qemmi Files
 qemmi.config.*
 .qemmi/
+.qwen
 
 .session-results/
 claude-memory
 !docs/note-verdict-img-ground.md
 !docs/note-repo-split.md
-tests/fixtures/chat_tools/
