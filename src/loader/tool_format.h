@@ -92,6 +92,7 @@ struct ParsedCall {
     std::string name;
     ojson       arguments;   // a JSON object, in the order the model wrote it
     bool        undeclared = false;   // name is not among the request's tools
+    std::string written_name;         // what the model wrote, when `name` is its correction (Muse); else ""
 };
 
 // What the model generated after the generation prompt, split up.

@@ -297,6 +297,31 @@ TEST(ToolStream, AnUndeclaredCallPassesThroughStreamedLikeNonStreamed) {
     }
 }
 
+// A doubled name is put right in a streamed reply as in a whole one.
+TEST(ToolStream, MuseDoubledToolNameIsPutRight) {
+    const auto* f = qinf::tools::lookup_tool_format("ea996e9c9830d740");
+    ASSERT_NE(f, nullptr);
+    ToolChat chat = chat_of(cases()["cases"][0]);
+    chat.allow_undeclared_calls = true;
+    const std::string name = chat.tools[0]["function"]["name"].get<std::string>();
+    chat.tools[0]["function"]["parameters"] = ojson::object();   // any argument fits
+    const std::string reply = " to=self<|message|>Look.<|eom|><|start|>assistant to=" + name + "." + name +
+                              "<|message|><atem:function_calls>\n<atem:invoke name=\"" + name + "." + name +
+                              "\">\n<atem:parameter name=\"q\">hi</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+    for (size_t step = 1; step <= 8; ++step) {
+        ToolStream ts(*f, chat);
+        std::string content;
+        for (size_t i = 0; i < reply.size(); i += step) content += ts.feed(reply.substr(i, step)).content;
+        StreamDelta rest;
+        const ParsedReply got = ts.finish(reply, rest);
+        ASSERT_EQ(got.calls.size(), 1u) << step;
+        EXPECT_EQ(got.calls[0].name, name) << step;
+        EXPECT_EQ(got.calls[0].written_name, name + "." + name) << step;
+        EXPECT_FALSE(got.calls[0].undeclared) << step;
+        EXPECT_EQ(content + rest.content, "") << step;
+    }
+}
+
 // Muse can think again after it has said something: the later thought streams
 // too, and the deltas still add up to the non-streamed reply.
 TEST(ToolStream, MuseThinksAgainAfterACommentary) {

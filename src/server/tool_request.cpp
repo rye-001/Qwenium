@@ -335,6 +335,8 @@ static std::atomic<uint64_t> g_undeclared_calls{0};
 
 void note_undeclared_calls(const qinf::tools::ParsedReply& reply, const ToolRequest& req) {
     for (const auto& c : reply.calls) {
+        if (!c.written_name.empty())
+            std::fprintf(stderr, "[tool-call] warning: call to \"%s\" read as \"%s\"\n", c.written_name.c_str(), c.name.c_str());
         if (!c.undeclared) continue;
         std::string names;
         for (const auto& t : req.chat.tools) names += (names.empty() ? "" : ", ") + t["function"]["name"].get<std::string>();

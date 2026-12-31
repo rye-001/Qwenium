@@ -1852,6 +1852,19 @@ private:
         return starts_with(h, "to=") && h.size() < 100 && h.find('\n') == std::string::npos;
     }
 
+    // The template's examples are named "tool.function", and Muse sometimes writes
+    // "glob.glob" for a plain "glob" (2026-12-30), then copies its mistake from the
+    // history. Exactly that is put right: NAME.NAME, only NAME declared. Not where the
+    // grammar fixes the names (allow_undeclared_calls off).
+    static void put_right_doubled_name(ParsedCall& c, const ToolChat& chat) {
+        const size_t half = c.name.size() / 2;
+        if (!chat.allow_undeclared_calls || c.name.size() % 2 == 0 || c.name[half] != '.') return;
+        const std::string once = c.name.substr(0, half);
+        if (c.name.substr(half + 1) != once || tool_named(chat.tools, c.name) || !tool_named(chat.tools, once)) return;
+        c.written_name = c.name;
+        c.name = once;
+    }
+
     // <atem:function_calls>\n<atem:invoke name="N">\n<atem:parameter name="K">V</atem:parameter>\n…
     // V is raw text, typed by the tool's schema; spaces count.
     static void parse_block(const std::string& s, const std::string& recipient, const ToolChat& chat, ParsedReply& r) {
@@ -1871,6 +1884,7 @@ private:
             if (!at(s, p, kInvokeOpen)) bad_call(w, kInvokeOpen + "NAME\">", p < s.size() ? snippet(s, p) : "the end");
             ParsedCall c;
             c.name = quoted(p, kInvokeOpen, "a name");
+            put_right_doubled_name(c, chat);   // before its schema is looked up
             c.arguments = ojson::object();
             const ojson* tool = tool_named(chat.tools, c.name);
             const ojson* params = tool ? params_of(*tool) : nullptr;
