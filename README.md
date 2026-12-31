@@ -103,6 +103,11 @@ Writing speed depends on the text: edits and repeated code go fastest. Each repl
 gets slower when several run at once. The fastest reading needs an M5 and the
 4-bit files above; other chips and quants work too, with ggml's standard kernels.
 
+### How it gets faster
+
+How we work is in
+[how we research](docs/how-we-research.md).
+
 ## Models
 
 | Model | Design | Images | Tools | Weights in memory |
@@ -208,8 +213,7 @@ An interface counts as done only when it hosts both a Qwen and a Gemma model.
 | `server/`, `cli/` | The two programs |
 
 Start with [`docs/architecture.md`](docs/architecture.md), the map of the system as
-built, and [`CLAUDE.md`](CLAUDE.md), the short list of rules. Curious how the speed
-was found? Read [how we research](docs/how-we-research.md).
+built, and [`CLAUDE.md`](CLAUDE.md), the short list of rules.
 
 ```bash
 cmake -B build -DQWEN3_BUILD_TESTS=ON -DGGML_USE_METAL=ON
