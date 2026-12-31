@@ -71,8 +71,8 @@ std::vector<Rec> as_rec(const std::vector<Action>& a) {
 }  // namespace
 
 TEST(PrefillPlan, MatchesTheMonolithicCallsForManySizesAndCuts) {
-    const size_t K = 2048;
     const std::vector<size_t> sizes = {1, 5, 2047, 2048, 2049, 4096, 4097, 6000, 10000, 40000};
+    for (size_t K : {size_t(2048), size_t(4096)})   // the usual chunk, and Qwen4's with streamed experts
     for (size_t shift : {size_t(0), size_t(1)}) {
         for (size_t base : {size_t(0), size_t(3000)}) {
             if (base > 0 && shift > 0) continue;   // BOS only at position 0

@@ -1551,7 +1551,7 @@ qinf::InferenceServer::Config make_server_config(const qinf::server::ServerOptio
                      "text prefill stays in one piece (image prefill and "
                      "the system-prefix disk cache always do)." << std::endl;
     else
-        std::cout << "Prefill interleave ON: chunks of <= " << ForwardPassBase::kPrefillChunk
+        std::cout << "Prefill interleave ON: chunks of <= " << integration.prefill_chunk()
                   << " tokens, shortest remaining prompt first, "
                   << (opt.prefill_decode_steps
                           ? std::to_string(opt.prefill_decode_steps) + " decode step(s) after each chunk"

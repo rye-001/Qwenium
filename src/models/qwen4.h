@@ -133,6 +133,13 @@ public:
     void verify_decode_graph_shape(ggml_cgraph* gf, const DecodeShapeKey& key) override;
     // Text-only, so no image span can straddle a chunk (E2).
     bool supports_chunked_prefill() const override { return true; }
+    // With streamed experts every chunk above the store's short path reads all layers' experts
+    // from the SSD, 34 GB for Q8_0, whatever its length; at 4,096 tokens the GPU's own work hides
+    // that. 8,192 tokens behind 8 K, Q8_0, 16 GB cache, M5 Pro: 799 tok/s in chunks of 2,048,
+    // 1,431 of 4,096, 1,564 of 8,192; compute buffer 0.5, 1.1, 2.2 GB. Not with the MTP head: its
+    // ring of residuals is sized for chunks of 2,048 (server/engine_adapter.h, kMtpRingRows).
+    static constexpr size_t kStreamedPrefillChunk = 4096;
+    size_t prefill_chunk() const override { return expert_banks_ && !mtp_ring_ ? kStreamedPrefillChunk : kPrefillChunk; }
     // Its n-gram table rows are paged in while the chunk before it is on the GPU.
     void announce_next_chunk(const std::vector<int32_t>& tokens, uint32_t slot, int pos) override {
         next_chunk_ = {tokens, slot, pos};

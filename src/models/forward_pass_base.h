@@ -107,13 +107,14 @@ public:
         // an armed image span would split it. Not with hidden_out/routing
         // capture, all-position logits or armed attention taps, which want
         // every position from one graph.
-        if (supports_chunked_prefill() && kPrefillChunk > 0 && tokens.size() > kPrefillChunk &&
+        const size_t width = prefill_chunk();
+        if (supports_chunked_prefill() && tokens.size() > width &&
             hidden_out == nullptr && routing_capture_ == nullptr &&
             policy_.slice_prefill_head && policy_.attention_taps.empty()) {
             size_t off = 0;
-            for (; tokens.size() - off > kPrefillChunk; off += kPrefillChunk) {
-                const std::vector<int32_t> chunk(tokens.begin() + off, tokens.begin() + off + kPrefillChunk);
-                announce_next_chunk(chunk_after(tokens, off), slot_idx, pos + static_cast<int>(off + kPrefillChunk));
+            for (; tokens.size() - off > width; off += width) {
+                const std::vector<int32_t> chunk(tokens.begin() + off, tokens.begin() + off + width);
+                announce_next_chunk(chunk_after(tokens, off, width), slot_idx, pos + static_cast<int>(off + width));
                 feed_tokens(chunk, slot_idx, scheduler, pos + static_cast<int>(off));
             }
             const std::vector<int32_t> last(tokens.begin() + off, tokens.end());
@@ -256,14 +257,15 @@ public:
         // Chunked like run_prefill (E2), same opt-in and chunk size, so a long
         // head-less span — the --chat-prefix-cache prompt before its checkpoint
         // (P5) — keeps per-graph buffers bounded too. run_prefill's own chunks
-        // are exactly kPrefillChunk long and so never re-enter this branch.
-        if (supports_chunked_prefill() && kPrefillChunk > 0 && tokens.size() > kPrefillChunk &&
+        // are exactly prefill_chunk() long and so never re-enter this branch.
+        const size_t width = prefill_chunk();
+        if (supports_chunked_prefill() && tokens.size() > width &&
             routing_capture_ == nullptr) {
-            for (size_t off = 0; off < tokens.size(); off += kPrefillChunk) {
-                const size_t end = std::min(tokens.size(), off + kPrefillChunk);
+            for (size_t off = 0; off < tokens.size(); off += width) {
+                const size_t end = std::min(tokens.size(), off + width);
                 const std::vector<int32_t> chunk(tokens.begin() + off, tokens.begin() + end);
                 if (end < tokens.size())
-                    announce_next_chunk(chunk_after(tokens, off), slot, pos + static_cast<int>(end));
+                    announce_next_chunk(chunk_after(tokens, off, width), slot, pos + static_cast<int>(end));
                 feed_tokens(chunk, slot, scheduler, pos + static_cast<int>(off));
             }
             return;
@@ -284,10 +286,15 @@ public:
 
     // Chunked prefill opt-in (see run_prefill). Requires feed_tokens.
     static constexpr size_t kPrefillChunk = 2048;
-    // The chunk after the one that starts at `off` (the last one may be shorter).
-    static std::vector<int32_t> chunk_after(const std::vector<int32_t>& tokens, size_t off) {
-        const size_t begin = std::min(tokens.size(), off + kPrefillChunk);
-        const size_t end   = std::min(tokens.size(), begin + kPrefillChunk);
+    // The chunk width of THIS pass, in tokens: > 0, and the same from the first prompt on.
+    // A recipe answers with another width where a chunk has a price that does not depend on
+    // its length (Qwen4 with streamed experts). Everything that splits, plans or reserves a
+    // prefill asks here; kPrefillChunk is only the usual answer.
+    virtual size_t prefill_chunk() const { return kPrefillChunk; }
+    // The chunk after the one of `width` tokens that starts at `off` (the last one may be shorter).
+    static std::vector<int32_t> chunk_after(const std::vector<int32_t>& tokens, size_t off, size_t width) {
+        const size_t begin = std::min(tokens.size(), off + width);
+        const size_t end   = std::min(tokens.size(), begin + width);
         return {tokens.begin() + static_cast<std::ptrdiff_t>(begin), tokens.begin() + static_cast<std::ptrdiff_t>(end)};
     }
     virtual bool supports_chunked_prefill() const { return false; }
@@ -297,12 +304,11 @@ public:
     // chunks one per scheduler turn, so it must split exactly where the engine
     // would (server/prefill_plan.h): same conditions as the two chunk branches.
     size_t feed_chunk_size() const {
-        return supports_chunked_prefill() && kPrefillChunk > 0 && routing_capture_ == nullptr
-            ? kPrefillChunk : 0;
+        return supports_chunked_prefill() && routing_capture_ == nullptr ? prefill_chunk() : 0;
     }
     size_t head_chunk_size() const {
         return feed_chunk_size() > 0 && policy_.slice_prefill_head && policy_.attention_taps.empty()
-            ? kPrefillChunk : 0;
+            ? prefill_chunk() : 0;
     }
 
     // ── Room per slot ───────────────────────────────────────────────────────

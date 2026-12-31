@@ -3,6 +3,7 @@
 
 #include "worst_case_reserve.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
 #include <vector>
@@ -116,8 +117,8 @@ void reserve_worst_case(ForwardPassBase& fp, ggml_backend_sched_t sched,
         // Since we don't have a separate batch_size config here, we use max_ctx_per_slot.
         int n_tokens = max_ctx_per_slot;
         
-        // Use a safe upper bound if max_ctx is very large to avoid OOM during reservation if not needed
-        if (n_tokens > 2048) n_tokens = 2048; // Cap at 2048 for reservation safety if not specified otherwise
+        // No prefill graph of a recipe that chunks is wider than its chunk.
+        n_tokens = std::min(n_tokens, static_cast<int>(fp.prefill_chunk()));
 
         std::vector<int32_t> tokens(n_tokens, 0);
         

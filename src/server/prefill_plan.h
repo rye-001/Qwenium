@@ -5,7 +5,7 @@
 // checkpoint cut, head-less `feed_tokens` over the span up to it, then save the
 // recurrent state; then `run_prefill` (with the LM head) over the rest. Each of
 // those engine calls splits a span longer than one chunk (ForwardPassBase::
-// kPrefillChunk, 2048) into chunks counted from the span's own start. Prefill
+// prefill_chunk(), usually 2048) into chunks counted from the span's own start. Prefill
 // interleaved with decode (2026-12-11) runs ONE of those chunks per scheduler
 // turn, so the chunk list must be exactly the one the monolithic call makes, or
 // the numerics change. This header is that list, written once and tested
