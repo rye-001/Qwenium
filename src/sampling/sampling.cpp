@@ -49,12 +49,12 @@ double Sampler::uniform01() {
 }
 
 std::vector<int32_t> Sampler::peek_valid_set() {
-    if (!grammar_active() || vocab_.empty()) {   // no grammar, or inside the gated reasoning
+    if (!grammar_active() || vocab_->empty()) {   // no grammar, or inside the gated reasoning
         cached_valid_ids_valid_ = false;
         return {};
     }
 
-    std::vector<int32_t> valid = grammar_->get_valid_tokens(vocab_);
+    std::vector<int32_t> valid = grammar_->get_valid_tokens(*vocab_);
     if (gate_ == Gate::AwaitFirst && gate_opener_ >= 0) valid.push_back(gate_opener_);
 
     // If the grammar is in an accepting state, ensure all registered stop
@@ -82,9 +82,17 @@ std::vector<int32_t> Sampler::peek_valid_set() {
 }
 
 void Sampler::build_token_trie(const std::vector<std::string>& vocab) {
-    vocab_ = vocab;
-    token_trie_ = std::make_unique<TokenTrie>();
-    token_trie_->build(vocab);
+    auto trie = std::make_shared<TokenTrie>();
+    trie->build(vocab);
+    share_token_trie(std::make_shared<const std::vector<std::string>>(vocab), std::move(trie));
+}
+
+void Sampler::share_token_trie(std::shared_ptr<const std::vector<std::string>> vocab, std::shared_ptr<const TokenTrie> trie) {
+    if (!vocab || !trie)
+        throw std::runtime_error(std::string("Sampler::share_token_trie: parameter '") + (vocab ? "trie" : "vocab") +
+                                 "': expected one, actual: null");
+    vocab_ = std::move(vocab);
+    token_trie_ = std::move(trie);
 }
 
 void Sampler::apply_grammar_constraints(std::vector<float>& logits, const std::vector<int32_t>& last_tokens,

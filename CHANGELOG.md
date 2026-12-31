@@ -15,6 +15,8 @@ available, and is named here.
   chat does not run it.
 - `--conv-store` keeps Muse's chats on disk too. A 33K chat is back in half a second
   after a restart, instead of 48 seconds of reading. With it, Muse is not told the date.
+- Forced tool calls and grammars no longer build a tree of the vocabulary per request:
+  1.1 GB less with Muse, 1.6 GB with Qwen 4, for each slot that uses one.
 - `--reasoning-effort` sets how much Muse thinks when a request does not say. A forced
   tool call with thinking off is answered at once.
 - `make-guess-profile` measures any model that checks guesses, not only Qwen 4.

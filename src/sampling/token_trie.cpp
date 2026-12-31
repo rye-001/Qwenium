@@ -1,127 +1,76 @@
-// token_trie.cpp — TokenTrie implementation for grammar-constrained decoding.
-// Built once from vocabulary at startup, immutable and read-only thereafter.
+// token_trie.cpp — TokenTrie: the vocabulary as one sorted list.
 
 #include "token_trie.h"
+
+#include <algorithm>
 
 namespace qinf {
 
 void TokenTrie::build(const std::vector<std::string>& vocab) {
-    root_ = std::make_unique<TrieNode>();
-    token_count_ = 0;
-
-    // Clear precomputed first-char index
-    for (int c = 0; c < 256; ++c)
-        first_char_tokens_[c].clear();
-
+    ids_.clear();
+    begin_.assign(1, 0);
+    chars_.clear();
+    size_t n_chars = 0;
     for (size_t i = 0; i < vocab.size(); ++i) {
-        const std::string& token = vocab[i];
-        if (token.empty()) continue;  // skip empty/special tokens
-
-        // Build trie
-        TrieNode* node = root_.get();
-        for (char c : token) {
-            auto idx = static_cast<unsigned char>(c);
-            if (!node->children[idx]) {
-                node->children[idx] = std::make_unique<TrieNode>();
-            }
-            node = node->children[idx].get();
-        }
-        node->token_ids.push_back(static_cast<int32_t>(i));
-
-        // Build first-char index — contiguous arrays for cache-friendly access
-        auto first = static_cast<unsigned char>(token[0]);
-        first_char_tokens_[first].push_back(static_cast<int32_t>(i));
-
-        token_count_++;
+        if (vocab[i].empty()) continue;
+        ids_.push_back(static_cast<int32_t>(i));
+        n_chars += vocab[i].size();
     }
+    std::sort(ids_.begin(), ids_.end(), [&](int32_t a, int32_t b) {
+        const int order = vocab[a].compare(vocab[b]);   // by unsigned bytes
+        return order != 0 ? order < 0 : a < b;
+    });
+    chars_.reserve(n_chars);
+    begin_.reserve(ids_.size() + 1);
+    first_.fill(0);
+    for (const int32_t id : ids_) {
+        chars_ += vocab[id];
+        begin_.push_back(static_cast<uint32_t>(chars_.size()));
+        ++first_[static_cast<unsigned char>(vocab[id][0]) + 1];
+    }
+    for (size_t c = 0; c < 256; ++c) first_[c + 1] += first_[c];
 }
 
 void TokenTrie::collect_by_prefix(const std::string& prefix, size_t offset,
-                                   std::vector<int32_t>& out) const {
-    if (!root_) return;
-
-    const TrieNode* node = root_.get();
-    const size_t len = prefix.size();
-
-    // Walk the trie along the prefix characters.
-    // At each step, collect tokens that terminate here (they are prefixes of
-    // the remaining literal — case (a): partial consumption).
-    for (size_t i = offset; i < len; ++i) {
-        auto idx = static_cast<unsigned char>(prefix[i]);
-        const auto& child = node->children[idx];
-        if (!child) return;  // no tokens match this prefix path at all
-        node = child.get();
-
-        // Tokens terminating at this node are prefixes of prefix[offset:]
-        // with length (i - offset + 1). They handle partial consumption.
-        out.insert(out.end(), node->token_ids.begin(), node->token_ids.end());
+                                  std::vector<int32_t>& out) const {
+    // [lo, hi): the tokens that share the first `depth` chars of the text and are longer.
+    size_t lo = 0, hi = ids_.size();
+    for (size_t i = offset, depth = 0; i < prefix.size(); ++i, ++depth) {
+        const auto c = static_cast<unsigned char>(prefix[i]);
+        const auto split = [&](int below) {   // the first of them whose char at `depth` is not under `below`
+            size_t a = lo, b = hi;
+            while (a < b) {
+                const size_t mid = a + (b - a) / 2;
+                if (static_cast<unsigned char>(text(mid)[depth]) < below) a = mid + 1;
+                else b = mid;
+            }
+            return a;
+        };
+        const size_t from = split(c), to = split(c + 1);
+        lo = from;
+        hi = to;
+        for (; lo < hi && text(lo).size() == depth + 1; ++lo) out.push_back(ids_[lo]);   // ends here
+        if (lo == hi) return;
     }
-
-    // Now `node` is at the end of the prefix path.
-    // Collect all tokens in the subtree — these are tokens that start with
-    // the full prefix and extend further (case (c): overshoot).
-    // Note: tokens exactly at `node` were already added in the loop above
-    // (the last iteration), so we only recurse into children.
-    for (int c = 0; c < 256; ++c) {
-        if (node->children[c]) {
-            collect_subtree(node->children[c].get(), out);
-        }
-    }
+    out.insert(out.end(), ids_.begin() + lo, ids_.begin() + hi);
 }
 
 void TokenTrie::collect_by_char_class(const std::set<char>& chars, bool negated,
-                                       std::vector<int32_t>& out) const {
-    if (!root_) return;
-
-    for (int c = 0; c < 256; ++c) {
-        if (!root_->children[c]) continue;
-        bool in_set = chars.count(static_cast<char>(c)) > 0;
-        bool allowed = negated ? !in_set : in_set;
-        if (allowed) {
-            collect_subtree(root_->children[c].get(), out);
-        }
-    }
+                                      std::vector<int32_t>& out) const {
+    for (int c = 0; c < 256; ++c)
+        if ((chars.count(static_cast<char>(c)) > 0) != negated) collect_by_first_char(static_cast<char>(c), out);
 }
 
 void TokenTrie::collect_by_first_char(char c, std::vector<int32_t>& out) const {
-    if (!root_) return;
-    auto idx = static_cast<unsigned char>(c);
-    if (!root_->children[idx]) return;
-    collect_subtree(root_->children[idx].get(), out);
+    const auto b = static_cast<unsigned char>(c);
+    out.insert(out.end(), ids_.begin() + first_[b], ids_.begin() + first_[b + 1]);
 }
 
 void TokenTrie::mark_char_class(const std::set<char>& chars, bool negated,
-                                 std::vector<bool>& valid_mask) const {
-    // Build a 256-byte lookup table from the char class.
-    // This replaces std::set<char>::count() per token with a single array lookup.
-    bool allowed[256] = {};
-    if (negated) {
-        // Start with all allowed, then exclude chars in the set
-        for (int c = 0; c < 256; ++c) allowed[c] = true;
-        for (char c : chars) allowed[static_cast<unsigned char>(c)] = false;
-    } else {
-        for (char c : chars) allowed[static_cast<unsigned char>(c)] = true;
-    }
-
-    // Iterate only the precomputed first-char buckets for allowed chars.
-    // Each bucket is a contiguous vector<int32_t> — cache-friendly.
-    // For negated [^"]: ~250 buckets × ~600 tokens/bucket ≈ 150K tokens,
-    // but accessed sequentially instead of scattered string dereferences.
+                                std::vector<bool>& valid_mask) const {
     for (int c = 0; c < 256; ++c) {
-        if (!allowed[c]) continue;
-        for (int32_t tok_id : first_char_tokens_[c]) {
-            valid_mask[tok_id] = true;
-        }
-    }
-}
-
-void TokenTrie::collect_subtree(const TrieNode* node, std::vector<int32_t>& out) {
-    if (!node) return;
-    out.insert(out.end(), node->token_ids.begin(), node->token_ids.end());
-    for (int c = 0; c < 256; ++c) {
-        if (node->children[c]) {
-            collect_subtree(node->children[c].get(), out);
-        }
+        if ((chars.count(static_cast<char>(c)) > 0) == negated) continue;
+        for (uint32_t k = first_[c]; k < first_[c + 1]; ++k) valid_mask[ids_[k]] = true;
     }
 }
 

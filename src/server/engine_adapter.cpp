@@ -157,7 +157,7 @@ QweniumServerIntegration::QweniumServerIntegration(const std::string& model_path
 
     // Cache the vocabulary once (id -> token string). Passed as token_strs to
     // sample() so a slot's grammar can mask logits, and used to build each
-    // grammar slot's TokenTrie. ~vocab_size strings; built a single time.
+    // TokenTrie of every slot with a grammar. ~vocab_size strings; both built a single time.
     // DECODED text, as GrammarVocab requires ("vocab[i] is the decoded
     // string of token i") and the CLI chat path already does: the raw
     // GGUF strings spell a space "Ġ" / "▁" and a newline "Ċ", so until
@@ -166,8 +166,13 @@ QweniumServerIntegration::QweniumServerIntegration(const std::string& model_path
     // docs/plan-tool-calling.md P4 are full of both).
     {
         const size_t n = tokenizer_->get_vocabulary().size();
-        vocab_.reserve(n);
-        for (size_t i = 0; i < n; ++i) vocab_.push_back(tokenizer_->decode(static_cast<int32_t>(i)));
+        std::vector<std::string> words;
+        words.reserve(n);
+        for (size_t i = 0; i < n; ++i) words.push_back(tokenizer_->decode(static_cast<int32_t>(i)));
+        auto trie = std::make_shared<qinf::TokenTrie>();
+        trie->build(words);
+        vocab_ = std::make_shared<const std::vector<std::string>>(std::move(words));
+        token_trie_ = std::move(trie);
     }
 
     // F6: render prompts with the architecture's registered ChatTemplate
@@ -756,7 +761,7 @@ void QweniumServerIntegration::prepare_slot(int slot_id, const qinf::InferenceRe
                 "slot " + std::to_string(slot_id) + ": parameter 'grammar': "
                 "failed to parse GBNF grammar");
         sampler->set_grammar(grammar.get());
-        sampler->build_token_trie(vocab_);  // trie + cached vocab for accept_token
+        sampler->share_token_trie(vocab_, token_trie_);
         if (req.grammar_gate_closer >= 0)   // the reasoning block runs unconstrained
             sampler->set_grammar_gate(req.grammar_gate_opener, req.grammar_gate_closer,
                                       req.grammar_gate_start_inside);
@@ -780,7 +785,7 @@ void QweniumServerIntegration::prepare_slot(int slot_id, const qinf::InferenceRe
 }
 
 int32_t QweniumServerIntegration::pick_token(int slot_id, std::vector<float>& logits, const std::vector<int32_t>& context) {
-    return settle_pick(slot_id, slot_samplers_[slot_id]->sample(logits, context, vocab_));
+    return settle_pick(slot_id, slot_samplers_[slot_id]->sample(logits, context, *vocab_));
 }
 
 // What follows every sampled token, whichever way it was sampled.
@@ -1219,7 +1224,7 @@ bool QweniumServerIntegration::run_copy_step(int slot_id, const std::vector<int3
     // advanced once per emitted token there (sampled_verify.h).
     std::optional<qinf::SpeculativeDecoder::SampledVerify> sv;
     if (draft_sampled_ && slot_samplers_[slot_id]->temperature() > 0.0f)
-        sv = qinf::make_sampled_verify(*slot_samplers_[slot_id], slot_openers_[slot_id].get(), vocab_,
+        sv = qinf::make_sampled_verify(*slot_samplers_[slot_id], slot_openers_[slot_id].get(), *vocab_,
             [slot_id](const qinf::compaction::SnapshotOpener&) {
                 // The opener is handed the token it forced, so it cannot tell whether the
                 // model would have written it: say so rather than "by itself".
@@ -1356,7 +1361,7 @@ qinf::InferenceServer::SpeculativeStepResult QweniumServerIntegration::run_specu
     // construction (speculative_eligible_ excludes grammar slots), so
     // there is no grammar cursor to advance, matching the CLI's own
     // "grammar is mutually exclusive with speculative" comment.
-    const int y = slot_samplers_[slot_id]->sample(last_token_logits, {}, vocab_);
+    const int y = slot_samplers_[slot_id]->sample(last_token_logits, {}, *vocab_);
 
     // Hybrid safety: verify advances the recurrent state over ALL draft
     // tokens, and overwrite semantics can't rewind -- checkpoint before,
