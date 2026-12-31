@@ -14,8 +14,6 @@ add_library(qinf-models STATIC
     qwen4.cpp
     qwen4_mtp.cpp         # Qwen4's NextN block as a drafter (IMtpHead)
     qwen4_rows.cpp        # Qwen4's slots take memory as they fill (make_room)
-    gemma1.cpp
-    gemma2.cpp
     gemma3.cpp
     gemma4.cpp           # tokenizer/chat surface + G4.8 stub
     gemma_embedding2.cpp # encoder: EmbeddingGemma-2 (no cache, no decode)

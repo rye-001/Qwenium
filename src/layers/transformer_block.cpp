@@ -34,7 +34,7 @@ ggml_tensor* build_transformer_layer(
     // injected tensor becomes part of the residual stream — subsequent
     // norms, attention, and FFN all see the post-injection value, and the
     // final residual reuses it via inpSA below.
-    // ple_residual == nullptr → degenerate to the Qwen / Gemma 1/2/3 path
+    // ple_residual == nullptr → degenerate to the Qwen / Gemma 3 path
     //   (no ggml_add node emitted; bit-identical to before this PR).
     // ple_residual all-zeros  → identity (ggml_add of zeros): the path is
     //   bit-identical at the value level, by ggml's add semantics.
@@ -47,18 +47,13 @@ ggml_tensor* build_transformer_layer(
 
     // Resolve per-layer shape overrides (G4.1).
     // Zero-defaults degrade to the existing uniform-shape behavior for all
-    // recipes that do not set these fields (Qwen, Gemma 1/2/3).
+    // recipes that do not set these fields (Qwen, Gemma 3).
     const int head_dim_k = hp.head_dim_k ? hp.head_dim_k : hp.n_embd_head;
     const int head_dim_v = hp.head_dim_v ? hp.head_dim_v : hp.n_embd_head;
     const int n_rot      = hp.rope_dim   ? hp.rope_dim   : hp.n_embd_head;
 
-    // Pick the norm builder once. Gemma's (1+w) form is the same shape but
-    // a different scaling — selecting it here keeps the rest of the block
-    // identical between families.
     auto rms = [&](ggml_tensor* t, ggml_tensor* weight, int idx) {
-        return hp.gemma_rms_norm
-                   ? build_rms_norm_gemma(ctx, t, weight, hp.rms_norm_eps, idx)
-                   : build_rms_norm(ctx, t, weight, hp.rms_norm_eps, idx);
+        return build_rms_norm(ctx, t, weight, hp.rms_norm_eps, idx);
     };
 
     // A. Pre-attention RMS norm
@@ -99,7 +94,7 @@ ggml_tensor* build_transformer_layer(
 
     // C. Optional QK RMS norms (qwen3 only)
     if (!hp.is_qwen2 && w.q_norm != nullptr) {
-        // Gemma 1 has no QK norm (q_norm is null); Qwen 3 has it.
+        // q_norm is null in a recipe without QK norm.
         Qcur = build_rms_norm(ctx, Qcur, w.q_norm, hp.rms_norm_eps, static_cast<int>(il));
         tblk_name(Qcur, "Qcur_normed", il);
     }
@@ -132,8 +127,8 @@ ggml_tensor* build_transformer_layer(
     cur = ggml_mul_mat(ctx, w.out, cur);
     tblk_name(cur, "attn_output", il);
 
-    // F2. Post-attention norm (sandwich norm — Gemma 2).
-    // nullptr = Qwen / Gemma-1 path; behavior is bit-identical when absent.
+    // F2. Post-attention norm (sandwich norm — Gemma 3).
+    // nullptr = Qwen path; behavior is bit-identical when absent.
     if (w.post_attn_norm != nullptr) {
         cur = rms(cur, w.post_attn_norm, static_cast<int>(il));
         tblk_name(cur, "post_attn_normed", il);
@@ -157,7 +152,7 @@ ggml_tensor* build_transformer_layer(
     }
     tblk_name(cur, "ffn_output", il);
 
-    // I2. Post-FFN norm (sandwich norm — Gemma 2).
+    // I2. Post-FFN norm (sandwich norm — Gemma 3).
     if (w.post_ffn_norm != nullptr) {
         cur = rms(cur, w.post_ffn_norm, static_cast<int>(il));
         tblk_name(cur, "post_ffn_normed", il);

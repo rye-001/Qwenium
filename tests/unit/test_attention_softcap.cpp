@@ -1,4 +1,4 @@
-// test_gemma2_softcap.cpp
+// test_attention_softcap.cpp
 //
 // Unit tests for build_softcap (src/layers/attention.cpp, PR G2.4).
 //

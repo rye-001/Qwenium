@@ -4,8 +4,6 @@
 #include "qwen35.h"
 #include "qwen36.h"
 #include "qwen4.h"
-#include "gemma1.h"
-#include "gemma2.h"
 #include "gemma3.h"
 #include "gemma4.h"
 #include "gemma_embedding2.h"
@@ -240,26 +238,12 @@ void register_builtin_models()
     register_host_mapped_tensors("qwen4exp", {"per_layer_token_embd.weight"});
     register_stored_kv_type("qwen4exp", &Qwen4ForwardPass::stored_kv_type);
 
-    register_model("gemma",
-        [](const Model& m, const ModelMetadata* meta, uint32_t ctx, uint32_t bs, ggml_type kvt) {
-            return std::make_unique<Gemma1ForwardPass>(m, meta, ctx, bs, kvt);
-        },
-        validate_gemma1_inventory,
-        gemma1_tokenizer_config(), std::make_unique<GemmaChatTemplate>());
-
-    register_model("gemma2",
-        [](const Model& m, const ModelMetadata* meta, uint32_t ctx, uint32_t bs, ggml_type kvt) {
-            return std::make_unique<Gemma2ForwardPass>(m, meta, ctx, bs, kvt);
-        },
-        validate_gemma2_inventory,
-        gemma1_tokenizer_config(), std::make_unique<GemmaChatTemplate>());
-
     register_model("gemma3",
         [](const Model& m, const ModelMetadata* meta, uint32_t ctx, uint32_t bs, ggml_type kvt) {
             return std::make_unique<Gemma3ForwardPass>(m, meta, ctx, bs, kvt);
         },
         validate_gemma3_inventory,
-        gemma1_tokenizer_config(), std::make_unique<GemmaChatTemplate>());
+        gemma3_tokenizer_config(), std::make_unique<GemmaChatTemplate>());
 
     // Gemma 4 (26B-A4B-It text-only).
     // Tokenizer config and chat template are wired now so loader-side
@@ -275,7 +259,7 @@ void register_builtin_models()
         validate_gemma4_inventory,
         gemma4_tokenizer_config(),
         // Gemma 4 IT uses native <|turn>...<turn|> markers — not the
-        // <start_of_turn>/<end_of_turn> shape G1/2/3 share.  Using
+        // <start_of_turn>/<end_of_turn> shape Gemma 3 has.  Using
         // GemmaChatTemplate here makes the IT model hallucinate
         // <tool_call|> because the prompt structure doesn't match its
         // training distribution.

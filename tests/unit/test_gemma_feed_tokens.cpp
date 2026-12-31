@@ -1,6 +1,6 @@
 // test_gemma_feed_tokens.cpp — Phase 3 of docs/plan-feed-tokens.md.
 //
-// gemma1–4 are attention-only (no recurrent state) — the recurrent
+// gemma3–4 are attention-only (no recurrent state) — the recurrent
 // reproducibility questions are moot, but EACH still owes its own
 // KV-append mid-stream differential. "Attention-only so it's fine" is
 // explicitly NOT a skip (that reasoning has burned this project before).
@@ -29,8 +29,6 @@
 #include "ggml-backend.h"
 #include "engine/model.h"
 #include "../../src/models/model_registry.h"
-#include "../../src/models/gemma1.h"
-#include "../../src/models/gemma2.h"
 #include "../../src/models/gemma3.h"
 #include "../../src/models/gemma4.h"
 
@@ -236,10 +234,6 @@ static void expect_bitwise(const DiffResult& r, const char* recipe) {
         expect_bitwise(run_mid_decode_diff<FP>(*model_), #SUITE);           \
     }
 
-GEMMA_FEED_TOKENS_SUITE(Gemma1FeedTokensTest, Gemma1ForwardPass, 1,
-                        "GEMMA1_MODEL_PATH", "./Gemma_2b_it_v1p1.gguf")
-GEMMA_FEED_TOKENS_SUITE(Gemma2FeedTokensTest, Gemma2ForwardPass, 2,
-                        "GEMMA2_MODEL_PATH", "./Gemma_2b_it_v2.gguf")
 GEMMA_FEED_TOKENS_SUITE(Gemma3FeedTokensTest, Gemma3ForwardPass, 2,
                         "GEMMA3_MODEL_PATH", "./gemma-3-1b-it-BF16.gguf")
 GEMMA_FEED_TOKENS_SUITE(Gemma4FeedTokensTest, Gemma4ForwardPass, 2,

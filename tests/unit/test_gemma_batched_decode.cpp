@@ -27,7 +27,7 @@
 //       * DISABLED_Tier2...Bitwise      — DISABLED, noise-floor measurement.
 //
 // One parameterized harness (template on the ForwardPass type), NOT four
-// copies. Phase 1 instantiates Gemma 1 only; Gemma 2/3/4 are added by their
+// copies. Gemma 2/3/4 are added by their
 // phases once their build_decoding_graph stops throwing. Each recipe self-skips
 // when its GGUF is absent.
 
@@ -46,8 +46,6 @@
 #include "ggml-backend.h"
 #include "engine/model.h"
 #include "../../src/models/model_registry.h"
-#include "../../src/models/gemma1.h"
-#include "../../src/models/gemma2.h"
 #include "../../src/models/gemma3.h"
 #include "../../src/models/gemma4.h"
 
@@ -315,16 +313,6 @@ static void expect_tier2_bitwise(const DiffResult& r, const char* recipe) {
         if (!model_) GTEST_SKIP() << ENVVAR " model not found — skipping";  \
         expect_tier2_bitwise(run_tier2_multi_slot<FP>(*model_), #SUITE);    \
     }
-
-// Phase 1: Gemma 1. Gemma 3/4 are added by Phases 3–4 once their
-// build_decoding_graph is implemented (today they still throw).
-GEMMA_BATCHED_DECODE_SUITE(Gemma1BatchedDecodeTest, Gemma1ForwardPass,
-                           "GEMMA1_MODEL_PATH", "./Gemma_2b_it_v1p1.gguf")
-
-// Phase 2: Gemma 2 — interleaved local/global sliding-window mask + attention
-// and final logit soft-capping + sandwich norm, all in the batched decode graph.
-GEMMA_BATCHED_DECODE_SUITE(Gemma2BatchedDecodeTest, Gemma2ForwardPass,
-                           "GEMMA2_MODEL_PATH", "./models/Gemma_2b_it_v2.gguf")
 
 // Phase 3: Gemma 3 — per-layer RoPE base/scale (5:1 local:global), QK-norm,
 // no softcap, all in the batched decode graph.

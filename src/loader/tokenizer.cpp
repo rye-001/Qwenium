@@ -834,7 +834,7 @@ std::vector<int32_t> Tokenizer::encode_llama(const std::string& text) const {
             next[i] = (i + 1 < N) ? i + 1 : -1;
         }
 
-        // Two priorities, one queue. Score mode (Gemma 1/2/3): highest score
+        // Two priorities, one queue. Score mode (Gemma 3): highest score
         // first, ties as std::priority_queue leaves them — unchanged. Rank mode
         // (gemma4): lowest merge rank first, ties leftmost, as llama.cpp's
         // llm_bigram_bpe orders them; a pair absent from the merges list never

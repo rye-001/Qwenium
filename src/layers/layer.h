@@ -45,7 +45,7 @@ enum class RopeKind {
 //
 // Recipes (Gemma 4, future models) build a std::vector<LayerSpec> from GGUF
 // metadata and destructure each element into TransformerBlockHparams before
-// calling build_transformer_layer().  Uniform-shape models (Qwen, Gemma 1/2/3)
+// calling build_transformer_layer().  Uniform-shape models (Qwen, Gemma 3)
 // do not need this struct — their per-call hparams are identical every iteration.
 //
 // Field naming follows the plan-gemma-impl.md convention:

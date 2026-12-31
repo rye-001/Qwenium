@@ -480,7 +480,7 @@ void GGUFLoader::parse_and_validate_metadata(size_t& offset)
         } else if (key == prefix + "attention.head_count_kv") {
             // Gemma 4 stores this as a per-layer ARRAY of UINT32 (one entry
             // per block) because global vs sliding layers have different KV
-            // head counts.  Existing architectures (Qwen, Gemma 1/2/3) keep
+            // head counts.  Existing architectures (Qwen, Gemma 3) keep
             // it as a scalar UINT32 — accept both.
             //
             // Array form: skip the bytes; leave the typed scalar member at

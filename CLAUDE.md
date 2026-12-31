@@ -93,11 +93,11 @@ Qwen family:
 
 Gemma family (text-only) — the designated **cross-family forcing function**;
 see `docs/plan-gemma-impl.md`:
-- Gemma 1 (pure transformer)
-- Gemma 2 (interleaved local/global attention — even=local, odd=global)
-- Gemma 3 (5:1 local:global, per-layer RoPE base)
+- Gemma 3 (5:1 local:global, per-layer RoPE base, sandwich norm)
 - Gemma 4 (parallel dual-FFN — dense FFN **and** MoE FFN summed per layer;
   structurally distinct from Qwen 3.6 A3B's pure per-layer MoE)
+
+Gemma 1 and 2 left after 0.1.0, the last release that runs them.
 
 **Cross-family rule (load-bearing).** Any plan, interface, or refactor that
 touches the forward pass MUST be designed and grounded against at least one

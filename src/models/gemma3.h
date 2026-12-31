@@ -61,6 +61,9 @@ struct Gemma3Config {
     static Gemma3Config from_metadata(const ModelMetadata& meta);
 };
 
+// TokenizerConfig for Gemma 3 (SentencePiece BPE with byte fallback).
+TokenizerConfig gemma3_tokenizer_config();
+
 // Validates the tensor inventory for gemma3 architecture.
 // Requires the same per-block tensors as Gemma 2, plus QK-norm weights:
 //   blk.N.attn_q_norm.weight

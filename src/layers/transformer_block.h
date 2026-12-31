@@ -25,10 +25,10 @@ struct TransformerBlockHparams {
     bool  is_qwen2;        // true → apply QKV biases and skip QK RMS norms (Qwen2)
     int   n_head;          // query head count
     int   n_head_kv;       // KV head count (GQA)
-    int   n_embd_head;     // Q per-head dimension (= hidden_dim / n_head for Qwen/Gemma 1-3)
+    int   n_embd_head;     // Q per-head dimension (= hidden_dim / n_head for Qwen/Gemma 3)
     float freq_base;       // RoPE frequency base
     // RoPE frequency scale (linear position scaling: effective pos = pos *
-    // freq_scale). Default 1.0 = no scaling (bit-identical for Qwen/Gemma 1-2
+    // freq_scale). Default 1.0 = no scaling (bit-identical for Qwen
     // and Gemma 3 local layers). Gemma 3 GLOBAL layers set this to
     // 1/rope.scaling.factor (= 0.125 for factor 8) — the linear context
     // extension the GGUF declares (rope.scaling.type=linear). Without it,
@@ -39,17 +39,12 @@ struct TransformerBlockHparams {
     int   context_length;  // original context length for RoPE ext
     float rms_norm_eps;    // epsilon for RMS norm
 
-    // ── Gemma-1 knobs (PR G1.5) ─────────────────────────────────────────
-    // Defaults preserve bit-identical Qwen behavior. Flipping either flag
-    // selects a Gemma-shaped op at the same call site — no parallel
-    // module hierarchy.
-    bool  gemma_rms_norm = false;  // true → (x / rms(x)) * (1 + w) instead of x * w
+    // Gemma knob: selects a Gemma-shaped op at the same call site — no
+    // parallel module hierarchy.
     bool  gemma_geglu    = false;  // true → GeGLU-tanh FFN instead of SwiGLU
 
-    // ── Gemma-2 knobs (PR G2) ────────────────────────────────────────────
     // attn_softcap: attention logit soft-capping value (cap * tanh(x/cap)).
-    //   0.0 = off (Qwen/Gemma-1 path — behavior is bit-identical).
-    //   50.0 for Gemma 2.
+    //   0.0 = off — every recipe since Gemma 2 left after 0.1.0 (it used 50.0).
     float attn_softcap = 0.0f;
 
     // ── G4.1: per-layer attention shape overrides ────────────────────────
@@ -87,8 +82,8 @@ struct TransformerBlockWeights {
     ggml_tensor* ffn_up;     // ffn_up_weight
     ggml_tensor* ffn_down;   // ffn_down_weight
 
-    // ── Gemma-2 sandwich norm weights (PR G2.1) ──────────────────────────
-    // nullptr → standard pre-norm only (Qwen/Gemma-1 path unchanged).
+    // ── Sandwich norm weights (Gemma 3) ────────────────────────────
+    // nullptr → standard pre-norm only (Qwen path unchanged).
     // Non-null → sandwich norm: post-norm applied after attn/FFN output,
     //   before the residual add.  x + post_norm(op(pre_norm(x))).
     ggml_tensor* post_attn_norm = nullptr;  // blk.N.post_attention_norm.weight
@@ -105,7 +100,7 @@ struct TransformerBlockWeights {
 //                inpSA = cur + ple_residual is what subsequent norms/attn/FFN
 //                see and what the final residual adds back into.  Shape must
 //                match cur ([n_embd, n_tokens]).  Pass nullptr for the
-//                Qwen / Gemma 1/2/3 path (behavior bit-identical when null).
+//                Qwen / Gemma 3 path (behavior bit-identical when null).
 //                When the input is all-zeros the non-null path is also
 //                bit-identical to the null path, by construction
 //                (ggml_add of zeros is the identity).

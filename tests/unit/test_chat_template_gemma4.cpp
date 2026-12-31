@@ -3,7 +3,7 @@
 // Verifies the registry resolves "gemma4" to:
 //   - Gemma4ChatTemplate — native <|turn>role\n...<turn|>\n format,
 //     because Gemma 4 IT was trained on this and rendering with the
-//     <start_of_turn>/<end_of_turn> markers shared by G1/2/3 makes the
+//     <start_of_turn>/<end_of_turn> markers shared by Gemma 3 makes the
 //     model hallucinate <tool_call|> tokens (observed live).
 //   - gemma4_tokenizer_config() (SpaceToUnderscore + byte fallback +
 //     extra_chat_specials).
@@ -55,7 +55,7 @@ TEST(Gemma4ChatTemplateRegistry, EnableThinkingTrueOmitsThoughtChannel) {
 
 // 2. Tokenizer config registry lookup — the specials promoted must be Gemma 4's
 //    NATIVE markers. This test used to assert <start_of_turn>/<end_of_turn>,
-//    the G1/2/3 pair, contradicting this file's own header: rendering Gemma 4
+//    the Gemma 3 pair, contradicting this file's own header: rendering Gemma 4
 //    with those makes the model hallucinate <tool_call|> tokens (observed live),
 //    which is why the recipe moved to <|turn>/<turn|> in the first place. The
 //    assertion was never updated with the renderer, so it failed permanently.
@@ -75,12 +75,12 @@ TEST(Gemma4TokenizerConfigRegistry, GemmaFourLookupYieldsGemmaShape) {
             << "gemma4 tokenizer config is missing special: " << want;
     }
 
-    // And must NOT carry the Gemma 1/2/3 markers.
+    // And must NOT carry the Gemma 3 markers.
     for (const char* unwanted : {"<start_of_turn>", "<end_of_turn>"}) {
         EXPECT_EQ(std::find(cfg.extra_chat_specials.begin(),
                             cfg.extra_chat_specials.end(), unwanted),
                   cfg.extra_chat_specials.end())
-            << "gemma4 must not promote the G1/2/3 marker: " << unwanted;
+            << "gemma4 must not promote the Gemma 3 marker: " << unwanted;
     }
 }
 
@@ -109,7 +109,7 @@ TEST(Gemma4ChatTemplateRegistry, MultiTurnAssistantMapsToModel) {
     EXPECT_EQ(out, expected);
 }
 
-// 4. System messages get their own turn (not mapped to "user" like G1/2/3).
+// 4. System messages get their own turn (not mapped to "user" like Gemma 3).
 TEST(Gemma4ChatTemplateRegistry, SystemRendersAsSystemTurn) {
     register_builtin_models();
     const ChatTemplate* tmpl = lookup_chat_template("gemma4");
@@ -138,7 +138,7 @@ TEST(Gemma4ChatTemplateRegistry, WithoutAssistantPromptOmitsOpenTurn) {
 
 // 6. The turn-end suffix is the native Gemma 4 marker — confirms the
 //    template the registry handed us is Gemma4ChatTemplate, not the
-//    inherited G1/2/3 one.
+//    inherited Gemma 3 one.
 TEST(Gemma4ChatTemplateRegistry, TurnEndSuffixIsNativeMarker) {
     register_builtin_models();
     const ChatTemplate* tmpl = lookup_chat_template("gemma4");

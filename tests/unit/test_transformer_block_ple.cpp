@@ -4,7 +4,7 @@
 //
 // Contract:
 //   1. ple_residual == nullptr  → behavior bit-identical to before G4.2
-//      (existing Qwen / Gemma 1/2/3 path; this is a regression gate against
+//      (existing Qwen / Gemma 3 path; this is a regression gate against
 //      accidentally introducing extra ggml_add nodes).
 //   2. ple_residual all-zeros   → bit-identical to nullptr at the *value*
 //      level; ggml_add of a zero tensor is the identity.
@@ -204,7 +204,7 @@ protected:
     TransformerBlockHparams  hp_{};
 };
 
-// 1. Null PLE residual is the inherited Qwen/Gemma1/2/3 path.  We don't
+// 1. Null PLE residual is the inherited Qwen/Gemma 3 path.  We don't
 //    cross-check against an old binary; we only assert that the call
 //    succeeds and produces finite output.  Bit-identity against the legacy
 //    path is structurally guaranteed by the `if (ple_residual != nullptr)`

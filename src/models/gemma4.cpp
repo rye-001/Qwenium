@@ -611,7 +611,7 @@ ggml_cgraph* Gemma4ForwardPass::build_prefill_graph(
     // default policy is untruncated, so this is config_.n_layers unchanged.
     const uint32_t n_layers = policy_.effective_layer_count(config_.n_layers);
 
-    // 1. Embedding + sqrt(d_model) scale (fp32; consistent with G1/G2/G3).
+    // 1. Embedding + sqrt(d_model) scale (fp32; consistent with Gemma 3).
     ggml_tensor* inpL = embedding(gf, tokens);
     inpL = build_embed_scale(arena_.ctx(), inpL,
                              std::sqrt(static_cast<float>(config_.hidden_dim)));
@@ -697,7 +697,7 @@ ggml_cgraph* Gemma4ForwardPass::build_prefill_graph(
         ggml_build_forward_expand(gf, cur);
 
         // Tied embeddings: prefer output.weight if explicitly present, else
-        // reuse token_embd.weight (the Gemma 1/2/3/4 path).
+        // reuse token_embd.weight (the Gemma 3/4 path).
         if (model_.get_output_weight() != nullptr) {
             cur = ggml_mul_mat(arena_.ctx(), model_.get_output_weight(), cur);
         } else {
@@ -814,10 +814,8 @@ ggml_cgraph* Gemma4ForwardPass::build_decoding_graph(
     // 8. Output head — final norm + tied LM head, routed through
     //    build_output_head so the grammar→sparse decode path is honored
     //    (decode_step arms sparse_decode_ids_; a hand-rolled ggml_mul_mat would
-    //    ignore them and break sample_sparse). gemma_final_norm=false: Gemma 4
-    //    prefill uses standard build_rms_norm on the output-norm weight, so the
-    //    decode head matches with the standard form. final_softcap from config, matching prefill.
-    build_output_head(gf, inpL, /*valid_idx=*/nullptr, /*gemma_final_norm=*/false,
+    //    ignore them and break sample_sparse). final_softcap from config, matching prefill.
+    build_output_head(gf, inpL, /*valid_idx=*/nullptr,
                       /*final_softcap=*/config_.final_softcap);
 
     return gf;
