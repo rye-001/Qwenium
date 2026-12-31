@@ -369,7 +369,6 @@ public:
                                      std::optional<bool> enable_thinking) const override {
         return template_.render({ChatMessage{"system", system}}, false, enable_thinking);
     }
-    bool fast_compaction() const override { return false; }
 
     void use_tool_format(const std::string& sha16) {
         sha16_ = sha16;

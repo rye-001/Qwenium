@@ -12,6 +12,7 @@
 
 #include "httplib.h"
 
+#include "fast_compaction.h"
 #include "inference_server.h"
 #include "loader/chat_template.h"
 #include "loader/tool_format.h"
@@ -53,7 +54,7 @@ public:
     virtual std::string render_system_user_turn(const std::string& system, const std::string& user) const = 0;
     virtual std::string render_system_prefix(const std::string& system,
                                              std::optional<bool> enable_thinking = std::nullopt) const = 0;
-    virtual bool fast_compaction() const = 0;
+    virtual const compaction::Format* compaction_format() const { return nullptr; }   // null = off
 };
 
 // Binds `http` before anything else starts; false, with the reason printed, when

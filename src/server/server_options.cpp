@@ -117,9 +117,9 @@ const std::vector<Row>& table() {
         {"--fast-compaction", nullptr, Kind::Switch, 0, 0, nullptr,
          nullptr, nullptr, nullptr, nullptr, false,
          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.fast_compaction = true; },
-         "  --fast-compaction         (qwen4exp; needs the chat prefix cache): "
+         "  --fast-compaction         (qwen4exp, muse-glimmer; needs the chat prefix cache): "
          "answer Qwen Code's compaction requests from the slot that holds the "
-         "conversation, when it can be told apart, without a think block\n"},
+         "conversation, when it can be told apart, without thinking first\n"},
         {"--conv-store", nullptr, Kind::Text, 0, 0, nullptr,
          nullptr, nullptr, nullptr, nullptr, false,
          [](ServerOptions& o, [[maybe_unused]] const std::string& v, [[maybe_unused]] long long n) { o.conv_store_dir = v; },

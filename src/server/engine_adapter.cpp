@@ -340,19 +340,23 @@ void QweniumServerIntegration::log_expert_stats() {
 
 bool QweniumServerIntegration::enable_fast_compaction() {
     const auto& md = model_.get_metadata();
-    if (md.architecture != "qwen4exp") {
-        std::cerr << "--fast-compaction: expected a qwen4exp model (the one whose compaction "
-                     "replies were measured), actual: " << md.architecture << std::endl;
+    const qinf::compaction::Format* format = md.architecture == "qwen4exp"       ? &qinf::compaction::kChatMl
+                                             : md.architecture == "muse-glimmer" ? &qinf::compaction::kAtem
+                                                                                 : nullptr;
+    if (!format) {
+        std::cerr << "--fast-compaction: expected a model whose compaction replies were measured "
+                     "(qwen4exp, muse-glimmer), actual: " << md.architecture << std::endl;
         return false;
     }
-    turn_start_id_ = special_token_id("<|im_start|>");
+    turn_start_id_ = special_token_id(std::string(format->turn_start));
     if (turn_start_id_ < 0) {
-        std::cerr << "--fast-compaction: expected '<|im_start|>' as a special token, actual: not in "
+        std::cerr << "--fast-compaction: expected '" << format->turn_start << "' as a special token, actual: not in "
                      "the vocabulary" << std::endl;
         return false;
     }
+    compaction_format_ = format;
     std::cout << "Fast compaction ON (--fast-compaction): Qwen Code's compaction requests are "
-                 "answered from the slot that holds the conversation, without a think block "
+                 "answered from the slot that holds the conversation, without thinking first "
                  "(--request-trace route compaction-shared: a session's first, compaction-warm: a later one)."
               << std::endl;
     return true;
@@ -474,12 +478,12 @@ void QweniumServerIntegration::configure_server(qinf::InferenceServer& server) {
 
     // --fast-compaction: a cold compaction request is compared with the
     // slots' turns as text, special tokens kept (normalize_output drops them).
-    if (fast_compaction())
+    if (compaction_format_)
         server.set_turn_text(
             [this](const int32_t* ids, size_t n) {
                 return tokenizer_->decode(std::vector<int32_t>(ids, ids + n));
             },
-            turn_start_id_);
+            turn_start_id_, *compaction_format_);
 
     server.set_detokenize([this](int token_id) {
         std::string text = tokenizer_->decode(token_id);
@@ -778,7 +782,7 @@ void QweniumServerIntegration::prepare_slot(int slot_id, const qinf::InferenceRe
     if (req.compaction != qinf::compaction::Kind::None)
         slot_openers_[slot_id] = std::make_unique<qinf::compaction::SnapshotOpener>(
             [this](const std::string& text) { return tokenizer_->encode(text); },
-            [this](int32_t id) { return tokenizer_->decode({id}); });
+            [this](int32_t id) { return tokenizer_->decode({id}); }, *compaction_format_);
 
     slot_samplers_[slot_id] = std::move(sampler);
     slot_grammars_[slot_id] = std::move(grammar);  // null clears any prior grammar

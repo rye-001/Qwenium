@@ -206,7 +206,7 @@ model names that begin with `qwen`.
 A client `grammar` is refused. The terminal chat refuses the model
 (`ChatTemplate::appends_turns`): it appends turns, and every Muse render starts
 with its own system turn. Checkpoints, forks and the conversation store (§6) work as on
-Qwen4. Not there: fast compaction, and `--prefix-cache` and session files, whose one-slot
+Qwen4, fast compaction too. Not there: `--prefix-cache` and session files, whose one-slot
 format knows no window (`snapshot_kv_cache` is not offered, so they are refused by name).
 
 **Qwen4 (`qwen4exp`, `src/models/qwen4`).** The Qwen 3.6 blocks — DeltaNet
@@ -2201,7 +2201,7 @@ slot state on disk and reads it back.
   nodes were held. Host RAM: the write queue
   and the held nodes; no new GPU memory.
 
-**Fast compaction (`--fast-compaction`, off by default; needs `--chat-prefix-cache`; Qwen4 only; 2026-12-17).**
+**Fast compaction (`--fast-compaction`, off by default; needs `--chat-prefix-cache`; Qwen4 since 2026-12-17, Muse since 2026-12-29).**
 Qwen Code asks for a summary when its context is nearly full, in two shapes
 (read in 0.30.3, 0.30.9 and 0.31.0). Neither shares a prefix with the slot that
 holds the conversation, so the server finds that slot by its turns and answers
@@ -2257,6 +2257,20 @@ from it. It never changes the client. The decisions are pure (`server/fast_compa
   saved state near enough the cut that reading from it is shorter than the request.
   "Holds only the first i of n" (too little of it) is told apart from "turn i
   differs". Every recognised compaction leaves one `[fast-compaction]` line, so a change in the client shows.
+- *Muse (2026-12-29).* What its chat format writes differently is one value,
+  `compaction::Format` (`kChatMl`, `kAtem`; `IRouteModel::compaction_format`, null = off).
+  *Shared:* the thinking level stands after the tool list, so "thinking off" changed the
+  prompt at about 11 K tokens and the rest was read again (a real 141 K chat: 131 K tokens,
+  276 s). The route renders this request with the conversation's own level instead: it is
+  the slot's stream plus one turn, and the ordinary prefix reuse finds it, on disk too; no
+  slot search. *Cold:* the search above. `atem_turns` first puts Muse's addressed messages
+  into the turns the match rule knows (the assistant's messages in a row are one turn,
+  `to=self` its thinking, the system message is split into fixed text and instructions).
+  *No thinking:* the prompt cannot say it, so the reply's first tokens are given,
+  ` to=user<|message|>`, by the opener below, which also writes only `<state_snapshot`:
+  Muse has `>` and the line break as one token and ends its reply after a lone `>`.
+  Measured: 36 K made-up chat 761 tokens read in both forms, both summaries whole; an open
+  Qwen Code 0.34.0 window, 21.6 K: 740 read, the chat went on with what it knew.
 - *Cost and state.* The cut is where the last prompt ended, so the prompt-end
   checkpoint sits exactly there: about 780 tokens read. Matching decodes the
   candidate slots' tokens (about 13 ms for 90 K). The slot keeps the age it had

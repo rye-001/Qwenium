@@ -489,3 +489,142 @@ TEST(FastCompactionOpener, WithoutAnAnalysisTheReplyIsLeftAlone) {
     EXPECT_EQ(v.run(o, reply), all);
     EXPECT_FALSE(o.opened());
 }
+
+// ── Muse's format ────────────────────────────────────────────────────────────
+
+namespace {
+
+const std::string kSystemEnd = ".\n\nUse the appropriate recipient for each message.<|eot|>";
+
+std::string muse_system(const std::string& own, const std::string& level, const std::string& date = "") {
+    return "system<|message|>You are a model by M\n\nKnowledge cutoff: 2026-02-28." + date + "\n\n" + own +
+           "\n\nReasoning strength: " + level + kSystemEnd;
+}
+std::string to(const std::string& who, const std::string& text, const std::string& end = "<|eom|>") {
+    return "assistant to=" + who + "<|message|>" + text + end;
+}
+std::string muse_tool(const std::string& name, const std::string& text) {
+    return "tool " + name + "<|message|><tool_output name=\"" + name + "\">\n" + text + "\n</tool_output><|eot|>";
+}
+
+struct Cut_ { std::vector<std::string> turns; std::vector<size_t> begin; };
+Cut_ muse(std::vector<std::string> raw) {
+    Cut_ c;
+    for (size_t i = 0; i < raw.size(); ++i) c.begin.push_back(i * 10);
+    c.turns = std::move(raw);
+    atem_turns(c.turns, c.begin);
+    return c;
+}
+
+// The chat as the slot holds it: thoughts kept, the last reply without its end.
+std::vector<std::string> muse_chat() {
+    return {muse_system("you are an agent\n\ntools: read", "256"), "user<|message|>" + kReminder + kTyped + "<|eot|>",
+            to("self", "look first"), to("commentary", "I look."), to("read", "<call a>", "<|eot|>"),
+            muse_tool("read", "int x;"), to("self", "aha"), to("read", "<call b>", "<|eot|>"),
+            muse_tool("read", "int y;"), to("self", "done"), to("user", "Fixed.", "")};
+}
+Slot muse_slot(int id, std::vector<std::string> raw) {
+    Slot s;
+    s.id = id;
+    s.n_tokens = raw.size() * 10;
+    Cut_ c = muse(std::move(raw));
+    s.turns = std::move(c.turns);
+    s.turn_begin = std::move(c.begin);
+    return s;
+}
+// The client's cold request for it: another system text, no thoughts, the parts as typed.
+Request muse_cold(std::vector<std::string> history) {
+    std::vector<std::string> raw = {muse_system(kPrompt, "8", "\n\nCurrent date: 2026-12-29.")};
+    raw.insert(raw.end(), history.begin(), history.end());
+    raw.push_back("user<|message|>" + std::string(kDirective) + "<|eot|>");
+    raw.push_back("assistant");
+    Request r;
+    Cut_ c = muse(std::move(raw));
+    r.turns = std::move(c.turns);
+    r.turn_begin = std::move(c.begin);
+    r.user_parts = {{kTyped, kReminder}};
+    return r;
+}
+std::vector<std::string> muse_history() {
+    return {"user<|message|>" + kTyped + kReminder + "<|eot|>", to("commentary", "I look."), to("read", "<call a>", "<|eot|>"),
+            muse_tool("read", "int x;"), to("read", "<call b>", "<|eot|>"), muse_tool("read", "int y;"),
+            to("user", "Fixed.", "<|eot|>")};
+}
+
+}  // namespace
+
+TEST(FastCompactionMuse, MessagesBecomeTurns) {
+    const Cut_ c = muse(muse_chat());
+    ASSERT_EQ(c.turns.size(), 8u);   // two of the system message, then u a t a t a
+    EXPECT_EQ(detail::content(c.turns[1]), "you are an agent\n\ntools: read");
+    EXPECT_EQ(c.turns[0].find("256"), std::string::npos) << c.turns[0];   // the level is not part of it
+    EXPECT_EQ(detail::without_think(detail::content(c.turns[3])), "to=commentary\nI look.\n to=read\n<call a>")
+        << c.turns[3];
+    EXPECT_EQ(c.begin, (std::vector<size_t>{0, 0, 10, 20, 50, 60, 80, 90}));
+    EXPECT_FALSE(turn_end(c.turns.back(), kAtem).empty());   // the reply still lacks its end
+    EXPECT_EQ(turn_end(c.turns.back(), kAtem), "<|eot|>");
+    EXPECT_TRUE(turn_end(c.turns[3], kAtem).empty());
+}
+
+TEST(FastCompactionMuse, TheConversationIsFoundWithItsThoughtsAndLevel) {
+    const Match m = match(muse_cold(muse_history()), {muse_slot(3, muse_chat())}, kRoom);
+    ASSERT_EQ(m.cuts.size(), 1u) << m.reason;
+    EXPECT_EQ(m.cuts[0].slot, 3);
+    EXPECT_EQ(m.cuts[0].tokens, 110u);   // all of it
+    // The slot went on after the last turn of the request: cut where that turn ends.
+    auto more = muse_chat();
+    more.back() += "<|eot|>";
+    more.push_back("user<|message|>one more<|eot|>");
+    more.push_back(to("self", "hm", ""));
+    const Match cut = match(muse_cold(muse_history()), {muse_slot(0, more)}, kRoom);
+    ASSERT_EQ(cut.cuts.size(), 1u) << cut.reason;
+    EXPECT_EQ(cut.cuts[0].tokens, 110u);
+}
+
+TEST(FastCompactionMuse, AnythingElseIsServedAsSent) {
+    const auto refused = [](std::vector<std::string> history, std::vector<std::string> chat) {
+        return match(muse_cold(std::move(history)), {muse_slot(0, std::move(chat))}, kRoom).cuts.empty();
+    };
+    auto h = muse_history();
+    h[2] = to("read", "<call z>", "<|eot|>");                      // another call
+    EXPECT_TRUE(refused(h, muse_chat()));
+    h = muse_history();
+    h[2] = to("write", "<call a>", "<|eot|>");                     // the same text to another tool
+    EXPECT_TRUE(refused(h, muse_chat()));
+    h = muse_history();
+    h[3] = muse_tool("read", "int z;");                             // another result
+    EXPECT_TRUE(refused(h, muse_chat()));
+    auto chat = muse_chat();
+    chat[0] = muse_system(kPrompt, "256");                          // a slot that answered a cold request
+    EXPECT_TRUE(refused(muse_history(), chat));
+}
+
+TEST(FastCompactionMuse, TheInstructionIsAMuseTurn) {
+    EXPECT_EQ(instruction_tail(muse_cold(muse_history()), "assistant\nFixed.\n", kAtem),
+              "<|eot|><|start|>user<|message|>" + kPrompt + "\n\n" + std::string(kNoTools) + std::string(kDirective) +
+                  "<|eot|><|start|>assistant");
+}
+
+TEST(FastCompactionMuse, TheReplyIsToldWhereToBegin) {
+    const std::vector<std::string> words = {" to=", "user", "<|message|>", "x", "</analysis>", "\n\n<state_snapshot", "<state_snapshot"};
+    std::vector<std::string> asked;
+    const auto encode = [&](const std::string& t) {
+        asked.push_back(t);
+        if (t == " to=user<|message|>") return std::vector<int32_t>{0, 1, 2};
+        return std::vector<int32_t>{t[0] == '\n' ? 5 : 6};
+    };
+    SnapshotOpener o(encode, [&](int32_t id) { return words[id]; }, kAtem);
+    // The tag without its bracket, which Muse joins with the line break.
+    EXPECT_EQ(asked, (std::vector<std::string>{"\n\n<state_snapshot", "<state_snapshot", " to=user<|message|>"}));
+    for (int32_t want : {0, 1, 2}) {
+        EXPECT_EQ(o.forced_next(), want);
+        EXPECT_EQ(o.next(3), want);   // whatever was sampled
+    }
+    EXPECT_EQ(o.forced_next(), -1);
+    EXPECT_EQ(o.next(3), 3);
+    EXPECT_EQ(o.next(4), 4);
+    EXPECT_EQ(o.forced_next(), 5);
+    EXPECT_EQ(o.next(3), 5);
+    EXPECT_TRUE(o.opened());
+    EXPECT_TRUE(o.changed());
+}

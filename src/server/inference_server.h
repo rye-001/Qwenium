@@ -399,7 +399,7 @@ public:
     // `text` decodes a run of token ids, special tokens kept; `turn_start` is the
     // id of <|im_start|>. Unset: such requests are served as any other.
     using TurnTextFunc = std::function<std::string(const int32_t*, size_t)>;
-    void set_turn_text(TurnTextFunc text, int32_t turn_start);
+    void set_turn_text(TurnTextFunc text, int32_t turn_start, const compaction::Format& format = compaction::kChatMl);
     // Room a matched slot must have left for the summary (or max_tokens, if less).
     static constexpr size_t kCompactionReplyReserve = 8192;
 
@@ -832,6 +832,7 @@ private:
     std::shared_ptr<InferenceRequest> assigning_;   // see assign_to_slot
     TurnTextFunc turn_text_;                        // --fast-compaction
     int32_t turn_start_ = -1;
+    compaction::Format turn_format_ = compaction::kChatMl;
     ServerStats stats_;
 
     // Callbacks
