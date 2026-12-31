@@ -147,7 +147,7 @@ TEST(ChatTemplateRegistry, QwenFamilyLookupRendersChatML) {
 
 TEST(ChatTemplateRegistry, GemmaLookupRendersGemmaFormat) {
     register_builtin_models();
-    const ChatTemplate* tmpl = lookup_chat_template("gemma");
+    const ChatTemplate* tmpl = lookup_chat_template("gemma3");
     ASSERT_NE(tmpl, nullptr);
     std::string out = tmpl->render({{"user", "x"}}, true);
     EXPECT_EQ(out, "<start_of_turn>user\nx<end_of_turn>\n<start_of_turn>model\n");

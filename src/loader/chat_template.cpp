@@ -77,7 +77,7 @@ std::string GemmaChatTemplate::render(const std::vector<ChatMessage>& history,
                                       bool add_assistant_prompt,
                                       std::optional<bool> /*enable_thinking*/) const
 {
-    // Gemma 1/2/3 have no reasoning channel — enable_thinking is inert here.
+    // Gemma 3 has no reasoning channel — enable_thinking is inert here.
     std::ostringstream out;
     for (const auto& m : history) {
         // if (m.content.empty()) continue;  // empty system/user turn = structural noise for Gemma
@@ -97,13 +97,13 @@ std::string GemmaChatTemplate::turn_end_suffix() const
 // ── Gemma4ChatTemplate (G4.7 patch) ──────────────────────────────────────────
 //
 // Native Gemma 4 IT format: <|turn>role\n...<turn|>\n.
-// Differs from G1/2/3 in two ways:
+// Differs from Gemma 3 in two ways:
 //   1. Different turn markers (the IT model was trained on these — using
 //      <start_of_turn>/<end_of_turn> here causes the model to drift into
 //      <tool_call|> hallucinations because the prompt shape doesn't match).
 //   2. "system" gets its own turn instead of being mapped to "user".
 //
-// Assistant → "model", as in G1/2/3.  When opening a generation prompt,
+// Assistant → "model", as in Gemma 3.  When opening a generation prompt,
 // also emit the empty thinking-channel marker so the IT model skips its
 // thinking-channel emission and goes straight to user-facing content.
 

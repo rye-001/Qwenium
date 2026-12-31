@@ -2,7 +2,7 @@
 //
 // Verifies the Gemma 4 tokenizer surface:
 //   1. gemma4_tokenizer_config() returns SpaceToUnderscore + byte fallback
-//      + extra chat specials (i.e. matches Gemma 1/2/3 at the runtime-config
+//      + extra chat specials (i.e. matches Gemma 3 at the runtime-config
 //      level — the GGUF type string differs but that field doesn't gate
 //      tokenizer behavior).
 //   2. Encode/decode round-trip on a curated string set, including the

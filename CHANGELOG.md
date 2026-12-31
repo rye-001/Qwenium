@@ -4,6 +4,11 @@ Qwenium hosts a few models, each with a job. Models come in when they earn their
 place and leave when their job is done. The last release that ran them stays
 available, and is named here.
 
+## Unreleased
+
+- Gemma 1 and Gemma 2 are gone. 0.1.0 is the last release that runs them; a newer
+  build refuses their files by name.
+
 ## 0.1.0 (2026-12-28)
 
 The first release: nine months of work, from one Qwen model in a terminal to a

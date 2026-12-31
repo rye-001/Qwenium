@@ -112,8 +112,8 @@ void ForwardPassBase::build_logits(ggml_cgraph* gf, ggml_tensor* cur, ggml_tenso
         ggml_set_name(weight, "output_weight_k");
     }
     cur = ggml_mul_mat(arena_.ctx(), weight, cur);
-    // Gemma 2 final logit soft-capping (cap == 0 → off, byte-identical for all
-    // non-Gemma-2 recipes). Applied before the "logits" name so get_output_logits
+    // Final logit soft-capping (Gemma 4; cap == 0 → off). Applied before the
+    // "logits" name so get_output_logits
     // reads the capped values, matching the recipe's prefill head.
     if (final_softcap > 0.0f) {
         cur = build_softcap(arena_.ctx(), cur, final_softcap);
@@ -122,15 +122,11 @@ void ForwardPassBase::build_logits(ggml_cgraph* gf, ggml_tensor* cur, ggml_tenso
     ggml_build_forward_expand(gf, cur);
 }
 
-void ForwardPassBase::build_output_head(ggml_cgraph* gf, ggml_tensor* cur, ggml_tensor* valid_idx, bool gemma_final_norm, float final_softcap) {
+void ForwardPassBase::build_output_head(ggml_cgraph* gf, ggml_tensor* cur, ggml_tensor* valid_idx, float final_softcap) {
     valid_idx = arm_sparse_head(gf, valid_idx);
 
-    // Gemma's final norm is (x / rms(x)) * (1 + w); every other recipe uses
-    // x * w. Default false keeps Qwen and all non-Gemma recipes byte-identical.
-    cur = gemma_final_norm
-        ? build_rms_norm_gemma(arena_.ctx(), cur, model_.get_output_norm_weight(),
-                               meta_.rms_norm_eps, /*il=*/-1)
-        : build_norm(gf, cur, model_.get_output_norm_weight(), -1);
+    // x * w for every recipe: Gemma's GGUFs store the output norm as 1 + w.
+    cur = build_norm(gf, cur, model_.get_output_norm_weight(), -1);
     set_tensor_name(gf, cur, "final_norm");
 
     build_logits(gf, cur, valid_idx, final_softcap);

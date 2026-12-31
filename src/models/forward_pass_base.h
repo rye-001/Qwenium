@@ -738,16 +738,10 @@ protected:
     // If valid_idx is nullptr and sparse_decode_ids_ is non-empty, the tensor is
     // created automatically from sparse_decode_ids_ (set by set_sparse_decode_ids).
     //
-    // gemma_final_norm: false (default) → standard final norm (x * w), which is
-    //   byte-identical for Qwen and every non-Gemma recipe. true → Gemma's
-    //   (x / rms(x)) * (1 + w) form (build_rms_norm_gemma). Gemma stores the
-    //   final-norm weight as a delta-from-unity, so the (1+w) form is required
-    //   for the decode head to match the Gemma recipe's prefill final norm
-    //   bit-for-bit. This is a knob on the head, mirroring TransformerBlockHparams
-    //   ::gemma_rms_norm on the per-layer norm — not a forked head.
+    // The final norm is x * w for every recipe: converters store Gemma's norm
+    // weights as 1 + w. final_softcap: cap * tanh(x / cap) on the logits, 0 = off.
     void build_output_head(ggml_cgraph* gf, ggml_tensor* cur,
                            ggml_tensor* valid_idx = nullptr,
-                           bool gemma_final_norm = false,
                            float final_softcap = 0.0f);
 
     // The head for a recipe whose final normalisation is its own: Qwen4's
@@ -856,7 +850,7 @@ protected:
         int hidden_dim,
         size_t n_tokens);
 
-    // Build the batched-decode KQ masks, deduplicated by window value. Qwen and Gemma 1
+    // Build the batched-decode KQ masks, deduplicated by window value. Qwen
     // already use a single mask, so they are unaffected; this is the Gemma
     // 2/3/4 sliding-window
     std::vector<ggml_tensor*> build_decode_layer_masks(

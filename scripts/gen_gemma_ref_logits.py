@@ -19,11 +19,11 @@ Outputs (under tests/fixtures/gemma_ref_logits/<gen>_<model>/):
 
 Usage:
   python scripts/gen_gemma_ref_logits.py \
-      --gen g1 --model 2b \
+      --gen g4 --model 26b-a4b \
       --prompts tests/fixtures/canary_prompts_gemma.txt \
-      --out tests/fixtures/gemma_ref_logits/g1_2b
+      --out tests/fixtures/gemma_ref_logits/g4_a4b
 
-The C++ side (tests/unit/test_gemma1_forward.cpp once the gate tightens)
+The C++ side (a forward test per generation, once the gate tightens)
 loads the .tokens / .logits pair, runs the same prompts through Qwenium,
 and asserts top-8 rank preservation + top-1 divergence index >= 128.
 
@@ -51,7 +51,7 @@ def sha256_bytes(b: bytes) -> str:
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--gen",    required=True, choices=["g1", "g2", "g3", "g4"],
+    p.add_argument("--gen",    required=True, choices=["g3", "g4"],
                    help="Gemma generation; selects the model family.")
     p.add_argument("--model",  required=True,
                    help="Model size tag (e.g. '2b', '7b', '4b-text').")
@@ -84,8 +84,6 @@ def main():
               f"non-pinned version.", file=sys.stderr)
 
     hf_id = args.hf_id or {
-        ("g1", "2b"):     "google/gemma-2b",
-        ("g1", "7b"):     "google/gemma-7b",
         # G4.0: 26B-A4B-It is the canary target for Phase G4. The dense
         # 31B variant has no public checkpoint at the time of writing; once
         # available, add ("g4", "31b") -> "google/gemma-4-31B-it" so the

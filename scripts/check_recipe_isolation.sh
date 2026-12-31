@@ -45,7 +45,7 @@ while IFS= read -r hit; do
     echo ""
     FAILED=1
 done < <(grep -rn \
-    '#include.*models/\(qwen3\|qwen35\|qwen36\|gemma1\)\.h' \
+    '#include.*models/\(qwen3\|qwen35\|qwen36\|qwen4\|gemma4\)\.h' \
     "$REPO_ROOT/src/" 2>/dev/null || true)
 
 # ── Rule 2: arch-string isolation in tokenizer and CLI chat layer ─────────────

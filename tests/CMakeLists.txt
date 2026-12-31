@@ -965,7 +965,7 @@ target_link_libraries(feed-tokens-tests-qwen35 PRIVATE
 target_compile_features(feed-tokens-tests-qwen35 PRIVATE cxx_std_17)
 gtest_discover_tests(feed-tokens-tests-qwen35)
 
-# feed_tokens Phase 3 — gemma1–4 head-less state-advance + per-recipe
+# feed_tokens Phase 3 — gemma3–4 head-less state-advance + per-recipe
 # KV-append mid-decode differential (docs/plan-feed-tokens.md). One
 # parameterized harness; each recipe self-skips when its model is absent.
 add_executable(feed-tokens-tests-gemma
@@ -984,7 +984,7 @@ gtest_discover_tests(feed-tokens-tests-gemma)
 
 # Gemma batched decode — per-recipe two-tier differential (Tier-1 single-slot
 # bitwise vs single-token run_prefill; Tier-2 multi-slot token-stable) for the
-# new build_decoding_graph. One parameterized harness; Phase 1 wires Gemma 1.
+# new build_decoding_graph. One parameterized harness.
 # docs/plan-gemma-batched-decode.md. Self-skips when the model is absent.
 add_executable(batched-decode-tests-gemma
     unit/test_gemma_batched_decode.cpp
@@ -1143,7 +1143,7 @@ target_compile_features(qwen4-slot-room-tests PRIVATE cxx_std_17)
 gtest_discover_tests(qwen4-slot-room-tests)
 
 # Prefill output-ID slice (last-token LM-head elision). No-model fail-loud
-# unit tests run unconditionally; the qwen35 + gemma1 bit-identical /
+# unit tests run unconditionally; the qwen35 + gemma3 bit-identical /
 # composition differentials self-skip when their model is absent.
 add_executable(out-ids-slice-tests
     unit/test_out_ids_slice.cpp
@@ -1376,21 +1376,6 @@ target_compile_features(graph-compute-tests PRIVATE cxx_std_17)
 gtest_discover_tests(graph-compute-tests)
 
 
-
-# Gemma 1 forward pass integration test (PR G1.5).
-# Self-skips when the canonical Gemma file is absent.
-add_executable(forward-tests-gemma1
-    unit/test_gemma1_forward.cpp
-)
-target_link_libraries(forward-tests-gemma1 PRIVATE
-    GTest::gtest_main
-    qinf-models
-    qinf-loader
-    qinf-engine
-    ggml
-)
-target_compile_features(forward-tests-gemma1 PRIVATE cxx_std_17)
-gtest_discover_tests(forward-tests-gemma1)
 
 # Chat template unit tests (PR G1.7).
 # QwenChatTemplate / GemmaChatTemplate live in qinf-loader; the registry
@@ -1936,46 +1921,31 @@ target_link_libraries(kv-reference-mode-tests PRIVATE
 target_compile_features(kv-reference-mode-tests PRIVATE cxx_std_17)
 gtest_discover_tests(kv-reference-mode-tests)
 
-# ── Gemma 2 unit tests ────────────────────────────────────────────
-
 # Softcap op: build_softcap(x, cap) = cap * tanh(x/cap) — no model file needed.
-add_executable(gemma2-softcap-tests
-    unit/test_gemma2_softcap.cpp
+add_executable(attention-softcap-tests
+    unit/test_attention_softcap.cpp
 )
-target_link_libraries(gemma2-softcap-tests PRIVATE
+target_link_libraries(attention-softcap-tests PRIVATE
     GTest::gtest_main
     qinf-layers
     ggml
 )
-target_compile_features(gemma2-softcap-tests PRIVATE cxx_std_17)
-gtest_discover_tests(gemma2-softcap-tests)
+target_compile_features(attention-softcap-tests PRIVATE cxx_std_17)
+gtest_discover_tests(attention-softcap-tests)
 
 # Sandwich norm: post_attn_norm / post_ffn_norm hooks in build_transformer_layer.
 # No model file needed.
-add_executable(gemma2-sandwich-norm-tests
-    unit/test_gemma2_sandwich_norm.cpp
+add_executable(sandwich-norm-tests
+    unit/test_transformer_block_sandwich_norm.cpp
 )
-target_link_libraries(gemma2-sandwich-norm-tests PRIVATE
+target_link_libraries(sandwich-norm-tests PRIVATE
     GTest::gtest_main
     qinf-layers
     qinf-state
     ggml
 )
-target_compile_features(gemma2-sandwich-norm-tests PRIVATE cxx_std_17)
-gtest_discover_tests(gemma2-sandwich-norm-tests)
-
-# Sliding-window: Gemma2Config::from_metadata layer_window pattern +
-# mask logic — no model file needed.
-add_executable(gemma2-sliding-window-tests
-    unit/test_gemma2_sliding_window.cpp
-)
-target_link_libraries(gemma2-sliding-window-tests PRIVATE
-    GTest::gtest_main
-    qinf-models
-    qinf-engine
-)
-target_compile_features(gemma2-sliding-window-tests PRIVATE cxx_std_17)
-gtest_discover_tests(gemma2-sliding-window-tests)
+target_compile_features(sandwich-norm-tests PRIVATE cxx_std_17)
+gtest_discover_tests(sandwich-norm-tests)
 
 # ── Gemma 3 unit tests ────────────────────────────────────────────
 

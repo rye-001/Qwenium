@@ -137,7 +137,7 @@ struct Gemma4Config {
 void validate_gemma4_inventory(const ModelMetadata& meta);
 
 // TokenizerConfig for Gemma 4 (SpaceToUnderscore + byte fallback +
-// <start_of_turn>/<end_of_turn> chat specials).  Same shape as Gemma 1/2/3
+// <start_of_turn>/<end_of_turn> chat specials).  Same shape as Gemma 3
 // at the runtime-config level.
 TokenizerConfig gemma4_tokenizer_config();
 
@@ -157,7 +157,7 @@ public:
                                       const std::vector<int32_t>& positions) override;
 
     // build_decoding_graph is implemented (batched decode), matching
-    // Gemma 1/2/3.
+    // Gemma 3.
 
     // Phase 3 of docs/plan-feed-tokens.md: gemma4 honors want_logits=false
     // with one head-guard site. Attention-only (dense + MoE FFN, no

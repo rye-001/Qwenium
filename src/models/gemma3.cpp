@@ -20,6 +20,19 @@
 #include <stdexcept>
 #include <unordered_map>
 
+// ── Tokenizer config ──────────────────────────────────────────────────────────
+
+TokenizerConfig gemma3_tokenizer_config()
+{
+    TokenizerConfig cfg;
+    cfg.normalizer    = NormalizerKind::SpaceToUnderscore;
+    cfg.byte_fallback = true;
+    cfg.add_bos_token = true;
+    // Some GGUF exports label these as NORMAL rather than USER_DEFINED.
+    cfg.extra_chat_specials = {"<start_of_turn>", "<end_of_turn>"};
+    return cfg;
+}
+
 // ── Gemma3Config::from_metadata ───────────────────────────────────────────────
 
 Gemma3Config Gemma3Config::from_metadata(const ModelMetadata& meta)
@@ -266,9 +279,8 @@ ggml_cgraph* Gemma3ForwardPass::build_prefill_graph(
     blk_hp.context_length = static_cast<int>(config_.context_len);
     blk_hp.rms_norm_eps   = config_.rms_norm_eps;
     // Gemma GGUF pre-shifts norm weights to (1+w) at conversion time, so the
-    // standard x*w_gguf op is correct at runtime — gemma_rms_norm stays false.
-    blk_hp.gemma_rms_norm = false;
-    blk_hp.gemma_geglu    = true;  // GeGLU-tanh (same as Gemma 1 and 2)
+    // standard x*w_gguf op is correct at runtime.
+    blk_hp.gemma_geglu    = true;  // GeGLU-tanh
     blk_hp.attn_softcap   = 0.0f; // No soft-cap in Gemma 3
 
     // 3. Transformer stack.
@@ -485,9 +497,9 @@ ggml_cgraph* Gemma3ForwardPass::build_decoding_graph(
     // 3. Output head — final norm + tied LM head, routed through
     //    build_output_head so the sparse decode path is honored.
     //    Gemma 3's prefill final norm is STANDARD build_rms_norm (its GGUF
-    //    pre-shifts the output_norm weight to (1+w), same as Gemma 2) ⇒
-    //    gemma_final_norm=false. No final logit soft-cap in G3 ⇒ 0.0f.
-    build_output_head(gf, inpL, /*valid_idx=*/nullptr, /*gemma_final_norm=*/false,
+    //    pre-shifts the output_norm weight to (1+w)). No final logit soft-cap
+    //    in Gemma 3 ⇒ 0.0f.
+    build_output_head(gf, inpL, /*valid_idx=*/nullptr,
                       /*final_softcap=*/0.0f);
 
     return gf;

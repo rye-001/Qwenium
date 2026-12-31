@@ -1,4 +1,4 @@
-// test_gemma2_sandwich_norm.cpp
+// test_transformer_block_sandwich_norm.cpp
 //
 // Unit tests for the sandwich-norm hook in build_transformer_layer (PR G2.1).
 //

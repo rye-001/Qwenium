@@ -346,7 +346,7 @@ for (size_t i = 0; i < raw_vocab.size(); ++i) {
             if (!forward_pass->supports_flash_attn()) {
                 std::cerr << "--flash-attn: architecture '"
                           << model.get_metadata().architecture << "' does not "
-                          << "support flash attention (supported: qwen2/qwen3/qwen35/qwen36/gemma1/gemma2/gemma3/gemma4)\n";
+                          << "support flash attention (supported: qwen2/qwen3/qwen35/qwen36/gemma3/gemma4)\n";
                 return 1;
             }
             forward_pass->set_attn_impl(ForwardPassBase::AttnImpl::Flash);

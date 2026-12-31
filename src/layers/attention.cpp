@@ -26,7 +26,7 @@ static void set_name(ggml_tensor* t, const char* base, int il = -1) {
 }
 
 // ── build_softcap ────────────────────────────────────────────────────────────
-// Gemma 2 logit soft-capping: cap * tanh(x / cap).
+// Logit soft-capping: cap * tanh(x / cap).
 // Applied on raw attention QK scores (before scaled softmax) and on final
 // logits.  cap must be > 0; callers gate the call on that condition.
 ggml_tensor* build_softcap(ggml_context* ctx, ggml_tensor* x, float cap)
@@ -238,7 +238,7 @@ ggml_tensor* build_attn_mha(
 
         GGML_ASSERT(ggml_prec_set_acc(kq, GGML_PREC_F32));  // false = op cannot take it; fail loud
 
-        // Gemma 2 attention logit soft-capping (softcap == 0 → off).
+        // Attention logit soft-capping (softcap == 0 → off).
         // The scale (1/√d) must be applied BEFORE the tanh clamp:
         //   cap · tanh( QKᵀ/√d  /  cap )
         // Passing kq_scale to soft_max_ext instead would multiply after the

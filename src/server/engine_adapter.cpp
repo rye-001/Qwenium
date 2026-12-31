@@ -389,7 +389,7 @@ bool QweniumServerIntegration::enable_flash_attn() {
         std::cerr << "--flash-attn: architecture '"
                   << model_.get_metadata().architecture
                   << "' does not support flash attention "
-                  << "(supported: qwen2/qwen3/qwen35/qwen36/gemma1/gemma2/gemma3/gemma4)" << std::endl;
+                  << "(supported: qwen2/qwen3/qwen35/qwen36/gemma3/gemma4)" << std::endl;
         return false;
     }
     forward_pass_->set_attn_impl(ForwardPassBase::AttnImpl::Flash);

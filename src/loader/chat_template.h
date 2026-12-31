@@ -31,7 +31,7 @@ struct ChatMessage {
 //                                "/no_think" text is NOT obeyed on its own).
 //                     · Gemma 4 — thinking defaults OFF; when OFF, the empty
 //                                thought-channel marker is emitted.
-//                     · Gemma 1/2/3 — no reasoning channel exists; the knob
+//                     · Gemma 3 — no reasoning channel exists; the knob
 //                                is structurally inert and ignored.
 //                   `std::nullopt` selects the family default.  The Qwen
 //                   "/no_think" soft-switch is a Qwen-only *input convention*
@@ -73,7 +73,7 @@ public:
 
 // Gemma chat template:  <start_of_turn>role\n…<end_of_turn>\n
 // "system" has no first-class slot — content is emitted as a "user" turn
-// matching the HF reference template behaviour.  Gemma 1/2/3 have no
+// matching the HF reference template behaviour.  Gemma 3 has no
 // reasoning channel, so enable_thinking is ignored.
 class GemmaChatTemplate : public ChatTemplate {
 public:
@@ -85,14 +85,14 @@ public:
 
 // Gemma 4 (IT) native chat template:  <|turn>role\n…<turn|>\n
 //
-// Distinct from Gemma 1/2/3's <start_of_turn>/<end_of_turn> markers — the
+// Distinct from Gemma 3's <start_of_turn>/<end_of_turn> markers — the
 // 26B-A4B-It model was trained on this format (per the GGUF
 // tokenizer.chat_template), and rendering with the pre-G4 markers makes
 // the model hallucinate tool-call tokens because the prompt structure it
 // sees doesn't match its training distribution.
 //
 // "assistant" role maps to "model" (HF convention).  "system" is rendered
-// as its own turn (no role mapping to "user" like G1/2/3 — Gemma 4's
+// as its own turn (no role mapping to "user" like Gemma 3 — Gemma 4's
 // native template gives system content a first-class system turn).
 //
 // When add_assistant_prompt is true, the template emits the empty

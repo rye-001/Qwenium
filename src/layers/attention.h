@@ -40,7 +40,7 @@ class simple_kv_cache;
 struct ggml_context;
 struct ggml_cgraph;
 
-// Logit soft-capping op (Gemma 2): cap * tanh(x / cap).
+// Logit soft-capping op (final logits of Gemma 4): cap * tanh(x / cap).
 // When cap == 0 the caller should skip the call; this function never returns
 // the input unchanged — it always applies the op regardless of cap value.
 // Used on raw attention scores (before scaled softmax) and on final logits.
@@ -82,7 +82,7 @@ ggml_tensor* build_rope_pruned(
 
 // Core MHA kernel: Q@K^T → [optional softcap] → softmax(scale, mask) → @V.
 // Handles GQA, head permutation, stream splitting, and contiguous recombination.
-// softcap: attention logit soft-capping value (0.0 = off — Qwen/Gemma-1 path
+// softcap: attention logit soft-capping value (0.0 = off — every recipe today,
 //   produces bit-identical output). When > 0: cap * tanh(x/cap) is applied to
 //   the raw QK product before the scaled softmax.
 // Extracted from ForwardPassBase::build_attn_mha — identical logic.
@@ -108,7 +108,7 @@ ggml_tensor* build_attn_mha(
 // head_dim_v: V per-head dimension.  For almost all models head_dim_k ==
 //   head_dim_v; they are kept separate to support future asymmetric cases.
 // n_head_kv: number of KV heads (GQA).
-// softcap: forwarded to build_attn_mha (0.0 = off; Qwen/Gemma-1 unchanged).
+// softcap: forwarded to build_attn_mha (0.0 = off).
 //
 // Extracted from Qwen3ForwardPass::_build_attention_layer — identical logic.
 ggml_tensor* build_attention(

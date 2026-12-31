@@ -80,14 +80,16 @@ static TensorMetadata fake_tensor(const std::string& name) {
 
 static ModelMetadata make_complete_gemma_inventory(uint32_t blocks = 2) {
     ModelMetadata m;
-    m.architecture = "gemma";
+    m.architecture = "gemma3";
     m.block_count = blocks;
     m.tensor_inventory["token_embd.weight"] = fake_tensor("token_embd.weight");
     m.tensor_inventory["output_norm.weight"] = fake_tensor("output_norm.weight");
     const std::vector<std::string> per_block = {
         "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
         "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
-        "attn_norm.weight", "ffn_norm.weight"
+        "attn_norm.weight", "ffn_norm.weight",
+        "attn_q_norm.weight", "attn_k_norm.weight",
+        "post_attention_norm.weight", "post_ffw_norm.weight"
     };
     for (uint32_t i = 0; i < blocks; ++i) {
         const std::string p = "blk." + std::to_string(i) + ".";
@@ -212,8 +214,18 @@ TEST(Loader, ArchitectureAllowListAcceptsQwen35Moe) {
 TEST(Loader, ArchitectureAllowListAcceptsGemma) {
     register_builtin_models();
     GGUFLoader loader;
-    ModelMetadata m; m.architecture = "gemma";
+    ModelMetadata m; m.architecture = "gemma3";
     EXPECT_NO_THROW(loader.validate_architecture(m));
+}
+
+// Both left after 0.1.0: refused by name, not run by another Gemma's recipe.
+TEST(Loader, ArchitectureAllowListRefusesGemma1And2) {
+    register_builtin_models();
+    GGUFLoader loader;
+    for (const char* arch : {"gemma", "gemma2"}) {
+        ModelMetadata m; m.architecture = arch;
+        EXPECT_THROW(loader.validate_architecture(m), GGUFLoadError) << arch;
+    }
 }
 
 TEST(Loader, ArchitectureAllowListRejectsUnknownWithFailLoudFormat) {
@@ -228,7 +240,7 @@ TEST(Loader, ArchitectureAllowListRejectsUnknownWithFailLoudFormat) {
         EXPECT_NE(msg.find("validate_architecture"), std::string::npos) << msg;
         EXPECT_NE(msg.find("expected one of"), std::string::npos) << msg;
         EXPECT_NE(msg.find("got 'unknown_arch_xyz'"), std::string::npos) << msg;
-        EXPECT_NE(msg.find("'gemma'"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("'gemma3'"), std::string::npos) << msg;
         EXPECT_NE(msg.find("'qwen3'"), std::string::npos) << msg;
     }
 }

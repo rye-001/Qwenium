@@ -15,7 +15,7 @@
 //   (1) default test — token-stable + ONE coarse universal ceiling. Runs.
 //   (2) DISABLED_ strict bytewise — quarantined, not permanently red.
 // CLAUDE.md cross-family rule: at least one Qwen recipe AND at least one Gemma
-// recipe; both self-skip when their model is absent. Gemma1's inline head
+// recipe; both self-skip when their model is absent. Gemma's inline head
 // block is the structurally different site (not build_output_head, not a
 // formality).
 //
@@ -49,8 +49,6 @@
 #include "engine/model.h"
 #include "../../src/models/qwen35.h"
 #include "../../src/models/qwen36.h"
-#include "../../src/models/gemma1.h"
-#include "../../src/models/gemma2.h"
 #include "../../src/models/gemma3.h"
 #include "../../src/models/gemma4.h"
 #include "../../src/models/model_registry.h"
@@ -392,43 +390,6 @@ TEST(OutIdsSliceQwen35, DISABLED_DenseVsSlicedBitwise) {
         << " max_abs_diff=" << o.compose_max_abs_diff << ".";
 }
 
-// ── Gemma recipe (gemma1) — cross-family falsifier ──────────────────────────
-
-static std::string gemma1_model_path() {
-    if (const char* e = std::getenv("GEMMA1_MODEL_PATH"))
-        if (e[0]) return std::string(e);
-    return "./Gemma_2b_it_v1p1.gguf";
-}
-
-static DiffOutcome gemma1_outcome() {
-    register_builtin_models();
-    Model model;
-    model.load_metadata(gemma1_model_path());
-    model.load_tensors();
-    const auto& meta = model.get_metadata();
-    return run_slice_diff(model, [&]() {
-        return std::make_unique<Gemma1ForwardPass>(model, &meta, 1024, 1);
-    }, /*has_vocab_slice=*/false);
-}
-
-// Cross-family falsifier: gemma1's inline head block is the structurally
-// different site (not build_output_head). (1) default Metal-contract gate.
-TEST(OutIdsSliceGemma1, TokenStableAndComposes) {
-    SKIP_IF_NO(gemma1_model_path, "gemma1");
-    expect_clean(gemma1_outcome(), /*has_vocab_slice=*/false);
-}
-
-// (2) Disabled strict dense-vs-sliced bitwise (same deferred Metal fork).
-TEST(OutIdsSliceGemma1, DISABLED_DenseVsSlicedBitwise) {
-    SKIP_IF_NO(gemma1_model_path, "gemma1");
-    DiffOutcome o = gemma1_outcome();
-    EXPECT_EQ(o.slice_mismatches, 0u)
-        << "DEFERRED FORK: gemma1 dense vs sliced not bitwise-reproducible "
-        << "on Metal (mm-vs-mv). mismatched=" << o.slice_mismatches << "/"
-        << o.slice_n << " max_abs_diff=" << o.slice_max_abs_diff
-        << " token_stable=" << (o.token_stable ? "true" : "false") << ".";
-}
-
 // ── Remaining recipes — identical single-site pattern, own green ─────────────
 // Each owes its own differential ("applied everywhere, looks fine" is not
 // accepted). Same fork structure; self-skip when the model is absent. Heavy
@@ -466,10 +427,8 @@ TEST(OutIdsSliceGemma1, DISABLED_DenseVsSlicedBitwise) {
 // qwen36: MoE + DeltaNet hybrid, head via build_output_head (vocab slice).
 RECIPE_SLICE_SUITE(Qwen36, Qwen36ForwardPass, "QWEN36_MODEL_PATH",
                    "./Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf", true)
-// gemma2: interleaved local/global attn, inline head (no vocab slice).
-RECIPE_SLICE_SUITE(Gemma2, Gemma2ForwardPass, "GEMMA2_MODEL_PATH",
-                   "./Gemma_2b_it_v2.gguf", false)
-// gemma3: 5:1 local:global, per-layer RoPE base, inline head.
+// gemma3: the cross-family falsifier — 5:1 local:global, per-layer RoPE base,
+// inline head (not build_output_head).
 RECIPE_SLICE_SUITE(Gemma3, Gemma3ForwardPass, "GEMMA3_MODEL_PATH",
                    "./gemma-3-1b-it-BF16.gguf", false)
 // gemma4: parallel dense+MoE FFN, inline head + final softcap.

@@ -753,26 +753,8 @@ void Model::assign_tensor_pointers(const std::unordered_map<std::string, ggml_te
                 blocks_[i].attn_q_bias        = require(prefix + "attn_q.bias");
                 blocks_[i].attn_k_bias        = require(prefix + "attn_k.bias");
                 blocks_[i].attn_v_bias        = require(prefix + "attn_v.bias");
-            } else if (metadata_.architecture == "gemma") {
-                // Gemma 1: GQA, no QK-norm, no biases, GeGLU FFN.
-                // Norm form is (1+w) — applied at graph time, not at load time.
-                blocks_[i].ffn_norm_weight    = require(prefix + "ffn_norm.weight");
-                blocks_[i].attn_q_weight      = require(prefix + "attn_q.weight");
-                blocks_[i].attn_k_weight      = require(prefix + "attn_k.weight");
-                blocks_[i].attn_v_weight      = require(prefix + "attn_v.weight");
-                blocks_[i].attn_output_weight = require(prefix + "attn_output.weight");
-            } else if (metadata_.architecture == "gemma2") {
-                // Gemma 2: same QKV / FFN tensor names as Gemma 1.
-                // post_attention_norm / post_ffw_norm are fetched by the recipe
-                // directly via ggml_get_tensor — they are G2-specific and not in
-                // the generic TransformerBlock struct.
-                blocks_[i].ffn_norm_weight    = require(prefix + "ffn_norm.weight");
-                blocks_[i].attn_q_weight      = require(prefix + "attn_q.weight");
-                blocks_[i].attn_k_weight      = require(prefix + "attn_k.weight");
-                blocks_[i].attn_v_weight      = require(prefix + "attn_v.weight");
-                blocks_[i].attn_output_weight = require(prefix + "attn_output.weight");
             } else if (metadata_.architecture == "gemma3") {
-                // Gemma 3: same QKV / FFN names as Gemma 2, plus QK-norm weights.
+                // Gemma 3: GQA without biases, GeGLU FFN, QK-norm weights.
                 // post_attention_norm / post_ffw_norm / attn_q_norm / attn_k_norm
                 // are fetched by the recipe via ggml_get_tensor (G3-specific, not
                 // in the generic TransformerBlock struct).
@@ -784,7 +766,7 @@ void Model::assign_tensor_pointers(const std::unordered_map<std::string, ggml_te
             } else if (metadata_.architecture == "gemma4") {
                 // Gemma 4 (G4.8):
                 //   - QK-norm weights ARE bound to the block (q_norm/k_norm slots)
-                //     because every layer uses them — unlike G2/G3 which fetch
+                //     because every layer uses them — unlike G3 which fetch
                 //     them via ggml_get_tensor.
                 //   - attn_v.weight is CONDITIONAL: present only on sliding
                 //     layers; global layers reuse K as V (no attn_v in GGUF).

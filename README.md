@@ -92,14 +92,14 @@ gets slower when several run at once. The fastest reading needs an M5 and the
 | **Qwen 3.5 / 3.8** 0.8B–27B | DeltaNet + attention | ✓ | ✓ | 1.4–14 GB |
 | **Qwen 2.5 / 3** | Transformer | – | Qwen 3 | 0.6–9 GB |
 | **Gemma 4** 12B, 26B-A4B | Transformer, dense or MoE | ✓ | ✓ | 10–16 GB |
-| **Gemma 1 / 2 / 3** | Transformer | Gemma 3 | – | 1.5–6 GB |
+| **Gemma 3** 1B, 4B | Transformer | ✓ | – | 2–8 GB |
 | **EmbeddingGemma 2** | Encoder: text and image embeddings | ✓ | – | < 1 GB |
 
 Context comes on top. Qwen 4 is the one for long conversations; the others are
 designed for up to about 10K tokens.
 
 This is a garden, not a jungle: models come in when they earn their place and leave
-when their job is done. Gemma 1 and 2 leave after 0.1.0. The
+when their job is done, as Gemma 1 and 2 did after 0.1.0. The
 [changelog](CHANGELOG.md) names the last release that ran each model, and that
 release stays available.
 

@@ -7,7 +7,7 @@
 
 // Owns one KQ mask slot. Parameterize-vs-split: the sliding window is a *parameter* here,
 // not a separate LocalMaskInput/GlobalMaskInput. window == 0 => global
-// (pure causal); window > 0 => causal AND within-window cutoff (Gemma 2/3/4
+// (pure causal); window > 0 => causal AND within-window cutoff (Gemma 3/4
 // local layers).
 //
 // Bidirectional span (Gemma vision): an optional contiguous run of
