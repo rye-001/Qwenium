@@ -14,7 +14,7 @@ Writes into tests/fixtures/embed_image/:
                            probe points, the framed token count, the pooled L2 vector;
                            per caption: the text vector (query prompt)
 
-    python3 py/capture_embed_image_ref.py PORT BUDGET SOFT PREDIR COMMIT [TAG]
+    python3 scripts/capture_embed_image_ref.py PORT BUDGET SOFT PREDIR COMMIT [TAG]
 """
 import base64, hashlib, json, math, os, random, shutil, struct, sys, time, urllib.request
 

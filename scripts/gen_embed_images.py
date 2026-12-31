@@ -6,7 +6,7 @@ with zlib only. Sizes cover the dyn-size branches: a square, a landscape, an
 aspect-extreme wide and tall, a page, and one smaller than the minimum budget.
 Each image has a caption, for the retrieval sanity check (no bar).
 
-    python3 py/gen_embed_images.py tests/fixtures/embed_image
+    python3 scripts/gen_embed_images.py tests/fixtures/embed_image
 """
 import os
 import struct

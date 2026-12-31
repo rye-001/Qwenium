@@ -18,7 +18,7 @@ otherwise). A case with "only" is rendered by the templates it names.
 bos_token is "<bos>" for gemma4 and "" otherwise, the eos_token the GGUF's id
 names. Run with the repo venv (jinja2 3.1.6, transformers 5.3.0):
 
-    myenv/bin/python -I py/capture_tool_chat_ref.py models/Qwen3-0.6B-Q8_0.gguf ...
+    myenv/bin/python -I scripts/capture_tool_chat_ref.py models/Qwen3-0.6B-Q8_0.gguf ...
 """
 import hashlib, json, os, struct, sys
 

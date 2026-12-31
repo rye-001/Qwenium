@@ -377,7 +377,7 @@ TEST(ImageLoader, Qwen3VlTokenBudgetMatchesReferencePixelBudget) {
 
 // ── gemma4v (EmbeddingGemma-2 vision) — docs/plan-embed-image.md phase 2 ─────
 //
-// Seven synthetic PNGs (py/gen_embed_images.py) through llama.cpp ceefd16da's
+// Seven synthetic PNGs (scripts/gen_embed_images.py) through llama.cpp ceefd16da's
 // dyn-size preprocessor for gemma4v: Pillow bicubic, align 48, budget 70…280,
 // mean 0 / std 1 (tests/fixtures/embed_image/README.md). The gate is BYTE
 // identity of the whole planar f32 tensor: the fixture stores an FNV-1a 64 of

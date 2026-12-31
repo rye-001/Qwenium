@@ -1,7 +1,7 @@
 // capture_tool_chat_ref_llamacpp.cpp — the second tool-request render
 // reference (docs/plan-tool-calling.md gate G1): llama.cpp's own Jinja engine
 // (common/jinja), run directly on each fixture directory's template.jinja with
-// the same variables py/capture_tool_chat_ref.py gives Hugging Face's renderer.
+// the same variables scripts/capture_tool_chat_ref.py gives Hugging Face's renderer.
 // None of llama.cpp's chat-format workarounds run — only the template. Writes
 // <case>.llamacpp.txt (or .llamacpp.err) next to the .hf.txt files.
 //
@@ -85,7 +85,7 @@ int main(int argc, char** argv) {
                 if (!mine) continue;
             }
             common_json inp = common_json::object();
-            // As py/capture_tool_chat_ref.py: a fixed date for a template that prints it.
+            // As scripts/capture_tool_chat_ref.py: a fixed date for a template that prints it.
             if (src.find("current_date") != std::string::npos) inp["current_date"] = "2026-12-29";
             inp["messages"] = c["messages"];
             // declare_tools false: tools undefined, the template's no-tools branch.
