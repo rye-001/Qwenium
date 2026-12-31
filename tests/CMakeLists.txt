@@ -2133,36 +2133,6 @@ target_link_libraries(verify-phase-breakdown PRIVATE
 )
 target_compile_features(verify-phase-breakdown PRIVATE cxx_std_17)
 
-# Closed-form draft head probe (capture stage) — dumps (h_t, generated
-# token) pairs from greedy decoding for offline ridge-regression fitting.
-# Uncommitted probe artifact; see docs/note-closed-form-draft-head.md.
-add_executable(draft-head-capture
-    perf/draft_head_capture.cpp
-)
-target_link_libraries(draft-head-capture PRIVATE
-    qinf-models
-    qinf-loader
-    qinf-engine
-    sampling
-    ggml
-)
-target_compile_features(draft-head-capture PRIVATE cxx_std_17)
-
-# Closed-form draft head probe (scoring stage) — applies the model's own
-# output-weight matmul to numpy-fit ridge predictions. Uncommitted probe
-# artifact; see docs/note-closed-form-draft-head.md.
-add_executable(draft-head-score
-    perf/draft_head_score.cpp
-)
-target_link_libraries(draft-head-score PRIVATE
-    qinf-models
-    qinf-loader
-    qinf-engine
-    sampling
-    ggml
-)
-target_compile_features(draft-head-score PRIVATE cxx_std_17)
-
 # Alloc-reuse confirmation — is the galloc replan defeated by KV shape growth?
 add_executable(alloc-reuse
     perf/alloc_reuse.cpp
