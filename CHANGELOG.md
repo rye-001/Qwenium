@@ -22,6 +22,9 @@ available, and is named here.
   1.1 GB less with Muse, 1.6 GB with Qwen 4, for each slot that uses one.
 - `--reasoning-effort` sets how much Muse thinks when a request does not say. A forced
   tool call with thinking off is answered at once.
+- Muse writes about 10 % faster: its 4-bit matrices are written out at the start with their
+  scales ready to use. The numbers stay the same, the scales are rounded by less than a
+  thousandth. It takes 1.8 GB more memory; `--mmap-weights` keeps the file as it is.
 - When two requests write at once, Muse checks guesses for both in one go: each writes about
   38 % faster (14 to 20 tokens a second). It needs a profile from the new `make-guess-profile`.
 - `make-guess-profile` measures any model that checks guesses, not only Qwen 4.

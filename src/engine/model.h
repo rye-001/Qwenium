@@ -30,6 +30,7 @@
 #include <vector>
 #include <unordered_map>
 #include <memory>
+#include <optional>
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "loader/gguf_value.h"
@@ -251,6 +252,13 @@ public:
         host_mapped_override_ = std::move(names);
         has_host_mapped_override_ = true;
     }
+    // Ready scales (engine/ready_scales.h, lookup_ready_scales): the Q4_K matrices are written out as
+    // Q4_1. Overrides the architecture's registered choice; set BEFORE load_tensors(). Whatever was
+    // chosen, only on a GPU that reads prompts from Q4_1, and never with mmap-weights or streamed experts.
+    void set_ready_scales(bool on) { ready_scales_override_ = on; }
+    // Did the last load_tensors() do it? A drafter for this model follows.
+    bool ready_scales() const { return ready_scales_; }
+
     // Names actually host-mapped by the last load_tensors().
     const std::vector<std::string>& host_mapped_tensors() const { return host_mapped_; }
 
@@ -337,6 +345,8 @@ private:
     std::vector<std::string>           host_mapped_override_;
     bool                               has_host_mapped_override_ = false;
     std::vector<std::string>           host_mapped_;
+    std::optional<bool>                ready_scales_override_;
+    bool                               ready_scales_ = false;
     ggml_context*                      host_context_ = nullptr;
     std::vector<ggml_backend_buffer_t> host_buffers_;
 

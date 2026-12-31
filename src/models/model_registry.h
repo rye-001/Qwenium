@@ -89,6 +89,12 @@ void register_host_mapped_tensors(const std::string& architecture,
                                   std::vector<std::string> tensor_names);
 std::vector<std::string> lookup_host_mapped_tensors(const std::string& architecture);
 
+// Ready scales: the model's Q4_K matrices are written out as Q4_1 at load (engine/ready_scales.h),
+// 11 % more memory for faster checks of guesses. For a dense model that writes with guesses. Off for
+// every architecture that does not register it; Model::set_ready_scales overrides it per model.
+void register_ready_scales(const std::string& architecture);
+bool lookup_ready_scales(const std::string& architecture);
+
 // The K/V type a recipe stores when `requested` is asked for. Most store what they are asked for;
 // a recipe that does not (Qwen4: F32 becomes F16) registers its rule here and applies the same one
 // itself. For whoever counts K/V memory before the recipe exists: the expert cache's checks.

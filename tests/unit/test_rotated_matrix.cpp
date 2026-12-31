@@ -332,26 +332,30 @@ TEST(RotatedOnTheWay, IsTheProductOnMetal) {
     const Matrices probe(gpu.get(), 512, {{GGML_TYPE_Q4_K, 64}}, 1);
     if (!rotated_matrix_supported(gpu.get(), probe.source({64}), kOnTheWay)) GTEST_SKIP() << "no matrix units";
     expect_the_product_on_the_way(gpu.get(), GGML_TYPE_Q4_K);
+    expect_the_product_on_the_way(gpu.get(), GGML_TYPE_Q4_1);
 }
 
 // The GPU unpacks and rotates in half: a number may round to its neighbour, never further.
 TEST(RotatedOnTheWay, MetalMakesTheRowsOfTheCpu) {
     const Backend gpu = metal(), host = cpu();
     if (!gpu) GTEST_SKIP() << "no Metal backend";
-    const Matrices a(gpu.get(), 6656, {{GGML_TYPE_Q4_K, 128}}, 21), b(host.get(), 6656, {{GGML_TYPE_Q4_K, 128}}, 21);
-    if (!rotated_matrix_supported(gpu.get(), a.source({128}), kOnTheWay)) GTEST_SKIP() << "no matrix units";
-    const RotatedMatrices ra(gpu.get(), {a.source({128})}, kOnTheWay), rb(host.get(), {b.source({128})}, kOnTheWay);
-    const auto [rows_a, scales_a] = rows_of_wh(gpu.get(), a.t[0], ra.at(0).scales);
-    const auto [rows_b, scales_b] = rows_of_wh(host.get(), b.t[0], rb.at(0).scales);
-    int off = 0, far = 0;
-    for (size_t i = 0; i < rows_a.size(); ++i) {
-        const int d = std::abs(int(rows_a[i]) - int(rows_b[i]));
-        off += d == 1;
-        far += d > 1;
+    for (const ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q4_1}) {
+        SCOPED_TRACE(ggml_type_name(type));
+        const Matrices a(gpu.get(), 6656, {{type, 128}}, 21), b(host.get(), 6656, {{type, 128}}, 21);
+        if (!rotated_matrix_supported(gpu.get(), a.source({128}), kOnTheWay)) GTEST_SKIP() << "no matrix units";
+        const RotatedMatrices ra(gpu.get(), {a.source({128})}, kOnTheWay), rb(host.get(), {b.source({128})}, kOnTheWay);
+        const auto [rows_a, scales_a] = rows_of_wh(gpu.get(), a.t[0], ra.at(0).scales);
+        const auto [rows_b, scales_b] = rows_of_wh(host.get(), b.t[0], rb.at(0).scales);
+        int off = 0, far = 0;
+        for (size_t i = 0; i < rows_a.size(); ++i) {
+            const int d = std::abs(int(rows_a[i]) - int(rows_b[i]));
+            off += d == 1;
+            far += d > 1;
+        }
+        EXPECT_EQ(far, 0);
+        EXPECT_LT(off, static_cast<int>(rows_a.size() / 20)) << "nine steps in half move a number by about 0.01: 2 to 3 in 100 cross a half";
+        for (size_t r = 0; r < scales_a.size(); ++r) EXPECT_NEAR(scales_a[r] / scales_b[r], 1.0f, 2.0e-3f) << "row " << r;
     }
-    EXPECT_EQ(far, 0);
-    EXPECT_LT(off, static_cast<int>(rows_a.size() / 20)) << "nine steps in half move a number by about 0.01: 2 to 3 in 100 cross a half";
-    for (size_t r = 0; r < scales_a.size(); ++r) EXPECT_NEAR(scales_a[r] / scales_b[r], 1.0f, 2.0e-3f) << "row " << r;
 }
 
 TEST(RotatedOnTheWay, ATokenHasTheSameBitsInEveryChunk) {
@@ -392,7 +396,7 @@ TEST(RotatedOnTheWay, RefusesWhatItCannotMake) {
     EXPECT_FALSE(rotated_matrix_supported(b.get(), odd.source({64}), kOnTheWay)) << "asking is not an error";
     if (const Backend gpu = metal()) {
         const Matrices q8(gpu.get(), 1536, {{GGML_TYPE_Q8_0, 64}}, 1);
-        EXPECT_FALSE(rotated_matrix_supported(gpu.get(), q8.source({64}), kOnTheWay)) << "the GPU makes rows from Q4_K alone";
+        EXPECT_FALSE(rotated_matrix_supported(gpu.get(), q8.source({64}), kOnTheWay)) << "the GPU makes rows from Q4_K and Q4_1 alone";
     }
 }
 

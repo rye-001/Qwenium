@@ -1230,6 +1230,18 @@ target_link_libraries(mapped-weights-tests PRIVATE
 target_compile_features(mapped-weights-tests PRIVATE cxx_std_17)
 gtest_discover_tests(mapped-weights-tests)
 
+# Q4_K matrices written out as Q4_1 while a model loads — made-up numbers, no model file.
+add_executable(ready-scales-tests
+    unit/test_ready_scales.cpp
+)
+target_link_libraries(ready-scales-tests PRIVATE
+    GTest::gtest_main
+    qinf-engine
+    qinf-models
+)
+target_compile_features(ready-scales-tests PRIVATE cxx_std_17)
+gtest_discover_tests(ready-scales-tests)
+
 # qwen35 NextN / MTP head recognition (Qwen3.8 ships one, Qwen3.5 does not)
 # — synthetic metadata, no GGUF needed.
 add_executable(qwen35-nextn-tests

@@ -8,7 +8,7 @@
 //
 // Where the rows of W·H come from (RotatedRows):
 //   Kept      a second copy in memory, a byte per weight. For a few GB of matrices (Qwen4).
-//   OnTheWay  made from the Q4_K matrix for every product and forgotten again (ggml_rot_rows, patches/0020):
+//   OnTheWay  made from the Q4_K or Q4_1 matrix for every product and forgotten again (ggml_rot_rows, patches/0020, 0022):
 //             a graph's largest matrix as scratch, plus the scales (4 bytes a row). For a dense model, whose
 //             copies would not fit (Muse: 28 GB). It pays when some 160 tokens or more share the work.
 //
@@ -57,7 +57,7 @@ struct RotatedSource {
     std::vector<int32_t>            part_rows;
 };
 
-// Can `backend` run this product? On Metal: GPUs with matrix units (M5 on), and OnTheWay only from Q4_K. False, not
+// Can `backend` run this product? On Metal: GPUs with matrix units (M5 on), and OnTheWay only from Q4_K and Q4_1. False, not
 // a refusal, for a number of columns that does not fit (no power of two when Kept, no multiple of 512 OnTheWay).
 bool rotated_matrix_supported(ggml_backend_t backend, const RotatedSource& src, RotatedRows rows = RotatedRows::Kept);
 

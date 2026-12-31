@@ -5,6 +5,7 @@
 #include "../models/model_registry.h"
 #include "expert_store.h"
 #include "mapped_weights.h"
+#include "ready_scales.h"
 #include "../loader/platform.h"
 #include "ggml-cpu.h"
 #ifdef GGML_USE_METAL
@@ -329,6 +330,21 @@ void Model::load_tensors(uint32_t max_blocks, bool keep_output_head)
             // Step 3: Allocate backend buffer and associate all tensors with it
             // CRITICAL: ggml_backend_alloc_ctx_tensors allocates buffer AND sets tensor->buffer
             // On Apple Silicon with Metal, this uses unified memory that both CPU and GPU can access
+            ready_scales_ = ready_scales_override_.value_or(lookup_ready_scales(metadata_.architecture)) &&
+                            expert_cache_bytes_ == 0 && qinf::engine::ready_scales_supported(backend_metal_);
+            std::unordered_set<std::string> written_out;
+            if (ready_scales_) {
+                size_t before = 0, after = 0;
+                for (const auto& [name, tensor] : tensors) {
+                    if (!qinf::engine::takes_ready_scales(tensor)) continue;
+                    before += ggml_nbytes(tensor);
+                    qinf::engine::retype_for_ready_scales(tensor);
+                    after += ggml_nbytes(tensor);
+                    written_out.insert(name);
+                }
+                std::cout << "Ready scales: " << written_out.size() << " Q4_K matrices written out as Q4_1 for faster checks of guesses, "
+                          << before / (1024 * 1024) << " -> " << after / (1024 * 1024) << " MB (--mmap-weights keeps the file's own)" << std::endl;
+            }
             std::cout << "Allocating Metal backend buffer and associating tensors..." << std::endl;
             ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(model_context_, backend_metal_);
             if (!buffer) {
@@ -362,7 +378,8 @@ void Model::load_tensors(uint32_t max_blocks, bool keep_output_head)
         
                 // Copy data to backend buffer
                 // On Metal with unified memory, this copies to memory accessible by both CPU and GPU
-                ggml_backend_tensor_set(tensor, src_data, 0, data_size);
+                if (written_out.count(name)) qinf::engine::set_with_ready_scales(tensor, src_data);
+                else                         ggml_backend_tensor_set(tensor, src_data, 0, data_size);
                 tensors_copied++;
                 total_bytes_copied += data_size;
             

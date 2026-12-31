@@ -97,7 +97,7 @@ In tests with Muse:
 - It writes 41 tok/s in a short chat with its drafter, and 17 without.
 - A new prompt of 33K tokens is read in 45 seconds. After a restart, that chat is
   back from disk in half a second.
-- The server holds about 24 GB with one conversation of 92K tokens.
+- The server holds about 26 GB with one conversation of 92K tokens.
 
 Writing speed depends on the text: edits and repeated code go fastest. Each reply
 gets slower when several run at once. The fastest reading needs an M5 and the
@@ -108,7 +108,7 @@ gets slower when several run at once. The fastest reading needs an M5 and the
 | Model | Design | Images | Tools | Weights in memory |
 |---|---|:-:|:-:|---|
 | **Qwen 4** 35B-A3B | DeltaNet + sparse attention + MoE | – | ✓ | 16 GB (Q2_K_XL), 20 GB (IQ4_XS) ¹ |
-| **Muse Glimmer 1.5** 30B | Transformer with sliding windows | – | ✓ | 16 GB (Q4_K) ² |
+| **Muse Glimmer 1.5** 30B | Transformer with sliding windows | – | ✓ | 17 GB (Q4_K) ² |
 | **Qwen 3.6** 35B-A3B | DeltaNet + attention + MoE | ✓ | ✓ | 13–16 GB (Q2–Q3) |
 | **Qwen 3.5 / 3.8** 0.8B–27B | DeltaNet + attention | ✓ | ✓ | 1.4–14 GB |
 | **Qwen 2.5 / 3** | Transformer | – | Qwen 3 | 0.6–9 GB |
@@ -125,7 +125,7 @@ when their job is done, as Gemma 1 and 2 did after 0.1.0. The
 release stays available.
 
 ¹ Plus an 11.5 GB table that is read in place from the file, not copied to the GPU.<br>
-² Plus 1.9 GB for its drafter. Runs in the server, not in the terminal chat.
+² Plus 2 GB for its drafter. Runs in the server, not in the terminal chat.
 
 ## Go faster
 
@@ -135,7 +135,7 @@ one is thrown away.
 | Flag | What it does |
 |---|---|
 | `--speculative suffix` | Copies ahead when the model repeats earlier text, as it does when editing code |
-| `--draft-model FILE` | Qwen 4 and Muse, server only: `suffix` plus a small DFlash2 drafter that guesses the rest. 0.45 GB for Qwen 4, whose drafter file must carry `dflash.target_feature_tap`; 1.9 GB for Muse |
+| `--draft-model FILE` | Qwen 4 and Muse, server only: `suffix` plus a small DFlash2 drafter that guesses the rest. 0.45 GB for Qwen 4, whose drafter file must carry `dflash.target_feature_tap`; 2 GB for Muse |
 | `--speculative mtp` | Uses the model's own draft head, no extra file (Qwen 4, and experimental on Qwen 3.6) |
 | `--short-list FILE` | Qwen 4: checks guesses against a few thousand words instead of 248,320, about 3 % faster. Make the file with `make-short-list` |
 | `--tune guess-profile=FILE` | With a drafter: how far to guess on your Mac and model file. Measure it in minutes with `make-guess-profile`. Muse needs it: the built-in numbers are Qwen 4's, and only with its own does it guess for two requests at once |
@@ -161,7 +161,7 @@ as private.
 
 | Flag | What it does |
 |---|---|
-| `--mmap-weights` | Uses the model file's own pages: ready in seconds, and macOS can reclaim them after 3 idle minutes |
+| `--mmap-weights` | Uses the model file's own pages: ready in seconds, and macOS can reclaim them after 3 idle minutes. Not for Muse: it writes about 10 % slower with it |
 | `--expert-cache-gb N` | MoE models bigger than memory: experts stay on the SSD, N GB of them are kept at hand. Not with images |
 | `--kv-f16` | Halves the attention cache. Qwen 4 always does this |
 
