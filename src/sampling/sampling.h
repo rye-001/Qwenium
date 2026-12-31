@@ -124,10 +124,11 @@ public:
             eos_token_ids_.push_back(id);
     }
 
-    // Build and attach a TokenTrie from the vocabulary for accelerated
-    // grammar-constrained decoding. Called once; the trie is immutable.
-    // Also caches the vocab so peek_valid_set needs no per-step parameter.
+    // What a grammar needs beside the logits: the decoded vocabulary (so peek_valid_set
+    // takes no per-step parameter) and its TokenTrie, both immutable. build: this
+    // sampler's own, from a copy. share: one pair for the samplers of all slots.
     void build_token_trie(const std::vector<std::string>& vocab);
+    void share_token_trie(std::shared_ptr<const std::vector<std::string>> vocab, std::shared_ptr<const TokenTrie> trie);
 
     // Return the set of valid token IDs under the current grammar + pruning
     // constraints, without consuming any grammar state or touching logits.
@@ -153,7 +154,7 @@ public:
             if (token_id == gate_opener_) { gate_ = Gate::AwaitCloser; return; }
             gate_ = Gate::Active;
         }
-        if (grammar_) grammar_->accept_token(token_id, vocab_);
+        if (grammar_) grammar_->accept_token(token_id, *vocab_);
     }
 
 protected:
@@ -174,8 +175,8 @@ protected:
     int32_t gate_opener_ = -1;
     int32_t gate_closer_ = -1;
     std::vector<int32_t> eos_token_ids_;
-    std::unique_ptr<TokenTrie> token_trie_;
-    std::vector<std::string> vocab_; // cached at build_token_trie time
+    std::shared_ptr<const TokenTrie> token_trie_;
+    std::shared_ptr<const std::vector<std::string>> vocab_ = std::make_shared<std::vector<std::string>>();   // never null
 
     // Cache populated by peek_valid_set(); consumed (and cleared) by
     // apply_grammar_constraints() to avoid a redundant get_valid_tokens call

@@ -303,6 +303,52 @@ TEST(TokenTrie, CollectByPrefix_SpecialCharPrefix) {
 // Suite 6: Equivalence — trie collect_by_first_char matches brute force
 // ---------------------------------------------------------------------------
 
+// Every look-up against the plain definition, order included: by spelling (unsigned
+// bytes), equal spellings by id, tokens that end inside the text first.
+TEST(TokenTrie, LookUpsMatchTheDefinitionOnAMadeUpVocabulary) {
+    std::vector<std::string> vocab;
+    uint32_t r = 7;
+    const auto next = [&](uint32_t n) { r = r * 1103515245u + 12345u; return (r >> 16) % n; };
+    const std::string letters = std::string("ab<\n") + '\xff' + '\x80' + '\0';
+    for (int i = 0; i < 3000; ++i) {
+        std::string t;
+        for (uint32_t k = next(6); k > 0; --k) t += letters[next(static_cast<uint32_t>(letters.size()))];
+        vocab.push_back(t);   // some empty, many equal
+    }
+    std::vector<int32_t> order;
+    for (int32_t i = 0; i < 3000; ++i) if (!vocab[i].empty()) order.push_back(i);
+    std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return vocab[a] < vocab[b]; });
+    TokenTrie trie;
+    trie.build(vocab);
+    EXPECT_EQ(trie.token_count(), order.size());
+    for (int i = 0; i < 2000; ++i) {
+        std::string text;
+        for (uint32_t k = next(9); k > 0; --k) text += letters[next(static_cast<uint32_t>(letters.size()))];
+        const size_t offset = next(static_cast<uint32_t>(text.size()) + 1);
+        const std::string rest = text.substr(offset);
+        std::vector<int32_t> expected, longer, got;
+        for (const int32_t id : order) {
+            const std::string& t = vocab[id];
+            if (t.size() <= rest.size() && rest.compare(0, t.size(), t) == 0) expected.push_back(id);
+            else if (t.size() > rest.size() && t.compare(0, rest.size(), rest) == 0) longer.push_back(id);
+        }
+        expected.insert(expected.end(), longer.begin(), longer.end());
+        trie.collect_by_prefix(text, offset, got);
+        ASSERT_EQ(got, expected) << "text " << i;
+    }
+    for (const bool negated : {false, true}) {
+        const std::set<char> set = {'a', '\xff', '\n'};
+        std::vector<int32_t> expected, got;
+        std::vector<bool> mask(vocab.size()), marked(vocab.size());
+        for (const int32_t id : order)
+            if ((set.count(vocab[id][0]) > 0) != negated) { expected.push_back(id); mask[id] = true; }
+        trie.collect_by_char_class(set, negated, got);
+        EXPECT_EQ(got, expected);
+        trie.mark_char_class(set, negated, marked);
+        EXPECT_EQ(marked, mask);
+    }
+}
+
 TEST(TokenTrie, Equivalence_FirstCharMatchesBruteForce) {
     auto vocab = build_small_vocab();
     auto trie = build_small_trie();

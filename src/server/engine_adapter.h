@@ -416,7 +416,8 @@ private:
     std::vector<std::unique_ptr<qinf::GrammarVocab>> slot_grammars_;
     // Cached vocabulary (id -> token string), built once. Passed to sample() as
     // token_strs and used to build each grammar slot's trie.
-    std::vector<std::string> vocab_;
+    std::shared_ptr<const std::vector<std::string>> vocab_;
+    std::shared_ptr<const qinf::TokenTrie> token_trie_;   // over vocab_, shared by every slot's sampler
     ggml_backend_sched_t scheduler_;
     const std::atomic<uint64_t>* active_slots_ = nullptr;   // InferenceServer's busy-slot count (null before configure_server)
     std::mutex model_mutex_;  // Protects all model operations

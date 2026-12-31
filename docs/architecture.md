@@ -2954,9 +2954,12 @@ sampling). After a token is chosen, `accept_token` advances the automaton. A
 `state_version` counter makes the peek result cacheable across the two entry
 points, fail-loud on staleness.
 
-Speed comes from three layers: a byte-**TokenTrie** narrows literal candidates
-(prefix walk = partial matches, subtree = overshoots), precomputed first-char
-buckets handle char-classes, and **resolve-once** groups states by
+Speed comes from three layers: a **TokenTrie** narrows literal candidates
+(prefix walk = partial matches, subtree = overshoots) and handles char-classes by
+first char. In memory it is one sorted list, a branch being a range of it: about 2 MB,
+built once at the server's start and shared by every slot (`Sampler::share_token_trie`;
+until 2026-12-29 nodes with 256 branches each, 1.1 GB for Muse's 202,000 tokens and 1.6
+for Qwen4's, built and freed with every request that has a grammar). **resolve-once** groups states by
 `(literal, char_idx)` so the expensive grammar expansion runs once per group
 instead of once per candidate token.
 
