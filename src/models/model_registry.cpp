@@ -10,6 +10,7 @@
 #include "muse_glimmer.h"
 
 #include <map>
+#include <set>
 #include <mutex>
 #include <stdexcept>
 
@@ -43,6 +44,12 @@ std::map<std::string, std::vector<std::string>>& host_mapped()
 }
 
 // Apart from ModelEntry for the same reason.
+std::set<std::string>& ready_scales()
+{
+    static std::set<std::string> r;
+    return r;
+}
+
 std::map<std::string, StoredKvTypeRule>& stored_kv_rules()
 {
     static std::map<std::string, StoredKvTypeRule> r;
@@ -62,6 +69,18 @@ std::vector<std::string> lookup_host_mapped_tensors(const std::string& architect
     std::lock_guard<std::mutex> g(registry_mu());
     auto it = host_mapped().find(architecture);
     return it == host_mapped().end() ? std::vector<std::string>{} : it->second;
+}
+
+void register_ready_scales(const std::string& architecture)
+{
+    std::lock_guard<std::mutex> g(registry_mu());
+    ready_scales().insert(architecture);
+}
+
+bool lookup_ready_scales(const std::string& architecture)
+{
+    std::lock_guard<std::mutex> g(registry_mu());
+    return ready_scales().count(architecture) > 0;
 }
 
 void register_stored_kv_type(const std::string& architecture, StoredKvTypeRule rule)
@@ -274,6 +293,7 @@ void register_builtin_models()
         },
         validate_muse_glimmer_inventory,
         muse_glimmer_tokenizer_config(), std::make_unique<MuseChatTemplate>());
+    register_ready_scales("muse-glimmer");   // dense, writes with guesses
 
     // EmbeddingGemma-2 — an encoder (2026-10-07). No chat template; batch size
     // and KV type have nothing to size (no slots, no cache). Driven through

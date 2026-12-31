@@ -2,6 +2,7 @@
 #include <optional>
 
 #include "../engine/graph_compute.h"
+#include "../engine/ready_scales.h"
 #include "../layers/attention.h"
 #include "../layers/ffn.h"
 #include "../loader/gguf_loader.h"
@@ -15,6 +16,7 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace {
 
@@ -348,13 +350,24 @@ void Dflash2Drafter::load(const std::string& path, const Model& target) {
     if (!weights_ctx_) refuse("weights context", "created", "null");
     std::unordered_map<std::string, ggml_tensor*> tensors;
     loader.load_tensor_metadata(weights_ctx_, tensors);
+    // Its matrices meet as few tokens at once as a check does.
+    std::unordered_set<std::string> written_out;
+    if (target.ready_scales())
+        for (auto& [name, t] : tensors)
+            if (qinf::engine::takes_ready_scales(t)) {
+                qinf::engine::retype_for_ready_scales(t);
+                written_out.insert(name);
+            }
     // With the weights, not with the K/V: reserve() clears that buffer.
     head_ = ShortHead::of(shape.vocab);
     if (!head_.whole()) head_ids_ = ggml_new_tensor_2d(weights_ctx_, GGML_TYPE_I32, 1, head_.rows());
     ggml_backend_t backend = target.has_metal_backend() ? target.get_backend_metal() : target.get_backend_cpu();
     weights_buf_ = ggml_backend_alloc_ctx_tensors(weights_ctx_, backend);
     if (!weights_buf_) refuse("weights buffer", "allocated", "null");
-    for (auto& [name, t] : tensors) ggml_backend_tensor_set(t, loader.get_tensor_data(name), 0, ggml_nbytes(t));
+    for (auto& [name, t] : tensors) {
+        if (written_out.count(name)) qinf::engine::set_with_ready_scales(t, loader.get_tensor_data(name));
+        else                         ggml_backend_tensor_set(t, loader.get_tensor_data(name), 0, ggml_nbytes(t));
+    }
     if (head_ids_) {
         std::vector<int32_t> ids(head_.rows());
         for (uint32_t row = 0; row < head_.rows(); ++row) ids[row] = head_.token_at(row);

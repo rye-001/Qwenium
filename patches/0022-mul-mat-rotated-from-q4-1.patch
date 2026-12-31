@@ -1,0 +1,121 @@
+From: qwen-inference downstream
+Subject: [PATCH] ggml-metal: rows for ggml_mul_mat_rot from Q4_1 too
+
+ggml_rot_rows and ggml_rot_row_scales (0020) read Q4_K. Q4_1 holds the same 4 bits with scale and offset as F16
+for every 32 numbers, which the kernels for few tokens unpack faster; a model whose Q4_K matrices were written out
+as Q4_1 at load (src/engine/ready_scales) keeps its reading kernel with this. The CPU half took any type before.
+
+---
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 967481a4d..9cd7ce0d0 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -904,6 +904,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rot_rows(ggml_me
+     GGML_ASSERT(op->op == GGML_OP_ROT_ROWS);
+ 
+     const char * name = op->src[1] ? "kernel_rot_rows_q4_K" : "kernel_rot_row_scales_q4_K";
++    if (op->src[0]->type == GGML_TYPE_Q4_1) { // qinf downstream patch, 0022
++        name = op->src[1] ? "kernel_rot_rows_q4_1" : "kernel_rot_row_scales_q4_1";
++    }
+ 
+     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+     if (!res.pipeline) {
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 7b7606094..a09dd567c 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -2104,7 +2104,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+         case GGML_OP_ROT_ROWS: // qinf downstream patch
+             // only the matrix units make use of the rows
+             return dev->props.has_tensor
+-                && op->src[0]->type == GGML_TYPE_Q4_K
++                && (op->src[0]->type == GGML_TYPE_Q4_K || op->src[0]->type == GGML_TYPE_Q4_1)
+                 && ggml_get_op_params_i32(op, 0) == OP_ROT_ROWS_H;
+         case GGML_OP_MUL_MAT_ROWS: // qinf downstream patch
+             return has_simdgroup_reduction
+diff --git a/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal b/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
+index 81560119c..1cac1f434 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
+@@ -1498,6 +1498,81 @@ kernel void kernel_rot_row_scales_q4_K(
+     }
+ }
+ 
++// The same from Q4_1, whose scale and offset stand ready: 16 blocks of 32 numbers, number `lane` of each.
++static inline void rot_rows_load_q4_1(device const block_q4_1 * w, float f, ushort lane, thread half4 * v) {
++    const ushort byte = lane & 15;
++    const ushort up   = lane & 16 ? 4 : 0;
++    FOR_UNROLL (short i = 0; i < 4; ++i) {
++        FOR_UNROLL (short c = 0; c < 4; ++c) {
++            device const block_q4_1 & b = w[4*i + c];
++            v[i][c] = half((b.qs[byte] >> up) & 15)*half(f*(float) b.d) + half(f*(float) b.m);
++        }
++    }
++
++    mul_mat_rot_512<half>(v, lane);
++}
++
++kernel void kernel_rot_rows_q4_1(
++        constant ggml_metal_kargs_rot_rows & args,
++        device const block_q4_1 * w,
++        device       int8_t     * dst,
++        device const float      * scales,
++        uint3  tgpig [[threadgroup_position_in_grid]],
++        ushort sgitg [[simdgroup_index_in_threadgroup]],
++        ushort lane  [[thread_index_in_simdgroup]]) {
++    const int r = tgpig.y;
++    const int b = tgpig.x*OP_ROT_ROWS_SG + sgitg;
++    if (b*OP_ROT_ROWS_H >= args.n) {
++        return;
++    }
++
++    const float scale = scales[r];
++
++    half4 v[4];
++    rot_rows_load_q4_1(w + (uint64_t) r*(args.n/QK4_1) + 16*b, scale > 0.0f ? 1.0f/(scale*ROT_ROOT) : 0.0f, lane, v);
++
++    device int8_t * to = dst + (uint64_t) r*args.n + b*OP_ROT_ROWS_H + lane;
++
++    FOR_UNROLL (short i = 0; i < 4; ++i) {
++        const char4 c = char4(clamp(rint(v[i]), -127.0h, 127.0h));
++        to[128*i]      = c.x;
++        to[128*i + 32] = c.y;
++        to[128*i + 64] = c.z;
++        to[128*i + 96] = c.w;
++    }
++}
++
++kernel void kernel_rot_row_scales_q4_1(
++        constant ggml_metal_kargs_rot_rows & args,
++        device const block_q4_1 * w,
++        device       float      * dst,
++        threadgroup  float      * largest [[threadgroup(0)]],
++        uint   r     [[threadgroup_position_in_grid]],
++        ushort sgitg [[simdgroup_index_in_threadgroup]],
++        ushort lane  [[thread_index_in_simdgroup]]) {
++    constexpr float f = 256.0f; // as for Q4_K
++
++    float m = 0.0f;
++    for (int b = sgitg; b*OP_ROT_ROWS_H < args.n; b += OP_ROT_ROWS_SG) {
++        half4 v[4];
++        rot_rows_load_q4_1(w + (uint64_t) r*(args.n/QK4_1) + 16*b, f, lane, v);
++        m = max(m, mul_mat_rot_largest(v));
++    }
++
++    m = simd_max(m);
++    if (lane == 0) {
++        largest[sgitg] = m;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (sgitg == 0 && lane == 0) {
++        FOR_UNROLL (short i = 1; i < OP_ROT_ROWS_SG; ++i) {
++            m = max(m, largest[i]);
++        }
++        dst[r] = m/(f*ROT_ROOT*127.0f);
++    }
++}
++
+ // Every block of a token times H, the token rounded with one scale. A threadgroup per token; its SIMD groups keep their
+ // blocks in registers until the scale is known.
+ kernel void kernel_mul_mat_rot_tokens_blocks(

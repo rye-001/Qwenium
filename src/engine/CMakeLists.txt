@@ -6,6 +6,7 @@
 add_library(qinf-engine STATIC
     model.cpp
     mapped_weights.cpp
+    ready_scales.cpp
     decode_graph_cache.cpp
     read_pool.cpp
     expert_store.cpp
