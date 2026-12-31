@@ -995,6 +995,42 @@ TEST(ToolFormat, MuseSortsMessagesByRecipient) {
     EXPECT_EQ(parse(kMuse, "<|message|>No recipient.", chat).content, "No recipient.");
 }
 
+// "glob.glob" for "glob" (daily use, 2026-12-30): read as the tool it names, its
+// arguments typed by that tool's schema. Nothing else is guessed at.
+TEST(ToolFormat, MuseDoubledToolNameIsPutRight) {
+    ToolChat chat = case_named("tools_only");
+    const auto call = [](const std::string& name) {
+        return " to=" + name + "<|message|>" + atem(name, param("city", "12"));
+    };
+    EXPECT_NE(parse_error(kMuse, call("get_weather.get_weather"), chat).find("tool_calls[0].name: expected one of"), std::string::npos);
+    chat.allow_undeclared_calls = true;
+    const ParsedReply r = parse(kMuse, call("get_weather.get_weather") + kNext + call("get_weather"), chat);
+    ASSERT_EQ(r.calls.size(), 2u);
+    for (const auto& c : r.calls) {
+        EXPECT_EQ(c.name, "get_weather");
+        EXPECT_FALSE(c.undeclared);
+        EXPECT_EQ(c.arguments["city"], "12");   // a string in the schema; without one it would be the number 12
+    }
+    EXPECT_EQ(r.calls[0].written_name, "get_weather.get_weather");
+    EXPECT_EQ(r.calls[1].written_name, "");
+    EXPECT_NE(parse_error(kMuse, " to=x<|message|>" + atem("get_weather.get_weather", ""), chat).find("city: expected present"),
+              std::string::npos);   // checked like any declared call
+
+    for (const char* other : {"weather.get_weather", "get_weather.get_time", "agent.agent", ".", "get_weather.", "get_weather_get_weather"}) {
+        const ParsedReply o = parse(kMuse, call(other), chat);
+        ASSERT_EQ(o.calls.size(), 1u) << other;
+        EXPECT_EQ(o.calls[0].name, other);
+        EXPECT_TRUE(o.calls[0].undeclared) << other;
+        EXPECT_EQ(o.calls[0].written_name, "") << other;
+    }
+
+    // A tool that really has such a name keeps it.
+    auto doubled = chat.tools[0];
+    doubled["function"]["name"] = "get_weather.get_weather";
+    chat.tools.push_back(doubled);
+    EXPECT_EQ(parse(kMuse, call("get_weather.get_weather"), chat).calls.at(0).name, "get_weather.get_weather");
+}
+
 // History renders a reply back to the text the model wrote: what it said is
 // never read twice by the next turn.
 TEST(ToolFormat, MuseHistoryRendersTheReplyAsItWasWritten) {

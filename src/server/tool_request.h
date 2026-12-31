@@ -87,6 +87,7 @@ nlohmann::json tool_call_json(const qinf::tools::ParsedCall& call, const std::st
 // Logs one warning line per call the model made to a tool the request did not
 // declare (ParsedCall::undeclared, passed through under tool_choice auto) and
 // counts it; the count is /health's tool_calls_unknown.
+// A name put right (ParsedCall::written_name) is logged too, but not counted.
 void note_undeclared_calls(const qinf::tools::ParsedReply& reply, const ToolRequest& req);
 uint64_t undeclared_call_count();
 

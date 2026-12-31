@@ -27,6 +27,8 @@ available, and is named here.
   thousandth. It takes 1.8 GB more memory; `--mmap-weights` keeps the file as it is.
 - When two requests write at once, Muse checks guesses for both in one go: each writes about
   38 % faster (14 to 20 tokens a second). It needs a profile from the new `make-guess-profile`.
+- Muse sometimes calls a tool by a doubled name (`glob.glob`). The server reads it as `glob`
+  when only that exists, and logs it; before, the client refused the call.
 - `make-guess-profile` measures any model that checks guesses, not only Qwen 4.
 - Gemma 1 and Gemma 2 are gone. 0.1.0 is the last release that runs them; a newer
   build refuses their files by name.

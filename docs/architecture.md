@@ -2528,6 +2528,12 @@ since 2026-12-06, below).
     Required / a named function keep the 502 (the grammar fixes the names, so an
     unknown one would be our bug), as does `none`. Streamed and non-streamed
     share `ToolFormat::parse`, so both behave alike; every dialect.
+    One name is put right first (Muse only, 2026-12-30): `glob.glob` where
+    `glob` is declared and `glob.glob` is not. Muse's template names its examples
+    `tool.function`, and the model at times doubles a plain name, then copies that
+    from the history. The call goes out as `glob`, checked by its schema
+    (`ParsedCall::written_name` keeps the original), with a warning line of its own;
+    it does not count as unknown.
 - **Gates:**
   - `tool-request-tests`;
   - `tool-format-tests`: G1 render, G2 parse round trip, and G4 grammar
