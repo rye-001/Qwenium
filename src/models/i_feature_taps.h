@@ -16,6 +16,8 @@
 #include "../state/feature_ring.h"
 
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 enum class FeatureTapKind { LayerInput, AttnInput };
@@ -34,4 +36,17 @@ public:
 
     // nullptr when off.
     virtual FeatureRing* feature_ring() = 0;
+
+protected:
+    // A prompt pass that stops after `last_layer` (ForwardPassBase::set_truncate_after_layer; -1 =
+    // it does not) would leave the ring rows of the later tapped layers unwritten and still count
+    // them as written. tap_of_layer[il] >= 0: layer il is tapped.
+    static void require_cut_reaches_taps(const char* recipe, int last_layer, const std::vector<int32_t>& tap_of_layer) {
+        if (last_layer < 0) return;
+        for (size_t il = tap_of_layer.size(); il-- > static_cast<size_t>(last_layer) + 1;)
+            if (tap_of_layer[il] >= 0)
+                throw std::runtime_error(std::string(recipe) + " prefill: slot 'truncate_after_layer': expected -1 or at least " +
+                                         std::to_string(il) + " (the last layer the drafter's feature taps read), actual " +
+                                         std::to_string(last_layer));
+    }
 };

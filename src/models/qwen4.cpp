@@ -526,14 +526,14 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
         graph_inputs_.add(std::make_unique<ReplayRowsInput>(replay_keep_, kKeptTokens));
     }
     MoELayer::Hparams moe_hp = moe_hp_;
-    moe_hp.one_visit = one_visit_ && !expert_banks_ && !reads_intermediates() && !decode && !batch_ && !keeping_ &&
+    moe_hp.one_visit = one_visit_ && !expert_banks_ && !plain_ops() && !decode && !batch_ && !keeping_ &&
                        n_tok >= kOneVisitTokens;
-    const bool one_trip = one_trip_ && !reads_intermediates() && !decode && !batch_ && !keeping_ && n_tok >= kOneTripTokens;
-    const bool rotated = rotated_ && !reads_intermediates() && !decode && !batch_ && !keeping_ && n_tok >= kRotatedTokens;
+    const bool one_trip = one_trip_ && !plain_ops() && !decode && !batch_ && !keeping_ && n_tok >= kOneTripTokens;
+    const bool rotated = rotated_ && !plain_ops() && !decode && !batch_ && !keeping_ && n_tok >= kRotatedTokens;
     Qwen35LayerCommon lc{
         ctx, gf, &cfg_.base, &meta_, kv_cache_.get(), dn_state_.get(),
         &moe_hp, /*use_flash=*/false, policy_.routing_source(), DeltaNetOutGate::Sigmoid,
-        /*prefill_mask=*/nullptr, /*dn_fused_gates=*/!reads_intermediates(),
+        /*prefill_mask=*/nullptr, /*dn_fused_gates=*/!plain_ops(),
         /*dn_staged=*/staging_ && !replaying, /*dn_stage_group=*/0, /*dn_stage_row0=*/0, expert_banks_, replay_n, replay_dn_cols};
     const int64_t hc_dim = static_cast<int64_t>(cfg_.hc) * meta_.embedding_length;
 
@@ -549,7 +549,10 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
             taps_->rows(), slot_idx, decode || batch_ ? 0u : get_cache_pos(slot_idx)));
     }
 
-    for (uint32_t il = 0; il < n_main_layers_; ++il) {
+    // A client's stop and its attention taps are for prompt passes; checks and decode steps stay whole.
+    const bool prompt = is_prompt_pass(decode);
+    const uint32_t n_layers = prompt ? policy_.effective_layer_count(n_main_layers_) : n_main_layers_;
+    for (uint32_t il = 0; il < n_layers; ++il) {
         if (il == cfg_.ngram_layer && batch_) {
             // A multi-slot pass: one conv sequence per request, ragged.
             ggml_tensor* conv_all = ngram_state_->conv_tensor(0);
@@ -642,6 +645,8 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
             // QSA: the attention layers bypass qwen35_family's mixer (E4).
             QsaAttnParams qp = qsa_params();
             qp.shared_reading = shared_reading_ && !decode && !batch_ && !keeping_ && n_tok >= kSharedReadingTokens;
+            const std::vector<int>& armed = policy_.attention_taps;
+            qp.write_weights = prompt && std::find(armed.begin(), armed.end(), static_cast<int>(il)) != armed.end();
             QsaAttnWeights qw = layers_[il].qsa;
             qw.qkv_rotated = rotated ? &rotated_layers_[il].attn : nullptr;
             cur = build_qsa_attention(ctx, gf, a.mixed, qw, qp,
@@ -680,9 +685,31 @@ ggml_tensor* Qwen4ForwardPass::build_layers(ggml_cgraph* gf, ggml_tensor* res, g
 
 // ── Prefill ──────────────────────────────────────────────────────────────────
 
+void Qwen4ForwardPass::require_tables_fit(size_t n_tok, size_t n_rows) const
+{
+    size_t layers = 0;
+    for (uint32_t il = 0; il < policy_.effective_layer_count(n_main_layers_); ++il)
+        layers += cfg_.base.is_full_attention_layer(il) &&
+                  std::find(policy_.attention_taps.begin(), policy_.attention_taps.end(), static_cast<int>(il)) != policy_.attention_taps.end();
+    const size_t bytes = layers * n_rows * n_tok * meta_.attention_head_count * sizeof(float);
+    if (bytes > kMaxTableBytes)
+        throw std::runtime_error("qwen4exp prefill: slot 'attention_taps': expected tables of at most " + std::to_string(kMaxTableBytes >> 20) +
+                                 " MiB in one pass, actual " + std::to_string(bytes >> 20) + " MiB (" + std::to_string(layers) + " layers, " +
+                                 std::to_string(n_tok) + " tokens over " + std::to_string(n_rows) + " rows, " +
+                                 std::to_string(meta_.attention_head_count) + " heads): read the text untapped and tap only the tokens that ask");
+}
+
 ggml_cgraph* Qwen4ForwardPass::build_prefill_graph(const std::vector<int32_t>& tokens, int pos,
                                                    uint32_t slot_idx, bool want_logits)
 {
+    const bool prompt = is_prompt_pass(/*decode=*/false);
+    if (prompt && policy_.effective_layer_count(n_main_layers_) < n_main_layers_) {
+        if (mtp_ring_)
+            throw std::runtime_error("qwen4exp prefill: slot 'truncate_after_layer': expected -1 while the MTP head is on (it reads the last of " +
+                                     std::to_string(n_main_layers_) + " layers), actual " + std::to_string(policy_.truncate_after_layer));
+        if (taps_) require_cut_reaches_taps("qwen4exp", policy_.truncate_after_layer, tap_of_layer_);
+    }
+    if (prompt && !policy_.attention_taps.empty()) require_tables_fit(tokens.size(), get_cache_pos(slot_idx) + tokens.size());
     if (!keeping_) settle();
     reset_context();
     ggml_cgraph* gf = new_graph();
@@ -703,6 +730,7 @@ ggml_cgraph* Qwen4ForwardPass::build_prefill_graph(const std::vector<int32_t>& t
         for (uint32_t t = 0; t < n_tok; ++t) r[t] = row0 + t;
         return r; }(), slot_rows_, cfg_.kpool, cfg_.indexer_top_k / cfg_.kpool,
         static_cast<uint32_t>(n_pos_per_token()), keeping_ ? kSpareBlocks : 0);
+    if (prompt && !policy_.attention_taps.empty()) name_open_rows(plan, row0);
     const QsaPlanTensors qsa = build_qsa_plan_tensors(ctx, gf, plan);
     if (keeping_) {   // run again for later steps: the plan is recomputed from each one
         QsaPlanParams pp = qsa_plan_params();
@@ -1293,9 +1321,10 @@ DecodeShapeKey Qwen4ForwardPass::decode_shape_key(const std::vector<uint32_t>& s
     const QsaPlanParams pp = qsa_plan_params();
     const QsaPlanShape sh = make_qsa_plan_shape(slots, decode_kv_rows(slots, positions), pp.n_ctx_max,
                                                 pp.kpool, pp.top_blocks, pp.n_pos);
-    // reads_intermediates is the fused-gates choice: a graph built with it is not the graph a readout needs.
+    // plain_ops is the fused-gates choice: a graph with fused gates is not the one a routing capture or a
+    // hidden output needs.
     return DecodeShapeKey{{sh.n_tokens, sh.n_new, sh.n_pool, sh.n_top, sh.tail_len, sh.n_sel(), sh.n_pos, sh.kpool,
-                           reads_intermediates() ? 0 : 1, static_cast<int64_t>(slot_rows_.version)}};
+                           plain_ops() ? 0 : 1, static_cast<int64_t>(slot_rows_.version)}};
 }
 
 void Qwen4ForwardPass::verify_decode_graph_shape(ggml_cgraph* gf, const DecodeShapeKey& key)

@@ -428,6 +428,7 @@ ggml_cgraph* MuseGlimmerForwardPass::build_prefill_graph(
     const std::vector<int32_t>& tokens, int /*pos*/, uint32_t slot_idx, bool want_logits)
 {
     require_settled(slot_idx, "prefill");
+    if (taps_) require_cut_reaches_taps("muse-glimmer", policy_.truncate_after_layer, tap_of_layer_);
     reset_context();
     ggml_cgraph* gf = new_graph();
     // Truncated only for lens verification; otherwise every layer.

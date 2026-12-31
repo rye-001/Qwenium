@@ -174,6 +174,28 @@ TEST_F(MuseGlimmerModel, OnePieceTwoPiecesAndDecodeAgree) {
     }
 }
 
+// A prompt pass that stops early (a client reading attention) may not leave out a layer the drafter
+// reads: its ring rows would count as written and hold something else.
+TEST_F(MuseGlimmerModel, AStopBelowADrafterLayerIsRefused) {
+    model_.load_tensors();
+    ggml_backend_sched_t sched = model_.get_scheduler();
+    auto fp = create_forward_pass(model_, &model_.get_metadata(), /*context_len=*/512, /*max_batch=*/1, GGML_TYPE_F16);
+    const std::vector<int32_t> tokens = {5, 6, 7, 8, 9, 10, 11, 12};
+    fp->set_truncate_after_layer(27);
+    EXPECT_NO_THROW(fp->feed_tokens(tokens, 0, sched)) << "no drafter: nothing is left out";
+    fp->clear_slot(0);
+    dynamic_cast<IFeatureTaps&>(*fp).enable_feature_taps(FeatureTapKind::LayerInput, {2, 50}, /*ring_rows=*/256);
+    try {
+        fp->feed_tokens(tokens, 0, sched);
+        ADD_FAILURE() << "a stop after layer 27 with layer 50 tapped expected refused, actual accepted";
+    } catch (const std::runtime_error& e) {
+        EXPECT_NE(std::string(e.what()).find("at least 50"), std::string::npos) << e.what();
+    }
+    EXPECT_EQ(fp->get_cache_pos(0), 0u);
+    fp->set_truncate_after_layer(50);
+    EXPECT_NO_THROW(fp->feed_tokens(tokens, 0, sched));
+}
+
 // Guesses: a check returns the scores of every position, as word by word; the commit
 // leaves the slot where the last kept word stands, and the wrong rows behind it do no
 // harm. The taps then hold the layer inputs of the kept words.

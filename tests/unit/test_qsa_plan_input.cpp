@@ -56,6 +56,24 @@ TEST(QsaPlan, VisibilityAndTailFollowTheRow) {
     for (uint32_t k = 0; k < L; ++k) EXPECT_FALSE(kept(p.tail_mask[3 * L + k]));
 }
 
+// For a table of weights: rows counted from the slot's own first one, 1 on the token's open block.
+TEST(QsaPlan, OpenRowsAreTheTokensOwnIncompleteBlock) {
+    QsaStepPlan p = prefill(/*slot=*/1, /*row0=*/5, 4);   // rows 5..8 of slot 1
+    EXPECT_TRUE(p.open_rows.empty());                      // nobody asked
+    name_open_rows(p, 5);
+    EXPECT_EQ(p.slot_first, 100);
+    EXPECT_EQ(p.n_kv, 9u);
+    EXPECT_EQ(p.open_rows, (std::vector<float>{0, 0, 0, 0, 1, 1, 0, 0, 0,     // row 5: rows 4, 5
+                                               0, 0, 0, 0, 1, 1, 1, 0, 0,     // row 6
+                                               0, 0, 0, 0, 0, 0, 0, 0, 0,     // row 7 completes its block
+                                               0, 0, 0, 0, 0, 0, 0, 0, 1}));  // row 8 opens the next
+}
+
+TEST(QsaPlan, OpenRowsRefuseSeveralSlots) {
+    QsaStepPlan p = make_qsa_plan({0, 1}, {5, 5}, kCtx, kPool, 512, 4);
+    EXPECT_THROW(name_open_rows(p, 5), std::runtime_error);
+}
+
 // The whole row list is padded to a multiple of 256 (Metal walks it in 64-row chunks).
 TEST(QsaPlan, RowListIsPadded) {
     EXPECT_EQ(prefill(0, 0, 10).n_sel() % QsaStepPlan::kRowPad, 0u);

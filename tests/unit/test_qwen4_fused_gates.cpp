@@ -101,7 +101,6 @@ TEST(Qwen4FusedGates, ReadingPassesBuildPlainOpsWithTheSameLogits) {
     RoutingTrace trace;
     struct Arm { const char* name; std::function<void(Qwen4ForwardPass&, bool)> set; };
     const std::vector<Arm> arms = {
-        {"attention taps", [](Qwen4ForwardPass& fp, bool on) { fp.set_attention_taps(on ? std::vector<int>{3} : std::vector<int>{}); }},
         {"routing capture", [&](Qwen4ForwardPass& fp, bool on) { fp.set_routing_capture(on ? &trace : nullptr); }},
         {"hidden output", [](Qwen4ForwardPass& fp, bool on) { fp.set_output_hidden(on); }},
     };
@@ -115,6 +114,18 @@ TEST(Qwen4FusedGates, ReadingPassesBuildPlainOpsWithTheSameLogits) {
         EXPECT_EQ(c.post, 0) << arm.name;
         arm.set(*plain, false);
     }
+    // An attention tap does not: its table is computed beside the layer (layers/qsa, write_weights),
+    // so a tapped prompt pass has the steps, and the bits, of any other (test_qwen4_readout).
+    plain->clear_slot(0);
+    const std::vector<int32_t> chunk(prompt.begin(), prompt.begin() + 64);
+    const FusedCount untapped = count_fused(plain->build_prefill_graph(chunk, 0, 0, false));
+    plain->set_attention_taps({3});
+    const FusedCount tapped = count_fused(plain->build_prefill_graph(chunk, 0, 0, false));
+    plain->set_attention_taps({});
+    EXPECT_GT(untapped.gates, 0);
+    EXPECT_EQ(tapped.gates, untapped.gates);
+    EXPECT_EQ(tapped.post, untapped.post);
+    plain->run_prefill(prompt, 0, 0, sched);
 
     // Decode the two ways, step by step: `plain` with a routing capture armed
     // (never marked, so nothing extra is computed), `fused` as any caller.

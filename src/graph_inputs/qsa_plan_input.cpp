@@ -207,6 +207,26 @@ QsaStepPlan make_qsa_plan(const std::vector<uint32_t>& slot_of,
     return p;
 }
 
+void name_open_rows(QsaStepPlan& p, uint32_t row0)
+{
+    const uint32_t T = p.n_tokens;
+    bool one_run = T > 0 && p.step_rows.size() == T && p.step_rows.front() >= static_cast<int64_t>(row0);
+    for (uint32_t t = 1; one_run && t < T; ++t) one_run = p.step_rows[t] == p.step_rows[0] + t;
+    if (!one_run)
+        throw std::runtime_error("name_open_rows: parameter 'plan' expected the consecutive rows of one slot from row " +
+                                 std::to_string(row0) + " on, actual " + std::to_string(p.step_rows.size()) + " rows for " +
+                                 std::to_string(T) + " tokens" +
+                                 (p.step_rows.empty() ? "" : ", table rows " + std::to_string(p.step_rows.front()) + " to " +
+                                                             std::to_string(p.step_rows.back())));
+    p.slot_first = p.step_rows.front() - row0;
+    p.n_kv       = row0 + T;
+    p.open_rows.assign(static_cast<size_t>(p.n_kv) * T, 0.0f);
+    for (uint32_t t = 0; t < T; ++t) {
+        const uint32_t r = row0 + t, n_open = (r + 1) % p.kpool;   // as the tail rows of make_qsa_plan
+        for (uint32_t k = 0; k < n_open; ++k) p.open_rows[static_cast<size_t>(t) * p.n_kv + r - k] = 1.0f;
+    }
+}
+
 void QsaPlanInput::set_input(const StepContext& step)
 {
     if (recompute_) {
@@ -241,6 +261,7 @@ void QsaPlanInput::set_input(const StepContext& step)
     put("qsa_step_rows",    GGML_TYPE_I64, p.step_rows.data(),    p.step_rows.size() * 8);
     put("qsa_tail_rows",    GGML_TYPE_I32, p.tail_rows.data(),    p.tail_rows.size() * 4);
     put("qsa_tail_mask",    GGML_TYPE_F32, p.tail_mask.data(),    p.tail_mask.size() * 4);
+    put("qsa_open_rows",    GGML_TYPE_F32, p.open_rows.data(),    p.open_rows.size() * 4);
     if (p.n_new > 0) {
         put("qsa_new_members", GGML_TYPE_I32, p.new_members.data(), p.new_members.size() * 4);
         put("qsa_new_rep",     GGML_TYPE_I64, p.new_rep.data(),     p.new_rep.size() * 8);

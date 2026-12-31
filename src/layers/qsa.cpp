@@ -89,6 +89,36 @@ ggml_tensor* attend_own_lists(ggml_context* ctx, ggml_tensor* Q, ggml_tensor* K,
     return parts[0];
 }
 
+// The weights of step 5 as a table over the slot's own rows (QsaAttnParams::write_weights).
+// Q [d, H, T]; K [d·Hkv, R], the whole cache table after this step's write.
+ggml_tensor* weight_table(ggml_context* ctx, ggml_tensor* Q, ggml_tensor* K, int64_t Hkv,
+                          ggml_tensor* top, ggml_tensor* score, const QsaPlanTensors& plan, float kq_scale)
+{
+    const int64_t d = Q->ne[0], H = Q->ne[1], T = Q->ne[2], kp = plan.kpool, n_kv = plan.n_kv;
+    // Which rows each token read, 1 / 0. The two parts never meet: a picked block is complete,
+    // the token's own is open. (The ready row list cannot be scattered instead: its padding
+    // names the token's own row again, masked.)
+    ggml_tensor* seen = plan.open_rows;                                               // [n_kv, T]
+    if (top) {
+        // A visible block's score is >= 0, an invisible one's -inf.
+        ggml_tensor* ts   = ggml_get_rows(ctx, ggml_reshape_3d(ctx, score, 1, plan.n_pool, T), top);   // [1, n_top, T]
+        ggml_tensor* live = ggml_clamp(ctx, ggml_scale_bias(ctx, ts, 1.0f, 1.0f), 0.0f, 1.0f);
+        ggml_tensor* none = ggml_fill(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, plan.n_pool, T), 0.0f);
+        ggml_tensor* rows = ggml_repeat_4d(ctx, ggml_set_rows(ctx, none, live, top), kp, plan.n_pool, T, 1);
+        rows = ggml_reshape_2d(ctx, rows, kp * plan.n_pool, T);
+        if (const int64_t behind = n_kv - kp * plan.n_pool; behind > 0)
+            rows = ggml_pad(ctx, rows, static_cast<int>(behind), 0, 0, 0);
+        seen = ggml_add(ctx, rows, seen);
+    }
+    ggml_tensor* k = ggml_view_3d(ctx, K, d, Hkv, n_kv, ggml_row_size(K->type, d), K->nb[1], plan.slot_first * K->nb[1]);
+    k = ggml_permute(ctx, k, 0, 2, 1, 3);                                             // [d, n_kv, Hkv]
+    ggml_tensor* q = ggml_cont(ctx, ggml_permute(ctx, Q, 0, 2, 1, 3));                // [d, T, H]
+    q = ggml_reshape_3d(ctx, q, d, T * (H / Hkv), Hkv);                               // the heads of one K/V head together
+    ggml_tensor* kq = ggml_mul_mat(ctx, k, q);
+    GGML_ASSERT(ggml_prec_set_acc(kq, GGML_PREC_F32));   // as build_attention's table
+    return ggml_soft_max_ext(ctx, ggml_reshape_3d(ctx, kq, n_kv, T, H), ggml_log(ctx, seen), kq_scale, 0.0f);
+}
+
 }  // namespace
 
 QsaPlanTensors build_qsa_plan_tensors(ggml_context* ctx, ggml_cgraph* gf, const QsaStepPlan& p)
@@ -103,6 +133,11 @@ QsaPlanTensors build_qsa_plan_tensors(ggml_context* ctx, ggml_cgraph* gf, const 
         t.new_members = input(ctx, gf, GGML_TYPE_I32, static_cast<int64_t>(p.kpool) * p.n_new, 0, "qsa_new_members");
         t.new_rep     = input(ctx, gf, GGML_TYPE_I64, p.n_new, 0, "qsa_new_rep");
         t.new_pos     = input(ctx, gf, GGML_TYPE_I32, static_cast<int64_t>(p.n_pos) * p.n_new, 0, "qsa_new_pos");
+    }
+    if (!p.open_rows.empty()) {
+        t.slot_first = p.slot_first;
+        t.n_kv       = p.n_kv;
+        t.open_rows  = input(ctx, gf, GGML_TYPE_F32, p.n_kv, T, "qsa_open_rows");
     }
     if (p.n_pool > 0) {
         t.pool_first = p.pool_first;
@@ -237,6 +272,15 @@ ggml_tensor* build_qsa_attention(ggml_context* ctx, ggml_cgraph* gf, ggml_tensor
         ? ggml_qsa_attn(ctx, Qt, Kr, Vr, top, score, plan.pool_members, plan.tail_rows, plan.tail_mask, kq_scale)
         : attend_own_lists(ctx, Qt, Kr, Vr, top, score, plan, kq_scale, il);
     name_q(att, "qsa_attn", il);
+    if (hp.write_weights) {
+        if (!plan.open_rows || static_cast<int64_t>(plan.kpool) * plan.n_pool > plan.n_kv)
+            throw std::runtime_error("build_qsa_attention: write_weights expected a plan with open_rows and no spare blocks, actual " +
+                                     (plan.open_rows ? std::to_string(plan.n_pool) + " blocks over " + std::to_string(plan.n_kv) + " rows"
+                                                     : std::string("no open_rows")) + " (layer " + std::to_string(il) + ")");
+        ggml_tensor* weights = weight_table(ctx, Qt, k_all, Hkv, top, score, plan, kq_scale);
+        name_q(weights, "kq_soft", il);
+        ggml_build_forward_expand(gf, weights);
+    }
     ggml_tensor* cur = ggml_reshape_2d(ctx, att, d * H, T);
 
     // ── 6. Gate + output ────────────────────────────────────────────────────

@@ -44,6 +44,9 @@
 //   QWEN3_MODEL_PATH   — qwen3 pure transformer
 //   GEMMA3_MODEL_PATH  — gemma3 (interleaved local/global attention)
 //   GEMMA4_MODEL_PATH  — gemma4 (the cross-family falsifier)
+//   QWEN4_MODEL_PATH   — qwen4exp: the prompt-pass cases; its decode step has no
+//                        table, so the decode cases skip or check the refusal
+//   MUSE_MODEL_PATH    — muse-glimmer
 //
 // Since 2026-10-03 (the lens moved to qemmi-lens-server) this file also holds
 // the end-to-end engine checks the lens used to provide: a flash prefill under
@@ -87,6 +90,8 @@ const Leg kLegs[] = {
     {"QWEN3_MODEL_PATH",  "qwen3 pure transformer"},
     {"GEMMA3_MODEL_PATH", "gemma3"},
     {"GEMMA4_MODEL_PATH", "gemma4"},
+    {"QWEN4_MODEL_PATH",  "qwen4exp (a table in prompt passes only, for armed layers)"},
+    {"MUSE_MODEL_PATH",   "muse-glimmer"},
 };
 
 // The parameter space is EVERY leg, unconditionally — never "the legs whose env
@@ -214,6 +219,27 @@ protected:
         return out;
     }
 
+    // The same for a PROMPT pass, with every layer armed: Qwen4 writes its table
+    // down for armed layers only, and never in a decode step.
+    std::vector<int> discover_prompt_tap_layers(ForwardPassBase& fp, ggml_backend_sched_t sched) const {
+        std::vector<int> every, out;
+        for (uint32_t il = 0; il < model_->get_metadata().block_count; ++il) every.push_back((int)il);
+        fp.clear_slot(0);
+        fp.set_cache_pos(0, 0);
+        fp.set_attention_taps(every);
+        ggml_cgraph* gf = fp.build_prefill_graph(kPrompt, 0, 0, /*want_logits=*/false);
+        fp.set_attention_taps({});
+        for (int il : every)
+            if (ggml_graph_get_tensor(gf, ("kq_soft." + std::to_string(il)).c_str())) out.push_back(il);
+        ggml_backend_sched_reset(sched);
+        fp.clear_slot(0);
+        return out;
+    }
+
+    // The one recipe whose decode step has no table. Named, not inferred from a
+    // missing tensor: another recipe that lost its table must fail, not skip.
+    bool taps_prompts_only() const { return model_->get_metadata().architecture == "qwen4exp"; }
+
     std::string path_;
     Model*      model_ = nullptr;
 };
@@ -232,6 +258,12 @@ TEST_P(ForwardPassTapTest, RecipeMaterializesAttentionRows) {
               << " tapped attention layers=" << layers.size() << ":";
     for (int il : layers) std::cout << " " << il;
     std::cout << std::endl;
+    EXPECT_FALSE(discover_prompt_tap_layers(*fp, model_->get_scheduler()).empty())
+        << "no `kq_soft.<il>` tensor in the prompt pass of arch '" << meta.architecture << "'";
+    if (taps_prompts_only()) {
+        EXPECT_TRUE(layers.empty());
+        return;
+    }
     EXPECT_FALSE(layers.empty())
         << "no `kq_soft.<il>` tensor in the decode graph of arch '"
         << meta.architecture << "' — this recipe does not materialize attention "
@@ -502,7 +534,7 @@ TEST_P(ForwardPassTapTest, HeadSelectedTapEqualsFullTapPrefill) {
     ggml_backend_sched_t sched = model_->get_scheduler();
     const auto& meta = model_->get_metadata();
     auto fp = make_fp();
-    auto layers = discover_tap_layers(*fp, sched);
+    auto layers = discover_prompt_tap_layers(*fp, sched);
     if (layers.empty()) GTEST_SKIP() << "recipe materializes no attention rows";
     const std::vector<int> heads = {(int)meta.attention_head_count / 2};
 
@@ -523,7 +555,7 @@ TEST_P(ForwardPassTapTest, TapHeadOutOfRangeOrRepeatedFailsLoud) {
     ggml_backend_sched_t sched = model_->get_scheduler();
     const int n_head = (int)model_->get_metadata().attention_head_count;
     auto fp = make_fp();
-    auto layers = discover_tap_layers(*fp, sched);
+    auto layers = discover_prompt_tap_layers(*fp, sched);
     if (layers.empty()) GTEST_SKIP() << "recipe materializes no attention rows";
     for (const std::vector<int>& bad : {std::vector<int>{n_head}, std::vector<int>{-1},
                                         std::vector<int>{0, 0}}) {
@@ -568,7 +600,7 @@ TEST_P(ForwardPassTapTest, ArmingWithoutHeadsResetsHeadList) {
 TEST_P(ForwardPassTapTest, SameShapeDifferentTapLayerGetsItsOwnPlan) {
     ggml_backend_sched_t sched = model_->get_scheduler();
     auto fp = make_fp();
-    const std::vector<int> layers = discover_tap_layers(*fp, sched);
+    const std::vector<int> layers = discover_prompt_tap_layers(*fp, sched);
     if (layers.size() < 3) GTEST_SKIP() << "needs three attention layers";
     const int deep = layers.back(), first = layers.front(), second = layers[layers.size() - 2];
     std::vector<int32_t> long_prompt, short_prompt;
@@ -620,7 +652,7 @@ TEST_P(ForwardPassTapTest, SameShapeDifferentTapLayerGetsItsOwnPlan) {
 TEST_P(ForwardPassTapTest, TapReadOffAnyOtherAllocFailsLoud) {
     ggml_backend_sched_t sched = model_->get_scheduler();
     auto fp = make_fp();
-    const std::vector<int> layers = discover_tap_layers(*fp, sched);
+    const std::vector<int> layers = discover_prompt_tap_layers(*fp, sched);
     if (layers.empty()) GTEST_SKIP() << "recipe materializes no attention rows";
     fp->set_attention_taps({layers[0]}, {0});
 

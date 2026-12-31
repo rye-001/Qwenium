@@ -24,6 +24,9 @@
 // they are. The query heads of one K/V head and 4 neighbouring tokens read
 // their rows together. Same rows per token, other rounding.
 //
+// Step 5 never forms the weights as a tensor. A pass that wants them
+// (QsaAttnParams::write_weights) computes them a second time, beside it.
+//
 // Why its own module, not a mask parameter on attention: the selection is a
 // row list fed to a different kernel (flash_attn_ext_rows), with its own
 // state (the indexer cache) and an indexer sub-network — a different signal
@@ -75,6 +78,11 @@ struct QsaAttnParams {
     // Neighbouring tokens read their rows together (ggml_qsa_attn). For prompt
     // chunks, on a backend that qsa_shared_reading_supported() accepts.
     bool shared_reading = false;
+    // Also write the attention weights down as `kq_soft.<il>` (a client's attention tap): F32
+    // [n_kv, T, n_head], the softmax over exactly the rows a token read, 0 on every other row of
+    // its slot. Computed beside step 5 from the same Q, K and picks; the result of the layer keeps
+    // its bits. Needs a plan with open_rows (name_open_rows): a prompt pass of one slot.
+    bool write_weights = false;
 };
 
 // Can `backend` run ggml_qsa_attn for these heads, K/V cells of kv_type and a
@@ -94,6 +102,9 @@ struct QsaPlanTensors {
     ggml_tensor* pool_mask    = nullptr;  // F16 [n_pool, T]
     ggml_tensor* tail_rows    = nullptr;  // I32 [tail_len, T]  own-block rows + masked padding
     ggml_tensor* tail_mask    = nullptr;  // F32 [tail_len, T]
+    ggml_tensor* open_rows    = nullptr;  // F32 [n_kv, T]          (null unless the plan names them)
+    int64_t  slot_first = 0;              // with open_rows: the slot's first table row
+    uint32_t n_kv = 0;                    // with open_rows: its rows once the step has run
     uint32_t kpool = 0, n_new = 0, n_pool = 0, n_top = 0, n_tokens = 0;
     int64_t  pool_first = -1;             // >= 0: the pooled keys are read in place (QsaStepPlan::pool_first)
 };
