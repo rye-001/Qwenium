@@ -13,7 +13,7 @@ the artifact.
     cosine **0.9999975** over its 10 prompts. So the reference did not move.
 - **Models:** `embeddinggemma-2-BF16.gguf` + `embeddinggemma-2-mmproj-BF16.gguf`
   (projector `gemma4v`).
-- **Images: synthetic only,** drawn by `py/gen_embed_images.py` (stdlib +
+- **Images: synthetic only,** drawn by `scripts/gen_embed_images.py` (stdlib +
   zlib, no PIL, no photos). Seven images cover the dyn-size branches:
   - square 224, landscape 640×480, checker 512;
   - aspect-extreme 1200×300 and 300×1200;
@@ -49,7 +49,7 @@ first, 7/7, at cosine 0.73–0.81.
 LS=~/dev/projects/llama/llama.cpp                 # at ceefd16da
 cmake -B $LS/build-embed2 -S $LS -DGGML_METAL=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release
 cmake --build $LS/build-embed2 --target llama-server -j 10
-python3 py/gen_embed_images.py tests/fixtures/embed_image
+python3 scripts/gen_embed_images.py tests/fixtures/embed_image
 ```
 
 **Preprocessing:** the `clip_init` harness of `tests/fixtures/vision/README.md`
@@ -69,7 +69,7 @@ MTMD_DEBUG_EMBEDDINGS=/tmp/soft.bin LLAMA_MEDIA_MARKER="<__media__>" \
   $LS/build-embed2/bin/llama-server -m models/embeddinggemma-2-BF16.gguf \
   --mmproj models/embeddinggemma-2-mmproj-BF16.gguf --embeddings --pooling mean \
   -c 8192 -ub 8192 -b 8192 --port 18131 --image-min-tokens 70 --image-max-tokens 280 -np 1 &
-python3 py/capture_embed_image_ref.py 18131 280 /tmp/soft.bin <dir of .pre files> ceefd16da
+python3 scripts/capture_embed_image_ref.py 18131 280 /tmp/soft.bin <dir of .pre files> ceefd16da
 (cd tests/fixtures/embed_image && shasum -a 256 *.png *.soft.bin reference_t280.txt captions.txt > SHA256SUMS)
 ```
 
@@ -84,9 +84,9 @@ implements both (`VisionFfnAct`).
 of the mmproj with `clip.use_gelu = true` added. llama.cpp is not patched.
 
 ```bash
-python3 py/gguf_add_bool.py models/embeddinggemma-2-mmproj-BF16.gguf /tmp/mmproj-gelu.gguf clip.use_gelu
+python3 scripts/gguf_add_bool.py models/embeddinggemma-2-mmproj-BF16.gguf /tmp/mmproj-gelu.gguf clip.use_gelu
 # start llama-server as above with --mmproj /tmp/mmproj-gelu.gguf, then:
-python3 py/capture_embed_image_ref.py 18131 280 /tmp/soft.bin <dir of .pre files> ceefd16da gelu
+python3 scripts/capture_embed_image_ref.py 18131 280 /tmp/soft.bin <dir of .pre files> ceefd16da gelu
 ```
 
 **What separates the two:**

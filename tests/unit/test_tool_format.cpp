@@ -2,7 +2,7 @@
 // Gate G1 of docs/plan-tool-calling.md: for every measured chat template, every
 // case of tests/fixtures/chat_tools/cases.json renders byte for byte as Hugging
 // Face's renderer renders it from the GGUF's own template (<case>.hf.txt,
-// captured by py/capture_tool_chat_ref.py). llama.cpp's Jinja engine
+// captured by scripts/capture_tool_chat_ref.py). llama.cpp's Jinja engine
 // (<case>.llamacpp.txt, scripts/capture_tool_chat_ref_llamacpp.cpp) is the
 // cross-check: it must agree with HF everywhere except the listed cases, where
 // its Python emulation differs (recorded, not followed). Plus the refusals: what

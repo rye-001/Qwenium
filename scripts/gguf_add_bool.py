@@ -2,7 +2,7 @@
 """Copy a GGUF v3 file adding one bool KV = true (tensor infos and data unchanged).
 
 Used for the tanh-GELU gemma4v reference (tests/fixtures/embed_image/README.md):
-    python3 py/gguf_add_bool.py models/embeddinggemma-2-mmproj-BF16.gguf /tmp/mmproj-gelu.gguf clip.use_gelu
+    python3 scripts/gguf_add_bool.py models/embeddinggemma-2-mmproj-BF16.gguf /tmp/mmproj-gelu.gguf clip.use_gelu
 """
 import struct, sys, shutil
 src, dst, key = sys.argv[1], sys.argv[2], sys.argv[3]
