@@ -62,10 +62,6 @@ docs/demo
 # Everything else under docs/*.md stays local unless `git add -f`-ed.
 !docs/note-batch-scaling-cross-family.md
 !docs/plan-deltanet-batched-decode.md
-!docs/note-ggml-b10582-opportunities.md
-!docs/note-kv-quant-flash.md
-!docs/note-consolidation-defect-ledger.md
-!docs/note-lens-prefill-speed.md
 *.jpg
 *.jpeg
 
