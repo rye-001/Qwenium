@@ -1,6 +1,6 @@
 # How we do research on Qwenium
 
-*For a new session: read this once, then the notes on where we stand (last section). This file holds only the style of work. Results and open ideas change daily and live in the notes.*
+*For a new session: read this once, then see where things are (last section). This file holds only the style of work. Results and open ideas change daily and live in a notebook.*
 
 ## What we want
 
@@ -29,7 +29,7 @@ Every idea goes through the same steps, and it may die at each one. The cheap st
 | 9 | **Prove** | Same replies? Not slower? Do the tests catch a deliberate mistake? | anything differs that should not |
 | 10 | **Commit, then real work** | Does a day of real use show it too? | |
 
-**A quick no is a good result.** Fourteen speed ideas have made it into the engine so far, and more than twenty have not. The expensive ones were those we built first and doubted later: two fused kernels and an expert kernel were written and measured in full before anyone worked out the best case.
+**A quick no is a good result.** About 25 ideas have made it into the engine so far, and about 30 have not. The expensive ones were those we built first and doubted later: two fused kernels and an expert kernel were written and measured in full before anyone worked out the best case.
 
 **Report after step 6 and wait.** Never run the whole list just because it was planned. At the time limit, stop and say what is there.
 
@@ -114,7 +114,7 @@ From best to weakest. Always say which one was reached.
 
 ## A note for each experiment
 
-Copy this into `~/qwenium-traces/<name>/PLAN.md` before the first run.
+Copy this into a `PLAN.md` in the experiment's own folder, outside the repository, before the first run.
 
 ```
 # <idea in one line>
@@ -136,16 +136,10 @@ Lesson:         what the next idea should know
 
 | What | Where |
 |---|---|
-| Where we stand, closed ideas, next ideas | Claude's memory notes for this project (their index loads by itself in the main folder): start with `project_speed_next.md` and `project_memory_map.md` |
-| How the engine is built | `docs/architecture.md` |
-| All ideas so far, with numbers and sources | `docs/paper-speedups.md` (local only) |
-| Experiments, one folder each | `~/qwenium-traces/` |
-| Scratch build of the current sources | `~/qwenium-traces/reading-map/into-qwenium/build`; whole suite: `suite.sh` one folder up |
-| Old against new, five replies and memory | `~/qwenium-traces/memory-map/check.sh`; with a flag: `~/qwenium-traces/sleep/check.sh` |
-| Speed pairs on the server | `~/qwenium-traces/memory-map/pairs.sh` |
-| Quality of rounded weights | `~/qwenium-traces/four-bit/fourbit.cpp`, `run.sh` |
-| Rules for guesses: replay chats, same text in the engine, cost per check | `~/qwenium-traces/early-judge/`: `replay.py`, `forced.cpp`, `cost.cpp` |
-| Real use, day by day | `~/qwenium-traces/real-day/speeds.py`, `days.py` |
-| Recorded expert picks | `~/qwenium-traces/expert-streaming-data/rec` |
+| How the engine is built | [`architecture.md`](architecture.md) |
+| What changed, and what it brought | [`CHANGELOG.md`](../CHANGELOG.md) |
+| Our changes to ggml's kernels | `patches/` |
+| Every idea with its result, the experiments and their tools | our notebook, private for now |
 
-The first ten minutes of a new session: read this file, `architecture.md` and the two notes; look at `git status`, the last commits, and whether a server runs; then tell the user in a few lines where we stand, and what you would do next and why.
+
+The first ten minutes of a new session: read this file, `architecture.md` and, if you have it, the front page of the notebook; look at `git status`, the last commits, and whether a server runs; then tell the user in a few lines where we stand, and what you would do next and why.
