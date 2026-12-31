@@ -15,7 +15,10 @@
 // Both are matched turn by turn with what the slots hold.
 //
 // A "turn" here is the rendered text after one <|im_start|>: "role\ncontent" and,
-// unless it is still being generated, "<|im_end|>\n".
+// unless it is still being generated, "<|im_end|>\n". Muse writes its chats another
+// way (several addressed messages a turn): Format names what differs, and its
+// messages are first put into turns of this shape (atem_turns), so that one set of
+// rules decides for both.
 #pragma once
 
 #include <algorithm>
@@ -48,6 +51,29 @@ inline constexpr std::string_view kEffortOpening = "Reasoning effort is set to "
 inline constexpr size_t kMinTurns = 4;
 // Content parts of one user message that are tried in another order.
 inline constexpr size_t kMaxParts = 16;
+
+// What the two chat formats write differently.
+struct Format {
+    std::string_view turn_start;    // the special token every turn begins with
+    std::string_view turn_end;      // what a generated reply still lacks
+    std::string_view user_open;     // a user turn up to its content
+    std::string_view user_close;    // its end and the generation prompt of a reply without thinking
+    // What such a reply begins with, forced on it (SnapshotOpener). Empty where the
+    // generation prompt itself closes the thinking.
+    std::string_view first_words;
+    // How much of the summary's opening tag SnapshotOpener writes. Muse has ">" and the
+    // line break after it as one token: given the bracket alone it ends its reply there.
+    std::string_view snapshot_tag;
+    // The shared request is rendered with the conversation's own thinking level, so it
+    // is the slot's stream plus one turn: the ordinary prefix reuse finds it, in memory
+    // or on disk. False: it is matched like a cold one.
+    bool shared_is_prefix;
+    bool addressed;                 // atem_turns applies
+};
+inline constexpr Format kChatMl{"<|im_start|>", "<|im_end|>\n", "<|im_start|>user\n",
+                                "<|im_end|>\n<|im_start|>assistant\n<think></think>", "", "<state_snapshot>", false, false};
+inline constexpr Format kAtem{"<|start|>", "<|eot|>", "<|start|>user<|message|>",
+                              "<|eot|><|start|>assistant", " to=user<|message|>", "<state_snapshot", true, true};
 
 struct Message {
     std::string role;
@@ -225,6 +251,91 @@ inline void split_turns(const std::vector<int32_t>& tokens, int32_t marker,
     }
 }
 
+// Muse's messages, as split_turns cuts them ("role recipient<|message|>text<|eom|>"),
+// as turns of the shape above, in place:
+//   - the assistant's messages in a row are one turn; what it said to itself stands in a
+//     think block, the others keep their recipient;
+//   - the system message becomes two: the fixed text around the client's instructions
+//     without the thinking level, then the instructions (and the tools);
+//   - a tool's name leads its result.
+inline void atem_turns(std::vector<std::string>& turns, std::vector<size_t>& begin) {
+    using namespace detail;
+    constexpr std::string_view kMessage = "<|message|>", kEom = "<|eom|>", kEot = "<|eot|>", kEnd = "<|im_end|>\n";
+    constexpr std::string_view kIdentityEnd = "\n\nKnowledge cutoff: ", kDate = "Current date: ",
+                               kStrength = "\n\nReasoning strength: ";
+    std::vector<std::string> out;
+    std::vector<size_t> at;
+    std::string thought, said;
+    bool open = false, ended = false;   // an assistant turn is being collected; its last message has its end
+    const auto flush = [&] {
+        if (!open) return;
+        out.push_back("assistant\n" + (thought.empty() ? std::string() : "<think>" + thought + "</think>") + said +
+                      (ended ? std::string(kEnd) : std::string()));
+        thought.clear();
+        said.clear();
+        open = false;
+    };
+    for (size_t i = 0; i < turns.size(); ++i) {
+        const std::string_view raw = turns[i];
+        const size_t bar = raw.find(kMessage);
+        const std::string_view head = raw.substr(0, bar);
+        std::string_view body = bar == std::string_view::npos ? std::string_view() : raw.substr(bar + kMessage.size());
+        const bool has_end = ends_with(body, kEom) || ends_with(body, kEot);
+        if (has_end) body.remove_suffix(ends_with(body, kEom) ? kEom.size() : kEot.size());
+        if (starts_with(head, "assistant")) {
+            if (!open) at.push_back(begin[i]);
+            open = true;
+            ended = has_end;
+            const std::string_view to = head.substr(9);
+            if (to == " to=self") thought += body;
+            else said += std::string(to) + (bar == std::string_view::npos ? "" : "\n") + std::string(body) + "\n";
+            continue;
+        }
+        flush();
+        const std::string end(has_end ? kEnd : std::string_view());
+        const size_t space = head.find(' ');
+        const std::string role(head.substr(0, space));
+        const size_t cutoff = body.find(kIdentityEnd), level = body.rfind(kStrength);
+        if (role == "system" && out.empty() && cutoff != std::string_view::npos && level != std::string_view::npos) {
+            size_t from = body.find("\n\n", cutoff + kIdentityEnd.size());
+            if (from <= level && starts_with(body.substr(std::min(body.size(), from + 2)), kDate))
+                from = body.find("\n\n", from + 2);
+            const size_t after = body.find(".", level);
+            if (from <= level && after != std::string_view::npos) {
+                const std::string_view own = from == level ? std::string_view() : body.substr(from + 2, level - from - 2);
+                out.push_back("system\n" + std::string(body.substr(0, cutoff)) + std::string(body.substr(after)) + std::string(kEnd));
+                out.push_back("system\n" + std::string(own) + end);
+                at.insert(at.end(), 2, begin[i]);
+                continue;
+            }
+        }
+        out.push_back(role + "\n" + (space == std::string_view::npos ? "" : std::string(head.substr(space + 1)) + "\n") +
+                      std::string(body) + end);
+        at.push_back(begin[i]);
+    }
+    flush();
+    turns = std::move(out);
+    begin = std::move(at);
+}
+
+// A user's content part as the chat shows it: Muse's template breaks up what could be
+// taken for its own marks.
+inline std::string shown_part(const Format& f, std::string part) {
+    if (!f.addressed) return part;
+    for (const auto& [from, to] : {std::pair<std::string_view, std::string_view>{"<|", "< |"},
+                                   {"<image>", "< image>"}, {"<video>", "< video>"}})
+        for (size_t p = 0; (p = part.find(from, p)) != std::string::npos; p += to.size()) part.replace(p, from.size(), to);
+    return part;
+}
+
+// split_turns, and for Muse atem_turns.
+inline void read_turns(const Format& f, const std::vector<int32_t>& tokens, int32_t marker,
+                       const std::function<std::string(const int32_t*, size_t)>& text,
+                       std::vector<std::string>& turns, std::vector<size_t>& begin) {
+    split_turns(tokens, marker, text, turns, &begin);
+    if (f.addressed) atem_turns(turns, begin);
+}
+
 // Which slot holds the request's history. Every turn after the leading system
 // turns must be the slot's turn at the same place: equal; or an assistant turn
 // equal without its thinking; or a user turn with the same parts in another
@@ -341,9 +452,9 @@ inline Match match(const Request& req, const std::vector<Slot>& slots, const Lim
 }
 
 // What the last kept turn still lacks: a reply the slot generated has no end yet.
-inline std::string turn_end(std::string_view last_kept) {
+inline std::string turn_end(std::string_view last_kept, const Format& f = kChatMl) {
     if (detail::ends_with(last_kept, "<|im_end|>\n")) return {};
-    return detail::ends_with(last_kept, "<|im_end|>") ? "\n" : "<|im_end|>\n";
+    return detail::ends_with(last_kept, "<|im_end|>") ? "\n" : std::string(f.turn_end);
 }
 
 // What follows the history of a cold match: one user turn saying what the
@@ -351,16 +462,16 @@ inline std::string turn_end(std::string_view last_kept) {
 // and a reply that starts after an empty think block. The history turns the slot
 // does not hold, Cut::next on, come before it as sent. (After a shared match all
 // of the request's own turns follow, from Cut::next on.)
-inline std::string instruction_tail(const Request& request, std::string_view last_kept) {
+inline std::string instruction_tail(const Request& request, std::string_view last_kept, const Format& f = kChatMl) {
     using namespace detail;
-    std::string out = turn_end(last_kept);
-    out += "<|im_start|>user\n";
+    std::string out = turn_end(last_kept, f);
+    out += f.user_open;
     const size_t lead = leading_system_turns(request.turns);
     if (lead > 0) out += content(request.turns[lead - 1]);
     out += "\n\n";
     out += kNoTools;
     out += kDirective;
-    out += "<|im_end|>\n<|im_start|>assistant\n<think></think>";
+    out += f.user_close;
     return out;
 }
 
@@ -370,16 +481,20 @@ inline std::string instruction_tail(const Request& request, std::string_view las
 // picks; right after the reply's first </analysis> it returns the opening's
 // tokens instead, whatever was sampled. Where the model writes them itself,
 // nothing changes. The reply is then sampled as before, its closing tag too.
+// Format's first_words are written before anything the model picks.
 class SnapshotOpener {
 public:
     using TokenText = std::function<std::string(int32_t)>;
     using Encode = std::function<std::vector<int32_t>(const std::string&)>;
 
-    SnapshotOpener(const Encode& encode, TokenText text)
-        : spaced_(encode("\n\n<state_snapshot>")), bare_(encode("<state_snapshot>")), text_(std::move(text)) {}
+    SnapshotOpener(const Encode& encode, TokenText text, const Format& f = kChatMl)
+        : spaced_(encode("\n\n" + std::string(f.snapshot_tag))), bare_(encode(std::string(f.snapshot_tag))), text_(std::move(text)) {
+        if (!f.first_words.empty()) first_ = encode(std::string(f.first_words));
+    }
 
     // The token the reply continues with, given the one sampled for it.
     int32_t next(int32_t sampled) {
+        if (first_at_ < first_.size()) return first_[first_at_++];
         if (done_) return sampled;
         if (forced_ == nullptr) {
             tail_ += text_(sampled);
@@ -402,7 +517,10 @@ public:
     }
 
     // The token the opening forces for the next emitted token, or -1 while it forces none.
-    int32_t forced_next() const { return (!done_ && forced_ != nullptr) ? (*forced_)[at_] : -1; }
+    int32_t forced_next() const {
+        if (first_at_ < first_.size()) return first_[first_at_];
+        return (!done_ && forced_ != nullptr) ? (*forced_)[at_] : -1;
+    }
 
     // True once the opening is written, and whether the model would have
     // written something else.
@@ -411,7 +529,8 @@ public:
 
 private:
     static constexpr std::string_view kAnalysisEnd = "</analysis>";
-    std::vector<int32_t> spaced_, bare_;
+    std::vector<int32_t> spaced_, bare_, first_;
+    size_t first_at_ = 0;
     TokenText text_;
     std::string tail_;
     const std::vector<int32_t>* forced_ = nullptr;

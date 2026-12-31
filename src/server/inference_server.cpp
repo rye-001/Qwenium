@@ -61,9 +61,10 @@ void InferenceServer::set_slot_fork(ForkSlotFunc fork, SaveBoundaryFunc save_bou
     fork_kv_only_ = kv_only;
 }
 
-void InferenceServer::set_turn_text(TurnTextFunc text, int32_t turn_start) {
+void InferenceServer::set_turn_text(TurnTextFunc text, int32_t turn_start, const compaction::Format& format) {
     turn_text_ = std::move(text);
     turn_start_ = turn_start;
+    turn_format_ = format;
 }
 
 bool InferenceServer::tail_is_verbatim_loop(const std::vector<int32_t>& v, size_t begin) {
@@ -255,9 +256,13 @@ bool InferenceServer::use_conversation_slot(const InferenceRequest& req, std::ve
     };
     const bool shared = req.compaction == compaction::Kind::Shared;
     const std::string what = std::string(shared ? "shared" : "cold") + " request of " + std::to_string(tokens.size()) + " tokens";
+    if (shared && turn_format_.shared_is_prefix) {   // the conversation's own stream plus one turn
+        std::cout << "[fast-compaction] " << what << ": keeps the conversation's thinking level, the plain prefix reuse finds it" << std::endl;
+        return false;
+    }
     compaction::Request ask;
     ask.kind = req.compaction;
-    compaction::split_turns(tokens, turn_start_, turn_text_, ask.turns, &ask.turn_begin);
+    compaction::read_turns(turn_format_, tokens, turn_start_, turn_text_, ask.turns, ask.turn_begin);
     ask.user_parts = req.compaction_user_parts;
     std::vector<compaction::Slot> held;
     std::vector<size_t> held_at(slots_.size(), 0);
@@ -270,14 +275,14 @@ bool InferenceServer::use_conversation_slot(const InferenceRequest& req, std::ve
         s.id = static_cast<int>(i);
         s.busy = busy;
         s.n_tokens = stream.size();
-        compaction::split_turns(stream, turn_start_, turn_text_, s.turns, &s.turn_begin);
+        compaction::read_turns(turn_format_, stream, turn_start_, turn_text_, s.turns, s.turn_begin);
         read += stream.size();
         held_at[i] = held.size();
         held.push_back(std::move(s));
     }
     compaction::Limits lim;
     lim.capacity = config_.max_context > 0 ? static_cast<size_t>(config_.max_context - 1) : SIZE_MAX / 2;
-    lim.tail_tokens = 2 + (!shared ? raw_tokenize_(compaction::instruction_tail(ask, "<|im_end|>\n")).size()
+    lim.tail_tokens = 2 + (!shared ? raw_tokenize_(compaction::instruction_tail(ask, "<|im_end|>\n", turn_format_)).size()
                            : ask.turns.size() < 2 ? tokens.size()
                                                   : tokens.size() - ask.turn_begin[ask.turns.size() - 2]);
     lim.reserve = std::min(static_cast<size_t>(std::max(req.max_tokens, 1)), kCompactionReplyReserve);
@@ -308,13 +313,13 @@ bool InferenceServer::use_conversation_slot(const InferenceRequest& req, std::ve
     std::vector<int32_t> tail;
     const size_t directive = ask.turns.size() - 2;   // the request's turn after its history
     if (shared || best.next < directive) {   // the request's own turns from the first one the slot does not hold
-        if (const std::string end = compaction::turn_end(last_kept); !end.empty()) tail = raw_tokenize_(end);
+        if (const std::string end = compaction::turn_end(last_kept, turn_format_); !end.empty()) tail = raw_tokenize_(end);
         tail.insert(tail.end(), tokens.begin() + static_cast<long>(ask.turn_begin[best.next]),
                     shared ? tokens.end() : tokens.begin() + static_cast<long>(ask.turn_begin[directive]));
     }
     if (!shared) {
         const std::string& before = best.next < directive ? ask.turns[directive - 1] : last_kept;
-        const std::vector<int32_t> instruction = raw_tokenize_(compaction::instruction_tail(ask, before));
+        const std::vector<int32_t> instruction = raw_tokenize_(compaction::instruction_tail(ask, before, turn_format_));
         tail.insert(tail.end(), instruction.begin(), instruction.end());
     }
     std::vector<int32_t> next(res.begin(), res.begin() + static_cast<long>(best.tokens));

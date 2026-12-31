@@ -121,17 +121,19 @@ static std::optional<bool> extract_enable_thinking(const json& body) {
 
 // --fast-compaction: marks a client's compaction request for the scheduler
 // (fast_compaction.h), which looks for the slot that holds its conversation.
-static void mark_compaction(const json& body, qinf::InferenceRequest& req) {
-    namespace fc = qinf::compaction;
-    std::vector<fc::Message> messages;
+static qinf::compaction::Kind compaction_kind(const json& body, bool thinking_off) {
+    std::vector<qinf::compaction::Message> messages;
     for (const auto& m : body["messages"])
         messages.push_back({m.value("role", "user"),
                             chat_content_to_text(m.contains("content") ? m["content"] : json())});
-    static const std::string off = "<|im_start|>assistant\n<think></think>";
-    const bool thinking_off = req.prompt.size() >= off.size() &&
-                              req.prompt.compare(req.prompt.size() - off.size(), off.size(), off) == 0;
     const bool has_tools = body.contains("tools") && body["tools"].is_array() && !body["tools"].empty();
-    const fc::Kind kind = fc::recognise(messages, has_tools, thinking_off);
+    return qinf::compaction::recognise(messages, has_tools, thinking_off);
+}
+
+static void mark_compaction(const json& body, const qinf::compaction::Format& format, bool thinking_off,
+                            qinf::InferenceRequest& req) {
+    namespace fc = qinf::compaction;
+    const fc::Kind kind = compaction_kind(body, thinking_off);
     if (kind == fc::Kind::None) return;
     if (!thinking_off) {   // its prompt is the conversation's, so the plain prefix reuse finds the slot
         std::cout << "[fast-compaction] shared request with thinking on: served as any request" << std::endl;
@@ -144,7 +146,7 @@ static void mark_compaction(const json& body, qinf::InferenceRequest& req) {
         std::vector<std::string> parts;
         for (const auto& part : m["content"]) {
             std::string text = chat_content_to_text(json::array({part}));
-            if (!text.empty()) parts.push_back(std::move(text));
+            if (!text.empty()) parts.push_back(fc::shown_part(format, std::move(text)));
         }
         if (parts.size() > 1) req.compaction_user_parts.push_back(std::move(parts));
     }
@@ -304,6 +306,8 @@ std::optional<Reject> parse_chat_request(const std::string& text, const IRouteMo
     // A format that structures every reply (Muse: several addressed messages)
     // takes the chats without tools the same way: as requests that declare none.
     std::optional<ToolRequest>& tool_req = call.tool;
+    const qinf::compaction::Format* const compaction = model.compaction_format();   // null = --fast-compaction off
+    bool thinking_off = false;                                                      // as the client asked
     const bool plain_by_format = !is_tool_request(body) && model.tool_format() && model.tool_format()->plain_chats();
     if (plain_by_format && body.contains("grammar") && !body["grammar"].is_null() && body["grammar"] != "")
         return Reject{400, "'grammar': expected absent (this model's replies are addressed messages, and a "
@@ -373,6 +377,17 @@ std::optional<Reject> parse_chat_request(const std::string& text, const IRouteMo
         }
     } else if (tool_req) {
         const qinf::tools::ToolFormat* fmt = model.tool_format();
+        // Muse's prompt names the thinking level early, before the first turn: a shared
+        // compaction request keeps the conversation's, else it would be read from there on.
+        // Its reply does not think all the same (Format::first_words).
+        thinking_off = tool_req->chat.enable_thinking == false;
+        if (compaction && compaction->shared_is_prefix && thinking_off && !tool_req->chat.reasoning_effort &&
+            tool_req->choice != ToolChoice::Required && tool_req->choice != ToolChoice::Named &&
+            compaction_kind(body, true) == qinf::compaction::Kind::Shared) {
+            tool_req->chat.enable_thinking.reset();
+            if (const std::string effort = model.default_reasoning_effort(); !effort.empty())
+                tool_req->chat.reasoning_effort = effort;
+        }
         try {
             req.prompt = fmt->render(tool_req->chat);
         } catch (const std::invalid_argument& e) {
@@ -483,8 +498,14 @@ std::optional<Reject> parse_chat_request(const std::string& text, const IRouteMo
 
     // --fast-compaction. A grammar (the client's, or a forced tool call's)
     // keeps the request as it is.
-    if (model.fast_compaction() && req.image_bytes.empty() && req.grammar.empty())
-        mark_compaction(body, req);
+    if (compaction && req.image_bytes.empty() && req.grammar.empty()) {
+        if (!compaction->addressed) {
+            static const std::string off = "<|im_start|>assistant\n<think></think>";
+            thinking_off = req.prompt.size() >= off.size() &&
+                           req.prompt.compare(req.prompt.size() - off.size(), off.size(), off) == 0;
+        }
+        mark_compaction(body, *compaction, thinking_off, req);
+    }
 
     return std::nullopt;
 }

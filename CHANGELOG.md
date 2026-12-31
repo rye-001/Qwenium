@@ -15,6 +15,8 @@ available, and is named here.
   chat does not run it.
 - `--conv-store` keeps Muse's chats on disk too. A 33K chat is back in half a second
   after a restart, instead of 48 seconds of reading. With it, Muse is not told the date.
+- `--fast-compaction` works with Muse: Qwen Code's summary request reads a few hundred
+  tokens instead of the whole chat again.
 - Forced tool calls and grammars no longer build a tree of the vocabulary per request:
   1.1 GB less with Muse, 1.6 GB with Qwen 4, for each slot that uses one.
 - `--reasoning-effort` sets how much Muse thinks when a request does not say. A forced

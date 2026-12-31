@@ -30,7 +30,6 @@ public:
     std::string render_system_prefix(const std::string& s, std::optional<bool>) const override {
         return "[" + s + "]";
     }
-    bool fast_compaction() const override { return false; }
 
 private:
     qinf::SamplingDefaults defaults_{};
@@ -138,6 +137,39 @@ TEST(ChatRequest, TheServersThinkingLevelFillsAGap) {
     EXPECT_EQ(strength(Set(), ""), "256");
     EXPECT_EQ(strength(Set(), R"(,"reasoning_effort":"medium")"), "32");
     EXPECT_EQ(strength(Set(), R"(,"chat_template_kwargs":{"enable_thinking":false})"), "8");
+}
+
+// Qwen Code's first compaction of a chat: the chat's own request plus one turn, but with
+// thinking off. Muse names the level early in its prompt, so the chat's level stays.
+TEST(ChatRequest, MusesSharedCompactionKeepsTheChatsPrompt) {
+    class Compacting final : public FakeModel {
+    public:
+        const qinf::tools::ToolFormat* tool_format() const override {
+            return qinf::tools::lookup_tool_format("ea996e9c9830d740");
+        }
+        std::string default_reasoning_effort() const override { return "high"; }
+        const qinf::compaction::Format* compaction_format() const override { return &qinf::compaction::kAtem; }
+    };
+    namespace fc = qinf::compaction;
+    const std::string tools = R"(,"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{}}}}])";
+    const std::string chat = R"({"role":"system","content":"agent"},{"role":"user","content":"hi"},{"role":"assistant","content":"yo"})";
+    const std::string ask = std::string(fc::kPromptOpening) + " is full.\n\n" + std::string(fc::kNoTools) + std::string(fc::kDirective);
+    const std::string off = R"(,"chat_template_kwargs":{"enable_thinking":false})";
+    const auto parse = [&](const std::string& last, const std::string& more, ChatCall& call) {
+        const auto bad = parse_chat_request(R"({"messages":[)" + chat + R"(,{"role":"user","content":")" +
+                                            nlohmann::json(last).dump().substr(1) + "}]" + tools + more + "}", Compacting(), call);
+        EXPECT_FALSE(bad) << bad->message;
+    };
+    ChatCall normal, shared, other;
+    parse("next", "", normal);
+    parse(ask, off, shared);
+    parse("next", off, other);
+    const std::string& p = normal.req->prompt;
+    const size_t same = p.rfind("next");
+    EXPECT_EQ(shared.req->prompt.compare(0, same, p, 0, same), 0);
+    EXPECT_EQ(shared.req->compaction, fc::Kind::Shared);
+    EXPECT_EQ(other.req->compaction, fc::Kind::None);
+    EXPECT_NE(other.req->prompt.find("Reasoning strength: 8."), std::string::npos);   // any other request: as asked
 }
 
 TEST(ChatRequest, AToolRequestWithoutAMeasuredFormatNamesTheModel) {

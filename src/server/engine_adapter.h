@@ -130,10 +130,10 @@ public:
     // The store's counters, for the log (the stats line of --persistent-graph's kind).
     void log_expert_stats();
 
-    // --fast-compaction (fast_compaction.h). Qwen4 only: its compaction replay is
-    // the one measured. Refused by name otherwise.
+    // --fast-compaction (fast_compaction.h). Qwen4 and Muse, whose compaction replies
+    // were measured. Refused by name otherwise.
     bool enable_fast_compaction();
-    bool fast_compaction() const override { return turn_start_id_ >= 0; }
+    const qinf::compaction::Format* compaction_format() const override { return compaction_format_; }
 
     // Only owns a raw resource when --speculative mtp built a dedicated
     // scheduler for the NextN head (mirrors cli/complete.cpp's own
@@ -475,7 +475,8 @@ private:
     // gated, transparent: a recurring system-prompt block skips its prefill on a
     // HIT (content-keyed by the prefix tokens). §1 decision A follow-on.
     std::unique_ptr<PrefixLibrary> text_prefix_lib_;
-    int32_t turn_start_id_ = -1;                             // --fast-compaction: <|im_start|>
+    const qinf::compaction::Format* compaction_format_ = nullptr;   // --fast-compaction
+    int32_t turn_start_id_ = -1;                             // its turn_start
     std::shared_ptr<qinf::session::ConvStore> conv_store_;   // --conv-store
     std::string reasoning_effort_;                           // --reasoning-effort
 
