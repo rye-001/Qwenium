@@ -195,6 +195,12 @@ bool QweniumServerIntegration::enable_speculative(const std::string& mode, int p
                                                      "(it was measured under that rule), actual sampled");
                         hc.table = &*guess_profile_->drafter_accept;
                     }
+                    if (guess_profile_->option_odds && dflash && !sampled) {
+                        hc.options = &*guess_profile_->option_odds;
+                        second_options_ = true;
+                        std::cout << "Second options for unsure guesses: ON (--tune guess-profile: option_odds), up to "
+                                  << hc.tree_guesses << " guesses a check" << std::endl;
+                    }
                 }
                 auto hybrid = std::make_unique<qinf::HybridDraft>(
                     std::move(source),

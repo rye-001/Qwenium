@@ -150,6 +150,31 @@ TEST(FeatureRing, AWideWriteKeepsOnlyTheLastRows) {
     EXPECT_EQ(r.range(0).hi, 100u);
 }
 
+TEST(FeatureRing, ACopiedRowMovesInEveryLayerOfItsSlotAlone) {
+    Cpu cpu;
+    FeatureRing r(2, 4, R, 2, cpu.b);
+    const auto cell = [&](uint32_t layer, int64_t column) {
+        ggml_fp16_t x[4];
+        ggml_backend_tensor_get(r.layer(layer), x, static_cast<size_t>(column) * r.layer(layer)->nb[1], sizeof(x));
+        return ggml_fp16_to_fp32(x[3]);
+    };
+    for (uint32_t layer = 0; layer < 2; ++layer)
+        for (int64_t c = 0; c < 2 * R; ++c) {
+            const std::vector<ggml_fp16_t> x(4, ggml_fp32_to_fp16(static_cast<float>(100 * layer + c)));
+            ggml_backend_tensor_set(r.layer(layer), x.data(), static_cast<size_t>(c) * r.layer(layer)->nb[1], x.size() * sizeof(x[0]));
+        }
+    r.write(1, 0, R + 3);   // positions R + 1 and R + 2 lie in columns 1 and 2
+    r.mark_consumed(1, R + 1);
+    r.copy_row(1, R + 2, R + 1);
+    for (uint32_t layer = 0; layer < 2; ++layer) {
+        EXPECT_EQ(cell(layer, R + 1), 100.0f * static_cast<float>(layer) + R + 2);
+        EXPECT_EQ(cell(layer, R + 2), 100.0f * static_cast<float>(layer) + R + 2);
+        EXPECT_EQ(cell(layer, 1), 100.0f * static_cast<float>(layer) + 1) << "the other slot";
+    }
+    EXPECT_THROW(r.copy_row(1, R + 3, R + 1), std::runtime_error) << "not written";
+    EXPECT_THROW(r.copy_row(1, R + 2, R), std::runtime_error) << "read already";
+}
+
 TEST(FeatureRing, ASlotOutOfRangeIsRefused) {
     Cpu cpu;
     FeatureRing r(1, 4, R, 2, cpu.b);

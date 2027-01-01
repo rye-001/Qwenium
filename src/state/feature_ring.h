@@ -56,6 +56,9 @@ public:
     // n rows from position `a` were written; only the last `rows` of them are kept.
     void write(uint32_t slot, uint32_t a, uint32_t n);
     void rewind(uint32_t slot, uint32_t r) { range_[check(slot)].rewind(r); }
+    // Position `to` gets the features of position `from` (a landed guess from a side branch), before
+    // the consumer reads either.
+    void copy_row(uint32_t slot, uint32_t from, uint32_t to);
     void clear(uint32_t slot) { range_[check(slot)].clear(); }
     void reset_consumed(uint32_t slot) { range_[check(slot)].consumed = 0; }   // a new consumer
     // The consumer has read every row below `upto`.

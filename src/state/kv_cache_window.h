@@ -34,6 +34,8 @@ public:
     void advance(uint32_t n, uint32_t slot);
     void set_pos(uint32_t pos, uint32_t slot);
     void clear_slot(uint32_t slot);
+    // The row of position `to` becomes a copy of the one of position `from`; both are held.
+    void copy_row(uint32_t slot, uint32_t from, uint32_t to);
     // dst holds what src has of the window behind row n; if src has given those rows up,
     // dst holds none, and only a checkpoint restored into it makes it usable.
     void clone_slot(uint32_t src, uint32_t dst, uint32_t n);

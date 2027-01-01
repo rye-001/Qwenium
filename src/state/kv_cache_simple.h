@@ -254,6 +254,9 @@ public:
     size_t span_bytes(uint32_t r0, uint32_t r1) const override { return row_bytes() * (r1 - r0); }
     void read_rows(uint32_t slot, uint32_t r0, uint32_t r1, uint8_t* out) const override;
     void write_rows(uint32_t slot, uint32_t r0, uint32_t r1, const uint8_t* in) override;
+    // Row `to` becomes a copy of row `from` in every layer (a landed guess from a side branch).
+    // For a few rows between passes: it goes through the host.
+    void copy_row(uint32_t slot, uint32_t from, uint32_t to);
 
     // --- L2 session snapshot (AppendKV lane) ---
     // Serialize / restore the [0, positions[slot]) K/V span for one slot. The

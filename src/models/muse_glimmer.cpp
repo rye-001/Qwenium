@@ -204,8 +204,11 @@ std::vector<float> MuseGlimmerForwardPass::verify_batch(
         throw std::runtime_error("muse-glimmer verify_batch: 'requests': expected 1.." + std::to_string(kMaxVerifySlots) +
                                  ", got: " + std::to_string(requests.size()));
     if (!unsettled_.empty()) require_settled(unsettled_.front().slot, "verify_batch");
-    // A decode pass whose slots bring several tokens each.
-    std::vector<int32_t>  tokens, positions;
+    // A decode pass whose slots bring several tokens each. `rows`: where a token lies in the tables and in the
+    // feature ring, one after the other; `places`: where it stands in the text, the same for two options.
+    std::vector<int32_t>  tokens, rows, places;
+    std::vector<uint16_t> seen;
+    bool                  branched = false;
     std::vector<uint32_t> slots;
     std::vector<Check>    checks;
     for (const VerifyRequest& rq : requests) {
@@ -215,20 +218,54 @@ std::vector<float> MuseGlimmerForwardPass::verify_batch(
         for (const Check& other : checks)
             if (other.slot == c.slot)
                 throw std::runtime_error("muse-glimmer verify_batch: slot " + std::to_string(c.slot) + ": expected once, got: twice");
+        if (!rq.parent.empty() && (rq.parent.size() != c.n || rq.parent[0] != -1))
+            throw std::runtime_error("muse-glimmer verify_batch: slot " + std::to_string(c.slot) + ": 'parent': expected " +
+                                     std::to_string(c.n) + " entries, the first -1, got: " + std::to_string(rq.parent.size()) +
+                                     " entries, the first " + std::to_string(rq.parent[0]));
+        branched = branched || !rq.parent.empty();
+        const size_t at = tokens.size();
         for (uint32_t i = 0; i < c.n; ++i) {
+            const int32_t parent = rq.parent.empty() ? static_cast<int32_t>(i) - 1 : rq.parent[i];
+            if (i > 0 && (parent < 0 || parent >= static_cast<int32_t>(i)))
+                throw std::runtime_error("muse-glimmer verify_batch: slot " + std::to_string(c.slot) + ": 'parent' of token " +
+                                         std::to_string(i) + ": expected a token before it, got: " + std::to_string(parent));
             tokens.push_back(rq.tokens[i]);
             slots.push_back(c.slot);
-            positions.push_back(static_cast<int32_t>(c.first + i));
+            rows.push_back(static_cast<int32_t>(c.first + i));
+            places.push_back(i ? places[at + static_cast<size_t>(parent)] + 1 : static_cast<int32_t>(c.first));
+            seen.push_back(static_cast<uint16_t>((i ? seen[at + static_cast<size_t>(parent)] : 0u) | (i < kMaxVerify ? 1u << i : 0u)));
         }
+        if (!rq.parent.empty() && !can_verify_branches(c.slot))
+            throw std::runtime_error("muse-glimmer verify_batch: slot " + std::to_string(c.slot) +
+                                     ": 'parent': expected none where can_verify_branches is false, got: second options");
         checks.push_back(c);
     }
     if (tokens.size() > kMaxVerify)
         throw std::runtime_error("muse-glimmer verify_batch: tokens of all slots: expected at most " + std::to_string(kMaxVerify) +
                                  ", got: " + std::to_string(tokens.size()));
     ggml_backend_sched_reset(scheduler);
-    ggml_cgraph* gf = build_decoding_graph(tokens, slots, positions);
+    if (branched) branches_ = std::move(seen);
+    ggml_cgraph* gf = nullptr;
+    try {
+        gf = build_decoding_graph(tokens, slots, rows);
+    } catch (...) {
+        branches_.clear();
+        throw;
+    }
+    branches_.clear();
     ggml_backend_sched_alloc_graph(scheduler, gf);
-    set_decode_inputs(gf, tokens, slots, positions);
+    if (branched) {
+        const std::vector<int64_t> kv_rows(rows.begin(), rows.end());
+        StepContext step;
+        step.gf        = gf;
+        step.tokens    = &tokens;
+        step.positions = &places;
+        step.slots     = &slots;
+        step.kv_rows   = &kv_rows;
+        graph_inputs_.set_input(step);
+    } else {
+        set_decode_inputs(gf, tokens, slots, rows);
+    }
     qinf::engine::require_compute_success(ggml_backend_sched_graph_compute(scheduler, gf), "verify_batch");
     std::vector<float> scores = get_output_logits(gf);
     for (const Check& c : checks) advance_cache(c.n, c.slot);
@@ -249,6 +286,38 @@ void MuseGlimmerForwardPass::commit_batch(const std::vector<uint32_t>& keep, ggm
     unsettled_.clear();
     for (size_t g = 0; g < checks.size(); ++g)
         set_cache_pos(checks[g].first + keep[g], checks[g].slot);   // rows behind it are written again
+}
+
+bool MuseGlimmerForwardPass::can_verify_branches(uint32_t slot) const
+{
+    return causal_attention_ && !reads_intermediates() && get_cache_pos(slot) + 1 >= kCausalAttentionMinRows;
+}
+
+void MuseGlimmerForwardPass::commit_paths(const std::vector<std::vector<uint32_t>>& paths, ggml_backend_sched_t scheduler)
+{
+    if (unsettled_.empty() || paths.size() != unsettled_.size())
+        throw std::runtime_error("muse-glimmer commit_paths: 'paths': expected one per check awaiting its commit (" +
+                                 std::to_string(unsettled_.size()) + "), got: " + std::to_string(paths.size()));
+    std::vector<uint32_t> keep;
+    for (size_t g = 0; g < paths.size(); ++g) {
+        const Check& c = unsettled_[g];
+        bool rises = !paths[g].empty() && paths[g][0] == 0 && paths[g].back() < c.n;
+        for (size_t j = 1; rises && j < paths[g].size(); ++j) rises = paths[g][j] > paths[g][j - 1];
+        if (!rises)
+            throw std::runtime_error("muse-glimmer commit_paths: slot " + std::to_string(c.slot) + ": expected tokens of its check of " +
+                                     std::to_string(c.n) + ", from token 0 on and rising, got: another list of " + std::to_string(paths[g].size()));
+        keep.push_back(static_cast<uint32_t>(paths[g].size()));
+    }
+    // The tokens that stay side by side: a path rises, so no row is overwritten before it is read.
+    for (size_t g = 0; g < paths.size(); ++g)
+        for (uint32_t j = 1; j < keep[g]; ++j) {
+            const Check& c = unsettled_[g];
+            if (paths[g][j] == j) continue;
+            kv_cache_->copy_row(c.slot, c.first + paths[g][j], c.first + j);
+            if (window_kv_) window_kv_->copy_row(c.slot, c.first + paths[g][j], c.first + j);
+            if (taps_) taps_->copy_row(c.slot, c.first + paths[g][j], c.first + j);
+        }
+    commit_batch(keep, scheduler);
 }
 
 void MuseGlimmerForwardPass::enable_feature_taps(
@@ -303,6 +372,9 @@ void MuseGlimmerForwardPass::prepare(ggml_cgraph* gf, Pass& pass)
         by_rule = by_rule && kv_cache_->get_pos(pass.slots[g]) + pass.n[g] >= kCausalAttentionMinRows;
     }
     if (by_rule) return;
+    if (!branches_.empty())
+        throw std::runtime_error("muse-glimmer: a check with second options: expected attention by rule for every slot of the pass, "
+                                 "got: a slot of fewer than " + std::to_string(kCausalAttentionMinRows) + " rows");
     pass.full_mask = build_mask(gf, pass, 0);
     if (window_kv_) pass.window_mask = build_mask(gf, pass, config_.sliding_window);
 }
@@ -347,7 +419,8 @@ ggml_tensor* MuseGlimmerForwardPass::build_slot_attention(
         };
         ggml_tensor *qs = of_slot(q), *ks = of_slot(k), *vs = of_slot(v), *cur = nullptr;
         if (!mask) {
-            cur = build_causal_attention(ctx, gf, cache, qs, ks, vs, scale, window, cache_layer_[il], slot, layer);
+            cur = build_causal_attention(ctx, gf, cache, qs, ks, vs, scale, window, cache_layer_[il], slot, layer,
+                                         branches_.empty() ? nullptr : branches_.data() + first);
         } else {
             const int64_t n_rows = cache->get_pos(slot) + n;
             ggml_tensor* own = n_rows == mask->ne[0] && pass.slots.size() == 1

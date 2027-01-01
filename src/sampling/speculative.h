@@ -12,6 +12,7 @@
 #include "prompt_lookup.h"
 #include "score_rows.h"
 #include "draft_source.h"
+#include "guess_tree.h"
 #include "draft_value.h"
 #include "token_dist.h"
 
@@ -349,6 +350,14 @@ public:
         std::function<void(int32_t token)> accept;
     };
 
+    // A pass that can check second options (optional, guess_tree.h): the fed tokens with the index
+    // of the one each follows (-1 for the first), and the settling of the branch that was drawn:
+    // the fed tokens that stay, from token 0 on. A row goes through verify and commit as ever.
+    struct BranchPass {
+        std::function<ScoreRows(const std::vector<int32_t>& tokens, const std::vector<int32_t>& parent)> verify;
+        std::function<void(const std::vector<uint32_t>& path)> commit;
+    };
+
     // Returns false, having touched nothing, when there is no draft: the
     // caller runs its ordinary decode step. max_draft caps the draft to what
     // the recipe's verify and the KV cache can take. `sampled` (optional) turns
@@ -359,7 +368,8 @@ public:
                    uint32_t max_draft,
                    const VerifyAllFunc& verify, const CommitFunc& commit,
                    const SampleFunc& sample, const EmitFunc& emit, uint32_t slot = 0,
-                   const SampledVerify* sampled = nullptr, const SampleListedFunc& sample_listed = {})
+                   const SampledVerify* sampled = nullptr, const SampleListedFunc& sample_listed = {},
+                   const BranchPass* branches = nullptr)
     {
         assert(vocab_size_ > 0 && "Must set vocab_size before calling");
         if (generated_tokens.empty())
@@ -374,12 +384,17 @@ public:
                 throw std::runtime_error("copy_step: sampled verification expected 'dist' and 'uniform', actual one empty");
             ctx.temperature = sampled->temperature;
         }
-        std::vector<int32_t> draft;
+        ctx.options = branches != nullptr;
+        std::vector<int32_t> draft, parent;
         std::vector<TokenDist> spread;
-        if (drawn_ok) {
+        if (drawn_ok || branches) {
             IDraftSource::DrawnDraft d = draft_source_->propose_drawn(ctx);
             draft = std::move(d.tokens);
             spread = std::move(d.spread);
+            parent = std::move(d.parent);
+            if (!parent.empty() && (!branches || !spread.empty() || parent.size() != draft.size()))
+                throw std::runtime_error("copy_step: draft 'parent' expected one per token (" + std::to_string(draft.size()) +
+                                         "), no spread and a pass with branches, actual " + std::to_string(parent.size()) + " entries");
             if (!spread.empty() && spread.size() != draft.size())
                 throw std::runtime_error("copy_step: draft 'spread' expected one per token (" + std::to_string(draft.size()) +
                                          "), actual " + std::to_string(spread.size()));
@@ -390,7 +405,9 @@ public:
         if (draft.size() > max_draft) {
             draft.resize(max_draft);
             if (!spread.empty()) spread.resize(max_draft);
+            if (!parent.empty()) parent.resize(max_draft);   // a prefix of a tree is a tree
         }
+        if (is_row(parent)) parent.clear();
         if (draft.empty()) {
             stats_.normal_decodes++;
             return false;
@@ -402,7 +419,7 @@ public:
         fed.reserve(draft.size() + 1);
         fed.push_back(generated_tokens.back());
         fed.insert(fed.end(), draft.begin(), draft.end());
-        const ScoreRows rows = verify(fed);
+        const ScoreRows rows = parent.empty() ? verify(fed) : branches->verify(fed, fed_parents(parent));
         if (rows.listed()) {
             if (rows.ids.size() != rows.values.size() || rows.ids.size() % fed.size() != 0)
                 throw std::runtime_error("copy_step: listed rows expected one score per word and " + std::to_string(fed.size()) +
@@ -418,10 +435,16 @@ public:
 
         // Rows 0..i were fed up to the last emitted token, which was not.
         const int64_t accepted_before = stats_.tokens_accepted;
-        const uint32_t keep = spread.empty() ? walk(rows, width, 0, draft, sample, sample_listed, emit)
-                                             : walk_drawn(rows, width, draft, spread, *sampled, emit);
+        if (!spread.empty()) {
+            const uint32_t keep = walk_drawn(rows, width, draft, spread, *sampled, emit);
+            note_draft(slot, draft.size(), stats_.tokens_accepted - accepted_before);
+            commit(keep);
+            return true;
+        }
+        const std::vector<uint32_t> path = walk(rows, width, 0, draft, parent, sample, sample_listed, emit);
         note_draft(slot, draft.size(), stats_.tokens_accepted - accepted_before);
-        commit(keep);
+        if (parent.empty()) commit(static_cast<uint32_t>(path.size()));
+        else                branches->commit(path);
         return true;
     }
 
@@ -443,16 +466,23 @@ public:
         SampleFunc                  sample;
         EmitFunc                    emit;
     };
-    using Rows = std::pair<uint32_t, std::vector<int32_t>>;   // slot, tokens
+    struct Rows {
+        uint32_t             slot = 0;
+        std::vector<int32_t> tokens;
+        std::vector<int32_t> parent = {};   // second options, as in BranchPass; empty = a row
+    };
     using VerifyBatchFunc = std::function<std::vector<float>(const std::vector<Rows>&)>;
     using CommitBatchFunc = std::function<void(const std::vector<uint32_t>& keep)>;
+    // Given = the pass can check second options; settles a pass that held some: a path per slot.
+    using CommitPathsFunc = std::function<void(const std::vector<std::vector<uint32_t>>& paths)>;
 
     // True when the draft source can choose lengths across slots.
     bool batches() const { return draft_source_->values_drafts(); }
 
     bool copy_step_batch(const std::vector<BatchSlot>& slots, uint32_t max_rows,
                          const VerifyBatchFunc& verify, const CommitBatchFunc& commit,
-                         const draft_value::PriceList& prices = draft_value::kQwen4Prices)
+                         const draft_value::PriceList& prices = draft_value::kQwen4Prices,
+                         const CommitPathsFunc& commit_paths = {})
     {
         assert(vocab_size_ > 0 && "Must set vocab_size before calling");
         if (slots.size() < 2 || slots.size() > static_cast<std::size_t>(draft_value::kMaxMultiSlots))
@@ -470,6 +500,7 @@ public:
             cap[s] = static_cast<int>(b.max_draft);
             if (cap[s] == 0) continue;
             DraftContext ctx{*b.prompt, *b.generated, no_hidden, b.slot, 0, -1};
+            ctx.options = static_cast<bool>(commit_paths);
             drafts[s] = draft_source_->propose_valued(ctx);
             accept[s] = drafts[s].accept;
         }
@@ -480,12 +511,19 @@ public:
 
         std::vector<Rows> fed(slots.size());
         std::size_t n_rows = 0;
+        bool branched = false;
         for (std::size_t s = 0; s < slots.size(); ++s) {
             std::vector<int32_t>& d = drafts[s].tokens;
             d.resize(static_cast<std::size_t>(a.length[s]));
-            fed[s] = {slots[s].slot, {slots[s].generated->back()}};
-            fed[s].second.insert(fed[s].second.end(), d.begin(), d.end());
-            n_rows += fed[s].second.size();
+            fed[s].slot = slots[s].slot;
+            fed[s].tokens = {slots[s].generated->back()};
+            fed[s].tokens.insert(fed[s].tokens.end(), d.begin(), d.end());
+            n_rows += fed[s].tokens.size();
+            std::vector<int32_t>& parent = drafts[s].parent;
+            if (!parent.empty()) parent.resize(d.size());
+            if (is_row(parent)) parent.clear();
+            if (!parent.empty()) fed[s].parent = fed_parents(parent);
+            branched = branched || !parent.empty();
             stats_.drafts_attempted++;
             if (d.empty()) stats_.normal_decodes++;
             else { stats_.drafts_found++; stats_.tokens_drafted += static_cast<int64_t>(d.size()); }
@@ -498,14 +536,17 @@ public:
                 "), actual " + std::to_string(rows.values.size()) + (rows.listed() ? " listed" : ""));
 
         std::vector<uint32_t> keep(slots.size());
+        std::vector<std::vector<uint32_t>> paths(slots.size());
         std::size_t row0 = 0;
         for (std::size_t s = 0; s < slots.size(); ++s) {
             const int64_t accepted_before = stats_.tokens_accepted;
-            keep[s] = walk(rows, static_cast<std::size_t>(vocab_size_), row0, drafts[s].tokens, slots[s].sample, {}, slots[s].emit);
+            paths[s] = walk(rows, static_cast<std::size_t>(vocab_size_), row0, drafts[s].tokens, drafts[s].parent, slots[s].sample, {}, slots[s].emit);
+            keep[s] = static_cast<uint32_t>(paths[s].size());
             note_draft(slots[s].slot, drafts[s].tokens.size(), stats_.tokens_accepted - accepted_before);
-            row0 += fed[s].second.size();
+            row0 += fed[s].tokens.size();
         }
-        commit(keep);
+        if (branched) commit_paths(paths);
+        else          commit(keep);
         batch_passes_++;
         return true;
     }
@@ -536,23 +577,37 @@ private:
         return listed(row, ids);
     }
 
+    // What each fed token follows: the fed tokens are the pending one and the draft.
+    static std::vector<int32_t> fed_parents(const std::vector<int32_t>& parent) {
+        std::vector<int32_t> out{-1};
+        for (int32_t p : parent) out.push_back(p + 1);
+        return out;
+    }
+
     // One slot's verified rows, from row0: sample row i, emit, go on while the
-    // sample is the draft's next token. Returns the rows to keep (those fed up
-    // to the last emitted token, which was not).
-    uint32_t walk(const ScoreRows& rows, std::size_t width, std::size_t row0, const std::vector<int32_t>& draft,
-                  const SampleFunc& sample, const SampleListedFunc& sample_listed, const EmitFunc& emit) {
-        std::vector<float>   row;
-        std::vector<int32_t> ids;
-        std::size_t i = 0;
-        for (;; ++i) {
+    // sample is a token the draft has behind row i (`parent` empty: a row, its
+    // next token). Returns the rows to keep, those fed up to the last emitted
+    // token, which was not: 0, 1, 2, .. of a row, one branch of a tree.
+    std::vector<uint32_t> walk(const ScoreRows& rows, std::size_t width, std::size_t row0, const std::vector<int32_t>& draft,
+                               const std::vector<int32_t>& parent, const SampleFunc& sample, const SampleListedFunc& sample_listed,
+                               const EmitFunc& emit) {
+        std::vector<float>    row;
+        std::vector<int32_t>  ids;
+        std::vector<uint32_t> path{0};
+        for (;;) {
+            const std::size_t i = path.back();   // the draft token j sits in row j + 1
             const int32_t t = read_row(rows, width, row0 + i, row, ids, sample, sample_listed);
-            const bool hit = i < draft.size() && t == draft[i];
+            std::size_t next = i;
+            while (next < draft.size() && !(draft[next] == t && (parent.empty() || parent[next] == static_cast<int32_t>(i) - 1)))
+                next = parent.empty() ? draft.size() : next + 1;
+            const bool hit = next < draft.size();
             const bool more = emit(t);
             if (hit) stats_.tokens_accepted++;
             if (!hit) stats_.bonus_tokens++;
             if (!hit || !more) break;
+            path.push_back(static_cast<uint32_t>(next) + 1);
         }
-        return static_cast<uint32_t>(i + 1);
+        return path;
     }
 
     // walk() for a drawn draft: each row is checked against p, not sampled.

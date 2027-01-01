@@ -19,12 +19,16 @@
 // Several decoding slots (propose_valued) use the copy source alone, or with
 //   HybridDraftConfig::shared the same choice slot by slot; the lengths are then
 //   chosen over all slots (draft_value::allocate).
+// Second options (HybridDraftConfig::options, guess_tree.h): where the pass can check
+//   alternatives, the drafter's guesses are a tree, best first, valued and cut like a row.
+//   Not for drawn guesses.
 // Layering: sampling/ does not depend on models/, so the drafter is reached
 //   through a std::function (the MtpDraft pattern).
 // Unit test: tests/unit/test_hybrid_draft.cpp
 
 #include "draft_source.h"
 #include "draft_value.h"
+#include "guess_tree.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -50,6 +54,8 @@ struct DrafterGuess {
     // match-rule guess would carry as probs[j]. It does not depend on any draw.
     std::vector<TokenDist> spread;
     std::vector<float>     plan;
+
+    GuessLattice lattice;   // all it had to offer; empty = a drafter that has no second options
 };
 
 // P(guess j is accepted | all before it were), by depth and by the drafter's
@@ -115,6 +121,11 @@ struct HybridDraftConfig {
     const DrafterAcceptTable* table = nullptr;   // required
     const draft_value::PriceList* prices = &draft_value::kQwen4Prices;   // of this setup; both outlive the source
     bool shared = false;          // the drafter also guesses when several slots share a pass
+    // Second options: their odds, null = the drafter's best row only. Seven guesses: on a warm machine the
+    // tokens of a check from the ninth on cost about three times as much as on a cool one, and 11 guesses then
+    // bring no more than 7 (Muse Glimmer, M5 Pro, 6,791 words of two tasks, 2027-01-01: -7.2 and -7.1 % time).
+    const OptionOdds* options = nullptr;
+    uint32_t tree_guesses = 7, tree_options = 4;
 
     // The MTP head as the drafter. A pass is 2.3 ms of about 17.6 ms (0.13 plain
     // steps); depth 2 costs a second pass when it runs, so 0.2 is counted. Copy is
@@ -182,8 +193,11 @@ public:
         seeded_[slot] = true;
     }
 
+    // A row: who asks this way cannot be told what follows what.
     std::vector<int32_t> propose(const DraftContext& ctx) override {
-        DrawnDraft d = choose(ctx, false);
+        DraftContext row = ctx;
+        row.options = false;
+        DrawnDraft d = choose(row, false);
         return std::move(d.tokens);
     }
 
@@ -204,10 +218,12 @@ public:
         ++drafter_calls_;
         DrafterGuess g = drafter_(ctx.slot, ctx.generated_tokens.back());
         require_probs(g);
-        std::vector<double> accept = accept_of(g.probs);
-        if (best(accept, config_.drafter_cost).value <= best(copy.accept, config_.drafter_cost).value) return copy;
+        ValuedDraft d;
+        if (grows(ctx, g)) d = tree_of(g);
+        else               d = {std::move(g.tokens), accept_of(g.probs)};
+        if (best(d.accept, config_.drafter_cost).value <= best(copy.accept, config_.drafter_cost).value) return copy;
         last_[ctx.slot] = Source::Drafter;
-        return {std::move(g.tokens), std::move(accept)};
+        return d;
     }
     bool needs_hidden_state() const override { return false; }
 
@@ -250,11 +266,25 @@ private:
         if (!drawn) { g.spread.clear(); g.plan.clear(); }
         // A drawn guess is valued by its plan, never by probs (the draw's own probability).
         const Choice c = best(copy.accept, config_.drafter_cost);
+        if (!drawn && grows(ctx, g)) {
+            ValuedDraft tree = tree_of(g);
+            const Choice d = best(tree.accept, config_.drafter_cost);
+            if (d.length > 0 && d.value > c.value)
+                return take(ctx.slot, Source::Drafter, std::move(tree.tokens), {}, d.length, std::move(tree.parent));
+            if (c.length > 0) return take(ctx.slot, Source::Copy, std::move(copy.tokens), {}, c.length);
+            return {};
+        }
         const Choice d = best(accept_of(drawn ? g.plan : g.probs), config_.drafter_cost);
         if (d.length > 0 && d.value > c.value)
             return take(ctx.slot, Source::Drafter, std::move(g.tokens), std::move(g.spread), d.length);
         if (c.length > 0) return take(ctx.slot, Source::Copy, std::move(copy.tokens), {}, c.length);
         return {};
+    }
+
+    bool grows(const DraftContext& ctx, const DrafterGuess& g) const { return ctx.options && config_.options && !g.lattice.empty(); }
+    ValuedDraft tree_of(const DrafterGuess& g) const {
+        GuessTree t = grow_guess_tree(g.lattice, *config_.options, config_.tree_guesses, config_.tree_options);
+        return {std::move(t.tokens), std::move(t.accept), std::move(t.parent)};
     }
 
     static void require_probs(const DrafterGuess& g) {
@@ -281,11 +311,12 @@ private:
         return out;
     }
     DrawnDraft take(uint32_t slot, Source from, std::vector<int32_t> tokens, std::vector<TokenDist> spread,
-                    int length) {
+                    int length, std::vector<int32_t> parent = {}) {
         tokens.resize(static_cast<std::size_t>(length));
         if (!spread.empty()) spread.resize(static_cast<std::size_t>(length));
+        if (!parent.empty()) parent.resize(static_cast<std::size_t>(length));
         last_[slot] = from;
-        return {std::move(tokens), std::move(spread)};
+        return {std::move(tokens), std::move(spread), std::move(parent)};
     }
 
     std::unique_ptr<IDraftSource> copy_;

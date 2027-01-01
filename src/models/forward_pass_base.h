@@ -370,6 +370,10 @@ public:
     struct VerifyRequest {
         uint32_t             slot = 0;
         std::vector<int32_t> tokens;
+        // Guesses with second options, only where can_verify_branches(slot): tokens[i] follows
+        // tokens[parent[i]], parent[i] < i, and parent[0] is -1. Empty = a row, each follows the one
+        // before. Row i of the scores then predicts what follows tokens[i] in its own branch.
+        std::vector<int32_t> parent = {};
     };
     virtual uint32_t max_verify_slots() const { return 1; }
     // Allocate what a verify pass needs, now instead of at the first one (so a memory check at
@@ -385,6 +389,12 @@ public:
     }
     virtual void commit_batch(const std::vector<uint32_t>& /*keep*/, ggml_backend_sched_t /*scheduler*/) {
         throw std::runtime_error("commit_batch: max_verify_slots expected > 1, actual 1");
+    }
+    // Can a check of `slot` hold alternatives now (VerifyRequest::parent)? It is then settled with
+    // commit_paths: per request the tokens that stay, from token 0 down one branch.
+    virtual bool can_verify_branches(uint32_t /*slot*/) const { return false; }
+    virtual void commit_paths(const std::vector<std::vector<uint32_t>>& /*paths*/, ggml_backend_sched_t /*scheduler*/) {
+        throw std::runtime_error("commit_paths: can_verify_branches expected true, actual false");
     }
 
     // ── L2 session snapshot reach-through ────────────────────────────────────

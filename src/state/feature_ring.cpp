@@ -64,3 +64,18 @@ void FeatureRing::write(uint32_t slot, uint32_t a, uint32_t n) {
     const uint32_t b = a + n;
     range_[check(slot)].write(n > rows_ ? b - rows_ : a, b, rows_);
 }
+
+void FeatureRing::copy_row(uint32_t slot, uint32_t from, uint32_t to) {
+    const FeatureRingRange& r = range_[check(slot)];
+    const uint32_t low = std::min(from, to), high = std::max(from, to);
+    if (low < std::max(r.lo, r.consumed) || high >= r.hi)
+        throw std::runtime_error("FeatureRing::copy_row: slot " + std::to_string(slot) + ": positions expected in " +
+                                 std::to_string(std::max(r.lo, r.consumed)) + ".." + std::to_string(r.hi) +
+                                 " (written and not read yet), actual " + std::to_string(from) + " and " + std::to_string(to));
+    if (from == to) return;
+    for (ggml_tensor* t : layers_) {
+        std::vector<uint8_t> row(t->nb[1]);
+        ggml_backend_tensor_get(t, row.data(), static_cast<size_t>(column(slot, from)) * t->nb[1], row.size());
+        ggml_backend_tensor_set(t, row.data(), static_cast<size_t>(column(slot, to)) * t->nb[1], row.size());
+    }
+}

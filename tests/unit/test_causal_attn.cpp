@@ -7,6 +7,7 @@
 //   - ggml_flash_attn_ext on the CPU with that rule written into a mask, and
 //   - on the GPU, the CPU half of the op.
 //
+// Tokens that are alternatives to each other (patches/0024): random trees against the same mask.
 // Covered: few tokens (steps of 64 rows, slices) and many (steps of 128), a history
 // that fills its last step and one that does not, windows shorter and longer than the
 // history, 1 to 16 query heads per K/V head, rows behind the history (never read), a
@@ -84,7 +85,8 @@ Data make(const Shape& s, uint32_t seed = 5) {
 enum class How { Rule, Mask };
 
 // The K/V rows lie in a cache with `behind` more rows, all NaN.
-std::vector<float> run(ggml_backend_t backend, const Shape& s, const Data& d, How how, int behind = 0) {
+// `branches`: per token the tokens of the pass it sees, null = a row.
+std::vector<float> run(ggml_backend_t backend, const Shape& s, const Data& d, How how, int behind = 0, const std::vector<uint16_t>* branches = nullptr) {
     ggml_context* ctx = ggml_init({32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
     ggml_cgraph* gf = ggml_new_graph(ctx);
     ggml_tensor* q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, s.heads, s.tokens);
@@ -97,6 +99,7 @@ std::vector<float> run(ggml_backend_t backend, const Shape& s, const Data& d, Ho
     const float scale = 1.0f / std::sqrt(static_cast<float>(D));
     if (how == How::Rule) {
         out = ggml_causal_attn(ctx, q, rows[0], rows[1], scale, s.window);
+        if (branches) ggml_causal_attn_set_branches(out, branches->data());
     } else {
         mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, s.rows, s.tokens);
         out  = ggml_flash_attn_ext(ctx, ggml_permute(ctx, q, 0, 2, 1, 3), ggml_permute(ctx, rows[0], 0, 2, 1, 3),
@@ -115,8 +118,10 @@ std::vector<float> run(ggml_backend_t backend, const Shape& s, const Data& d, Ho
         std::vector<ggml_fp16_t> m;
         for (int t = 0; t < s.tokens; ++t)
             for (int r = 0; r < s.rows; ++r) {
-                const int own = s.rows - s.tokens + t;
-                m.push_back(ggml_fp32_to_fp16(r <= own && (s.window == 0 || r > own - s.window) ? 0.0f : -INFINITY));
+                const int past = s.rows - s.tokens;
+                const bool seen  = r < past || (branches ? (((*branches)[t] >> (r - past)) & 1) != 0 : r <= past + t);
+                const int  place = past + (branches ? __builtin_popcount((*branches)[t]) - 1 : t);   // in the token's own branch
+                m.push_back(ggml_fp32_to_fp16(seen && (s.window == 0 || r > place - s.window) ? 0.0f : -INFINITY));
             }
         ggml_backend_tensor_set(mask, m.data(), 0, m.size() * sizeof(ggml_fp16_t));
     }
@@ -176,6 +181,59 @@ TEST(CausalAttn, MetalAgreesWithTheCpu) {
         const Data d = make(s);
         EXPECT_LT(error(run(gpu.get(), s, d, How::Rule), run(host.get(), s, d, How::Rule), s.tokens), 6.0e-3) << s.str();
     }
+}
+
+namespace {
+
+// Each token follows one before it, drawn at random; `row`: the one right before it.
+std::vector<uint16_t> branches_of(int tokens, std::mt19937& rng, bool row = false) {
+    std::vector<uint16_t> out;
+    for (int t = 0; t < tokens; ++t) {
+        const int parent = row ? t - 1 : static_cast<int>(rng() % static_cast<uint32_t>(std::max(t, 1)));
+        out.push_back(static_cast<uint16_t>((t ? out[static_cast<size_t>(parent)] : 0) | (1u << t)));
+    }
+    return out;
+}
+
+// The rows of the pass say something 30 times as loud: whoever sees one it must not see is far off, in a long history too.
+Data loud(const Shape& s, uint32_t seed = 5) {
+    Data d = make(s, seed);
+    for (size_t i = static_cast<size_t>(s.rows - s.tokens) * s.kv_heads * D; i < d.v.size(); ++i)
+        d.v[i] = ggml_fp32_to_fp16(30.0f * ggml_fp16_to_fp32(d.v[i]));
+    return d;
+}
+
+// Windows that end inside the pass, before it and never; histories that fill their last step and do not.
+const std::vector<Shape> kBranchShapes = {
+    {128, 2, 32, 2, 0},  {129, 7, 32, 2, 0},  {200, 16, 32, 2, 0},   {512, 12, 32, 2, 130}, {700, 8, 32, 2, 100},
+    {705, 16, 32, 2, 9}, {1000, 5, 32, 2, 0}, {2047, 16, 32, 2, 512}, {450, 9, 16, 2, 60},   {450, 13, 8, 4, 5},
+};
+
+}  // namespace
+
+TEST(CausalAttn, AlternativesDoNotSeeEachOtherOnTheCpu) {
+    const Backend b = cpu();
+    std::mt19937 rng(3);
+    for (const Shape& s : kBranchShapes) {
+        const Data d = loud(s);
+        const auto tree = branches_of(s.tokens, rng);
+        const auto got = run(b.get(), s, d, How::Rule, 0, &tree);
+        EXPECT_LT(error(got, run(b.get(), s, d, How::Mask, 0, &tree), s.tokens), 2.0e-3) << s.str();
+        if (s.tokens > 4) EXPECT_GT(error(got, run(b.get(), s, d, How::Rule), s.tokens), 5.0e-2) << "a row sees more: " << s.str();
+    }
+}
+
+TEST(CausalAttn, AlternativesOnMetal) {
+    const Backend gpu = metal(), host = cpu();
+    if (!gpu) GTEST_SKIP() << "no GPU with matrix units";
+    std::mt19937 rng(4);
+    for (const Shape& s : kBranchShapes)
+        for (int turn = 0; turn < 3; ++turn) {
+            const Data d = loud(s, 5 + turn);
+            const auto tree = branches_of(s.tokens, rng), row = branches_of(s.tokens, rng, /*row=*/true);
+            EXPECT_LT(error(run(gpu.get(), s, d, How::Rule, 0, &tree), run(host.get(), s, d, How::Rule, 0, &tree), s.tokens), 6.0e-3) << s.str();
+            EXPECT_EQ(run(gpu.get(), s, d, How::Rule, 0, &row), run(gpu.get(), s, d, How::Rule)) << "a row written as branches: " << s.str();
+        }
 }
 
 TEST(CausalAttn, NeverReadsBehindTheHistory) {

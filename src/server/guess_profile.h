@@ -18,6 +18,8 @@
 //                      With it the drafter also guesses for two slots at once; without it they copy only, at built-in prices
 //   drafter_ms         one drafter pass
 //   drafter_accept     [3][7], optional: DrafterAcceptTable, for guesses under the match rule
+//   option_odds        [3][4][11], optional: OptionOdds (guess_tree.h). With it the drafter's guesses may hold second
+//                      options where the model can check them; without it they are rows
 // Unit test: tests/unit/test_guess_profile.cpp
 
 #include "sampling/hybrid_draft.h"
@@ -41,6 +43,7 @@ struct GuessProfile {
     std::optional<std::array<double, draft_value::kMaxVerifyTokens - 1>> shared_check_ms;   // [k - 2] = k tokens
     double      drafter_ms = 0.0;
     std::optional<DrafterAcceptTable> drafter_accept;
+    std::optional<OptionOdds>         option_odds;
 
     draft_value::PriceList prices() const;                               // in plain steps
     double drafter_cost() const { return drafter_ms / check_ms[0]; }     // the same

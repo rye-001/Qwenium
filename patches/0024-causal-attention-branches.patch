@@ -1,0 +1,151 @@
+From: qwen-inference downstream
+Subject: [PATCH] ggml: tokens that are alternatives to each other in ggml_causal_attn (CPU, Metal)
+
+A check of guesses may hold several guesses for the same place. ggml_causal_attn_set_branches gives every token of
+the pass 16 bits: the tokens of the same pass whose rows it attends, itself and its ancestors. The rows before the
+pass are seen as ever, and a window counts from the token's place in its branch, not from its row. The bits travel in
+op_params and the kernel's arguments; there is no mask. At most 16 tokens, the kernel for few tokens. Without the
+call nothing changes, and a row written as branches gives the row's bits. The CPU half is the reference.
+M5 Pro: no measurable cost (12 tokens over 8,192 rows 0.19 ms a layer with and without).
+
+---
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index bfdd4b8c3..4e80e0163 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2790,6 +2790,11 @@ extern "C" {
+             float                 scale,
+             int                   window);
+ 
++    // Tokens that are alternatives to each other: bit s of seen[t] set = token t of this pass attends the row of token s (its own
++    // bit included, its ancestors, none behind it). Rows before the pass are seen as ever; the window counts from the token's place
++    // in its branch. At most 16 tokens.
++    GGML_API void ggml_causal_attn_set_branches(struct ggml_tensor * cur, const uint16_t * seen);
++
+     // custom operators
+ 
+     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 33822bac0..e8602df87 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -12739,8 +12739,12 @@ void ggml_compute_forward_causal_attn(
+     std::vector<float> s;
+ 
+     for (int64_t t = params->ith; t < n_tokens; t += params->nth) {
+-        const int64_t own   = k->ne[2] - n_tokens + t;
+-        const int64_t first = window > 0 ? std::max<int64_t>(0, own - window + 1) : 0;
++        const int64_t own    = k->ne[2] - n_tokens + t;
++        const int64_t before = k->ne[2] - n_tokens;
++        const bool     tree  = ggml_get_op_params_i32(dst, 2) != 0;
++        const uint32_t seen  = tree ? ((const uint16_t *) &dst->op_params[3])[t] : 0;
++        const int64_t  place = tree ? before + __builtin_popcount(seen) - 1 : own;
++        const int64_t first = window > 0 ? std::max<int64_t>(0, place - window + 1) : 0;
+         s.resize(own - first + 1);
+ 
+         for (int64_t h = 0; h < n_head; ++h) {
+@@ -12754,7 +12758,7 @@ void ggml_compute_forward_causal_attn(
+                 for (int64_t j = 0; j < d; ++j) {
+                     x += (double) qh[j]*GGML_CPU_FP16_TO_FP32(kr[j]);
+                 }
+-                s[r - first] = (float) x*scale;
++                s[r - first] = tree && r >= before && !((seen >> (r - before)) & 1) ? -INFINITY : (float) x*scale;
+                 m = std::max(m, s[r - first]);
+             }
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 639d0606e..ec389491c 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -1175,6 +1175,8 @@ typedef struct {
+     int32_t  n_slices;  // threadgroups that share the steps
+     int32_t  window;
+     float    scale;
++    int32_t  tree;      // 1: seen holds, per token, the tokens of the pass it attends
++    uint16_t seen[16];
+ } ggml_metal_kargs_causal_attn;
+ 
+ // qinf downstream patch — ggml_rot_rows, ggml_rot_row_scales
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index d21309697..73f986c4c 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -3043,11 +3043,14 @@ static ggml_metal_causal_attn_plan ggml_metal_op_causal_attn_plan(const ggml_ten
+             /*.n_slices  =*/ n_slices,
+             /*.window    =*/ window,
+             /*.scale     =*/ ggml_get_op_params_f32(op, 0),
++            /*.tree      =*/ ggml_get_op_params_i32(op, 2),
++            /*.seen      =*/ { 0 },
+         },
+         /*.queries =*/ 0,
+         /*.sums    =*/ 0,
+         /*.norms   =*/ 0,
+     };
++    memcpy(p.args.seen, &op->op_params[3], sizeof(p.args.seen));
+ 
+     const size_t n = (size_t) p.args.n_query*n_head_kv;
+     p.queries = n*OP_CAUSAL_ATTN_D*sizeof(ggml_fp16_t);
+diff --git a/ggml/src/ggml-metal/kernels/fa_tensor.metal b/ggml/src/ggml-metal/kernels/fa_tensor.metal
+index 3e6620aba..8faec836f 100644
+--- a/ggml/src/ggml-metal/kernels/fa_tensor.metal
++++ b/ggml/src/ggml-metal/kernels/fa_tensor.metal
+@@ -736,7 +736,7 @@ kernel void kernel_causal_attn(
+         const int c     = min(first, args.n_rows - C);
+         const int last  = c + C - 1;
+ 
+-        if (first > own1 || (args.window > 0 && last <= own0 - args.window)) {
++        if (first > own1 || (args.window > 0 && last <= (args.tree ? before : own0) - args.window)) {
+             continue;
+         }
+ 
+@@ -746,7 +746,7 @@ kernel void kernel_causal_attn(
+ 
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-        const bool all = c == first && last <= own0 && (args.window == 0 || c > own1 - args.window);
++        const bool all = c == first && last <= (args.tree ? before - 1 : own0) && (args.window == 0 || c > own1 - args.window);
+ 
+         FOR_UNROLL (short j = 0; j < NQ; ++j) {
+             const short i = j*NSG + sgitg;
+@@ -758,12 +758,15 @@ kernel void kernel_causal_attn(
+             }
+ 
+             if (!all) {
+-                const int own  = before + (q0 + i)/args.n_share;
+-                const int from = args.window > 0 ? max(first, own - args.window + 1) : first;
++                const int t     = (q0 + i)/args.n_share;
++                const int own   = before + t;
++                const uint seen  = args.tree && t < args.n_tokens ? args.seen[t] : 0;
++                const int place = args.tree ? before + (int) popcount(seen) - 1 : own;
++                const int from  = args.window > 0 ? max(first, place - args.window + 1) : first;
+ 
+                 FOR_UNROLL (short l = 0; l < NC; ++l) {
+                     const int r = c + l*32 + lane;
+-                    if (r < from || r > own) {
++                    if (r < from || r > own || (args.tree && r >= before && !((seen >> (r - before)) & 1))) {
+                         s[l] = -INFINITY;
+                     }
+                 }
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 6a3419421..d44f33607 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -7266,6 +7266,18 @@ struct ggml_tensor * ggml_causal_attn(
+     return result;
+ }
+ 
++void ggml_causal_attn_set_branches(struct ggml_tensor * cur, const uint16_t * seen) {
++    const int64_t n = cur->src[0]->ne[2];
++    GGML_ASSERT(cur->op == GGML_OP_CAUSAL_ATTN && n <= 16);
++    uint16_t bits[16] = { 0 };
++    for (int64_t t = 0; t < n; ++t) {
++        GGML_ASSERT((seen[t] >> t) == 1);
++        bits[t] = seen[t];
++    }
++    ggml_set_op_params_i32(cur, 2, 1);
++    memcpy(&cur->op_params[3], bits, sizeof(bits));
++}
++
+ ////////////////////////////////////////////////////////////////////////////////
+ 
+ struct ggml_hash_set ggml_hash_set_new(size_t size) {

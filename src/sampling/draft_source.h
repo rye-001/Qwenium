@@ -52,6 +52,9 @@ struct DraftContext {
     // The request's temperature, set only where guesses may be drawn from a
     // spread (copy_step with sampled verification). 0 = the match rule.
     float    temperature = 0.0f;
+
+    // The pass can check alternatives for one place (ValuedDraft::parent, DrawnDraft::parent).
+    bool     options = false;
 };
 
 class IDraftSource {
@@ -74,15 +77,19 @@ public:
     struct DrawnDraft {
         std::vector<int32_t>  tokens;
         std::vector<TokenDist> spread;
+        // Second options, only if ctx.options (guess_tree.h): the index of the token each one
+        // follows, -1 = the pending token. Empty = a row.
+        std::vector<int32_t>  parent = {};
     };
     virtual DrawnDraft propose_drawn(const DraftContext& ctx) { return {propose(ctx), {}}; }
 
-    // A draft with, per token, the probability that it and every token before
-    // it are accepted: what choosing lengths across several slots needs
+    // A draft with, per token, the probability that it and every token it
+    // follows are accepted: what choosing lengths across several slots needs
     // (draft_value::allocate). Only a source with values_drafts() gives one.
     struct ValuedDraft {
         std::vector<int32_t> tokens;
         std::vector<double>  accept;
+        std::vector<int32_t> parent = {};   // as in DrawnDraft
     };
     virtual bool values_drafts() const { return false; }
     virtual ValuedDraft propose_valued(const DraftContext& /*ctx*/) { return {}; }

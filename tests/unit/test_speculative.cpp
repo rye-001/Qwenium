@@ -439,9 +439,20 @@ static std::vector<float> toy_row(int32_t last) {
     return r;
 }
 
-// Proposes a random draft of random length, good or bad.
+// Proposes a random draft of random length, good or bad; where the pass can check second options,
+// a random tree, the same word in several branches included.
+static std::vector<int32_t> random_parents(std::mt19937& rng, size_t n) {
+    std::vector<int32_t> p;
+    for (size_t j = 0; j < n; ++j) p.push_back(static_cast<int32_t>(rng() % (j + 1)) - 1);
+    return p;
+}
 struct RandomDraft : IDraftSource {
     std::mt19937 rng{7};
+    DrawnDraft propose_drawn(const DraftContext& ctx) override {
+        DrawnDraft d{propose(ctx), {}};
+        if (ctx.options) d.parent = random_parents(rng, d.tokens.size());
+        return d;
+    }
     std::vector<int32_t> propose(const DraftContext&) override {
         std::vector<int32_t> d(rng() % 6);
         for (int32_t& t : d) t = static_cast<int32_t>(rng() % kV);
@@ -454,9 +465,10 @@ struct ToyRun {
     std::vector<int32_t> out;    // every emitted token, the first one included
     std::vector<int32_t> fed;    // what the model has ingested
     int draft_steps = 0;
+    int moved = 0;               // steps whose branch did not lie side by side
 };
 
-static ToyRun toy_generate(Sampler& sampler, int n, bool copy) {
+static ToyRun toy_generate(Sampler& sampler, int n, bool copy, bool options = false) {
     ToyRun r;
     SpeculativeDecoder dec(std::make_unique<RandomDraft>(), kV);
     r.out = {0};
@@ -478,7 +490,21 @@ static ToyRun toy_generate(Sampler& sampler, int n, bool copy) {
             assert(keep >= 1 && keep <= pending.size());
             r.fed.insert(r.fed.end(), pending.begin(), pending.begin() + keep);
         };
-        if (copy && dec.copy_step(prompt, r.out, 16, verify, commit, sample, emit)) { r.draft_steps++; continue; }
+        const SpeculativeDecoder::BranchPass branches{
+            [&](const std::vector<int32_t>& toks, const std::vector<int32_t>& parent) {
+                assert(parent.size() == toks.size() && parent[0] == -1);
+                for (size_t i = 1; i < parent.size(); ++i) assert(parent[i] >= 0 && parent[i] < (int32_t)i);
+                return ScoreRows(verify(toks));
+            },
+            [&](const std::vector<uint32_t>& path) {
+                assert(!path.empty() && path[0] == 0);
+                for (uint32_t i : path) r.fed.push_back(pending.at(i));
+                r.moved += path.back() + 1 != path.size();
+            }};
+        if (copy && dec.copy_step(prompt, r.out, 16, verify, commit, sample, emit, 0, nullptr, {}, options ? &branches : nullptr)) {
+            r.draft_steps++;
+            continue;
+        }
         const int32_t last = r.out.back();
         r.fed.push_back(last);
         if (!emit(sample(toy_row(last)))) break;
@@ -503,6 +529,12 @@ void test_copy_step_same_stream_as_plain() {
         // Fed = every emitted token but the last (as plain decode leaves it).
         assert(spec.fed == plain.fed);
         assert(std::vector<int32_t>(spec.out.begin(), spec.out.end() - 1) == spec.fed);
+        // The same with second options.
+        auto c = make();
+        const ToyRun tree = toy_generate(*c, 4000, true, true);
+        assert(tree.draft_steps > 100 && tree.moved > 50);
+        assert(plain.out == tree.out);
+        assert(plain.fed == tree.fed);
     }
     PASS();
 }
@@ -511,7 +543,7 @@ void test_copy_step_sampling_law() {
     TEST("copy_step: T=1 transition frequencies match the model (chi-square)");
     auto s = std::make_unique<TemperatureSampler>(1.0f, /*rep_penalty=*/1.0f, 64, /*top_k=*/0, /*top_p=*/1.0f);
     s->seed(99);
-    const ToyRun r = toy_generate(*s, 200000, true);
+    const ToyRun r = toy_generate(*s, 200000, true, /*options=*/true);
     assert(r.draft_steps > 10000);
     double count[kV][kV] = {}, total[kV] = {};
     for (size_t i = 1; i < r.out.size(); ++i) { count[r.out[i - 1]][r.out[i]]++; total[r.out[i - 1]]++; }
@@ -559,7 +591,7 @@ struct RandomValuedDraft : IDraftSource {
     std::vector<int32_t> propose(const DraftContext&) override { return {}; }
     bool needs_hidden_state() const override { return false; }
     bool values_drafts() const override { return true; }
-    ValuedDraft propose_valued(const DraftContext&) override {
+    ValuedDraft propose_valued(const DraftContext& ctx) override {
         ValuedDraft d;
         const size_t n = rng() % 7;
         double p = 1.0;
@@ -568,18 +600,19 @@ struct RandomValuedDraft : IDraftSource {
             p *= (rng() % 4 == 0) ? 0.2 : 0.97;
             d.accept.push_back(p);
         }
+        if (ctx.options) d.parent = random_parents(rng, n);
         return d;
     }
 };
 
 struct ToyBatch {
     std::vector<ToyRun> slots;
-    int passes = 0;
+    int passes = 0, branched = 0;
 };
 
 // Every slot generates n tokens; each step tries one shared pass and otherwise
 // decodes each slot alone. Slot s's sampler is seeded with seed + s.
-static ToyBatch toy_batch(int n_slots, float temp, uint32_t seed, int n, bool copy) {
+static ToyBatch toy_batch(int n_slots, float temp, uint32_t seed, int n, bool copy, bool options = false) {
     ToyBatch r;
     r.slots.resize(n_slots);
     SpeculativeDecoder dec(std::make_unique<RandomValuedDraft>(), kV);
@@ -619,7 +652,8 @@ static ToyBatch toy_batch(int n_slots, float temp, uint32_t seed, int n, bool co
             pending = rows;
             size_t total = 0;
             std::vector<float> logits;
-            for (const auto& [slot, toks] : rows) {
+            for (const auto& [slot, toks, parent] : rows) {
+                assert(parent.empty() || (options && parent.size() == toks.size()));
                 total += toks.size();
                 for (int32_t t : toks) { auto row = toy_row(t); logits.insert(logits.end(), row.begin(), row.end()); }
             }
@@ -629,12 +663,19 @@ static ToyBatch toy_batch(int n_slots, float temp, uint32_t seed, int n, bool co
         auto commit = [&](const std::vector<uint32_t>& keep) {
             assert(keep.size() == pending.size());
             for (size_t i = 0; i < keep.size(); ++i) {
-                assert(keep[i] >= 1 && keep[i] <= pending[i].second.size());
-                auto& fed = r.slots[pending[i].first].fed;
-                fed.insert(fed.end(), pending[i].second.begin(), pending[i].second.begin() + keep[i]);
+                assert(keep[i] >= 1 && keep[i] <= pending[i].tokens.size());
+                auto& fed = r.slots[pending[i].slot].fed;
+                fed.insert(fed.end(), pending[i].tokens.begin(), pending[i].tokens.begin() + keep[i]);
             }
         };
-        if (copy && batch.size() >= 2 && dec.copy_step_batch(batch, 16, verify, commit)) { r.passes++; continue; }
+        SpeculativeDecoder::CommitPathsFunc commit_paths;
+        if (options) commit_paths = [&](const std::vector<std::vector<uint32_t>>& paths) {
+            assert(paths.size() == pending.size());
+            r.branched++;
+            for (size_t i = 0; i < paths.size(); ++i)
+                for (uint32_t k : paths[i]) r.slots[pending[i].slot].fed.push_back(pending[i].tokens.at(k));
+        };
+        if (copy && batch.size() >= 2 && dec.copy_step_batch(batch, 16, verify, commit, draft_value::kQwen4Prices, commit_paths)) { r.passes++; continue; }
         for (int s : ids) {
             const int32_t last = r.slots[s].out.back();
             r.slots[s].fed.push_back(last);
@@ -655,6 +696,12 @@ void test_copy_batch_same_streams_as_plain() {
             for (int s = 0; s < n_slots; ++s) {
                 assert(plain.slots[s].out == spec.slots[s].out);
                 assert(plain.slots[s].fed == spec.slots[s].fed);
+            }
+            const ToyBatch tree = toy_batch(n_slots, temp, 5, 3000, true, /*options=*/true);
+            assert(tree.branched > 50);
+            for (int s = 0; s < n_slots; ++s) {
+                assert(plain.slots[s].out == tree.slots[s].out);
+                assert(plain.slots[s].fed == tree.slots[s].fed);
             }
         }
     PASS();
@@ -700,7 +747,7 @@ void test_copy_batch_stop_and_finish() {
     const bool did = dec.copy_step_batch(slots, 16,
         [](const std::vector<SpeculativeDecoder::Rows>& rows) {
             std::vector<float> l;
-            for (const auto& [slot, t] : rows)
+            for (const auto& [slot, t, parent] : rows)
                 for (size_t i = 0; i < t.size(); ++i) {
                     std::vector<float> row(4, 0.0f);
                     row[(i + 1) % 4] = 10.0f;   // predicts 1,2,3,0
