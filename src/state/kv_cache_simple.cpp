@@ -513,6 +513,13 @@ void simple_kv_cache::write_rows(uint32_t slot, uint32_t r0, uint32_t r1, const 
     }
 }
 
+void simple_kv_cache::copy_row(uint32_t slot, uint32_t from, uint32_t to) {
+    if (from == to) return;
+    std::vector<uint8_t> row(row_bytes());
+    read_rows(slot, from, from + 1, row.data());
+    write_rows(slot, to, to + 1, row.data());
+}
+
 void simple_kv_cache::deserialize_slot(qinf::session::SnapshotReader& r,
                                        uint32_t slot) {
     if (slot >= n_batch_max) {

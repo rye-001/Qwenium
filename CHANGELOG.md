@@ -30,6 +30,10 @@ available, and is named here.
   its own checks up to 16 guessed words with one pass over the weights. Measure a new profile
   with `make-guess-profile` to get all of it. The kernel tests itself at every start, and
   ggml's take over if the chip computes differently.
+- Where Muse's drafter is unsure it now offers other words for the same place, and one check
+  tries them all: about 8 % faster on the words of two coding tasks (39 to 42 tokens a second,
+  M5 Pro). Needs a profile from the new `make-guess-profile`, which also counts how often the
+  second and third choices are right.
 - When two requests write at once, Muse checks guesses for both in one go: each writes about
   38 % faster (14 to 20 tokens a second). It needs a profile from the new `make-guess-profile`.
 - Muse sometimes calls a tool by a doubled name (`glob.glob`). The server reads it as `glob`

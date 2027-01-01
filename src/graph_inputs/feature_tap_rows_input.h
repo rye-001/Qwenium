@@ -5,7 +5,7 @@
 // Responsibility: fill the I64 "feature_tap_rows" tensor consumed by the
 //   ggml_set_rows write of the tapped layers: column = slot·ring_rows +
 //   kv_row % ring_rows. A step with slots and positions (decode, batched
-//   verify; positions are KV rows) takes them per row; a prefill step takes the
+//   verify) takes the KV row of each (StepContext::row_kv); a prefill step takes the
 //   slot and first row given at construction. A value, so a persistent decode
 //   graph is refilled each step.
 //   A pass wider than the ring writes only its last ring_rows rows.

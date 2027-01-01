@@ -6,6 +6,7 @@
 // the other. The chooser has its own copy of the guess type (sampling/ does not
 // depend on models/); the server converts, field for field.
 
+#include "../sampling/guess_tree.h"
 #include "../sampling/token_dist.h"
 
 #include <cstdint>
@@ -22,6 +23,9 @@ struct DraftGuess {
     // the drawn token's own probability in its spread.
     std::vector<qinf::TokenDist> spread;
     std::vector<float>           plan;
+
+    // Every candidate of the pass, for second options; the DFlash2 drafter's match-rule guesses only.
+    qinf::GuessLattice           lattice = {};
 };
 
 // Ask for guesses drawn from the drafter's spread instead of its best path,

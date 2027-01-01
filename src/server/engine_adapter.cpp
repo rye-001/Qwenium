@@ -1236,6 +1236,12 @@ bool QweniumServerIntegration::run_copy_step(int slot_id, const std::vector<int3
                              "(sampled guesses on: whether the model wrote it itself is not known)"
                           << std::endl;
             });
+    // Second options (a guess profile with their odds), where the pass can check them.
+    const qinf::SpeculativeDecoder::BranchPass branches{
+        [&](const std::vector<int32_t>& tokens, const std::vector<int32_t>& parent) {
+            return forward_pass_->verify_batch({{slot, tokens, parent}}, scheduler_);
+        },
+        [&](const std::vector<uint32_t>& path) { forward_pass_->commit_paths({path}, scheduler_); }};
     const bool stepped = spec_->copy_step(
         prompt_tokens, generated_tokens, std::min(forward_pass_->max_verify_tokens(), ctx - rows) - 1,
         [&](const std::vector<int32_t>& tokens) { return verify_rows(slot_id, tokens); },
@@ -1244,7 +1250,8 @@ bool QweniumServerIntegration::run_copy_step(int slot_id, const std::vector<int3
         emit, slot, sv ? &*sv : nullptr,
         [&](std::vector<float>& scores, const std::vector<int32_t>& ids) {
             return settle_pick(slot_id, slot_samplers_[slot_id]->sample_sparse(scores, ids, {}));
-        });
+        },
+        second_options_ && forward_pass_->can_verify_branches(slot) ? &branches : nullptr);
     if (slot_openers_[slot_id] && slot_openers_[slot_id]->opened()) slot_openers_[slot_id].reset();
     if (stepped) note_drafter_step(slot);
     return stepped;
@@ -1257,7 +1264,7 @@ qinf::DrafterGuess QweniumServerIntegration::draft_guess(uint32_t slot, int32_t 
         : drafter_->draft(slot, pending, forward_pass_->get_cache_pos(slot), *features_);
     drafter_calls_++;
     drafter_seconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    return {std::move(g.tokens), std::move(g.probs), std::move(g.spread), std::move(g.plan)};
+    return {std::move(g.tokens), std::move(g.probs), std::move(g.spread), std::move(g.plan), std::move(g.lattice)};
 }
 
 qinf::DrafterGuess QweniumServerIntegration::draft_guess_drawn(uint32_t slot, int32_t pending, float temperature, std::mt19937_64& rng) {
@@ -1277,12 +1284,14 @@ bool QweniumServerIntegration::run_copy_step_batch(const std::vector<qinf::Infer
     const uint32_t max_rows = forward_pass_->max_verify_tokens();
     std::vector<qinf::SpeculativeDecoder::BatchSlot> batch;
     batch.reserve(slots.size());
+    bool options = second_options_;   // one slot too short for them: rows for all
     for (const auto& s : slots) {
         const uint32_t slot = static_cast<uint32_t>(s.slot_id);
         const uint32_t rows = forward_pass_->get_cache_pos(slot);
         if (slot >= from_drafter_.size()) from_drafter_.resize(slot + 1, false);
         from_drafter_[slot] = false;
         if (rows >= ctx) return false;   // the batched step reports it
+        options = options && forward_pass_->can_verify_branches(slot);
         mtp_keep_up(slot);
         qinf::SpeculativeDecoder::BatchSlot b;
         b.slot      = slot;
@@ -1299,10 +1308,14 @@ bool QweniumServerIntegration::run_copy_step_batch(const std::vector<qinf::Infer
         batch, max_rows,
         [&](const std::vector<qinf::SpeculativeDecoder::Rows>& rows) {
             std::vector<ForwardPassBase::VerifyRequest> requests;
-            for (const auto& [slot, tokens] : rows) requests.push_back({slot, tokens});
+            for (const auto& r : rows) requests.push_back({r.slot, r.tokens, r.parent});
             return forward_pass_->verify_batch(requests, scheduler_);
         },
-        [&](const std::vector<uint32_t>& keep) { forward_pass_->commit_batch(keep, scheduler_); }, guess_prices_);
+        [&](const std::vector<uint32_t>& keep) { forward_pass_->commit_batch(keep, scheduler_); }, guess_prices_,
+        options ? qinf::SpeculativeDecoder::CommitPathsFunc([&](const std::vector<std::vector<uint32_t>>& paths) {
+                      forward_pass_->commit_paths(paths, scheduler_);
+                  })
+                : qinf::SpeculativeDecoder::CommitPathsFunc{});
     if (stepped)
         for (const auto& b : batch) note_drafter_step(b.slot);
     return stepped;

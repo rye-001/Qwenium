@@ -151,7 +151,10 @@ ggml_tensor* build_causal_attention(
     uint32_t          window,      // 0 = sees everything before it
     int               layer_idx,   // the layer in kv_cache
     uint32_t          slot_idx,
-    int               il);         // for names
+    int               il,          // for names
+    // Tokens that are alternatives to each other (patches/0024), null = a row: bit s of branches[t]
+    // set = token t reads the row of token s of this pass, its own and its ancestors'. At most 16 tokens.
+    const uint16_t*   branches = nullptr);
 
 // Can `backend` run it? On Metal: GPUs with matrix units (M5 on), heads of 128, F16 rows, at least
 // kCausalAttentionMinRows of them. A slot that holds fewer after the pass takes build_attention.

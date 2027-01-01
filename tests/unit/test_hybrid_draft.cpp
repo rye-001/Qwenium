@@ -308,3 +308,82 @@ TEST(HybridDrawn, EachSlotDrawsFromItsOwnSeededGenerator) {
     EXPECT_NE(a[0], c[0]);
     EXPECT_EQ(a[1], c[1]);   // slot 1 kept its seed
 }
+
+// ── Second options ───────────────────────────────────────────────────────────
+namespace {
+
+// Two places, two candidates: 40 or 41, then 50 or 51; the drafter is unsure at the first place.
+qinf::GuessLattice two_places() {
+    return {2, {40, 41, 50, 51}, {0.2f, 0.0f, 0.0f, 0.0f, /* second place behind 40 */ 3.0f, 0.0f, /* behind 41 */ 0.0f, 3.0f}};
+}
+qinf::OptionOdds believed() {
+    const float mid[11] = {0.01f, 0.03f, 0.07f, 0.15f, 0.25f, 0.4f, 0.6f, 0.77f, 0.9f, 0.97f, 0.995f};
+    qinf::OptionOdds o{};
+    for (auto& place : o.p)
+        for (auto& rank : place)
+            for (int b = 0; b < 11; ++b) rank[b] = mid[b];
+    return o;
+}
+
+struct TreeRig {
+    FakeCopy* copy = nullptr;
+    qinf::DrafterAcceptTable t = table();
+    qinf::OptionOdds odds = believed();
+    std::unique_ptr<HybridDraft> hybrid;
+    const std::vector<int32_t> prompt{1, 2}, generated{3};
+    const std::vector<float> hidden;
+    explicit TreeRig(bool with_odds = true) {
+        auto c = std::make_unique<FakeCopy>();
+        copy = c.get();
+        qinf::HybridDraftConfig cfg;
+        cfg.table = &t;
+        cfg.shared = true;
+        cfg.options = with_odds ? &odds : nullptr;
+        hybrid = std::make_unique<HybridDraft>(std::move(c), [](uint32_t, int32_t) {
+            qinf::DrafterGuess g{{40, 50}, {0.55f, 0.95f}, {}, {}};
+            g.lattice = two_places();
+            return g;
+        }, cfg);
+    }
+    DraftContext ctx(bool options) const {
+        DraftContext c{prompt, generated, hidden, 0, 0, -1};
+        c.options = options;
+        return c;
+    }
+};
+
+}  // namespace
+
+TEST(HybridTree, AnUnsurePlaceGetsBothWordsWhereThePassCanCheckThem) {
+    TreeRig r;
+    const auto d = r.hybrid->propose_drawn(r.ctx(true));
+    EXPECT_EQ(d.tokens, (std::vector<int32_t>{40, 50, 41, 51}));
+    EXPECT_EQ(d.parent, (std::vector<int32_t>{-1, 0, -1, 2}));
+    EXPECT_TRUE(d.spread.empty());
+    EXPECT_EQ(r.hybrid->last_source(0), Source::Drafter);
+}
+
+TEST(HybridTree, ARowWhereItCannotOrWithoutOdds) {
+    TreeRig r, none(false);
+    EXPECT_EQ(r.hybrid->propose(r.ctx(true)), (std::vector<int32_t>{40, 50})) << "asked for a row";
+    EXPECT_TRUE(r.hybrid->propose_drawn(r.ctx(false)).parent.empty());
+    EXPECT_TRUE(none.hybrid->propose_drawn(none.ctx(true)).parent.empty());
+    EXPECT_TRUE(none.hybrid->propose_valued(none.ctx(true)).parent.empty());
+}
+
+TEST(HybridTree, OneSlotOfSeveralGetsThemTooWithTheirChances) {
+    TreeRig r;
+    const auto d = r.hybrid->propose_valued(r.ctx(true));
+    EXPECT_EQ(d.parent, (std::vector<int32_t>{-1, 0, -1, 2, 0, 2}));
+    ASSERT_EQ(d.accept.size(), 6u);
+    for (size_t j = 1; j < d.accept.size(); ++j) EXPECT_LE(d.accept[j], d.accept[j - 1]);
+}
+
+TEST(HybridTree, AGoodCopyDraftStaysARow) {
+    TreeRig r;
+    r.copy->next = {{7, 8, 9, 10}, {0.99, 0.98, 0.97, 0.96}};
+    const auto d = r.hybrid->propose_drawn(r.ctx(true));
+    EXPECT_EQ(d.tokens, (std::vector<int32_t>{7, 8, 9, 10}));
+    EXPECT_TRUE(d.parent.empty());
+    EXPECT_EQ(r.hybrid->last_source(0), Source::Copy);
+}

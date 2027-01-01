@@ -2517,6 +2517,11 @@ target_compile_features(short-list-file-tests PRIVATE cxx_std_17)
 gtest_discover_tests(short-list-file-tests)
 
 # HybridDraft (--speculative dflash): copy first, drafter when copy is poor.
+add_executable(guess-tree-tests unit/test_guess_tree.cpp)
+target_link_libraries(guess-tree-tests PRIVATE GTest::gtest_main sampling)
+target_compile_features(guess-tree-tests PRIVATE cxx_std_17)
+gtest_discover_tests(guess-tree-tests)
+
 add_executable(hybrid-draft-tests unit/test_hybrid_draft.cpp)
 target_link_libraries(hybrid-draft-tests PRIVATE GTest::gtest_main sampling)
 target_compile_features(hybrid-draft-tests PRIVATE cxx_std_17)

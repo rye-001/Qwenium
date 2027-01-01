@@ -703,6 +703,7 @@ DraftGuess Dflash2Drafter::run_block(uint32_t slot, int32_t pending, uint32_t po
     ggml_backend_tensor_get(cand, c.data(), 0, c.size() * sizeof(int32_t));
     ggml_backend_tensor_get(score, s.data(), 0, s.size() * sizeof(float));
     DraftGuess out = walk_selector(c, s, static_cast<uint32_t>(K), static_cast<uint32_t>(P), draw);
+    if (!draw) out.lattice = {static_cast<uint32_t>(K), std::move(c), std::move(s)};
     timing_.block_s = seconds_since(t0);
     return out;
 }

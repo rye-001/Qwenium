@@ -397,6 +397,7 @@ private:
     IMtpHead* head_ = nullptr;
     std::unique_ptr<MtpHeadDrafter> mtp_drafter_;
     bool draft_sampled_ = false;   // --draft-sampling sampled
+    bool second_options_ = false;  // the guess profile has their odds (option_odds)
     static constexpr uint32_t kMtpRingRows = 4096;   // a prefill chunk (2048: Qwen4 reads no wider ones with the head on) + kMtpLagLimit + a verify pass, with room
     static constexpr uint32_t kMtpLagLimit = 1024;
     // Per slot and checkpoint position: the KV rows then, and the trunk's residual of the

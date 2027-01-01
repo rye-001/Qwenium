@@ -106,6 +106,9 @@ public:
     uint32_t max_verify_slots() const override { return kMaxVerifySlots; }
     std::vector<float> verify_batch(const std::vector<VerifyRequest>& requests, ggml_backend_sched_t scheduler) override;
     void commit_batch(const std::vector<uint32_t>& keep, ggml_backend_sched_t scheduler) override;
+    // Second options need attention by rule: a GPU with matrix units and enough rows in the slot.
+    bool can_verify_branches(uint32_t slot) const override;
+    void commit_paths(const std::vector<std::vector<uint32_t>>& paths, ggml_backend_sched_t scheduler) override;
 
     bool supports_feature_tap(FeatureTapKind kind) const override { return kind == FeatureTapKind::LayerInput; }
     void enable_feature_taps(FeatureTapKind kind, const std::vector<uint32_t>& layers, uint32_t ring_rows) override;
@@ -178,6 +181,9 @@ private:
     ggml_tensor* build_tap_cols(ggml_cgraph* gf, uint32_t n_tokens, uint32_t slot_idx, uint32_t first_row);
     // A check awaiting its commit: rows [first, first + n) of `slot`.
     struct Check { uint32_t slot, first, n; };
+    // While the graph of a check with second options is built: per token of the pass, which tokens of
+    // its slot it sees (build_causal_attention). Empty = rows.
+    std::vector<uint16_t> branches_;
     // Throws when `slot` still waits for its commit.
     void require_settled(uint32_t slot, const char* what) const;
     void forget_check(uint32_t slot) {

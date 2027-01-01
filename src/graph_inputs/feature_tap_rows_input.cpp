@@ -19,7 +19,7 @@ std::vector<int64_t> FeatureTapRowsInput::columns(const StepContext& step) const
     out.reserve(n - first);
     for (size_t r = first; r < n; ++r) {
         const int64_t slot = per_row ? (*step.slots)[r] : slot_id_;
-        const int64_t row  = per_row ? (*step.positions)[r] : static_cast<int64_t>(row0_ + r);
+        const int64_t row  = per_row ? step.row_kv(r) : static_cast<int64_t>(row0_ + r);
         out.push_back(slot * ring_rows_ + row % ring_rows_);
     }
     return out;

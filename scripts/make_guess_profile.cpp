@@ -13,6 +13,8 @@
 // the text's own next tokens, as a copied draft would. A price is the MEAN over its rounds, rare slow ones included.
 // A recipe that checks two slots in one pass gets those prices too (shared_check_ms), from two chats that split 2 to 16
 // tokens at random. Not where a plain step runs a kept graph (Qwen4): its built-in prices were measured that way.
+// Where the recipe can check second options, the drafter's candidates are counted against the text's own next words
+// (option_odds): how often its first, second, third choice was the word, by how sure it was. Without them, rows only.
 // Nothing of the texts goes into the file. Texts like the ones the model will write, 10,000 tokens or more each.
 // A model that checks guesses (Qwen4, Muse Glimmer) with its DFlash2 drafter. One model in memory; run it alone and on mains power.
 #include "engine/decode_graph_cache.h"
@@ -116,6 +118,42 @@ std::array<double, kWidest> rising(const std::vector<Mean>& of_width) {
     return out;
 }
 
+// How often a candidate was the text's word, walked along the text's own branch as far as the drafter offered it.
+struct OddsCount {
+    using Odds = qinf::OptionOdds;
+    double hit[Odds::kPlaces][Odds::kRanks][Odds::kProbs] = {}, seen[Odds::kPlaces][Odds::kRanks][Odds::kProbs] = {};
+
+    void add(const qinf::GuessLattice& l, const int32_t* next, size_t n) {
+        uint32_t before = 0;
+        for (size_t place = 0; place < l.places() && place < n; ++place) {
+            const size_t a = std::min<size_t>(place, Odds::kPlaces - 1);
+            const int32_t* ids = l.tokens.data() + place * l.top_k;
+            const auto options = qinf::lattice_options(l, place, before, 8);
+            for (size_t rank = 0; rank < options.size(); ++rank) {
+                const size_t b = std::min<size_t>(rank, Odds::kRanks - 1);
+                const int    c = Odds::prob_bucket(options[rank].first);
+                seen[a][b][c] += 1.0;
+                hit[a][b][c] += ids[options[rank].second] == next[place] ? 1.0 : 0.0;
+            }
+            const int32_t* right = std::find(ids, ids + l.top_k, next[place]);
+            if (right == ids + l.top_k) return;
+            before = static_cast<uint32_t>(right - ids);
+        }
+    }
+    // A cell with few words leans on the same rank and sureness over all places.
+    Odds odds() const {
+        Odds o{};
+        for (int b = 0; b < Odds::kRanks; ++b)
+            for (int c = 0; c < Odds::kProbs; ++c) {
+                double h = 0.5, n = 1.5;
+                for (int a = 0; a < Odds::kPlaces; ++a) h += hit[a][b][c], n += seen[a][b][c];
+                for (int a = 0; a < Odds::kPlaces; ++a)
+                    o.p[a][b][c] = static_cast<float>((hit[a][b][c] + 8.0 * h / n) / (seen[a][b][c] + 8.0));
+            }
+        return o;
+    }
+};
+
 // One pass over two slots, by its tokens in all. The words are the text's own; how many are kept is drawn.
 std::vector<Mean> shared_checks(ForwardPassBase& fp, ggml_backend_sched_t sched, const Tokens& text, size_t vocab, qinf::TemperatureSampler& sampler) {
     const std::vector<std::string> no_words;
@@ -206,6 +244,8 @@ int run(int argc, char** argv) {
     std::mt19937 rng(5);
     std::vector<Mean> of_width(static_cast<size_t>(kWidest) + 1);
     Mean drafting;
+    OddsCount options;
+    bool branches = false;
 
     const int per_text = (args.rounds + static_cast<int>(args.texts.size()) - 1) / static_cast<int>(args.texts.size());
     for (const std::string& path : args.texts) {
@@ -231,6 +271,8 @@ int run(int argc, char** argv) {
                 const auto t0 = std::chrono::steady_clock::now();
                 const DraftGuess g = drafter.draft(0, fed[0], static_cast<uint32_t>(at), *taps->feature_ring());
                 if (counted) drafting.add(ms_since(t0));
+                branches = branches || fp->can_verify_branches(0);
+                if (!g.lattice.empty()) options.add(g.lattice, text.data() + at + 1, static_cast<size_t>(kWidest));
                 const int n = std::uniform_int_distribution<int>(0, static_cast<int>(g.tokens.size()))(rng);
                 fed.insert(fed.end(), g.tokens.begin(), g.tokens.begin() + n);
             }
@@ -277,6 +319,7 @@ int run(int argc, char** argv) {
     p.note = args.note;
     p.check_ms = rising(of_width);
     p.drafter_ms = drafting.value();
+    if (branches) p.option_odds = options.odds();
     std::vector<Mean> shared;
     if (fp->max_verify_slots() > 1 && !cache) {
         std::ifstream in(args.texts.front());

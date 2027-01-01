@@ -61,6 +61,25 @@ TEST(GuessProfile, ReadsBackWhatWasWritten) {
     ASSERT_TRUE(r.drafter_accept.has_value());
     for (int d = 0; d < 3; ++d)
         for (int b = 0; b < 7; ++b) EXPECT_FLOAT_EQ(r.drafter_accept->p[d][b], qinf::kQwen4Dflash2Accept.p[d][b]);
+    EXPECT_FALSE(r.option_odds.has_value()) << "without them the guesses are rows";
+}
+
+TEST(GuessProfile, HoldsTheOddsOfSecondOptions) {
+    GuessProfile p = streamed();
+    auto& odds = p.option_odds.emplace();
+    for (int a = 0; a < 3; ++a)
+        for (int b = 0; b < 4; ++b)
+            for (int c = 0; c < 11; ++c) odds.p[a][b][c] = 0.00312f + 0.01f * static_cast<float>(a * 44 + b * 11 + c) / 2.0f;
+    const std::string path = temp("odds.json");
+    write_guess_profile(path, p);
+    const GuessProfile r = read_guess_profile(path);
+    ASSERT_TRUE(r.option_odds.has_value());
+    for (int a = 0; a < 3; ++a)
+        for (int b = 0; b < 4; ++b)
+            for (int c = 0; c < 11; ++c) EXPECT_NEAR(r.option_odds->p[a][b][c], odds.p[a][b][c], 1e-5);
+    const std::string why = refusal("\"drafter_ms\"", "\"option_odds\": [[0.5]], \"drafter_ms\"");
+    EXPECT_NE(why.find("option_odds"), std::string::npos) << why;
+    EXPECT_NE(why.find("3 tables"), std::string::npos) << why;
 }
 
 TEST(GuessProfile, HoldsThePricesOfAPassOverTwoSlots) {

@@ -107,6 +107,25 @@ TEST(WindowKvCache, RewindsAsFarAsItsRowsReachAndRefusesFurther) {
     EXPECT_NE(refusal([&] { d.kv.make_room(0, 15); }).find("at most 14, actual 15"), std::string::npos) << "a pass too wide";
 }
 
+// A landed guess from a side branch: the rows of positions p, p + 2 become p, p + 1. Also when the chat is longer than the rows.
+TEST(WindowKvCache, ACopiedRowTakesThePlaceOfAnother) {
+    for (const uint32_t before : {4u, 120u}) {
+        Desk d;
+        for (uint32_t at = 0; at < before; at += 4) d.feed(1, 7, 4);
+        d.kv.make_room(1, 3);
+        const uint32_t at = d.kv.pos(1), local = at - d.kv.first_row(1);
+        d.set(1, local, 7, at);
+        d.set(1, local + 1, 9, at + 1);   // the option that was not drawn
+        d.set(1, local + 2, 7, at + 1);   // the one that was
+        d.kv.advance(3, 1);
+        d.kv.copy_row(1, at + 2, at + 1);
+        d.kv.set_pos(at + 2, 1);
+        d.expect_sees(1, 7, at + 2, "after " + std::to_string(before));
+        EXPECT_THROW(d.kv.copy_row(1, at + 2, at), std::runtime_error) << "a row that is gone";
+        if (d.kv.first_row(1) > 0) EXPECT_THROW(d.kv.copy_row(1, at, d.kv.first_row(1) - 1), std::runtime_error);
+    }
+}
+
 TEST(WindowKvCache, ACheckpointBringsTheRowsBackIntoAnySlot) {
     Desk d;
     for (int i = 0; i < 5; ++i) d.feed(0, 1, 6);

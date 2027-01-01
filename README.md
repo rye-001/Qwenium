@@ -143,7 +143,7 @@ one is thrown away.
 | `--draft-model FILE` | Qwen 4 and Muse, server only: `suffix` plus a small DFlash2 drafter that guesses the rest. 0.45 GB for Qwen 4, whose drafter file must carry `dflash.target_feature_tap`; 2 GB for Muse |
 | `--speculative mtp` | Uses the model's own draft head, no extra file (Qwen 4, and experimental on Qwen 3.6) |
 | `--short-list FILE` | Qwen 4: checks guesses against a few thousand words instead of 248,320, about 3 % faster. Make the file with `make-short-list` |
-| `--tune guess-profile=FILE` | With a drafter: how far to guess on your Mac and model file. Measure it in minutes with `make-guess-profile`. Muse needs it: the built-in numbers are Qwen 4's, and only with its own does it guess for two requests at once |
+| `--tune guess-profile=FILE` | With a drafter: how far to guess on your Mac and model file. Measure it in minutes with `make-guess-profile`. Muse needs it: the built-in numbers are Qwen 4's, and only with its own does it guess for two requests at once and try second choices where a guess is unsure |
 | `--flash-attn` | Attention in one kernel, 5–32 % faster writing. Qwen 4 does this already |
 
 The two `make-` tools are built together with the tests. The

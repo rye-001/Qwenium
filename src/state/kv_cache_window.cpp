@@ -73,6 +73,14 @@ void WindowKvCache::clear_slot(uint32_t slot) {
     cache_.clear_slot(slot);
 }
 
+void WindowKvCache::copy_row(uint32_t slot, uint32_t from, uint32_t to) {
+    const uint32_t first = first_row(slot), end = pos(slot);
+    if (slots_[slot].void_ || std::min(from, to) < first || std::max(from, to) >= end)
+        refuse("slot " + std::to_string(slot) + ": copy of row " + std::to_string(from) + " to " + std::to_string(to),
+               "rows it holds", slots_[slot].void_ ? "none" : std::to_string(first) + ".." + std::to_string(end));
+    cache_.copy_row(slot, from - first, to - first);
+}
+
 void WindowKvCache::clone_slot(uint32_t src, uint32_t dst, uint32_t n) {
     const uint32_t from = needs_from(n);
     if (slots_.at(src).void_ || n > pos(src) || from < first_row(src)) {

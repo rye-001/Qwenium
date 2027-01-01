@@ -109,15 +109,15 @@ TEST_F(MuseGlimmerModel, RealConfig) {
 }
 
 // One token through the decode graph, the way decode_step does it.
-std::vector<float> decode_one(ForwardPassBase& fp, ggml_backend_sched_t sched, int32_t token, int pos) {
+std::vector<float> decode_one(ForwardPassBase& fp, ggml_backend_sched_t sched, int32_t token, int pos, uint32_t slot = 0) {
     const std::vector<int32_t>  tokens = {token}, positions = {pos};
-    const std::vector<uint32_t> slots  = {0};
+    const std::vector<uint32_t> slots  = {slot};
     ggml_backend_sched_reset(sched);
     ggml_cgraph* gf = fp.build_decoding_graph(tokens, slots, positions);
     ggml_backend_sched_alloc_graph(sched, gf);
     fp.set_decode_inputs(gf, tokens, slots, positions);
     ggml_backend_sched_graph_compute(sched, gf);
-    fp.advance_cache(1, 0);
+    fp.advance_cache(1, slot);
     return fp.get_output_logits(gf);
 }
 
@@ -407,6 +407,94 @@ TEST_F(MuseGlimmerModel, ACheckSharedByTwoChats) {
     EXPECT_THROW(fp->verify_batch({{0, {7}}, {0, {7}}}, sched), std::runtime_error) << "a chat twice";
     EXPECT_THROW(fp->verify_batch({{0, std::vector<int32_t>(9, 7)}, {1, std::vector<int32_t>(8, 7)}}, sched), std::runtime_error) << "17 tokens";
     EXPECT_THROW(fp->verify_batch({{0, {7}}, {1, {}}}, sched), std::runtime_error) << "nothing to check";
+}
+
+// Second options: every word of a tree is scored as if its branch were the text, the branch that
+// was drawn stays, and the chat goes on as if it had been fed as a row. Alone and beside another chat.
+TEST_F(MuseGlimmerModel, ACheckWithSecondOptions) {
+    model_.load_tensors();
+    ggml_backend_sched_t sched = model_.get_scheduler();
+    const size_t vocab = model_.get_metadata().vocab_size;
+    std::vector<int32_t> text = {200000};
+    for (int i = 0; i < 7000; ++i) text.push_back(1000 + (i * 7919) % 50021);
+    auto fp = create_forward_pass(model_, &model_.get_metadata(), /*context_len=*/8192, /*max_batch=*/3, GGML_TYPE_F16);
+    auto* taps = dynamic_cast<IFeatureTaps*>(fp.get());
+    ASSERT_NE(taps, nullptr);
+    taps->enable_feature_taps(FeatureTapKind::LayerInput, {2, 50}, /*ring_rows=*/256);
+    FeatureRing& ring = *taps->feature_ring();
+    const auto tapped = [&](uint32_t slot, uint32_t first, uint32_t n) {
+        std::vector<float> out;
+        for (uint32_t i = 0; i < n; ++i) {
+            std::vector<ggml_fp16_t> half(ring.width());
+            ggml_backend_tensor_get(ring.layer(1), half.data(), static_cast<size_t>(ring.column(slot, first + i)) * ring.layer(1)->nb[1], half.size() * sizeof(half[0]));
+            for (ggml_fp16_t x : half) out.push_back(ggml_fp16_to_fp32(x));
+        }
+        return out;
+    };
+    const auto expect_same = [&](const float* a, const float* b, const std::string& where) {
+        float worst = 0.0f;
+        for (size_t k = 0; k < vocab; ++k) worst = std::max(worst, std::fabs(a[k] - b[k]));
+        EXPECT_LT(worst, 0.3f) << where;
+        EXPECT_EQ(std::max_element(a, a + vocab) - a, std::max_element(b, b + vocab) - b) << where;
+    };
+    // Slot 0 long (its window rows have moved), slot 1 short, slot 2 a scratch copy of either.
+    const int past[2] = {6500, 300};
+    for (uint32_t s : {0u, 1u})
+        for (int from = 0; from < past[s]; from += 2048) fp->feed_tokens({text.begin() + from, text.begin() + std::min(past[s], from + 2048)}, s, sched, from);
+
+    // 0 - 1 - 2, 0 - 3 - 4, 3 - 5: the third branch lies apart.
+    const auto at = [&](int i) { return text[static_cast<size_t>(i)]; };
+    const std::vector<int32_t> tokens = {at(3000), at(3001), at(3002), at(4001), at(4002), at(5002)};
+    const std::vector<int32_t> parent = {-1, 0, 1, 0, 3, 3};
+    const std::vector<std::vector<uint32_t>> branches = {{0, 1, 2}, {0, 3, 4}, {0, 3, 5}};
+    for (const bool both : {false, true}) {
+        // What plain rows give, slot by slot and branch by branch.
+        std::vector<std::vector<float>> want[2];
+        for (uint32_t s : {0u, 1u})
+            for (const auto& b : branches) {
+                std::vector<int32_t> row;
+                for (uint32_t i : b) row.push_back(tokens[i]);
+                want[s].push_back(fp->verify_tokens(row, s, sched));
+                fp->set_cache_pos(static_cast<uint32_t>(past[s]), s);
+            }
+        std::vector<ForwardPassBase::VerifyRequest> ask = {{0, tokens, parent}};
+        if (both) ask.push_back({1, tokens, parent});
+        for (const auto& a : ask) ASSERT_TRUE(fp->can_verify_branches(a.slot));
+        const std::vector<float> got = fp->verify_batch(ask, sched);
+        ASSERT_EQ(got.size(), ask.size() * tokens.size() * vocab);
+        for (size_t s = 0; s < ask.size(); ++s)
+            for (size_t b = 0; b < branches.size(); ++b)
+                for (size_t i = 0; i < 3; ++i)
+                    expect_same(want[s][b].data() + i * vocab, got.data() + (s * tokens.size() + branches[b][i]) * vocab,
+                                std::string(both ? "two chats" : "alone") + ", chat " + std::to_string(s) + ", branch " + std::to_string(b) + ", word " + std::to_string(i));
+        EXPECT_THROW(fp->commit_paths({}, sched), std::runtime_error) << "no path";
+        EXPECT_THROW(fp->commit_paths(std::vector<std::vector<uint32_t>>(ask.size(), {0, 3, 3}), sched), std::runtime_error) << "a word twice";
+        EXPECT_THROW(fp->commit_paths(std::vector<std::vector<uint32_t>>(ask.size(), {0, 6}), sched), std::runtime_error) << "a word that was not checked";
+        fp->commit_paths(std::vector<std::vector<uint32_t>>(ask.size(), branches[2]), sched);
+        for (const auto& a : ask) {
+            const uint32_t s = a.slot, end = static_cast<uint32_t>(past[s]) + 3;
+            ASSERT_EQ(fp->get_cache_pos(s), end);
+            const std::vector<float> rows = tapped(s, end - 3, 3);
+            const std::vector<float> next = decode_one(*fp, sched, at(6000), static_cast<int>(end), s);
+            fp->set_cache_pos(static_cast<uint32_t>(past[s]), s);
+            fp->verify_tokens({tokens[0], tokens[3], tokens[5]}, s, sched);
+            fp->commit_verified(3, s, sched);
+            const std::vector<float> fed = tapped(s, end - 3, 3);
+            expect_same(decode_one(*fp, sched, at(6000), static_cast<int>(end), s).data(), next.data(), "the next word of chat " + std::to_string(s));
+            double num = 0, den = 0;
+            for (size_t i = 0; i < fed.size(); ++i) num += (fed[i] - rows[i]) * (fed[i] - rows[i]), den += fed[i] * fed[i];
+            EXPECT_GT(den, 0.0);
+            EXPECT_LT(std::sqrt(num / den), 1.0e-2) << "the tapped layer inputs of chat " << s;
+            fp->set_cache_pos(static_cast<uint32_t>(past[s]), s);
+        }
+    }
+    // Too few rows for attention by rule: said before, refused when asked anyway.
+    fp->feed_tokens({text.begin(), text.begin() + 50}, 2, sched);
+    EXPECT_FALSE(fp->can_verify_branches(2));
+    EXPECT_THROW(fp->verify_batch({{2, tokens, parent}}, sched), std::runtime_error);
+    EXPECT_THROW(fp->verify_batch({{0, tokens, {-1, 0}}}, sched), std::runtime_error) << "a parent is missing";
+    EXPECT_THROW(fp->verify_batch({{0, {7, 8}, {-1, 1}}}, sched), std::runtime_error) << "a word that follows itself";
+    EXPECT_EQ(fp->verify_tokens({7}, 2, sched).size(), vocab) << "a refused check leaves nothing behind";
 }
 
 // Next-word scores against llama.cpp 6a1e889f7 (greedy top 4 of 202,048, same

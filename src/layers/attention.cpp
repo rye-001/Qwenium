@@ -377,9 +377,13 @@ ggml_tensor* build_causal_attention(
     uint32_t         window,
     int              layer_idx,
     uint32_t         slot_idx,
-    int              il)
+    int              il,
+    const uint16_t*  branches)
 {
     const int64_t d = k->ne[0], n_head_kv = k->ne[1], n_tokens = k->ne[2];
+    if (branches && n_tokens > 16)
+        throw std::runtime_error("build_causal_attention: layer " + std::to_string(il) + " tokens of a pass with branches: expected at most 16, got: " +
+                                 std::to_string(n_tokens));
     const uint32_t n_rows = kv_cache->get_pos(slot_idx) + static_cast<uint32_t>(n_tokens);
     if (n_rows < kCausalAttentionMinRows)
         throw std::runtime_error(
@@ -399,6 +403,7 @@ ggml_tensor* build_causal_attention(
     set_name(rows_v, "v_view", il);
 
     ggml_tensor* cur = ggml_causal_attn(ctx, q, rows_k, rows_v, kq_scale, static_cast<int>(window));
+    if (branches) ggml_causal_attn_set_branches(cur, branches);
     set_name(cur, "kqv_causal", il);
     cur = ggml_reshape_2d(ctx, cur, cur->ne[0] * cur->ne[1], cur->ne[2]);
     set_name(cur, "attn_recombined", il);

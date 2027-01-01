@@ -109,6 +109,23 @@ GuessProfile read_guess_profile(const std::string& path) {
         if (!ok) refuse(path, "field 'drafter_accept'", "3 rows of 7 numbers above 0 and up to 1", it->dump().substr(0, 60));
         p.drafter_accept = t;
     }
+    if (const auto it = j.find("option_odds"); it != j.end()) {
+        OptionOdds t{};
+        bool ok = it->is_array() && it->size() == OptionOdds::kPlaces;
+        for (int a = 0; ok && a < OptionOdds::kPlaces; ++a) {
+            ok = (*it)[a].is_array() && (*it)[a].size() == OptionOdds::kRanks;
+            for (int b = 0; ok && b < OptionOdds::kRanks; ++b) {
+                const json& row = (*it)[a][b];
+                ok = row.is_array() && row.size() == OptionOdds::kProbs;
+                for (int c = 0; ok && c < OptionOdds::kProbs; ++c) {
+                    ok = row[c].is_number() && row[c].get<double>() > 0.0 && row[c].get<double>() < 1.0;
+                    if (ok) t.p[a][b][c] = row[c].get<float>();
+                }
+            }
+        }
+        if (!ok) refuse(path, "field 'option_odds'", "3 tables of 4 rows of 11 numbers between 0 and 1", it->dump().substr(0, 60));
+        p.option_odds = t;
+    }
     return p;
 }
 
@@ -129,6 +146,16 @@ void write_guess_profile(const std::string& path, const GuessProfile& p) {
             nlohmann::ordered_json r = nlohmann::ordered_json::array();
             for (float v : row) r.push_back(rounded(v));
             j["drafter_accept"].push_back(r);
+        }
+    if (p.option_odds)
+        for (const auto& place : p.option_odds->p) {
+            nlohmann::ordered_json rows = nlohmann::ordered_json::array();
+            for (const auto& rank : place) {
+                nlohmann::ordered_json r = nlohmann::ordered_json::array();
+                for (float v : rank) r.push_back(std::clamp(std::round(v * 1e5) / 1e5, 1e-5, 1.0 - 1e-5));
+                rows.push_back(r);
+            }
+            j["option_odds"].push_back(rows);
         }
     std::ofstream out(path);
     out << j.dump(2) << "\n";
