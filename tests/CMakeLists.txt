@@ -792,6 +792,24 @@ endif()
 target_compile_features(expert-lanes-tests PRIVATE cxx_std_17)
 gtest_discover_tests(expert-lanes-tests)
 
+# A Q4_1 matrix times 2 to 16 tokens (patch 0023) against exact sums. No model file needed.
+add_executable(mul-mat-few-tests
+    unit/test_mul_mat_few.cpp
+)
+
+target_link_libraries(mul-mat-few-tests PRIVATE
+    GTest::gtest_main
+    qinf-layers
+    ggml
+)
+
+if(GGML_USE_METAL)
+    target_link_libraries(mul-mat-few-tests PRIVATE ggml-metal)
+endif()
+
+target_compile_features(mul-mat-few-tests PRIVATE cxx_std_17)
+gtest_discover_tests(mul-mat-few-tests)
+
 # TOP_K's order on Metal (patch 0012): columns in order, whatever the length of the row. No model file needed.
 add_executable(top-k-order-tests
     unit/test_top_k_order.cpp

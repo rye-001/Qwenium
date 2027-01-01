@@ -166,7 +166,7 @@ as private.
 
 | Flag | What it does |
 |---|---|
-| `--mmap-weights` | Uses the model file's own pages: ready in seconds, and macOS can reclaim them after 3 idle minutes. Not for Muse: it writes about 10 % slower with it |
+| `--mmap-weights` | Uses the model file's own pages: ready in seconds, and macOS can reclaim them after 3 idle minutes. Not for Muse: it writes up to 30 % slower with it |
 | `--expert-cache-gb N` | MoE models bigger than memory: experts stay on the SSD, N GB of them are kept at hand. Not with images |
 | `--kv-f16` | Halves the attention cache. Qwen 4 always does this |
 

@@ -25,6 +25,11 @@ available, and is named here.
 - Muse writes about 10 % faster: its 4-bit matrices are written out at the start with their
   scales ready to use. The numbers stay the same, the scales are rounded by less than a
   thousandth. It takes 1.8 GB more memory; `--mmap-weights` keeps the file as it is.
+- Muse writes faster again on Macs with an M5: 27 % on the words of two coding tasks (35 to
+  44 tokens a second), 15 to 20 % on new text, and each of two chats at once 22 %. A kernel of
+  its own checks up to 16 guessed words with one pass over the weights. Measure a new profile
+  with `make-guess-profile` to get all of it. The kernel tests itself at every start, and
+  ggml's take over if the chip computes differently.
 - When two requests write at once, Muse checks guesses for both in one go: each writes about
   38 % faster (14 to 20 tokens a second). It needs a profile from the new `make-guess-profile`.
 - Muse sometimes calls a tool by a doubled name (`glob.glob`). The server reads it as `glob`
