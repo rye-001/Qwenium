@@ -173,6 +173,18 @@ two chats at once +10 %, one alone +14 % (three replies; the same given words in
 tokens the surprise of the true word moves by +0.0002 +- 0.0003. Only on a GPU whose matrix units read prompts from Q4_1;
 `--mmap-weights` keeps the file's own bytes and so the old speeds. `Model::set_ready_scales` overrides the registry.
 
+**Checks read the weights once** (`patches/0023`, 2027-01-01; any Q4_1 matrix with a multiple of 128 columns, so after the
+ready scales all of Muse's and its drafter's). ggml's kernels read them once for every 3 to 5 tokens, and from 9 tokens on work
+on tiles of 32. This one keeps tiles of 16 tokens x 32 rows x 16 weights in registers; the idea is that of MLX's
+`affine_qmv_nax`. A check of 8 tokens 79 -> 69 ms, **of 16 tokens 140 -> 76**, so the jump at 9 is gone and longer copies pay;
+the same 6,248 words Muse wrote in two of our tasks 34.6 -> 44.0 tok/s, each way with its own profile (M5 Pro, High Power Mode
+off); through the server on new text 22.8 -> 26.3 tok/s, two chats at once 15.3 -> 18.6 each. The profile must be measured again (`make-guess-profile`), or the server goes on guessing by the old prices. One token
+alone stays with ggml's kernel. The sums are off by 5e-4 (rms); over 23 texts the scores differ by KL 1e-6 and no first word of
+2,944 changes, at single sensitive words of agent chats by up to 2e-2. **The kernel counts on where the chip keeps the numbers of
+a tile, which Apple leaves open**: the device multiplies whole numbers once at the start and falls back to ggml's kernels if one
+sum is off (`has mul_mat few` in the log, `ggml_backend_metal_has_mul_mat_few`). `GGML_METAL_MUL_MAT_FEW_DISABLE=1` in the
+environment switches it off. Test: `test_mul_mat_few.cpp`.
+
 Whole numbers round: against ggml's kernels KL 0.0008 to 0.0009, same first word in
 99 % (8 K tokens of prose and code, and code behind 14 K), average surprise unchanged within two
 standard errors; over the 25 texts +0.0002 +- 0.0003. Single passages move more: word by word behind a prompt read this way
@@ -184,7 +196,7 @@ multiple of 512 columns.
 
 Muse writes with **guesses** (`--draft-model`, §5: copy speculation and a DFlash2 drafter,
 the rule that chooses between them is Qwen4's). A check is a prompt pass that scores every
-position (`verify_tokens`, at most 16 tokens: from 17 on ggml's kernels cost twice as much), the
+position (`verify_tokens`, at most 16 tokens, as many as the kernel of `0023` takes at once), the
 commit moves the K/V position back to the last right word; there is no other state, and any other
 pass on that slot before the commit is refused. No short list, no kept graphs. **Two slots share one
 check** (`verify_batch`, 2026-12-29): a decode pass whose slots bring several tokens each, 16 in all;
@@ -517,7 +529,8 @@ used by Qwen4, §10), and `0019` `mul_mat_rows`, a product with listed rows of a
 every token with rows of its own (CPU, Metal for Q6_K; the short list, §5), `0020`
 lets `mul_mat_rot` rotate in blocks and adds `rot_rows`, its rows made from the matrix for
 one product (CPU, Metal for Q4_K and, with `0022`, Q4_1), and `0021` adds `causal_attn`, attention by a rule instead of
-a mask for heads that share their K/V rows (CPU, Metal; both Muse, §1).
+a mask for heads that share their K/V rows (CPU, Metal; both Muse, §1), and `0023` multiplies a
+Q4_1 matrix by 2 to 16 tokens with one visit to the weights (Metal with matrix units, no new op; Muse, §1).
 Patch-not-fork was a
 deliberate call: reproducible builds, no merge treadmill, upstream optional.
 

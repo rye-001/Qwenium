@@ -1,0 +1,413 @@
+From: qwen-inference downstream
+Subject: [PATCH] ggml-metal: a Q4_1 matrix times 2 to 16 tokens in one visit to the weights
+
+kernel_mul_mv_ext reads the weights once for every 3 to 5 tokens, kernel_mul_mm (from 9 tokens on) works on tiles of 32
+tokens whatever their number. kernel_mul_mat_few_q4_1 reads every weight once for up to 16 tokens: a tile of 16 tokens x
+32 rows x 16 weights stays in registers, and every thread unpacks a whole block of 32 weights by itself. The idea is that
+of MLX's affine_qmv_nax (ml-explore/mlx pull request 4781). For GPUs with matrix units, M5 and later; no new op.
+
+It counts on where the chip keeps the numbers of a tile, which Apple leaves open. So the device multiplies once at the
+start, whole numbers whose sums are exact, and keeps ggml's kernels if one sum is off (props.has_mul_mat_few).
+GGML_METAL_MUL_MAT_FEW_DISABLE in the environment keeps them too.
+
+---
+diff --git a/ggml/include/ggml-metal.h b/ggml/include/ggml-metal.h
+index f05cf0333..49113435f 100644
+--- a/ggml/include/ggml-metal.h
++++ b/ggml/include/ggml-metal.h
+@@ -46,6 +46,10 @@ GGML_BACKEND_API bool ggml_backend_is_metal(ggml_backend_t backend);
+ 
+ GGML_BACKEND_API void ggml_backend_metal_set_abort_callback(ggml_backend_t backend, ggml_abort_callback abort_callback, void * user_data);
+ 
++// qinf downstream patch (0023): does this backend multiply a Q4_1 matrix by 2 to 16 tokens with its own kernel? Only where the
++// GPU has matrix units and the kernel passed its test at the start. GGML_METAL_MUL_MAT_FEW_DISABLE in the environment: never.
++GGML_BACKEND_API bool ggml_backend_metal_has_mul_mat_few(ggml_backend_t backend);
++
+ // qinf downstream patch (0009) - node hook.
+ //
+ // A generic way for the host to run code on a node's result in the middle of a graph, without draining the
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 9cd7ce0d0..3cada3e6b 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1027,6 +1027,21 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri(ggml_m
+     return res;
+ }
+ 
++// qinf downstream patch (0023) - pipeline lookup for a Q4_1 matrix times a few tokens
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mat_few(ggml_metal_library_t lib) {
++    const char * name = "kernel_mul_mat_few_q4_1";
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++    }
++
++    res.nsg  = OP_MUL_MAT_FEW_NSG;
++    res.smem = OP_MUL_MAT_FEW_NSG*OP_MUL_MAT_FEW_T*OP_MUL_MAT_FEW_R*sizeof(float);
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext(ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int nxpsg, int r1ptg) {
+     char base[256];
+     char name[256];
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index c7ffa41ec..0ee1a423a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -150,6 +150,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_causal_at
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mat_rows     (ggml_metal_library_t lib, const struct ggml_tensor * op); // qinf downstream patch
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_deltanet_pre_state (ggml_metal_library_t lib, const struct ggml_tensor * op); // qinf downstream patch
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri         (ggml_metal_library_t lib, const struct ggml_tensor * op);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mat_few       (ggml_metal_library_t lib); // qinf downstream patch (0023)
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext        (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, int nxpsg, int r1ptg);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma        (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, int nt, int rt, bool add);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto   (ggml_metal_library_t lib, const struct ggml_tensor * op, bool add);
+@@ -328,6 +329,7 @@ struct ggml_metal_device_props {
+     bool has_unified_memory;
+     bool has_bfloat;
+     bool has_tensor;
++    bool has_mul_mat_few; // qinf downstream patch (0023): the kernel for a few tokens passed its test
+     bool use_residency_sets;
+     bool use_shared_buffers;
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index a09dd567c..aa6450590 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -1146,6 +1146,91 @@ static bool ggml_metal_has_tensor(id<MTLDevice> device) {
+     return false;
+ }
+ 
++// qinf downstream patch (0023) - may kernel_mul_mat_few_q4_1 be used on this device? It counts on where the chip keeps the
++// numbers of a tile, which Apple leaves open. So it multiplies once before its first use: whole numbers, every sum exact.
++static bool ggml_metal_library_test_mul_mat_few(ggml_metal_device_t dev, ggml_metal_library_t lib) {
++    struct ggml_metal_pipeline_with_params ppl = ggml_metal_library_get_pipeline_mul_mat_few(lib);
++    if (!ppl.pipeline || ggml_metal_pipeline_max_theads_per_threadgroup(ppl) < 32*ppl.nsg) {
++        return false;
++    }
++
++    typedef struct { ggml_fp16_t d, m; uint8_t qs[16]; } block; // block_q4_1
++
++    // 11 tokens: a tile that is not full. The groups take 3 and 2 steps of 128 weights. Rows behind the last whole tile
++    enum { K = 128*(2*OP_MUL_MAT_FEW_NSG + 3), R = OP_MUL_MAT_FEW_R + 8, T = OP_MUL_MAT_FEW_T - 5, ROW = K/32*sizeof(block) };
++
++    id<MTLBuffer> buf_w = [dev->mtl_device newBufferWithLength:R*ROW             options:MTLResourceStorageModeShared];
++    id<MTLBuffer> buf_x = [dev->mtl_device newBufferWithLength:T*K*sizeof(float) options:MTLResourceStorageModeShared];
++    id<MTLBuffer> buf_y = [dev->mtl_device newBufferWithLength:T*R*sizeof(float) options:MTLResourceStorageModeShared];
++
++    bool ok = buf_w && buf_x && buf_y;
++
++    if (ok) {
++        block * w = buf_w.contents;
++        float      * x = buf_x.contents;
++        float      * y = buf_y.contents;
++
++        // whole numbers without a pattern: a number taken from the wrong place changes its sum
++        uint32_t seed = 1;
++        for (int i = 0; i < R*K/32; ++i) {
++            seed = seed*1664525u + 1013904223u;
++            w[i].d = ggml_compute_fp32_to_fp16(1 + (seed >> 30));
++            w[i].m = ggml_compute_fp32_to_fp16(-(float) ((seed >> 24) & 31));
++            for (int j = 0; j < 16; ++j) {
++                seed = seed*1664525u + 1013904223u;
++                w[i].qs[j] = seed >> 24;
++            }
++        }
++        for (int i = 0; i < T*K; ++i) {
++            seed = seed*1664525u + 1013904223u;
++            x[i] = (float) (seed >> 29) - 3.0f;
++        }
++        for (int i = 0; i < T*R; ++i) {
++            y[i] = NAN;
++        }
++
++        ggml_metal_kargs_mul_mv_ext args = {
++            .ne00 = K, .ne01 = R, .nb01 = ROW,
++            .ne10 = K, .ne11 = T, .nb11 = K*sizeof(float),
++            .ne0  = R, .ne1  = T,
++        };
++
++        id<MTLCommandBuffer>         cmd = [dev->mtl_queue commandBuffer];
++        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
++        [enc setComputePipelineState:ppl.pipeline->obj];
++        [enc setBytes:&args length:sizeof(args) atIndex:0];
++        [enc setBuffer:buf_w offset:0 atIndex:1];
++        [enc setBuffer:buf_x offset:0 atIndex:2];
++        [enc setBuffer:buf_y offset:0 atIndex:3];
++        [enc setThreadgroupMemoryLength:ppl.smem atIndex:0];
++        [enc dispatchThreadgroups:MTLSizeMake((R + OP_MUL_MAT_FEW_R - 1)/OP_MUL_MAT_FEW_R, 1, 1) threadsPerThreadgroup:MTLSizeMake(32*ppl.nsg, 1, 1)];
++        [enc endEncoding];
++        [cmd commit];
++        [cmd waitUntilCompleted];
++
++        ok = cmd.status == MTLCommandBufferStatusCompleted;
++
++        for (int t = 0; t < T && ok; ++t) {
++            for (int r = 0; r < R && ok; ++r) {
++                int64_t sum = 0;
++                for (int k = 0; k < K; ++k) {
++                    const block * b = w + (r*K + k)/32;
++                    const int j = k%32;
++                    const int q = (b->qs[j%16] >> (j < 16 ? 0 : 4)) & 15;
++                    sum += (int64_t) ((q*ggml_compute_fp16_to_fp32(b->d) + ggml_compute_fp16_to_fp32(b->m))*x[t*K + k]);
++                }
++                ok = y[t*R + r] == (float) sum;
++            }
++        }
++    }
++
++    [buf_w release];
++    [buf_x release];
++    [buf_y release];
++
++    return ok;
++}
++
+ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
+     ggml_metal_device_t dev = calloc(1, sizeof(struct ggml_metal_device));
+ 
+@@ -1334,6 +1419,14 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
+                     GGML_LOG_ERROR("%s: error: failed to create library\n", __func__);
+                 }
+ 
++                // qinf downstream patch (0023)
++                if (dev->library && dev->props.has_tensor && getenv("GGML_METAL_MUL_MAT_FEW_DISABLE") == NULL) {
++                    dev->props.has_mul_mat_few = ggml_metal_library_test_mul_mat_few(dev, dev->library);
++                    if (!dev->props.has_mul_mat_few) {
++                        GGML_LOG_WARN("%s: kernel_mul_mat_few_q4_1 failed its test on this device - not used\n", __func__);
++                    }
++                }
++
+                 if (dev->props.use_residency_sets) {
+                     dev->rsets = ggml_metal_rsets_init(dev);
+                 } else {
+@@ -1377,6 +1470,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
+                 GGML_LOG_INFO("%s: has unified memory    = %s\n", __func__, dev->props.has_unified_memory      ? "true" : "false");
+                 GGML_LOG_INFO("%s: has bfloat            = %s\n", __func__, dev->props.has_bfloat              ? "true" : "false");
+                 GGML_LOG_INFO("%s: has tensor            = %s\n", __func__, dev->props.has_tensor              ? "true" : "false");
++                GGML_LOG_INFO("%s: has mul_mat few       = %s\n", __func__, dev->props.has_mul_mat_few         ? "true" : "false"); // qinf downstream patch (0023)
+                 GGML_LOG_INFO("%s: use residency sets    = %s\n", __func__, dev->props.use_residency_sets      ? "true" : "false");
+                 GGML_LOG_INFO("%s: use shared buffers    = %s\n", __func__, dev->props.use_shared_buffers      ? "true" : "false");
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index e896ccf05..639d0606e 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -1179,6 +1179,11 @@ typedef struct {
+ 
+ // qinf downstream patch — ggml_rot_rows, ggml_rot_row_scales
+ #define OP_ROT_ROWS_H  512 // numbers per Hadamard block: two blocks of Q4_K, a SIMD group's work
++
++// qinf downstream patch (0023) - a Q4_1 matrix times a few tokens: tokens and rows of a tile, SIMD groups that share a row's sum
++#define OP_MUL_MAT_FEW_T   16
++#define OP_MUL_MAT_FEW_R   32
++#define OP_MUL_MAT_FEW_NSG 8
+ #define OP_ROT_ROWS_SG 4   // SIMD groups per threadgroup
+ 
+ typedef struct {
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index ef80dacfd..d21309697 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -3785,6 +3785,47 @@ static void ggml_metal_op_mul_mat_scale(ggml_metal_op_t ctx, const ggml_tensor *
+     ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[1], op->ne[2]*op->ne[3], 1, nth, 1, 1);
+ }
+ 
++// qinf downstream patch (0023) - a Q4_1 matrix times 2 to 16 tokens in one visit to the weights (kernel_mul_mat_few_q4_1).
++// One token alone is faster with kernel_mul_mv, more than 16 with kernel_mul_mm.
++static bool ggml_metal_op_mul_mat_use_few(const ggml_tensor * op, const ggml_metal_device_props * props_dev) {
++    const ggml_tensor * w = op->src[0];
++    const ggml_tensor * x = op->src[1];
++
++    return props_dev->has_mul_mat_few && w->type == GGML_TYPE_Q4_1 && x->type == GGML_TYPE_F32 &&
++        x->ne[1] >= 2 && x->ne[1] <= OP_MUL_MAT_FEW_T && w->ne[0]%128 == 0 &&
++        ggml_is_matrix(w) && ggml_is_matrix(x) && !ggml_is_transposed(w) && ggml_is_contiguous(op) &&
++        x->nb[0] == sizeof(float) && x->nb[1]%16 == 0 && ggml_metal_get_buffer_id(x).offs%16 == 0; // the kernel loads 4 numbers at a time
++}
++
++static int ggml_metal_op_mul_mat_few(ggml_metal_op_t ctx, const ggml_tensor * op) {
++    const ggml_tensor * w = op->src[0];
++    const ggml_tensor * x = op->src[1];
++
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    ggml_metal_kargs_mul_mv_ext args = {};
++    args.ne00 = w->ne[0];
++    args.ne01 = w->ne[1];
++    args.nb01 = w->nb[1];
++    args.ne10 = x->ne[0];
++    args.ne11 = x->ne[1];
++    args.nb11 = x->nb[1];
++    args.ne0  = op->ne[0];
++    args.ne1  = op->ne[1];
++
++    auto pipeline = ggml_metal_library_get_pipeline_mul_mat_few(ctx->lib);
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),  1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),  2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 3);
++    ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
++    ggml_metal_encoder_dispatch_threadgroups(enc, (args.ne01 + OP_MUL_MAT_FEW_R - 1)/OP_MUL_MAT_FEW_R, 1, 1, 32, pipeline.nsg, 1);
++
++    return 1;
++}
++
+ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
+@@ -3797,6 +3838,10 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+         return ggml_metal_op_fwht(ctx, idx);
+     }
+ 
++    if (ggml_metal_op_mul_mat_use_few(op, props_dev)) { // qinf downstream patch (0023)
++        return ggml_metal_op_mul_mat_few(ctx, op);
++    }
++
+     if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
+         return ggml_metal_op_mul_mat_mma(ctx, idx);
+     }
+diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
+index c9691dcea..72cda44cc 100644
+--- a/ggml/src/ggml-metal/ggml-metal.cpp
++++ b/ggml/src/ggml-metal/ggml-metal.cpp
+@@ -762,6 +762,13 @@ void ggml_backend_metal_capture_next_compute(ggml_backend_t backend) {
+     ggml_metal_capture_next_compute(ctx);
+ }
+ 
++// qinf downstream patch (0023)
++bool ggml_backend_metal_has_mul_mat_few(ggml_backend_t backend) {
++    GGML_ASSERT(ggml_backend_is_metal(backend));
++
++    return ggml_metal_device_get_props((ggml_metal_device_t) ggml_backend_get_device(backend)->context)->has_mul_mat_few;
++}
++
+ // qinf downstream patch (0009): reached through the proc address, see ggml-metal.h
+ static void ggml_backend_metal_set_node_hook(ggml_backend_t backend, const struct ggml_backend_metal_node_hook * hook) {
+     GGML_ASSERT(ggml_backend_is_metal(backend));
+diff --git a/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal b/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
+index 1cac1f434..7db708236 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
+@@ -1652,4 +1652,118 @@ template [[host_name("kernel_mul_mat_rot_product_512" )]] kernel mul_mat_rot_pro
+ template [[host_name("kernel_mul_mat_rot_product_2048")]] kernel mul_mat_rot_product_t kernel_mul_mat_rot_product<2048>;
+ template [[host_name("kernel_mul_mat_rot_product_blocks")]] kernel mul_mat_rot_product_t kernel_mul_mat_rot_product<0>;
+ 
++// qinf downstream patch (0023) - a Q4_1 matrix times up to 16 tokens.
++//
++// Every weight is read once for all tokens. A tile is 16 tokens x 32 rows x 16 weights and stays in registers. The idea
++// (registers, and a thread that unpacks a whole block by itself) is that of MLX's affine_qmv_nax, ml-explore/mlx pull request 4781.
++//
++// Where the numbers of a tile lie is the chip's own business. This kernel counts on: thread `lane` holds the 4 neighbours
++// 4*c .. 4*c + 3 along the weights, of the tokens r and r + 8 and of the rows r, r + 8, r + 16 and r + 24. Without relaxed
++// precision they lie elsewhere. ggml_metal_library_test_mul_mat_few runs the kernel once before it is used.
++//
++// A sum may run in any order, so the 4 threads of a row do not share a block of 32 weights: thread c takes every 4th
++// block, and step f of the tile pairs the weights and the tokens' numbers of the same places in the 4 blocks.
++kernel void kernel_mul_mat_few_q4_1(
++        constant ggml_metal_kargs_mul_mv_ext & args,
++        device const char * src0,
++        device const char * src1,
++        device       float * dst,
++        threadgroup  float * parts [[threadgroup(0)]],
++        uint   tgpig [[threadgroup_position_in_grid]],
++        ushort tiitg [[thread_index_in_threadgroup]],
++        ushort lane  [[thread_index_in_simdgroup]],
++        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
++    constexpr short NT = OP_MUL_MAT_FEW_T;
++    constexpr short NR = OP_MUL_MAT_FEW_R;
++
++    const short c = ((lane >> 3) & 1)*2 + (lane & 1);
++    const short r = ((lane >> 4) & 1)*4 + ((lane >> 1) & 3);
++
++    const int r0 = tgpig*NR;
++
++    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(NT, NR, 16, false, true, true,
++            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
++    mpp::tensor_ops::matmul2d<desc, execution_simdgroup> mm;
++
++    auto tX = mm.get_left_input_cooperative_tensor<float, half, float>();
++    auto tW = mm.get_right_input_cooperative_tensor<float, half, float>();
++    auto tY = mm.get_destination_cooperative_tensor<remove_addrspace_t<decltype(tX)>, remove_addrspace_t<decltype(tW)>, float>();
++
++    FOR_UNROLL (short i = 0; i < 16; ++i) {
++        tY[i] = 0.0f;
++    }
++
++    device const block_q4_1 * w[4];
++    FOR_UNROLL (short j = 0; j < 4; ++j) {
++        w[j] = (device const block_q4_1 *) (src0 + args.nb01*(uint64_t) min(r0 + r + 8*j, args.ne01 - 1)) + c;
++    }
++
++    const bool has[2] = { r < args.ne11, r + 8 < args.ne11 };
++    device const float4 * x[2] = {
++        (device const float4 *) (src1 + args.nb11*(has[0] ? r     : 0)) + 8*c,
++        (device const float4 *) (src1 + args.nb11*(has[1] ? r + 8 : 0)) + 8*c,
++    };
++
++    const int n_steps = args.ne00/128;
++
++    for (int s = sgitg; s < n_steps; s += OP_MUL_MAT_FEW_NSG) {
++        half  d[4];
++        half  m[4];
++        uint4 q[4];
++        FOR_UNROLL (short j = 0; j < 4; ++j) {
++            device const block_q4_1 * b = w[j] + 4*s;
++            d[j] = b->d;
++            m[j] = b->m;
++            q[j] = *(device const packed_uint4 *) b->qs;
++        }
++
++        float4 v[2][8];
++        FOR_UNROLL (short t = 0; t < 2; ++t) {
++            FOR_UNROLL (short i = 0; i < 8; ++i) {
++                v[t][i] = has[t] ? x[t][32*s + i] : float4(0.0f);
++            }
++        }
++
++        FOR_UNROLL (short f = 0; f < 8; ++f) {
++            const short word = f/2;       // 4 of the block's 16 bytes
++            const short high = f%2;       // their low or high halves: weights 4*word + 16*high and the next 3
++
++            FOR_UNROLL (short t = 0; t < 2; ++t) {
++                const float4 y = v[t][word + 4*high];
++                FOR_UNROLL (short i = 0; i < 4; ++i) {
++                    tX[4*t + i] = y[i];
++                }
++            }
++            FOR_UNROLL (short j = 0; j < 4; ++j) {
++                const half4 y = half4(as_type<uchar4>((q[j][word] >> (4*high)) & 0x0f0f0f0fu))*d[j] + m[j];
++                FOR_UNROLL (short i = 0; i < 4; ++i) {
++                    tW[4*j + i] = y[i];
++                }
++            }
++
++            mm.run(tX, tW, tY);
++        }
++    }
++
++    FOR_UNROLL (short i = 0; i < 16; ++i) {
++        const short t   = r + 8*((i >> 2) & 1);
++        const short row = 16*(i >> 3) + 4*c + (i & 3);
++        parts[(sgitg*NT + t)*NR + row] = tY[i];
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (short e = tiitg; e < NT*NR; e += 32*OP_MUL_MAT_FEW_NSG) {
++        const int t   = e/NR;
++        const int row = r0 + e%NR;
++        if (t < args.ne11 && row < args.ne01) {
++            float y = 0.0f;
++            for (short g = 0; g < OP_MUL_MAT_FEW_NSG; ++g) {
++                y += parts[g*NT*NR + e];
++            }
++            dst[(uint64_t) t*args.ne0 + row] = y;
++        }
++    }
++}
++
+ #endif // GGML_METAL_HAS_TENSOR
